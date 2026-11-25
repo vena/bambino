@@ -15,7 +15,8 @@ This module parses:
    both 16-character Wiki slugs and 8-character local short-codes.
 
 ## Technical Specifications
-* **Fault Isolation**: Filters out non-error statuses and user action confirmation
+* **Fault Isolation**: Filters out non-error statuses, cataloged `hms[]` progress
+  messages, and user action confirmation
   echoes (such as user-initiated cancellation events) to isolate genuine hardware
   failures from routine system state updates. The threshold differs per path: the
   low 16-bit word (< `0x4000`) gates the `print_error` register, while `hms[]`

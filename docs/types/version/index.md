@@ -58,7 +58,14 @@ Typed response from a `get_version` command containing all expansion bus modules
   reads the same module for the same purpose (`bambu_mqtt.py`, "Firmware version info
   (from info.module[name=\"ota\"].sw_ver)").
 
-  `None` when no `ota` module is present in the response.
+  `None` when no `ota` module is present in the response, or its `sw_ver` is empty or
+  whitespace-only.
+
+  A printer that is still starting can answer `get_version` with an `ota` module whose
+  `sw_ver` is empty (ha-bambulab, `pybambu/utils.py` `get_sw_version`). Reporting that as a
+  version would read as `00.00.00.00` in `firmware_at_least` and stop the next prime from
+  asking again; bambuddy likewise keeps the `ota` version only when it is non-empty
+  (`bambu_mqtt.py` `_handle_version_info`).
 
 #### Trait Implementations
 
