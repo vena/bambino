@@ -111,7 +111,7 @@ where
 
     /// Terminates an active dry-chamber heating cycle on an AMS unit [REF-AMS-DRYER].
     ///
-    /// Mirrors BambuStudio's `CtrlAmsStopDrying` (`DevFilaSystemCtrl.cpp`) exactly —
+    /// Mirrors BambuStudio's `DevDryer::CtrlStopDrying` (`DevDryer.cpp`) exactly —
     /// every field zeroed/defaulted, only `mode: 0` (`Off`) is meaningful.
     pub async fn stop_drying(&mut self, ams_id: u8) -> Result<CommandHandle, Error> {
         if !is_valid_ams_id(ams_id) {
