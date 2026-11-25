@@ -78,9 +78,9 @@ pub(crate) const AMS_LITE_ON_A2L_NORMALIZED_ID: u8 = 6;
 /// Sources: ha-bambulab `MOCK-H3C.json` (`"id": "32"`) and bambuddy `utils/tray_ids.py`
 /// (`AMS3H_UNIT_ID`). BambuStudio never reads this id: it keys the 3H's tray arithmetic on the
 /// unit *type* (`DevAms::GetTrayId`), so helpers here that only have an id key on 32 instead.
-/// The AMS-B (type 7, `ZMULTI_B`, tray base 37) is deliberately absent from every id helper: the
-/// unit id it reports is not recorded, and inventing one would route a real unit's id onto the
-/// wrong tray block.
+/// The AMS-B (type 7, `ZMULTI_B`, tray base 37) is deliberately absent from every id helper. It is
+/// the P3C's manually fed rack unit ("AMS-3P" in BambuStudio), not an H3C unit, and the unit id it
+/// reports is not recorded; inventing one would route a real unit's id onto the wrong tray block.
 pub(crate) const AMS_3H_UNIT_ID: u8 = 32;
 /// Slots of the AMS 3H, local `0..=8`.
 pub(crate) const AMS_3H_SLOTS: u8 = 9;

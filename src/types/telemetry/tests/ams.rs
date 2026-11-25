@@ -379,6 +379,11 @@ fn test_ams_3h_zone_info_and_drying_support() {
     let unit = ams.unit(32).expect("unit 32 is addressable by its id");
     assert_eq!(unit.unit_model(), Some(AmsUnitModel::Ams3H));
     assert_eq!(unit.display_name().as_deref(), Some("AMS-3H"));
+    // BambuStudio's `s_ams_display_formats` labels `ZMULTI_B` (type 7) "AMS-3P".
+    let ams_b = parse_report(r#"{"print":{"ams":{"ams":[{"id":"0","info":"7"}]}}}"#);
+    let ams_b = &ams_b.print.unwrap().ams.unwrap().ams.unwrap()[0];
+    assert_eq!(ams_b.unit_model(), Some(AmsUnitModel::AmsB));
+    assert_eq!(ams_b.display_name().as_deref(), Some("AMS-3P"));
     assert_eq!(unit.tray.as_ref().unwrap().len(), 4);
     assert_eq!(ams.tray(32, 8).and_then(AmsTray::slot), Some(8));
 

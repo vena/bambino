@@ -38,7 +38,7 @@ slot_exists = (tray_exist_bits >> shift_standard) & 1
 
 *   **AMS-HT Units (IDs 128-135)**: These single-slot, high-temperature dry-chamber units reside on a separate bus address but still occupy a dedicated range in `tray_exist_bits`, immediately following the standard units': `shift_ht = 16 + (ams_id - 128) + slot_id` (BUG-114; confirmed against BambuStudio's `DevAms::GetTrayId` N3S branch, `DevFilaSystem.cpp`). Note the standard-unit ID cap above is `0` to `3` (BUG-125), not `0` to `7` — the base offset `16` for AMS-HT only holds if standard units never reach bits 16+.
 
-*   **AMS 3H and AMS-B (unit types `6`/`7`, H3C)**: these 9-slot rack units sit after the AMS Lite range. BambuStudio's `DevAmsTray::get_tray_flag_bit` and `DevAms::GetTrayId` (`DevFilaSystem.cpp`) give `shift = 28 + slot_id` for an AMS 3H (`ZMULTI_A`) and `37 + slot_id` for an AMS-B (`ZMULTI_B`). bambuddy's `utils/tray_ids.py` (`RACK_TRAY_BASE`) agrees. An H3C capture in ha-bambulab (`mock_data/MOCK-H3C.json`) shows slots 0 and 1 loaded as `tray_exist_bits` `"30000000"` (bits 28 and 29, `28 + slot`).
+*   **AMS 3H (unit type `6`, H3C) and AMS-B (unit type `7`, P3C)**: these rack units sit after the AMS Lite range. BambuStudio's `DevAmsTray::get_tray_flag_bit` and `DevAms::GetTrayId` (`DevFilaSystem.cpp`) give `shift = 28 + slot_id` for an AMS 3H (`ZMULTI_A`) and `37 + slot_id` for an AMS-B (`ZMULTI_B`). bambuddy's `utils/tray_ids.py` (`RACK_TRAY_BASE`) agrees. An H3C capture in ha-bambulab (`mock_data/MOCK-H3C.json`) shows slots 0 and 1 loaded as `tray_exist_bits` `"30000000"` (bits 28 and 29, `28 + slot`).
 
 **Unit presence (`ams_exist_bits`) uses a different layout.** BambuStudio's `DevAms::IsExist` reads `ams_exist_bits` bit `ams_id` for a standard AMS, AMS Lite or AMS 2 Pro, `4 + (ams_id - 128)` for an AMS-HT, `12` for an AMS Lite on an A2L, `13` for an AMS 3H and `14` for an AMS-B. bambuddy measured the standard and AMS-HT bits: an X1C with unit 1 read `"2"`, and `"0"` with the unit unplugged; an H2C with units 0–2 and AMS-HT 128 read `"17"`.
 
@@ -147,9 +147,11 @@ Bits 0–3 identify which physical accessory is plugged in. BambuStudio casts th
 | `4` | AMS-HT (BambuStudio `N3S`) | 1 | **yes**, 45–85 °C |
 | `5` | AMS Lite for N9 (`AMS_LITE_MIXED`) | varies | no |
 | `6` | AMS 3H (`ZMULTI_A`, H3C) | 9 | **per zone**, see below |
-| `7` | AMS-B (`ZMULTI_B`) | not recorded | **per zone**, see below |
+| `7` | AMS-B (`ZMULTI_B`, P3C; BambuStudio "AMS-3P") | 7 | **per zone**, see below |
 
 **AMS 3H.** The H3C's AMS 3H reports as unit `id "32"` with nine trays `0`–`8`, module name `n10a` in `get_version` (with no `/<id>` suffix), and a `zone_info[]` array. *(Verification source: ha-bambulab's H3C capture `MOCK-H3C.json`; bambuddy `tray_ids.py` `AMS3H_UNIT_ID = 32`, tested on an H3C; BambuStudio `resources/printers/N10.json` `"hotend_ams_type_string": "n10a"`.)* What unit id an AMS-B reports is not recorded upstream.
+
+**AMS-B.** Unit type `7` is not an H3C unit. BambuStudio labels it "AMS-3P" (`DevFilaSystem.cpp` `s_ams_display_formats`) and ties it to the P3C (model `N11`): `DevNozzleRack.h` `RackType_B` is `ZMULTI_B`, `N11.json` uses the rack-B images, and `DevDryer.cpp` `s_module_profiles` names `ZMULTI_B` as the `N11` drying host with 7 host slots (`host_slot_count`). It has no feeder motor: `devAmsTypeUtil::CanAutoFeed` (`DevDefs.h`) is false for it, and `DevMappingUtil::QuerySlotFeedBlock` (`DevMapping.cpp`) reports `NeedManualFeed`, so its filament reaches the hotend only when fed by hand. Its tray base (`37 + slot`) and `ams_exist_bits` bit `14` are as above; its unit id is still unrecorded.
 
 **Zones.** Each `zone_info[]` entry carries `zone_id`, `zone_slots` (integers or numeric strings; BambuStudio accepts both), its own `humidity`, `humidity_raw` and `temp`, plus `dry_setting`, `dry_time`, `dry_sf_reason`, `zone_dry_info` and `info`. In the H3C capture, zone `0` holds slots `[5, 7]` and zone `1` the other seven, and `ams_exist_bits` reads `"2000"` (bit 13). BambuStudio treats a zone as able to dry only when it has **exactly two** `zone_slots` (`DevAmsZone::SupportDrying`, `DevFilaSystem.h`), and a type `6`/`7` unit dries only if at least one zone can (`DevAms::SupportDrying`). AMS 3H humidity is a percentage, as on the AMS 2 Pro and AMS-HT (`SupportHumidityPercent`).
 
