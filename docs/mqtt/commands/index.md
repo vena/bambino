@@ -994,7 +994,7 @@ The `print` namespace envelope a command payload is published in.
 
   Builds a request stopping the drying cycle on the unit at `ams_id`.
 
-  Mirrors BambuStudio's `CtrlAmsStopDrying` (`DevFilaSystemCtrl.cpp`): every field
+  Mirrors BambuStudio's `DevDryer::CtrlStopDrying` (`DevDryer.cpp`): every field
   but the unit and mode zeroed.
 
 - <span id="print-new"></span>`fn new(command: StandardCommand, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`StandardCommand`](control/index.md#standardcommand), [`ClampedTaskId`](#clampedtaskid)

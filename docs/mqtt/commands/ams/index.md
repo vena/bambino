@@ -185,9 +185,9 @@ struct AmsFilamentDryingPayload {
 Initiates or terminates dry-chamber heating cycles on AMS 2 Pro and AMS-HT units [REF-AMS-DRYER].
 
 Field set and shapes rewritten to match the real wire protocol — confirmed
-against BambuStudio's `DevFilaSystem::CtrlAmsStartDryingHour`/`CtrlAmsStopDrying`
-(`DevFilaSystemCtrl.cpp`, the sole outbound `ams_filament_drying` constructor in the
-tree) and independently corroborated by bambuddy's `send_drying_command`
+against BambuStudio's `DevDryer::CtrlStartDrying`/`CtrlStopDrying` (`DevDryer.cpp`, the
+sole outbound `ams_filament_drying` constructor in the tree, with the unit and zone
+filled by `DevDryer::FillCommandTarget`) and independently corroborated by bambuddy's `send_drying_command`
 (`bambu_mqtt.py`, whose own comment cites real-hardware silent-rejection
 incident #1447).
 
@@ -238,9 +238,9 @@ incident #1447).
 
   The drying zone a start names; `None` (omitted from the wire) on a stop.
   
-  BambuStudio writes `zone_id` on every start, `m_dry_zone_id.value_or(0)` in
-  `AMSDryControl.cpp`'s `start_sending_drying_command`, so a unit without zones gets `0`;
-  `CtrlAmsStopDrying` sends none.
+  BambuStudio writes `zone_id` on every start: `DevDryer::CtrlStartDrying` passes
+  `zone_id.value_or(0)` to `DevDryer::FillCommandTarget`, so a unit without zones gets `0`;
+  `DevDryer::CtrlStopDrying` passes none (`DevDryer.cpp`).
 
 - **`sequence_id`**: `super::ClampedTaskId`
 

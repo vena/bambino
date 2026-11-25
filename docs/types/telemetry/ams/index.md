@@ -1242,9 +1242,12 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
 
 - **`AmsB`**
 
-  AMS-B. Wire value `7` (BambuStudio `ZMULTI_B`). Dries per zone like the
-  [`Ams3H`](#amsunitmodel). Its slot count and the unit id it reports are not recorded, so
-  the crate's id helpers don't address it.
+  The P3C's rack unit, which BambuStudio labels "AMS-3P". Wire value `7` (BambuStudio
+  `ZMULTI_B`). Dries per zone like the [`Ams3H`](#amsunitmodel), but has no feeder motor:
+  BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for it, so its filament reaches the
+  hotend only when fed by hand. BambuStudio's `DevDryer.cpp` `s_module_profiles` gives it 7
+  host slots. The unit id it reports is not recorded, so the crate's id helpers don't
+  address it.
 
 #### Implementations
 
@@ -1289,7 +1292,8 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
   and [`AmsB`](#amsunitmodel): upstream has no static answer for those and falls back to the
   observed tray count (BambuStudio `DevAms::GetSlotCount`), so count [`AmsUnit::tray`](#amsunit)
   rather than trusting a number invented here. BambuStudio has no static answer for the
-  AMS 3H either; the 9 is this crate's, from the capture.
+  AMS 3H either; the 9 is this crate's, from the capture. For the AMS-B, `DevDryer.cpp`
+  gives 7 host slots, but only as a drying-panel layout fallback with no capture behind it.
 
 #### Trait Implementations
 

@@ -1829,7 +1829,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Terminates an active dry-chamber heating cycle on an AMS unit [REF-AMS-DRYER].
 
-  Mirrors BambuStudio's `CtrlAmsStopDrying` (`DevFilaSystemCtrl.cpp`) exactly —
+  Mirrors BambuStudio's `DevDryer::CtrlStopDrying` (`DevDryer.cpp`) exactly —
   every field zeroed/defaulted, only `mode: 0` (`Off`) is meaningful.
 
 - <span id="superprinterclient-file-tunnel"></span>`async fn file_tunnel(&mut self) -> Result<FileTunnel<'_, <CameraTls as >::Stream, Timer>, Error>` — [`FileTunnel`](../file_tunnel/client/index.md#filetunnel), [`TlsConnector`](../io/index.md#tlsconnector), [`Error`](../error/index.md#error)
