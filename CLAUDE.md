@@ -35,7 +35,7 @@ That same configuration is what makes embassy code *executable* on the host: `Em
 
 **Mock tests cannot verify wire-level write/read framing changes — see `.claude/rules/wire-framing-hardware-verification.md`.**
 
-Run shell commands through `ctx_shell`, not `Bash`, when lean-ctx is connected: cargo and gate output (multi-target build/test/clippy, ESP-IDF check) is large and repetitive. `git commit` and its ~55s hook go through `ctx_shell` too. The full gates (`make check-fast`, `make check-all`) and `git push`, whose pre-push hook runs the full matrix, are long commands: run them in a Monitor, as global CLAUDE.md requires.
+Run shell commands through `ctx_shell`, not `Bash`, when lean-ctx is connected: cargo and gate output (multi-target build/test/clippy, ESP-IDF check) is large and repetitive. `git commit` and its ~55s hook go through `ctx_shell` too. The full gates (`make check-fast`, `make check-all`) and `git push`, whose pre-push hook runs the full matrix, are long commands: run them as a `ctx_shell` background job (`run_in_background`, `timeout_ms` 3600000), as global CLAUDE.md requires. A Monitor is killed at 120s by the lean-ctx hook, well short of `check-fast`'s ~8min.
 
 ## Architecture
 
