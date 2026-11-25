@@ -78,10 +78,19 @@ impl VersionInfo {
     /// reads the same module for the same purpose (`bambu_mqtt.py`, "Firmware version info
     /// (from info.module[name=\"ota\"].sw_ver)").
     ///
-    /// `None` when no `ota` module is present in the response.
+    /// `None` when no `ota` module is present in the response, or its `sw_ver` is empty or
+    /// whitespace-only.
+    ///
+    /// A printer that is still starting can answer `get_version` with an `ota` module whose
+    /// `sw_ver` is empty (ha-bambulab, `pybambu/utils.py` `get_sw_version`). Reporting that as a
+    /// version would read as `00.00.00.00` in `firmware_at_least` and stop the next prime from
+    /// asking again; bambuddy likewise keeps the `ota` version only when it is non-empty
+    /// (`bambu_mqtt.py` `_handle_version_info`).
     #[must_use]
     pub fn firmware_version(&self) -> Option<&str> {
-        self.module(OTA_MODULE_NAME).map(|m| m.sw_ver.as_str())
+        self.module(OTA_MODULE_NAME)
+            .map(|m| m.sw_ver.trim())
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -141,6 +150,20 @@ mod tests {
         assert_eq!(info.module[1].product_name, "");
         assert_eq!(info.module[1].hw_ver, "");
         assert!(info.module[1].visible, "visible should default to true");
+    }
+
+    #[test]
+    fn test_firmware_version_empty_sw_ver_is_none() {
+        // Empty, whitespace-only, and missing `sw_ver` on an `ota` module that is present.
+        for json in [
+            r#"{"module": [{"name": "ota", "sw_ver": ""}, {"name": "esp32", "sw_ver": "01.02.03.04"}]}"#,
+            r#"{"module": [{"name": "ota", "sw_ver": "  "}]}"#,
+            r#"{"module": [{"name": "ota"}]}"#,
+        ] {
+            let info: VersionInfo = serde_json::from_str(json).unwrap();
+            assert!(info.module(OTA_MODULE_NAME).is_some());
+            assert_eq!(info.firmware_version(), None, "{json}");
+        }
     }
 
     #[test]
