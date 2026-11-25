@@ -84,6 +84,16 @@ The printer publishes both hardware failures and non-error state indications (su
 ##### User-Action Echoes
 During user-initiated print cancellations, the firmware raises specific confirmation codes (such as `0300_400C` and `0500_400E`) to confirm cancellation has completed. These are status confirmations, not active faults, and must not be treated as actual system errors.
 
+##### Progress Messages in `hms[]`
+Some `hms[]` entries clear the `0x4000` threshold yet describe a routine step in progress, and stay listed for as long as the step runs. bambino excludes them from `is_genuine_fault` by their full `attr`/`code` pair (`HMS_STATUS_STEPS` in `src/diagnostics/hms.rs`):
+
+| Wiki key | Catalog text | Source |
+|---|---|---|
+| `0C00_0300_0003_000B` | "Inspecting the first layer: please wait a moment." | BambuStudio `resources/hms/hms_en_093.json` (`ecode` `0C0003000003000B`); ha-bambulab `pybambu/const.py` `HMS_STATUS_CODES`, observed on an X1C during first-layer inspection (ha-bambulab issue 1698) |
+| `12FF_2000_0003_0007` | "Checking the filament location of all AMS slots, please wait." | BambuStudio `resources/hms/hms_en_093.json` (`ecode` `12FF200000030007`) |
+
+Neither BambuStudio nor bambuddy filters these; both show every `hms[]` entry, so the fault/step split is bambino's own. Add a code only when its catalog text describes a progress step, not a fault.
+
 ##### `0500_0500_0001_0007` — Control Commands Silently Refused
 
 Firmware from roughly `01.08.03.00beta` / `01.08.05.00` onward can reject a control command whose authorization it cannot verify, and reports it as an HMS entry with `attr = 0x05000500`, `code = 0x00010007`.

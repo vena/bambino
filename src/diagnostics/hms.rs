@@ -9,7 +9,8 @@
 //!    both 16-character Wiki slugs and 8-character local short-codes.
 //!
 //! ## Technical Specifications
-//! * **Fault Isolation**: Filters out non-error statuses and user action confirmation
+//! * **Fault Isolation**: Filters out non-error statuses, cataloged `hms[]` progress
+//!   messages, and user action confirmation
 //!   echoes (such as user-initiated cancellation events) to isolate genuine hardware
 //!   failures from routine system state updates. The threshold differs per path: the
 //!   low 16-bit word (< `0x4000`) gates the `print_error` register, while `hms[]`
@@ -24,6 +25,15 @@ use alloc::string::String;
 pub(crate) const HMS_FAULT_THRESHOLD: u32 = 0x4000;
 /// `(high word, low word)` of the two user-cancellation echoes, `0300_400C` and `0500_400E`.
 const HMS_CANCEL_ECHOES: [(u32, u32); 2] = [(0x0300, 0x400C), (0x0500, 0x400E)];
+/// Full `(attr, code)` of `hms[]` entries that report a routine progress step, not a fault.
+///
+/// Each one's text in BambuStudio's bundled catalog (`resources/hms/hms_en_093.json`) describes
+/// a step in progress; extend the list only from catalog text of that kind:
+///
+/// - `0C00_0300_0003_000B` "Inspecting the first layer: please wait a moment." — also in
+///   ha-bambulab's `HMS_STATUS_CODES` (`pybambu/const.py`), seen during the X1C's inspection.
+/// - `12FF_2000_0003_0007` "Checking the filament location of all AMS slots, please wait."
+const HMS_STATUS_STEPS: [(u32, u32); 2] = [(0x0C00_0300, 0x0003_000B), (0x12FF_2000, 0x0003_0007)];
 
 /// The `MMMM_CCCC` short code for a high and low word.
 fn short_code(hi: u32, lo: u32) -> String {
@@ -104,7 +114,7 @@ pub fn decode_hms_alert(attr: u32, code: u32) -> DecodedHmsAlert {
     // threshold — confirmed against BambuStudio's bundled `resources/hms/hms_en_093.json`
     // fault catalog (4591/4592 genuine hms[] faults have code_low < 0x4000, so a code_low-only
     // check misclassifies nearly every real fault as a non-fault status step).
-    let is_status_step = code < HMS_FAULT_THRESHOLD;
+    let is_status_step = code < HMS_FAULT_THRESHOLD || HMS_STATUS_STEPS.contains(&(attr, code));
 
     DecodedHmsAlert {
         // 16-character underscore-delimited format used on support channels.
@@ -303,5 +313,23 @@ mod tests {
         assert_eq!(decoded.module_id, 0x0C);
         assert_eq!(decoded.severity, HmsSeverity::Warning);
         assert!(decoded.is_genuine_fault);
+    }
+
+    #[test]
+    fn test_cataloged_progress_steps_are_not_genuine_faults() {
+        for (attr, code, wiki_key) in [
+            (0x0C00_0300, 0x0003_000B, "0C00_0300_0003_000B"),
+            (0x12FF_2000, 0x0003_0007, "12FF_2000_0003_0007"),
+        ] {
+            let decoded = decode_hms_alert(attr, code);
+            assert_eq!(decoded.wiki_key, wiki_key);
+            assert!(
+                code >= HMS_FAULT_THRESHOLD,
+                "{wiki_key} must clear the threshold"
+            );
+            assert!(!decoded.is_genuine_fault, "{wiki_key} is a progress step");
+        }
+        // The match is on the full pair: the same code under another attr is still a fault.
+        assert!(decode_hms_alert(0x0C00_0100, 0x0003_000B).is_genuine_fault);
     }
 }
