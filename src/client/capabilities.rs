@@ -25,6 +25,7 @@
 
 use crate::quirks::{ModelQuirks, QuirkContext, Support};
 use crate::types::control::{LedNode, XcamModule};
+use crate::types::telemetry::{bits, hex_bit};
 
 /// Capability answers for one printer, with its cached telemetry already supplied.
 ///
@@ -239,6 +240,42 @@ impl<'a> Capabilities<'a> {
         self.quirks.k_profile_selection_support(&self.context)
     }
 
+    /// Whether the printer reports its AMS refill groups as `print.RefillInfo`, with its provenance.
+    ///
+    /// Reported by `fun2` bit 25 only, BambuStudio's switch to `RefillVersion::RefillInfo`
+    /// (`DeviceManager.cpp`, `parse_new_info`). No model rule exists, so nothing reported means
+    /// `Assumed(false)`, always the case on P1 and A1, which send no `fun2`. Single-source.
+    #[must_use]
+    pub fn refill_info_support(&self) -> Support {
+        match self.fun2_bit(bits::FUN2_REFILL_INFO_BIT) {
+            Some(reported) => Support::Reported(reported),
+            None => Support::Assumed(false),
+        }
+    }
+
+    /// Whether the refill groups may be read through the `refill` command and edited, with its provenance.
+    ///
+    /// Reported by `fun2` bits 25 and 26 together: BambuStudio's `IsSupportManualEdit` is
+    /// `RefillInfo` version (bit 25) and the manual-edit bit (26), and every `refill` command it
+    /// sends, queries included, sits behind it. Nothing reported means `Assumed(false)`.
+    /// This is what gates [`PrinterClient::refill_query`](crate::client::PrinterClient::refill_query)
+    /// and the other `refill_*` methods.
+    #[must_use]
+    pub fn refill_manual_edit_support(&self) -> Support {
+        match (
+            self.fun2_bit(bits::FUN2_REFILL_INFO_BIT),
+            self.fun2_bit(bits::FUN2_REFILL_MANUAL_EDIT_BIT),
+        ) {
+            (Some(info), Some(edit)) => Support::Reported(info && edit),
+            _ => Support::Assumed(false),
+        }
+    }
+
+    /// One `fun2` bit, `None` while the printer has reported no `fun2`.
+    fn fun2_bit(&self, bit: u32) -> Option<bool> {
+        hex_bit(self.context.fun2?, bit)
+    }
+
     /// Camera detector support — see [`ModelQuirks::xcam_module_support`].
     #[must_use]
     pub fn xcam_module_support(&self, module: XcamModule) -> Support {
@@ -261,5 +298,69 @@ impl core::fmt::Debug for Capabilities<'_> {
                 &self.ams_drying_while_printing_support(),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::PrinterModel;
+
+    fn caps(fun2: Option<&str>) -> Capabilities<'_> {
+        Capabilities::new(
+            PrinterModel::H2D.quirks(),
+            QuirkContext::empty().with_fun2(fun2),
+        )
+    }
+
+    /// `fun2` bit 25 alone: `1 << 25` is `0x2000000`.
+    const BIT_25: &str = "2000000";
+    /// `fun2` bits 25 and 26: `(1 << 25) | (1 << 26)` is `0x6000000`.
+    const BITS_25_26: &str = "6000000";
+    /// `fun2` bit 26 alone: `1 << 26` is `0x4000000`.
+    const BIT_26: &str = "4000000";
+
+    #[test]
+    fn test_refill_support_is_assumed_off_without_fun2() {
+        let caps = caps(None);
+        assert_eq!(caps.refill_info_support(), Support::Assumed(false));
+        assert_eq!(caps.refill_manual_edit_support(), Support::Assumed(false));
+    }
+
+    /// The `fun2` ha-bambulab's `MOCK-H3C.json` and `MOCK-P3C.json` carry; nibble 6 is `F`, so
+    /// bits 24 to 27 are all set.
+    #[test]
+    fn test_refill_support_from_the_captured_fun2() {
+        let caps = caps(Some("19F833B7F"));
+        assert_eq!(caps.refill_info_support(), Support::Reported(true));
+        assert_eq!(caps.refill_manual_edit_support(), Support::Reported(true));
+    }
+
+    #[test]
+    fn test_refill_support_reads_fun2_bits_25_and_26() {
+        let both = caps(Some(BITS_25_26));
+        assert_eq!(both.refill_info_support(), Support::Reported(true));
+        assert_eq!(both.refill_manual_edit_support(), Support::Reported(true));
+
+        // BambuStudio's `IsSupportManualEdit` needs the RefillInfo version as well.
+        let info_only = caps(Some(BIT_25));
+        assert_eq!(info_only.refill_info_support(), Support::Reported(true));
+        assert_eq!(
+            info_only.refill_manual_edit_support(),
+            Support::Reported(false)
+        );
+        let edit_only = caps(Some(BIT_26));
+        assert_eq!(edit_only.refill_info_support(), Support::Reported(false));
+        assert_eq!(
+            edit_only.refill_manual_edit_support(),
+            Support::Reported(false)
+        );
+        // Some other bit set, neither of these.
+        let neither = caps(Some("20"));
+        assert_eq!(neither.refill_info_support(), Support::Reported(false));
+        assert_eq!(
+            neither.refill_manual_edit_support(),
+            Support::Reported(false)
+        );
     }
 }

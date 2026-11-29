@@ -7,10 +7,15 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::ClampedTaskId;
+use crate::ams::ids::normalize_ams_unit_id;
 use crate::error::Error;
+use crate::types::telemetry::refill::deserialize_lenient_vec;
+use crate::types::telemetry::{
+    RefillSlot, deserialize_permissive_opt_int, deserialize_permissive_string,
+};
 
 /// Normalizes a filament colour to the `RRGGBBAA` form the firmware stores, or rejects it.
 ///
@@ -976,5 +981,480 @@ impl AmsFilamentDryingRequest {
                 sequence_id: sequence_id.into(),
             },
         }
+    }
+}
+
+/// `refill` `version` of every command but the one-shot group edit.
+const REFILL_VERSION: i32 = 0;
+/// `refill` `version` of the edit that creates a group in one shot (BambuStudio `kMqttEditByQueneVersion`).
+const REFILL_VERSION_EDIT_BY_QUEUE: i32 = 1;
+/// `refill_command` that drops a group's manually added members.
+const REFILL_COMMAND_RESET: i32 = 1;
+/// `refill_command` that edits a group.
+const REFILL_COMMAND_EDIT: i32 = 3;
+/// `refill_command` that asks which slots may start a group.
+const REFILL_COMMAND_QUERY: i32 = 5;
+/// `refill_command` that asks which slots may join a group once one is picked.
+const REFILL_COMMAND_QUERY_NEXT: i32 = 6;
+
+/// A `refill` command's `pos`: one packed slot, or the members of a group created in one shot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum RefillPos {
+    /// One packed slot, `(ams_id << 8) | slot_id`.
+    One(u16),
+    /// The packed slots that follow the head of a group created by version 1.
+    Many(Vec<u16>),
+}
+
+/// Reads or edits the AMS refill groups, whichever the `refill_command` selects.
+#[derive(Debug, Clone, Serialize)]
+pub struct RefillPayload {
+    /// Wire command name, always `"refill"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire, which pairs the reply with it.
+    pub sequence_id: ClampedTaskId,
+    /// `0`, or `1` for the one-shot group edit.
+    pub version: i32,
+    /// `1` reset, `3` edit, `5` query, `6` query next.
+    pub refill_command: i32,
+    /// The group to reset (reset only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_tag: Option<String>,
+    /// The slot to move (edit), or the group's other members (version 1 edit).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<RefillPos>,
+    /// The slot to link `pos` to (edit), the group's head (version 1 edit), or the slot picked so far (query next).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub to_pos: Option<u16>,
+    /// Whether `pos` becomes the chain's head (edit only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub as_head: Option<bool>,
+}
+
+/// Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
+///
+/// Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
+/// sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
+/// reply carries an integer `result`, not `"success"`, and is the answer, matched by
+/// `sequence_id` in [`PrinterClient::refill_query`](crate::client::PrinterClient::refill_query).
+/// Wire framing is unverified on hardware.
+pub type RefillRequest = super::Print<RefillPayload>;
+
+impl RefillRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "refill";
+
+    /// Builds a reset of the group named `group_tag` (`RefillInfo[].tag`).
+    ///
+    /// BambuStudio's comment says it drops the manually added members only, keeping the ones
+    /// the printer linked itself.
+    pub fn reset(group_tag: &str, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        let mut request = Self::build(REFILL_VERSION, REFILL_COMMAND_RESET, sequence_id);
+        request.print.group_tag = Some(group_tag.into());
+        request
+    }
+
+    /// Builds an edit linking `pos` to `to_pos`, making `pos` the chain's head when `as_head`.
+    ///
+    /// BambuStudio's conventions (`DevFilaAutoRefillMgr`): `pos == to_pos` with `as_head` opens a
+    /// new chain on that slot, `pos == to_pos` without it unlinks the slot, and `as_head` false
+    /// with two slots appends `to_pos` after `pos`.
+    pub fn edit(
+        pos: RefillSlot,
+        to_pos: RefillSlot,
+        as_head: bool,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Self {
+        let mut request = Self::build(REFILL_VERSION, REFILL_COMMAND_EDIT, sequence_id);
+        request.print.pos = Some(RefillPos::One(pos.pos()));
+        request.print.to_pos = Some(to_pos.pos());
+        request.print.as_head = Some(as_head);
+        request
+    }
+
+    /// Builds the version 1 edit that creates a group in one shot: `head` in `to_pos`, `members` in a `pos` array.
+    ///
+    /// BambuStudio's `CtrlEditByQuene` (its spelling), used for a group of more than one slot.
+    pub fn edit_by_queue(
+        head: RefillSlot,
+        members: &[RefillSlot],
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Self {
+        let mut request = Self::build(
+            REFILL_VERSION_EDIT_BY_QUEUE,
+            REFILL_COMMAND_EDIT,
+            sequence_id,
+        );
+        request.print.to_pos = Some(head.pos());
+        request.print.pos = Some(RefillPos::Many(
+            members.iter().map(|slot| slot.pos()).collect(),
+        ));
+        request
+    }
+
+    /// Builds the query for the slots that may start a group.
+    pub fn query(sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(REFILL_VERSION, REFILL_COMMAND_QUERY, sequence_id)
+    }
+
+    /// Builds the query for the slots that may join a group once `to` has been picked.
+    pub fn query_next(to: RefillSlot, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        let mut request = Self::build(REFILL_VERSION, REFILL_COMMAND_QUERY_NEXT, sequence_id);
+        request.print.to_pos = Some(to.pos());
+        request
+    }
+
+    fn build(version: i32, refill_command: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self {
+            print: RefillPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                version,
+                refill_command,
+                group_tag: None,
+                pos: None,
+                to_pos: None,
+                as_head: None,
+            },
+        }
+    }
+}
+
+/// The integer `result` a `refill` reply carries (BambuStudio `DevFilaRefillAckResult`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefillResult {
+    /// `0`: done.
+    Success,
+    /// `1`: done, with a warning.
+    SuccessWithWarning,
+    /// `-1`: the printer could not parse the request.
+    RequestParseFailed,
+    /// `-2`: the auto-refill switch is off.
+    AutoRefillDisabled,
+    /// `-3`: `pos`, `to_pos` or `group_tag` is invalid.
+    InvalidArgument,
+    /// `-4`: the slot cannot be operated.
+    SlotNotOperable,
+    /// `-5`: the slot is empty.
+    EmptySlot,
+    /// `-6`: the group head or target chain could not be configured.
+    HeadConfigureFailed,
+}
+
+impl RefillResult {
+    /// Maps a wire `result`, or `None` for a code BambuStudio doesn't know.
+    #[must_use]
+    pub const fn from_code(code: i32) -> Option<Self> {
+        match code {
+            0 => Some(Self::Success),
+            1 => Some(Self::SuccessWithWarning),
+            -1 => Some(Self::RequestParseFailed),
+            -2 => Some(Self::AutoRefillDisabled),
+            -3 => Some(Self::InvalidArgument),
+            -4 => Some(Self::SlotNotOperable),
+            -5 => Some(Self::EmptySlot),
+            -6 => Some(Self::HeadConfigureFailed),
+            _ => None,
+        }
+    }
+
+    /// The wire `result`.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::Success => 0,
+            Self::SuccessWithWarning => 1,
+            Self::RequestParseFailed => -1,
+            Self::AutoRefillDisabled => -2,
+            Self::InvalidArgument => -3,
+            Self::SlotNotOperable => -4,
+            Self::EmptySlot => -5,
+            Self::HeadConfigureFailed => -6,
+        }
+    }
+
+    /// Whether the printer accepted the command: `0` and `1`.
+    #[must_use]
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success | Self::SuccessWithWarning)
+    }
+
+    /// BambuStudio's own wording for the code.
+    #[must_use]
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::Success => "success",
+            Self::SuccessWithWarning => "success with warning",
+            Self::RequestParseFailed => "request parse failed",
+            Self::AutoRefillDisabled => "auto-refill switch is off",
+            Self::InvalidArgument => "invalid pos, to_pos, or group_tag",
+            Self::SlotNotOperable => "slot cannot be operated",
+            Self::EmptySlot => "cannot operate an empty slot",
+            Self::HeadConfigureFailed => "failed to configure group head or target chain",
+        }
+    }
+}
+
+impl core::fmt::Display for RefillResult {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{} ({})", self.message(), self.code())
+    }
+}
+
+/// How a blocked slot may still be used when building a group (BambuStudio `DevFilaRefillBlockLevel`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum RefillBlockLevel {
+    /// Nothing blocks the slot.
+    Available,
+    /// The slot may be used after a warning.
+    Warning,
+    /// The slot may not be used.
+    Disabled,
+}
+
+/// Why a query reported a slot as blocked (BambuStudio `DevFilaRefillBlockCode`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RefillBlockCode {
+    /// `1`: the slot is empty.
+    EmptySlot,
+    /// `2`: the feed channel is invalid.
+    InvalidFeedChannel,
+    /// `3`: the toolhead is disconnected.
+    ToolheadDisconnected,
+    /// `4`: the toolhead is not a nozzle.
+    ToolheadIsNotNozzle,
+    /// `5`: the tool-rack slot is not calibrated.
+    ToolRackSlotNotCalibrated,
+    /// `6`: the filament is not loaded to the extruder.
+    FilamentNotLoadedToExtruder,
+    /// `7`: hidden by a nozzle exclusion.
+    HiddenByNozzleExclusion,
+    /// `8`: the filament identity is unavailable.
+    FilamentIdentityUnavailable,
+    /// `9`: the slot is already in another chain.
+    AlreadyInAnotherChain,
+    /// `10`: the printer assigned the slot to another chain itself.
+    AutoAssignedToAnotherChain,
+    /// `20`: the source filament's tag is unknown.
+    SourceFilamentTagUnknown,
+    /// `21`: the target position is duplicated.
+    DuplicateTargetPosition,
+    /// `22`: the nozzle diameter differs.
+    NozzleDiameterMismatch,
+    /// `23`: the nozzle flow differs.
+    NozzleFlowMismatch,
+    /// `24`: the custom filament was not found.
+    CustomFilamentNotFound,
+    /// `25`: the filament category differs.
+    FilamentCategoryMismatch,
+    /// `26`: the support property differs.
+    SupportPropertyMismatch,
+    /// `27`: the nozzle is not calibrated (a warning).
+    NozzleNotCalibrated,
+    /// `28`: the filament subtype differs (a warning).
+    FilamentSubtypeMismatch,
+    /// `29`: layer lines would be visible (a warning).
+    VisibleLayerLines,
+    /// `30`: the nozzle information is unknown.
+    NozzleInfoUnknown,
+    /// A code BambuStudio has no name for; it classifies it as disabling.
+    Unknown(i32),
+}
+
+impl RefillBlockCode {
+    /// Maps a wire `block` other than `0` (which means available and is never reported as blocked).
+    #[must_use]
+    pub const fn from_code(code: i32) -> Self {
+        match code {
+            1 => Self::EmptySlot,
+            2 => Self::InvalidFeedChannel,
+            3 => Self::ToolheadDisconnected,
+            4 => Self::ToolheadIsNotNozzle,
+            5 => Self::ToolRackSlotNotCalibrated,
+            6 => Self::FilamentNotLoadedToExtruder,
+            7 => Self::HiddenByNozzleExclusion,
+            8 => Self::FilamentIdentityUnavailable,
+            9 => Self::AlreadyInAnotherChain,
+            10 => Self::AutoAssignedToAnotherChain,
+            20 => Self::SourceFilamentTagUnknown,
+            21 => Self::DuplicateTargetPosition,
+            22 => Self::NozzleDiameterMismatch,
+            23 => Self::NozzleFlowMismatch,
+            24 => Self::CustomFilamentNotFound,
+            25 => Self::FilamentCategoryMismatch,
+            26 => Self::SupportPropertyMismatch,
+            27 => Self::NozzleNotCalibrated,
+            28 => Self::FilamentSubtypeMismatch,
+            29 => Self::VisibleLayerLines,
+            30 => Self::NozzleInfoUnknown,
+            other => Self::Unknown(other),
+        }
+    }
+
+    /// The wire `block`.
+    #[must_use]
+    pub const fn code(self) -> i32 {
+        match self {
+            Self::EmptySlot => 1,
+            Self::InvalidFeedChannel => 2,
+            Self::ToolheadDisconnected => 3,
+            Self::ToolheadIsNotNozzle => 4,
+            Self::ToolRackSlotNotCalibrated => 5,
+            Self::FilamentNotLoadedToExtruder => 6,
+            Self::HiddenByNozzleExclusion => 7,
+            Self::FilamentIdentityUnavailable => 8,
+            Self::AlreadyInAnotherChain => 9,
+            Self::AutoAssignedToAnotherChain => 10,
+            Self::SourceFilamentTagUnknown => 20,
+            Self::DuplicateTargetPosition => 21,
+            Self::NozzleDiameterMismatch => 22,
+            Self::NozzleFlowMismatch => 23,
+            Self::CustomFilamentNotFound => 24,
+            Self::FilamentCategoryMismatch => 25,
+            Self::SupportPropertyMismatch => 26,
+            Self::NozzleNotCalibrated => 27,
+            Self::FilamentSubtypeMismatch => 28,
+            Self::VisibleLayerLines => 29,
+            Self::NozzleInfoUnknown => 30,
+            Self::Unknown(code) => code,
+        }
+    }
+
+    /// How BambuStudio classifies the code: `27..=29` warn, every other reported code disables.
+    #[must_use]
+    pub const fn level(self) -> RefillBlockLevel {
+        match self.code() {
+            27..=29 => RefillBlockLevel::Warning,
+            _ => RefillBlockLevel::Disabled,
+        }
+    }
+}
+
+/// A `refill` reply, the whole `print` message.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RefillResponse {
+    /// The reply's `print` object.
+    pub print: RefillReply,
+}
+
+/// The `print` object of a `refill` reply.
+#[derive(Debug, Clone, Deserialize)]
+pub struct RefillReply {
+    /// Wire command name, `"refill"`.
+    pub command: String,
+    /// The request's `sequence_id`, which pairs the reply with it.
+    #[serde(deserialize_with = "deserialize_permissive_string")]
+    pub sequence_id: String,
+    /// The `refill_command` the reply answers; BambuStudio requires `5` or `6` before reading a query's `blocked`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
+    pub refill_command: Option<i32>,
+    /// The integer verdict; decode it with [`result_code`](Self::result_code).
+    ///
+    /// Read through the crate's permissive integer reader, which also takes a decimal string;
+    /// BambuStudio accepts only a JSON integer.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
+    pub result: Option<i32>,
+    /// A query's blocked slots; an entry that isn't an object with integer `pos` and `block` is dropped, as BambuStudio does.
+    #[serde(default, deserialize_with = "deserialize_lenient_vec")]
+    pub blocked: Vec<RefillBlocked>,
+}
+
+/// One entry of a query reply's `blocked` array.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+pub struct RefillBlocked {
+    /// The packed slot, `(ams_id << 8) | slot_id`.
+    pub pos: i64,
+    /// The block code; `0` means available.
+    pub block: i64,
+}
+
+/// A slot a query reported as blocked, with every distinct reason the printer gave.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefillQuerySlot {
+    /// The slot, the A2L-attached AMS Lite normalized to id `6`.
+    pub slot: RefillSlot,
+    /// The reasons, in the order reported.
+    pub blocks: Vec<RefillBlockCode>,
+}
+
+impl RefillQuerySlot {
+    /// The most severe level among the reasons.
+    #[must_use]
+    pub fn level(&self) -> RefillBlockLevel {
+        self.blocks
+            .iter()
+            .map(|block| block.level())
+            .max()
+            .unwrap_or(RefillBlockLevel::Available)
+    }
+}
+
+/// What a query or query-next reply says, decoded.
+///
+/// Only slots the printer reported as blocked are listed; every other slot is available.
+/// BambuStudio seeds its own result with every slot of the AMS units it knows and drops a
+/// `blocked` entry for a slot outside them; this type has no such list, so it keeps every entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RefillQueryResult {
+    /// The reply's verdict, [`RefillResult::Success`] or [`RefillResult::SuccessWithWarning`].
+    pub result: RefillResult,
+    /// The blocked slots.
+    pub blocked: Vec<RefillQuerySlot>,
+}
+
+impl RefillQueryResult {
+    /// The reasons `slot` is blocked, empty when it is available.
+    #[must_use]
+    pub fn blocks_of(&self, slot: RefillSlot) -> &[RefillBlockCode] {
+        self.blocked
+            .iter()
+            .find(|entry| entry.slot == slot)
+            .map_or(&[], |entry| entry.blocks.as_slice())
+    }
+}
+
+impl RefillReply {
+    /// The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
+    #[must_use]
+    pub fn result_code(&self) -> Option<RefillResult> {
+        RefillResult::from_code(self.result?)
+    }
+
+    /// Decodes a query or query-next reply's `blocked` array, as BambuStudio's `ParseQueryResult` does.
+    ///
+    /// `None` unless `refill_command` is `5` or `6` and `result` is a success. An entry with a
+    /// `pos` outside `0..=65535` or a `block` of `0` or outside `i32` is dropped.
+    #[must_use]
+    pub fn query_result(&self) -> Option<RefillQueryResult> {
+        if !matches!(
+            self.refill_command,
+            Some(REFILL_COMMAND_QUERY | REFILL_COMMAND_QUERY_NEXT)
+        ) {
+            return None;
+        }
+        let result = self.result_code().filter(|result| result.is_success())?;
+        let mut blocked: Vec<RefillQuerySlot> = Vec::new();
+        for entry in &self.blocked {
+            let (Ok(pos), Ok(block)) = (u16::try_from(entry.pos), i32::try_from(entry.block))
+            else {
+                continue;
+            };
+            if block == 0 {
+                continue;
+            }
+            let raw = RefillSlot::from_pos(u32::from(pos));
+            let slot = RefillSlot::new(normalize_ams_unit_id(raw.ams_id), raw.slot_id);
+            let code = RefillBlockCode::from_code(block);
+            match blocked.iter_mut().find(|known| known.slot == slot) {
+                Some(known) if known.blocks.contains(&code) => {}
+                Some(known) => known.blocks.push(code),
+                None => blocked.push(RefillQuerySlot {
+                    slot,
+                    blocks: core::iter::once(code).collect(),
+                }),
+            }
+        }
+        Some(RefillQueryResult { result, blocked })
     }
 }

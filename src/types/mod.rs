@@ -22,7 +22,8 @@ pub use telemetry::{
     CtcTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
     ExtrusionDirection, FilamentEngagement, HmsEntry, HolderTelemetry, HtDryerTelemetry,
     IpcamTelemetry, LightReport, NetInfo, NozzleCollection, NozzleFlow, NozzleInfo, NozzleTool,
-    PrinterTelemetry, RackHotendTempState, RackStatus, RackType, SdcardState, TelemetryReport,
+    PrinterTelemetry, RackHotendTempState, RackStatus, RackType, RefillColor, RefillGroup,
+    RefillInfo, RefillNozzle, RefillOrigin, RefillSlot, RefillSpool, SdcardState, TelemetryReport,
     VirtualTray, XcamDetector, XcamSensitivity, XcamTelemetry, is_developer_mode,
 };
 pub use telemetry::{HeaterTemps, NozzleTemps, hex_bit, unpack_temperature};

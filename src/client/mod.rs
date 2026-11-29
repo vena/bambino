@@ -31,6 +31,7 @@ mod motion;
 mod print;
 mod print_options;
 mod rack;
+mod refill;
 mod storage;
 mod telemetry;
 mod thermal;

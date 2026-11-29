@@ -39,6 +39,8 @@ mod holder;
 mod misc;
 #[path = "tests/nozzle.rs"]
 mod nozzle;
+#[path = "tests/refill.rs"]
+mod refill;
 
 #[test]
 fn test_print_key_count_counts_only_the_print_object() {

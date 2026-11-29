@@ -26,7 +26,9 @@ pub use ams::{
     AmsChangeFilamentRequest, AmsControlOp, AmsControlRequest, AmsFilamentDryingRequest,
     AmsFilamentSettingRequest, AmsGetRfidRequest, AmsGetSlotsRfidRequest, AmsUserOption,
     AmsUserSettingRequest, ChangeTemps, DryingParams, FilamentSpec,
-    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, TrayFilamentDetails,
+    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, RefillBlockCode, RefillBlockLevel,
+    RefillBlocked, RefillPayload, RefillPos, RefillQueryResult, RefillQuerySlot, RefillReply,
+    RefillRequest, RefillResponse, RefillResult, TrayFilamentDetails,
 };
 pub use camera::{CameraRecordRequest, SwitchLiveviewCameraRequest};
 pub use control::{
@@ -1284,6 +1286,184 @@ mod tests {
             probe,
             br#"{"print":{"command":"ams_get_slots_rfid","sequence_id":"10022","ams_id":33,"mode":0,"try":true}}"#
         );
+    }
+
+    /// Exact bytes of each `refill` shape, built from BambuStudio's `DevFilaAutoRefillMgrCtrl.cpp`:
+    /// no request was ever captured.
+    #[test]
+    fn test_refill_request_json() {
+        use crate::types::telemetry::RefillSlot;
+        let json = |request: RefillRequest| serde_json::to_vec(&request).unwrap();
+
+        assert_eq!(
+            json(RefillRequest::edit(
+                RefillSlot::new(0, 2),
+                RefillSlot::new(1, 3),
+                false,
+                10030
+            )),
+            br#"{"print":{"command":"refill","sequence_id":"10030","version":0,"refill_command":3,"pos":2,"to_pos":259,"as_head":false}}"#
+        );
+        assert_eq!(
+            json(RefillRequest::reset("GFA00_2_1", 10031)),
+            br#"{"print":{"command":"refill","sequence_id":"10031","version":0,"refill_command":1,"group_tag":"GFA00_2_1"}}"#
+        );
+        assert_eq!(
+            json(RefillRequest::query(10032)),
+            br#"{"print":{"command":"refill","sequence_id":"10032","version":0,"refill_command":5}}"#
+        );
+        assert_eq!(
+            json(RefillRequest::query_next(RefillSlot::new(1, 3), 10033)),
+            br#"{"print":{"command":"refill","sequence_id":"10033","version":0,"refill_command":6,"to_pos":259}}"#
+        );
+        // Version 1: the head in `to_pos`, the other members in a `pos` array.
+        assert_eq!(
+            json(RefillRequest::edit_by_queue(
+                RefillSlot::new(0, 0),
+                &[RefillSlot::new(0, 1), RefillSlot::new(1, 0)],
+                10034
+            )),
+            br#"{"print":{"command":"refill","sequence_id":"10034","version":1,"refill_command":3,"pos":[1,256],"to_pos":0}}"#
+        );
+        // A one-slot edit, `pos == to_pos`, opens a chain with `as_head`.
+        assert_eq!(
+            json(RefillRequest::edit(
+                RefillSlot::new(33, 0),
+                RefillSlot::new(33, 0),
+                true,
+                10035
+            )),
+            br#"{"print":{"command":"refill","sequence_id":"10035","version":0,"refill_command":3,"pos":8448,"to_pos":8448,"as_head":true}}"#
+        );
+    }
+
+    #[test]
+    fn test_refill_slot_pos_packs_ams_id_high() {
+        use crate::types::telemetry::RefillSlot;
+        assert_eq!(RefillSlot::new(1, 3).pos(), 0x0103);
+        assert_eq!(RefillSlot::new(255, 0).pos(), 0xff00);
+        assert_eq!(RefillSlot::from_pos(0x0103), RefillSlot::new(1, 3));
+        // Only the low two bytes count, as BambuStudio's decode.
+        assert_eq!(RefillSlot::from_pos(0x1_0103), RefillSlot::new(1, 3));
+    }
+
+    fn refill_reply(json: &str) -> RefillReply {
+        serde_json::from_str::<RefillResponse>(json)
+            .expect("reply parses")
+            .print
+    }
+
+    /// Every integer `result` BambuStudio's `DevFilaRefillParseAckResult` names: `0` and `1`
+    /// succeed, `-1` to `-6` fail, anything else is unknown.
+    #[test]
+    fn test_refill_reply_result_codes() {
+        let expected = [
+            (0, Some(RefillResult::Success), true),
+            (1, Some(RefillResult::SuccessWithWarning), true),
+            (-1, Some(RefillResult::RequestParseFailed), false),
+            (-2, Some(RefillResult::AutoRefillDisabled), false),
+            (-3, Some(RefillResult::InvalidArgument), false),
+            (-4, Some(RefillResult::SlotNotOperable), false),
+            (-5, Some(RefillResult::EmptySlot), false),
+            (-6, Some(RefillResult::HeadConfigureFailed), false),
+            (2, None, false),
+            (-7, None, false),
+        ];
+        for (code, result, success) in expected {
+            let reply = refill_reply(&format!(
+                r#"{{"print":{{"command":"refill","sequence_id":"7","refill_command":3,"result":{code}}}}}"#
+            ));
+            assert_eq!(reply.result, Some(code));
+            assert_eq!(reply.result_code(), result, "code {code}");
+            assert_eq!(result.is_some_and(RefillResult::is_success), success);
+            if let Some(result) = result {
+                assert_eq!(result.code(), code);
+            }
+        }
+        // The string every other command answers with is not a refill result.
+        let string =
+            refill_reply(r#"{"print":{"command":"refill","sequence_id":"7","result":"success"}}"#);
+        assert_eq!(string.result, None);
+        assert_eq!(string.result_code(), None);
+    }
+
+    /// A query reply shaped from `ParseQueryResult`; no real reply exists.
+    #[test]
+    fn test_refill_query_reply_groups_blocked_slots() {
+        let reply = refill_reply(
+            r#"{"print":{"command":"refill","sequence_id":"7","refill_command":5,"result":0,
+            "blocked":[
+                {"pos":1,"block":1},
+                {"pos":1,"block":27},
+                {"pos":1,"block":1},
+                {"pos":257,"block":9},
+                {"pos":258,"block":0},
+                {"pos":-1,"block":3},
+                {"pos":70000,"block":3},
+                {"pos":259},
+                "junk",
+                {"pos":260,"block":99}
+            ]}}"#,
+        );
+        let query = reply.query_result().expect("a query result");
+        assert_eq!(query.result, RefillResult::Success);
+        let slots: Vec<_> = query
+            .blocked
+            .iter()
+            .map(|entry| (entry.slot.ams_id, entry.slot.slot_id, entry.blocks.clone()))
+            .collect();
+        assert_eq!(
+            slots,
+            vec![
+                (
+                    0,
+                    1,
+                    vec![
+                        RefillBlockCode::EmptySlot,
+                        RefillBlockCode::NozzleNotCalibrated
+                    ]
+                ),
+                (1, 1, vec![RefillBlockCode::AlreadyInAnotherChain]),
+                (1, 4, vec![RefillBlockCode::Unknown(99)]),
+            ]
+        );
+        assert_eq!(query.blocked[0].level(), RefillBlockLevel::Disabled);
+        assert_eq!(
+            RefillBlockCode::NozzleNotCalibrated.level(),
+            RefillBlockLevel::Warning
+        );
+        assert_eq!(
+            RefillBlockCode::VisibleLayerLines.level(),
+            RefillBlockLevel::Warning
+        );
+        assert_eq!(
+            RefillBlockCode::NozzleInfoUnknown.level(),
+            RefillBlockLevel::Disabled
+        );
+        assert!(
+            query
+                .blocks_of(crate::types::telemetry::RefillSlot::new(3, 3))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn test_refill_query_reply_needs_a_query_command_and_a_success() {
+        let edit = refill_reply(
+            r#"{"print":{"command":"refill","sequence_id":"7","refill_command":3,"result":0}}"#,
+        );
+        assert!(edit.query_result().is_none());
+        let refused = refill_reply(
+            r#"{"print":{"command":"refill","sequence_id":"7","refill_command":6,"result":-2}}"#,
+        );
+        assert!(refused.query_result().is_none());
+        // No `blocked` at all is a query with nothing blocked.
+        let empty = refill_reply(
+            r#"{"print":{"command":"refill","sequence_id":"7","refill_command":6,"result":1}}"#,
+        );
+        let query = empty.query_result().expect("a query result");
+        assert_eq!(query.result, RefillResult::SuccessWithWarning);
+        assert!(query.blocked.is_empty());
     }
 
     #[test]

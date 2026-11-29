@@ -646,3 +646,56 @@ A present `0` is not always completion either. Two further rules:
 
 ##### An Accepted Drying Command Is Not Proof of a Running Cycle
 A positive `dry_time` does not by itself mean the unit is drying. A live cycle's `dry_time` ticks down once per minute. On an H2D mid-print with two AMS-HT units already drying, a third unit accepted the drying command, but its `dry_time` stayed frozen at the full duration, `dry_status` never went active, and it never heated. Treat a `dry_time` that has not changed for a couple of minutes, with no active `dry_status` phase, as a cycle that is not running. The printer also never echoes the target temperature or duration back, so a client that wants to show them must remember what it sent. *(Verification source: bambuddy `ams_drying.py` `DRY_COUNTDOWN_STALL_SECONDS` and `bambu_mqtt.py`, issue #3096; single observation.)*
+
+### 5.5 Refill Groups [REF-AMS-REFILL]
+
+A refill group is a chain of AMS slots holding the same filament: when the head runs out, the printer carries on from the next. This is the group view of AMS Filament Backup (`print_option` `auto_refill`, see `03_mqtt_telemetry.md`). Newer firmware reports the chains in `print.RefillInfo` and takes edits through the `refill` command.
+
+**Single-source, and unverified on hardware.** Everything below is BambuStudio's account (`DeviceCore/DevFilaAutoRefillMgr.cpp`, `DevFilaAutoRefillMgr.h`, `DevFilaAutoRefillMgrCtrl.cpp`, `DevFilaAutoRefillEdit.h`, `DevCtrlToken.cpp`; `DeviceManager.cpp` `parse_new_info` and `parse_json` for the gates and the reply routing). bambuddy has no refill code. ha-bambulab does not read the key, but its `MOCK-H3C.json` and `MOCK-P3C.json` carry `"RefillInfo": []` inside `print`, next to `fun2` `19F833B7F` (bits 25 and 26 set). That is the only capture: no populated `RefillInfo`, no `refill` request and no reply exists.
+
+*   **Gates.** `fun2` bit `25` selects the `RefillInfo` protocol (`RefillVersion::RefillInfo`; clear means the older `filam_bak` mask per extruder). Bit `26` allows manual editing. BambuStudio's `IsSupportManualEdit()` is both together, and every `refill` command it sends, queries included, sits behind it, so this crate gates the same way (`Capabilities::refill_manual_edit_support`; bit 25 alone is `Capabilities::refill_info_support`). Neither bit is reported on P1 and A1, so both read "assumed off" there.
+
+*   **Slot encoding.** `pos = (ams_id << 8) | slot_id` in the command (`encode_slot_pos`) and in `RefillInfo` (`parse_refill_slot`: `ams_id = (pos >> 8) & 0xff`, `slot_id = pos & 0xff`). An external spool holder is `(ams_id, 0)` (`sGetRefillIndexMap`). BambuStudio's id for an AMS Lite on an A2L in `pos` is not stated anywhere read; this crate sends the physical `16` as it does for every per-unit command and normalizes it to `6` on decode. That choice is inferred.
+
+*   **`print.RefillInfo`** is an array of groups. A push that carries the key **replaces** the whole list (`ParseRefillInfo` rebuilds it from nothing; a non-array value clears it); a push without the key leaves it alone. Elements that are not objects are skipped, and every field below degrades to absent on the wrong type.
+
+    | Key | Type | Meaning |
+    | :--- | :--- | :--- |
+    | `chain_fila` | string | Filament id the chain is for. |
+    | `tag` | string | The printer's identity for the chain, e.g. `GFA00_2_1_C12E1FFF_H_0.4` (BambuStudio's header comment); the `group_tag` a reset takes. |
+    | `color.col` | string array | Colours. |
+    | `color.ctype` | integer | Colour type; BambuStudio ignores one outside its own range. |
+    | `nozzle.dia` | number | Nozzle diameter in hundredths of a millimetre (divided by 100). |
+    | `nozzle.vol` | string | Flow type letter `S`, `H`, `U`, `T` or `E`; anything else reads as absent. |
+    | `spool[].pos` | number | Packed slot. An entry without one is skipped. |
+    | `spool[].ext` | integer | `0` the printer linked it, `1` a user added it. |
+
+    No field marks the head. BambuStudio creates a group with its first slot as the head and lists slots in order, so the first `spool` entry is read as the head here; that is inferred.
+
+*   **The command.** `print` command `refill`, `sequence_id` a string, `version` `0` except for the one-shot edit, and an integer `refill_command`:
+
+    | `refill_command` | Name | Extra fields |
+    | :--- | :--- | :--- |
+    | `1` | Reset | `group_tag` (string). BambuStudio's comment: drops the manually added members only. |
+    | `3` | Edit | `pos`, `to_pos` (packed slots), `as_head` (bool). |
+    | `5` | Query | none; which slots may start a group. |
+    | `6` | QueryNext | `to_pos`; which slots may still join once that one is picked. |
+
+    Edit conventions (`DevFilaAutoRefillMgr`): `pos == to_pos` with `as_head` opens a chain on that slot (`CtrlCreateGroup`); `pos == to_pos` without it unlinks the slot (`CtrlRemove`); `as_head` false with two slots appends `to_pos` after `pos` (`CtrlPushBack`); a move relinks `pos` onto `to_pos`, as head if asked. **Edit by queue** (BambuStudio's spelling) is the same command with `version` `1`, `refill_command` `3`, the head in `to_pos` and every other member in a `pos` array; it creates a whole group in one shot and carries no `as_head`.
+
+*   **The reply** echoes `command` (`refill`), `sequence_id` and `refill_command`, and carries an **integer** `result`, not `"success"`. BambuStudio matches a reply to its request by `sequence_id` alone (`DevCtrlToken::MatchesReply`, which reads the id as a string or an integer); a query reply is also required to name `refill_command` `5` or `6`. Codes (`DevFilaRefillParseAckResult`; any other value is unknown):
+
+    | `result` | Meaning |
+    | :--- | :--- |
+    | `0` | Success. |
+    | `1` | Success with warning. |
+    | `-1` | Request parse failed. |
+    | `-2` | Auto-refill switch is off. |
+    | `-3` | Invalid `pos`, `to_pos` or `group_tag`. |
+    | `-4` | Slot cannot be operated. |
+    | `-5` | Slot is empty. |
+    | `-6` | Failed to configure the group head or target chain. |
+
+    A query reply adds `blocked`: an array of `{pos, block}` (integers). A slot absent from it is available. `block` codes (`DevFilaRefillBlockCode`), with `0` available: `1` empty slot, `2` invalid feed channel, `3` toolhead disconnected, `4` toolhead is not a nozzle, `5` tool-rack slot not calibrated, `6` filament not loaded to the extruder, `7` hidden by nozzle exclusion, `8` filament identity unavailable, `9` already in another chain, `10` auto-assigned to another chain, `20` source filament tag unknown, `21` duplicate target position, `22` nozzle diameter mismatch, `23` nozzle flow mismatch, `24` custom filament not found, `25` filament category mismatch, `26` support property mismatch, `27` nozzle not calibrated, `28` filament subtype mismatch, `29` visible layer lines, `30` nozzle info unknown. `27` to `29` are warnings (the slot may be used after confirming); every other non-zero code disables the slot. One slot can be reported under several codes.
+
+*   **In this crate.** `RefillRequest` (`src/mqtt/commands/ams.rs`) builds each shape; the `PrinterClient::refill_*` methods (`src/client/refill.rs`) wait for the reply by `sequence_id`, return `RefillResult` or `RefillQueryResult`, and turn a negative `result` into an error naming the code. The command is not in `ACK_CORRELATED_COMMANDS`: no ack evidence exists, and the generic echo verdict reads a `result` only when it is a string, so it would report an integer one as "no verdict". `PrinterClient::refill_info()` caches `print.RefillInfo`.

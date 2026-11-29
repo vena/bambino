@@ -18,6 +18,7 @@ pub mod device;
 pub mod diagnostics;
 mod loose;
 pub(crate) mod merge;
+pub mod refill;
 pub mod report;
 pub mod stage;
 mod temps;
@@ -50,6 +51,9 @@ pub(crate) use loose::{
     deserialize_permissive_opt_f64, deserialize_permissive_opt_flags,
     deserialize_permissive_opt_int, deserialize_permissive_opt_string,
     deserialize_permissive_string,
+};
+pub use refill::{
+    RefillColor, RefillGroup, RefillInfo, RefillNozzle, RefillOrigin, RefillSlot, RefillSpool,
 };
 pub use report::{
     LightReport, NetInfo, PrintPauseList, PrintPausePoint, PrinterTelemetry, SdcardState,

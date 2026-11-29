@@ -39,6 +39,7 @@ mod client_negative_test;
 mod client_nozzle_mapping_test;
 mod client_rack_test;
 mod client_reconnect_test;
+mod client_refill_test;
 mod client_session_test;
 mod client_telemetry_cache_test;
 mod client_version_test;

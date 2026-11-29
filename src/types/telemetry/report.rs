@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::ams::{AmsStatusReport, VirtualTray};
 use super::device::DeviceTelemetry;
 use super::diagnostics::{HmsEntry, IpcamTelemetry};
+use super::refill::RefillInfo;
 use super::stage::PrintStage;
 use super::xcam::XcamTelemetry;
 use super::{HeaterTemps, bits, unpack_temperature};
@@ -344,6 +345,13 @@ pub struct PrinterTelemetry {
     /// IDEX external spool holder array. Each entry uses the same schema as `VirtualTray`.
     #[serde(default)]
     pub vir_slot: Option<Vec<VirtualTray>>,
+
+    /// The AMS refill groups (`print.RefillInfo`), on firmware whose `fun2` bit 25 is set.
+    ///
+    /// A push carrying the key replaces the whole list. Single-source (BambuStudio); the only
+    /// capture is an empty array from an H3C and a P3C. Prefer [`crate::client::PrinterClient::refill_info`], which caches it.
+    #[serde(rename = "RefillInfo", default)]
+    pub refill_info: Option<Box<RefillInfo>>,
 
     /// Device sub-object nested inside pushall `print` envelope on H2/P2/X2 models.
     /// Contains CTC, nozzle, and airduct telemetry for enclosed printers.

@@ -134,6 +134,8 @@ To maintain spec-to-wire alignment across generations, any parsing library, inte
 *   **[REF-AMS-DRYER] Section 5.4: Dry-Chamber Operations**
     *   Drying command structures, thermal scales, and error feedback properties
     *   Telemetry edge-triggering and omitted drying time parameters
+*   **[REF-AMS-REFILL] Section 5.5: Refill Groups**
+    *   The `refill` command, `print.RefillInfo` telemetry, slot encoding and reply codes
 
 ### [Chapter 6: Video Streaming & Chamber Image Handshakes](06_cameras.md)
 *   **[REF-CAM-RTSPS] Section 6.1: Network Boundary & Interface Parameters**

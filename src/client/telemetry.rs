@@ -17,8 +17,8 @@ use crate::quirks::context::light_bit;
 use crate::types::control::FanTarget;
 use crate::types::telemetry::merge::{keep_new, merge_keyed, merge_opt};
 use crate::types::telemetry::{
-    AirPurifierTelemetry, FULL_REPORT_MIN_KEYS, FanStrings, HeaterTemps, NozzleTemps, bits,
-    decode_bed_temperatures, decode_fan_percent, decode_nozzle_temperatures, print_key_count,
+    AirPurifierTelemetry, FULL_REPORT_MIN_KEYS, FanStrings, HeaterTemps, NozzleTemps, RefillInfo,
+    bits, decode_bed_temperatures, decode_fan_percent, decode_nozzle_temperatures, print_key_count,
     unpack_temperature,
 };
 use crate::types::{
@@ -69,6 +69,8 @@ pub(crate) struct TelemetryCache {
     pub(crate) last_ams: Option<AmsStatusReport>,
     pub(crate) last_vt_tray: Option<VirtualTray>,
     pub(crate) last_vir_slot: Option<Vec<VirtualTray>>,
+    // `print.RefillInfo`, replaced wholesale by any push that carries the key.
+    pub(crate) last_refill_info: Option<RefillInfo>,
     pub(crate) last_nozzle_temper: Option<f64>,
     pub(crate) last_nozzle_target_temper: Option<f64>,
     pub(crate) last_chamber_temper: Option<f64>,
@@ -426,6 +428,12 @@ where
         self.update_speed_and_signal_cache(print);
         self.update_ipcam_cache(print);
         self.update_xcam_cache(print);
+        // A push carrying `RefillInfo` carries all of it, and `RefillInfo`'s `Mergeable` impl
+        // replaces rather than merges; a push without the key leaves the cache alone.
+        merge_opt(
+            &mut self.core.cache.last_refill_info,
+            print.refill_info.as_deref(),
+        );
     }
 
     fn update_state_cache(&mut self, print: &PrinterTelemetry) {
@@ -794,6 +802,16 @@ where
     /// `None` means no telemetry carrying `print.ipcam` has been observed yet.
     pub fn ipcam(&self) -> Option<&IpcamTelemetry> {
         self.core.cache.last_ipcam.as_ref()
+    }
+
+    /// Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    ///
+    /// `None` means no telemetry carrying `print.RefillInfo` has been observed yet: printers
+    /// without `fun2` bit 25 never send it, so it is not evidence of there being no groups. See
+    /// [`Capabilities::refill_info_support`](super::Capabilities::refill_info_support). Single-source
+    /// (BambuStudio); the only capture is an empty array from an H3C and a P3C.
+    pub fn refill_info(&self) -> Option<&RefillInfo> {
+        self.core.cache.last_refill_info.as_ref()
     }
 
     /// Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
