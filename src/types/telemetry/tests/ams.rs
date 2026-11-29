@@ -1332,11 +1332,12 @@ fn test_ams_unit_merge_from_present_empty_tray_prunes_all() {
 
 #[test]
 fn test_ams_filament_step_codes_roundtrip() {
-    for code in 0..=0x0E {
+    for code in 0..=0x12 {
         let step = AmsFilamentStep::from(code);
         assert!(!matches!(step, AmsFilamentStep::Unknown(_)), "code {code}");
         assert_eq!(i64::from(step), code);
     }
+    assert_eq!(AmsFilamentStep::from(0x13), AmsFilamentStep::Unknown(0x13));
     assert_eq!(i64::from(AmsFilamentStep::Unknown(99)), 99);
 }
 

@@ -96,12 +96,20 @@ pub enum AmsFilamentStep {
     PullSwitcherFila,
     /// Switching the tool-changer's active position.
     SwitcherSwitch,
+    /// Pulling several filaments back in one batch (BambuStudio: "Batch pull back the filaments").
+    BatchPullFila,
+    /// Nesting the print tool (BambuStudio: "Nesting PrintTool").
+    NestingPrintTool,
+    /// Purging filament (BambuStudio: "Purge filament").
+    PurgeFilament,
+    /// Purging residual filament (BambuStudio: "Purge Residual Filament").
+    PurgeRemainFilament,
     /// Any wire value not covered by a named variant, preserved verbatim.
     Unknown(i64),
 }
 
 /// Wire code of every named [`AmsFilamentStep`], the single table both conversions read.
-const FILAMENT_STEP_CODES: [(i64, AmsFilamentStep); 15] = [
+const FILAMENT_STEP_CODES: [(i64, AmsFilamentStep); 19] = [
     (0x00, AmsFilamentStep::Idle),
     (0x01, AmsFilamentStep::Pause),
     (0x02, AmsFilamentStep::HeatNozzle),
@@ -117,6 +125,10 @@ const FILAMENT_STEP_CODES: [(i64, AmsFilamentStep); 15] = [
     (0x0C, AmsFilamentStep::PushSwitcherFila),
     (0x0D, AmsFilamentStep::PullSwitcherFila),
     (0x0E, AmsFilamentStep::SwitcherSwitch),
+    (0x0F, AmsFilamentStep::BatchPullFila),
+    (0x10, AmsFilamentStep::NestingPrintTool),
+    (0x11, AmsFilamentStep::PurgeFilament),
+    (0x12, AmsFilamentStep::PurgeRemainFilament),
 ];
 
 impl From<i64> for AmsFilamentStep {
