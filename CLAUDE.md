@@ -41,6 +41,20 @@ Run shell commands through `ctx_shell`, not `Bash`, when lean-ctx is connected: 
 
 **bambino** is a multi-platform async Rust crate for controlling Bambu Lab 3D printers over LAN. It compiles to three targets from one codebase: host (tokio/rustls), ESP-IDF (std), and bare-metal (embassy/no_std).
 
+**Scope: printer control, not slicing.** bambino may read what the slicer wrote and do what BambuStudio's print dialog does (`slic3r/GUI/DeviceCore/`, `SelectMachine.cpp`). It must not compute what the slicer would have computed (`libslic3r`, apart from its `.3mf` format readers).
+
+- **In scope:**
+  - reading `.3mf` metadata such as `slice_info.config` and `filament_sequence.json`
+  - mapping sliced filaments to loaded trays (`derive_ams_mapping`)
+  - asking the firmware for decisions (`get_auto_nozzle_mapping`)
+  - building and sending commands
+- **Out of scope:**
+  - anything that needs toolpaths, the flush matrix or slicer presets: flush volumes or waste estimates, assigning filaments to nozzle groups, choosing nozzles at slice time
+  - editing the `.3mf` or its G-code
+  - filling gaps in the file from presets. When the file doesn't record a value, return `None` rather than reconstruct the slicer's state, as `PlateFilament::nozzle_diameter` does.
+
+A dispatch policy that BambuStudio pre-fills for the user to confirm, such as auto-mapping, stays an explicit, inspectable call the caller chooses to apply. It is never applied implicitly inside `start_print`.
+
 ### Key Invariants
 
 1. **No direct platform I/O in library code.** All network I/O goes through abstract traits in `src/io/` (`AsyncIo`, `TlsConnector`, `RawStreamFactory`, `AsyncUdpSocket`, `TimerProvider`). Never use `tokio::` or `std::net::` outside `src/io/`. `TlsConnector` wraps an existing raw stream in TLS; `RawStreamFactory` dials a fresh pre-TLS stream to host:port (used for both MQTT's lazy connect and FTPS's data channel). `TimerProvider::now_millis()` provides monotonic clock for platform-agnostic timeouts.
