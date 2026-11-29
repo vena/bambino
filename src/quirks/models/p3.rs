@@ -3,7 +3,7 @@
 //! The P3C is a tool changer with a seven-dock hotend rack and no fixed hotend, so every hotend
 //! is a rack position (ids `16..=22`, [`ModelQuirks::rack_nozzle_ids`]). Its facts come from
 //! BambuStudio's `resources/printers/N11.json` (a copy of the H3C's `N10.json` with the
-//! differences listed on [`P3C`]) and its `Bambu Lab P3C 0.4 nozzle.json` machine profile; see
+//! differences listed on `P3C`) and its `Bambu Lab P3C 0.4 nozzle.json` machine profile; see
 //! `MODEL_MATRIX.csv`. Neither bambuddy nor ha-bambulab records the model.
 
 use crate::ams::AmsPoolComposition;
