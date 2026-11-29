@@ -672,11 +672,15 @@ mod tests {
     }
 
     #[test]
-    fn test_rack_mapping_refuses_the_fixed_extruder_without_a_fixed_hotend() {
-        assert!(resolve_rack_nozzle_mapping(&[0, 1], 16, H3C_RACK).is_none());
-        let wire = resolve_rack_nozzle_mapping(&[0, -1], 16, H3C_RACK).expect("resolvable");
-        assert_eq!(wire[0], 16);
-        assert_eq!(wire[1], -1);
+    fn test_rack_mapping_declines_a_rack_without_a_fixed_hotend() {
+        // #699: on an H3C or P3C each hotend feeds its own slots, so no single rack nozzle
+        // routes the job, even one inside the dock range and with only rack slots.
+        for slots in [&[0, -1][..], &[0, 1], &[0, 0, 0]] {
+            assert!(
+                resolve_rack_nozzle_mapping(slots, 16, H3C_RACK).is_none(),
+                "{slots:?}"
+            );
+        }
         assert!(resolve_rack_nozzle_mapping(&[0], 16, NozzleLayout::Dual).is_none());
     }
 
@@ -710,14 +714,6 @@ mod tests {
             "22 is above the H2C rack id range"
         );
         assert!(
-            resolve_rack_nozzle_mapping(&[0, -1], 22, H3C_RACK).is_some(),
-            "22 is inside the H3C rack id range"
-        );
-        assert!(
-            resolve_rack_nozzle_mapping(&[0, -1], 25, H3C_RACK).is_none(),
-            "25 is above the H3C rack id range"
-        );
-        assert!(
             resolve_rack_nozzle_mapping(&[1, 1], 16, H2C_RACK).is_none(),
             "no slot needs the rack — Studio omits the field entirely here"
         );
@@ -743,12 +739,16 @@ mod tests {
                 .with_nozzle_rack(vec![0, 1], 22, PrinterModel::H2C),
             Err(crate::error::Error::InvalidArgument(_))
         ));
-        assert!(
-            config
-                .clone()
-                .with_nozzle_rack(vec![0, 1], 22, PrinterModel::H3C)
-                .is_ok()
-        );
+        // #699: a rack with no fixed hotend is refused even for one of its own docks.
+        for model in [PrinterModel::H3C, PrinterModel::P3C] {
+            assert!(
+                matches!(
+                    config.clone().with_nozzle_rack(vec![0, -1], 16, model),
+                    Err(crate::error::Error::InvalidArgument(_))
+                ),
+                "{model}"
+            );
+        }
 
         // #500: the second builder wins outright instead of one silently shadowing the other.
         let entry = crate::ams::AmsMapping2Entry {

@@ -118,10 +118,14 @@ fn rack_id_in_range(id: i32, ids: &RangeInclusive<u8>) -> bool {
 /// declines rather than guesses when any of the following holds:
 ///
 /// - the slot list is empty, or longer than the wire format carries;
-/// - `layout` is not [`NozzleLayout::Rack`], or `rack_nozzle_id` is outside its dock ids;
+/// - `layout` is not a [`NozzleLayout::Rack`] with a fixed hotend (the H2C), or `rack_nozzle_id`
+///   is outside its dock ids. A rack with no fixed hotend (H3C, P3C) binds each hotend to its own
+///   slots, so one caller-given rack nozzle can't route its filaments. BambuStudio sends those
+///   printers only the mapping their firmware returns for `get_auto_nozzle_mapping`
+///   (`DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`), and no mapping when it has none
+///   (`SelectMachineDialog::on_send_print`);
 /// - no slot actually needs the rack — BambuStudio omits `nozzle_mapping` for a fixed-hotend-only
 ///   plate, so this matches rather than naming a nozzle it need not name;
-/// - a slot names the fixed hotend's extruder on a rack with no fixed hotend (H3C);
 /// - a slot names a carriage an H2C does not have, meaning the file was mapped for another
 ///   machine and forwarding the value raw would name a physical nozzle by a foreign index.
 ///
@@ -133,8 +137,7 @@ fn rack_id_in_range(id: i32, ids: &RangeInclusive<u8>) -> bool {
 /// this function exists to prevent.
 ///
 /// `layout` is the model's [`NozzleLayout`], which sets the dock range
-/// ([`NozzleLayout::rack_nozzle_ids`]: `16..=21` on an H2C, `16..=24` on an H3C). On a rack with
-/// no fixed hotend (H3C) there is only the rack extruder `0`, so extruder `1` is refused.
+/// ([`NozzleLayout::rack_nozzle_ids`]: `16..=21` on an H2C).
 ///
 /// **Unverified on hardware here** — no H2C is available. Every value above is taken from
 /// bambuddy's hardware-measured constants; see `reference/03_mqtt_telemetry.md` for the
@@ -144,7 +147,10 @@ pub fn resolve_rack_nozzle_mapping(
     rack_nozzle_id: i32,
     layout: NozzleLayout,
 ) -> Option<Vec<i32>> {
-    let NozzleLayout::Rack { fixed_hotend, .. } = layout else {
+    let NozzleLayout::Rack {
+        fixed_hotend: true, ..
+    } = layout
+    else {
         return None;
     };
     let rack_nozzle_ids = layout.rack_nozzle_ids()?;
@@ -168,7 +174,7 @@ pub fn resolve_rack_nozzle_mapping(
         }
         wire[index] = match extruder {
             RACK_RACK_EXTRUDER_ID => rack_nozzle_id,
-            RACK_FIXED_EXTRUDER_ID if fixed_hotend => RACK_FIXED_NOZZLE_ID,
+            RACK_FIXED_EXTRUDER_ID => RACK_FIXED_NOZZLE_ID,
             _ => return None,
         };
     }
@@ -494,14 +500,30 @@ impl PrintJobConfig {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `model` has a rack and `rack_nozzle_id` is outside its
-    /// dock ids, rather than silently sending no mapping.
+    /// - [`Error::InvalidArgument`] when `model` has a rack and `rack_nozzle_id` is outside its
+    ///   dock ids, rather than silently sending no mapping.
+    /// - [`Error::InvalidArgument`] on a rack with no fixed hotend (H3C, P3C), where each hotend
+    ///   feeds its own slots and one rack nozzle can't route the job: see
+    ///   [`resolve_rack_nozzle_mapping`].
     pub fn with_nozzle_rack(
         mut self,
         slot_extruders: Vec<i32>,
         rack_nozzle_id: i32,
         model: PrinterModel,
     ) -> Result<Self, Error> {
+        if let NozzleLayout::Rack {
+            fixed_hotend: false,
+            ..
+        } = model.quirks().nozzle_layout()
+        {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "{model} binds each rack hotend to its own slots, so a single rack nozzle \
+                     can't route its filaments: start the job without with_nozzle_rack"
+                )
+                .into(),
+            ));
+        }
         if let Some(ids) = model.quirks().rack_nozzle_ids()
             && !rack_id_in_range(rack_nozzle_id, &ids)
         {
