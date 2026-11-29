@@ -129,6 +129,49 @@ Where one filament landed.
 
 - <span id="filamentmatch-partialeq-eq"></span>`fn eq(&self, other: &FilamentMatch) -> bool` — [`FilamentMatch`](auto_map/index.md#filamentmatch)
 
+### `RackMapping<'a>`
+
+```rust
+struct RackMapping<'a> {
+    pub docks: u8,
+    pub nozzles: Option<&'a crate::types::telemetry::NozzleCollection>,
+    pub allow_manual_feed: bool,
+}
+```
+
+What the rack path of the mapping reads: the rack's size and the hotends' telemetry.
+
+#### Fields
+
+- **`docks`**: `u8`
+
+  The rack's docks, [`NozzleLayout::Rack::docks`]: `9` on the H3C, `7` on the P3C.
+
+- **`nozzles`**: `Option<&'a crate::types::telemetry::NozzleCollection>`
+
+  The printer's `device.nozzle` telemetry. `None` leaves every filament unmatched, since no
+  hotend is known to reach any slot.
+
+- **`allow_manual_feed`**: `bool`
+
+  Whether a slot that needs a manual step (the AMS 3P, an external input, or any slot behind
+  a hotend already holding filament from a rack AMS or an external spool) may be picked.
+  
+  BambuStudio's `SelectMachineDialog::do_ams_mapping` leaves it `false`, and so does
+  [`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles).
+
+#### Trait Implementations
+
+##### `impl Clone for RackMapping<'a>`
+
+- <span id="rackmapping-clone"></span>`fn clone(&self) -> RackMapping<'a>` — [`RackMapping`](auto_map/index.md#rackmapping)
+
+##### `impl Copy for RackMapping<'a>`
+
+##### `impl Debug for RackMapping<'a>`
+
+- <span id="rackmapping-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
 ### `AmsMapping2Entry`
 
 ```rust
@@ -186,6 +229,56 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 ##### `impl Serialize for AmsMapping2Entry`
 
 - <span id="amsmapping2entry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `MappingNozzles<'a>`
+
+```rust
+enum MappingNozzles<'a> {
+    Single,
+    Dual,
+    DirectRack(RackMapping<'a>),
+}
+```
+
+How a printer's hotends are arranged, as the automatic mapping needs to know it.
+
+Build it with [`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles).
+
+#### Variants
+
+- **`Single`**
+
+  One nozzle: every unit is a candidate and the external spool never is.
+
+- **`Dual`**
+
+  Two extruders: filaments are split by `filament_maps` and units by their extruder binding.
+
+- **`DirectRack`**
+
+  A directly connected hotend rack (H3C, P3C): each hotend reaches its own slots.
+
+#### Implementations
+
+- <span id="mappingnozzles-for-model"></span>`fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>) -> Self` — [`NozzleLayout`](../quirks/index.md#nozzlelayout), [`NozzleCollection`](../types/telemetry/device/index.md#nozzlecollection)
+
+  The arrangement for a model's `layout` and its cached `device.nozzle` telemetry.
+
+  A rack with no fixed hotend is [`DirectRack`](auto_map/index.md#mappingnozzles), BambuStudio's
+  `DevNozzleRack::IsDirectConnectedRack`; the H2C's rack keeps its fixed hotend and maps as
+  [`Dual`](auto_map/index.md#mappingnozzles). `nozzles` is read only for a direct rack.
+
+#### Trait Implementations
+
+##### `impl Clone for MappingNozzles<'a>`
+
+- <span id="mappingnozzles-clone"></span>`fn clone(&self) -> MappingNozzles<'a>` — [`MappingNozzles`](auto_map/index.md#mappingnozzles)
+
+##### `impl Copy for MappingNozzles<'a>`
+
+##### `impl Debug for MappingNozzles<'a>`
+
+- <span id="mappingnozzles-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
 ### `AmsEntryKind`
 
@@ -536,21 +629,21 @@ against its `95.047 / 100 / 108.883` white).
 ### `derive_ams_mapping`
 
 ```rust
-fn derive_ams_mapping(filaments: &crate::ftps::project::PlateFilaments, ams: Option<&crate::types::telemetry::AmsStatusReport>, external_spools: &[crate::types::telemetry::VirtualTray], dual_nozzle: bool) -> AmsMappingResult
+fn derive_ams_mapping(filaments: &crate::ftps::project::PlateFilaments, ams: Option<&crate::types::telemetry::AmsStatusReport>, external_spools: &[crate::types::telemetry::VirtualTray], nozzles: MappingNozzles<'_>) -> AmsMappingResult
 ```
 
-**Types:** [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport), [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray), [`AmsMappingResult`](auto_map/index.md#amsmappingresult)
+**Types:** [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport), [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray), [`MappingNozzles`](auto_map/index.md#mappingnozzles), [`AmsMappingResult`](auto_map/index.md#amsmappingresult)
 
 Derives an `ams_mapping2` for `filaments` from the AMS telemetry in `ams` and the external spools in `external_spools`.
 
 `ams` is [`PrinterClient::ams`](../client/index.md#printerclient) and `external_spools` is
 [`vir_slot`](../client/index.md#printerclient) (empty on a single-nozzle printer, which
-never maps to its external spool). `dual_nozzle` is whether the printer has more than one
-nozzle, `quirks().physical_nozzle_count() > 1`. `None` for `ams`, or no loaded tray, leaves
-every filament unmatched; it is not an error.
+never maps to its external spool). `nozzles` is the printer's arrangement, from
+[`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles). `None` for `ams`, or no loaded tray, leaves every filament
+unmatched; it is not an error.
 
 Prefer [`PrinterClient::derive_ams_mapping`](../client/index.md#printerclient),
-which supplies all three. See the module doc for the match and where it differs from
+which supplies all four. See the module doc for the match and where it differs from
 BambuStudio. A filament whose `id` is 0 or above 32 (BambuStudio's project limit) is left
 unmatched and out of the array.
 

@@ -23,6 +23,8 @@ Device-level hardware telemetry (extruders, nozzles, bed, fans, airduct, CTC, ca
   - [`NozzleCollection`](#nozzlecollection)
   - [`NozzleInfo`](#nozzleinfo)
   - [`AirductFanControl`](#airductfancontrol)
+  - [`NozzleFlow`](#nozzleflow)
+  - [`NozzleTool`](#nozzletool)
 
 ## Quick Reference
 
@@ -42,6 +44,8 @@ Device-level hardware telemetry (extruders, nozzles, bed, fans, airduct, CTC, ca
 | [`NozzleCollection`](#nozzlecollection) | struct | Wrap block holding nozzle characteristics. |
 | [`NozzleInfo`](#nozzleinfo) | struct | Dynamic extruder nozzle details. |
 | [`AirductFanControl`](#airductfancontrol) | enum | Who controls an airduct fan in the current mode, from [`AirductCollection::fan_control`](#airductcollection). |
+| [`NozzleFlow`](#nozzleflow) | enum | A hotend's flow type, as BambuStudio's `NozzleFlowType` names it. |
+| [`NozzleTool`](#nozzletool) | enum | What a `device.nozzle.info[]` entry is, from its `type`. |
 
 ## Types
 
@@ -1040,18 +1044,25 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
 
 - **`addr_id`**: `Option<u32>`
 
-  Address id of this nozzle entry (raw; `0`, `1`, `2` on the H3C's `MOCK-H3C.json`).
+  The rack dock address of this hotend (`0..=8` on the H3C's `MOCK-H3C.json`).
   
-  BambuStudio reads it as an integer (`DevNozzleSystemParser::ParseV2_0`,
-  `DevNozzleSystem.cpp`). Its meaning is not established here.
+  The dock's position is `0x10 + addr_id`. It survives a pick-up: a mounted hotend reports
+  `id: 0` and keeps its `addr_id`, which is how BambuStudio finds it again
+  (`DevNozzleSystem::GetNozzleOptByAddrId`, `DevNozzleSystem.cpp`). It also names the hotend's
+  own rack AMS slot and external input (`255 - addr_id`), which the rack's automatic mapping
+  follows: see [`MappingNozzles`](../../../ams/auto_map/index.md#mappingnozzles). BambuStudio reads it as an integer
+  (`DevNozzleSystemParser::ParseV2_0`).
 
 - **`bind_ams`**: `Option<Vec<u32>>`
 
   AMS ids bound to this nozzle (raw list).
   
-  `null` on some entries and `[]` on others in `MOCK-H3C.json`; BambuStudio reads an int
-  list (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). Issue #681 waits on a
-  capture with a non-empty one, so nothing decodes it.
+  Sub-AMS units (an AMS, AMS 2 Pro or AMS-HT attached to the hotend) whose every tray the
+  hotend can reach. `null` on some entries and `[]` on others in `MOCK-H3C.json`, which
+  means no sub-AMS; BambuStudio reads an int list (`DevNozzleSystemParser::ParseV2_0`,
+  `DevNozzleSystem.cpp`). The rack's automatic mapping reads it
+  (`_collect_mapping_hotend_item_candidates`, `DevMapping.cpp`); no capture with a non-empty
+  one exists, so that part of the port is untested against hardware.
 
 #### Implementations
 
@@ -1117,6 +1128,38 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   empty alike. An empty **rack dock** is a different case: it is absent from the payload
   entirely, so an id in `16..=21` already implies a nozzle is in it (see
   [`is_rack_stored()`](#nozzleinfo)).
+
+- <span id="nozzleinfo-tool"></span>`fn tool(&self) -> Option<NozzleTool>` — [`NozzleTool`](#nozzletool)
+
+  What kind of tool this entry is, decoded from [`nozzle_type`](#nozzleinfo), or `None`
+  when the type is absent or not recognised as a tool.
+
+  BambuStudio's `s_parse_nozzle_type` (`DevNozzleSystem.cpp`): a legacy material name or
+  `"N/A"` is a hotend; a code of four or more characters is a hotend for `H`, a cutter for
+  `C`, a laser for `L` and a fan for `F`, and no tool for any other letter. A shorter
+  unrecognised string is no tool.
+
+- <span id="nozzleinfo-flow"></span>`fn flow(&self) -> Option<NozzleFlow>` — [`NozzleFlow`](#nozzleflow)
+
+  The flow type, decoded from [`nozzle_type`](#nozzleinfo), or `None` when it has none.
+
+  BambuStudio's `s_parse_nozzle_type` never resets its flow, which starts as standard, so a
+  legacy material name, an `H` code with an unknown flow letter and a short unrecognised
+  string are all [`NozzleFlow::Standard`](#nozzleflow). Only `"N/A"`, a code of four or more characters
+  that doesn't start with `H`, and an absent type have none.
+
+- <span id="nozzleinfo-effective-diameter"></span>`fn effective_diameter(&self) -> f32`
+
+  The orifice diameter in mm that BambuStudio uses: a `-<diameter>` suffix of an `H` code
+  (`"HS01-0.6"`, rounded to 0.1), else [`diameter`](#nozzleinfo), else `0.0`.
+
+- <span id="nozzleinfo-has-filament-at-inlet"></span>`fn has_filament_at_inlet(&self) -> bool`
+
+  Whether filament is engaged at this hotend's inlet, decoded from [`stat`](#nozzleinfo).
+
+  BambuStudio sets `HasFilamentAtNozzleInlet` on a directly connected rack when `stat` is
+  present and bit 5 is set or bits 6 to 8 are not zero (`DevNozzleSystemParser::ParseV2_0`).
+  With no `stat` it is `false`.
 
 #### Trait Implementations
 
@@ -1185,4 +1228,122 @@ Who controls an airduct fan in the current mode, from [`AirductCollection::fan_c
 ##### `impl PartialEq for AirductFanControl`
 
 - <span id="airductfancontrol-partialeq-eq"></span>`fn eq(&self, other: &AirductFanControl) -> bool` — [`AirductFanControl`](#airductfancontrol)
+
+### `NozzleFlow`
+
+```rust
+enum NozzleFlow {
+    Standard,
+    HighFlow,
+    TpuHighFlow,
+    Tpu285,
+    E3dHighFlow,
+}
+```
+
+A hotend's flow type, as BambuStudio's `NozzleFlowType` names it.
+
+#### Variants
+
+- **`Standard`**
+
+  Standard flow (`S_FLOW`).
+
+- **`HighFlow`**
+
+  High flow (`H_FLOW`).
+
+- **`TpuHighFlow`**
+
+  TPU high flow (`U_FLOW`).
+
+- **`Tpu285`**
+
+  TPU285 (`T_FLOW`).
+
+- **`E3dHighFlow`**
+
+  E3D high flow (`E_FLOW`).
+
+#### Implementations
+
+- <span id="nozzleflow-const-hybrid-volume-type"></span>`const HYBRID_VOLUME_TYPE: &'static str`
+
+- <span id="nozzleflow-volume-type"></span>`const fn volume_type(self) -> &'static str`
+
+  The `volume_type` string a slice file writes for this flow.
+
+- <span id="nozzleflow-from-volume-type"></span>`fn from_volume_type(volume_type: &str) -> Option<Self>`
+
+  Decodes a slice file's `volume_type` string, or `None` for one it doesn't know.
+
+  BambuStudio's `DevNozzle::ToNozzleFlowType(const std::string&)`: `Standard`, `High Flow`,
+  `TPU High Flow`, `TPU285` and `E3D High Flow`. `Hybrid` and anything else are `None`.
+
+#### Trait Implementations
+
+##### `impl Clone for NozzleFlow`
+
+- <span id="nozzleflow-clone"></span>`fn clone(&self) -> NozzleFlow` — [`NozzleFlow`](#nozzleflow)
+
+##### `impl Copy for NozzleFlow`
+
+##### `impl Debug for NozzleFlow`
+
+- <span id="nozzleflow-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for NozzleFlow`
+
+##### `impl PartialEq for NozzleFlow`
+
+- <span id="nozzleflow-partialeq-eq"></span>`fn eq(&self, other: &NozzleFlow) -> bool` — [`NozzleFlow`](#nozzleflow)
+
+### `NozzleTool`
+
+```rust
+enum NozzleTool {
+    Hotend,
+    Cutter,
+    Laser,
+    Fan,
+}
+```
+
+What a `device.nozzle.info[]` entry is, from its `type`.
+
+#### Variants
+
+- **`Hotend`**
+
+  A hotend.
+
+- **`Cutter`**
+
+  A cutter.
+
+- **`Laser`**
+
+  A laser.
+
+- **`Fan`**
+
+  A fan.
+
+#### Trait Implementations
+
+##### `impl Clone for NozzleTool`
+
+- <span id="nozzletool-clone"></span>`fn clone(&self) -> NozzleTool` — [`NozzleTool`](#nozzletool)
+
+##### `impl Copy for NozzleTool`
+
+##### `impl Debug for NozzleTool`
+
+- <span id="nozzletool-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for NozzleTool`
+
+##### `impl PartialEq for NozzleTool`
+
+- <span id="nozzletool-partialeq-eq"></span>`fn eq(&self, other: &NozzleTool) -> bool` — [`NozzleTool`](#nozzletool)
 

@@ -47,6 +47,8 @@ struct PlateFilament {
     pub filament_type: String,
     pub color: String,
     pub tray_info_idx: String,
+    pub nozzle_diameter: Option<f32>,
+    pub nozzle_volume_type: Option<String>,
 }
 ```
 
@@ -77,6 +79,29 @@ One filament a plate uses, as `slice_info.config` lists it.
   BambuStudio's `filament_id`, which it matches against a tray's `tray_info_idx`. The file
   has no `setting_id`, so BambuStudio's finer preset match never fires for a file's filament.
 
+- **`nozzle_diameter`**: `Option<f32>`
+
+  The nozzle diameter in mm the slicer printed this filament with, `None` when the file
+  records none (absent, unparseable or not above zero).
+  
+  Resolved as BambuStudio's `fill_slicing_nozzle_info` does for a file
+  (`SelectMachine.cpp`): the filament's `group_id` list selects the plate's `<nozzle>`
+  elements and the smallest of their `nozzle_diameter` values wins; with no `<nozzle>`
+  matched, the filament's own `nozzle_diameter` attribute is used. BambuStudio's last
+  fallback, the machine's nozzle-mapping result and the preset bundle, has no counterpart
+  here. A hotend rack's automatic mapping reads it; `None` skips the nozzle check.
+
+- **`nozzle_volume_type`**: `Option<String>`
+
+  The flow the slicer printed this filament with, as the file spells it (`"Standard"`,
+  `"High Flow"`, `"TPU High Flow"`, `"TPU285"`, `"E3D High Flow"`), or
+  [`NozzleFlow::HYBRID_VOLUME_TYPE`](../../types/telemetry/device/index.md#nozzleflow) when the filament's nozzles differ in flow; `None`
+  when the file records none.
+  
+  Resolved like [`nozzle_diameter`](slice_info/index.md#platefilament). A `<nozzle>` element's unknown
+  `volume_type` reads as `"Standard"`, as in BambuStudio's `_handle_start_config_nozzle`; the
+  filament's own attribute is kept as written.
+
 #### Trait Implementations
 
 ##### `impl Clone for PlateFilament`
@@ -86,8 +111,6 @@ One filament a plate uses, as `slice_info.config` lists it.
 ##### `impl Debug for PlateFilament`
 
 - <span id="platefilament-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Eq for PlateFilament`
 
 ##### `impl PartialEq for PlateFilament`
 
@@ -152,8 +175,6 @@ The filaments one plate uses, and the extruder each project filament was assigne
 ##### `impl Debug for PlateFilaments`
 
 - <span id="platefilaments-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Eq for PlateFilaments`
 
 ##### `impl PartialEq for PlateFilaments`
 
