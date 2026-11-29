@@ -14,8 +14,12 @@ use crate::ams::ids::{
 use crate::diagnostics::ExtrusionCaliGetResponse;
 use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
-use crate::mqtt::commands::{ChangeTemps, FilamentSpec, TrayFilamentDetails};
+use crate::mqtt::commands::{
+    AmsGetSlotsRfidRequest, AmsUserOption, AmsUserSettingRequest, ChangeTemps, FilamentSpec,
+    TrayFilamentDetails,
+};
 use crate::types::VersionInfo;
+use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
 use super::{CommandHandle, PrinterClient};
 
@@ -39,6 +43,13 @@ const AMS_3H_TRAY_STATE_IN_HOTEND: u32 = 27;
 /// (`ParseAmsTrayInfo`, `DevFilaSystem.cpp`), so bambuddy's exact `== 27` would miss such a
 /// tray.
 const TRAY_STATE_LOW_BITS_MASK: u32 = 0x1F;
+
+/// `print.cfg` bit 1: read RFID on startup (`SetDetectOnPowerupEnabled`, `MachineObject::parse_new_info`).
+const CFG_AMS_READ_ON_STARTUP: u32 = 1;
+/// `print.cfg` bit 0: read the RFID tag on spool insert (`SetDetectOnInsertEnabled`).
+const CFG_AMS_READ_ON_INSERT: u32 = 0;
+/// `print.cfg` bit 17: update remaining capacity (`SetDetectRemainEnabled`).
+const CFG_AMS_REMAINING_CAPACITY: u32 = 17;
 
 /// `ams.tray_now` value meaning no filament is loaded to the toolhead.
 const AMS_TRAY_NOW_UNLOADED: &str = "255";
@@ -447,6 +458,167 @@ where
         let slot_id = i32::from(slot_id);
         self.dispatch(|seq| crate::mqtt::AmsGetRfidRequest::new(ams_id, slot_id, seq))
             .await
+    }
+
+    /// Asks an AMS 3P to read the RFID tag of every slot now (`ams_get_slots_rfid`, `mode: 1`).
+    ///
+    /// Only the AMS 3P (unit `33`) is accepted: BambuStudio sends this command only to a
+    /// `ZMULTI_B` unit, the AMS 3P's type. Other units are read one slot at a time with
+    /// [`scan_rfid`](Self::scan_rfid). On a P3C the AMS 3P reads tags only on request, so this
+    /// is how a loaded spool's tag is refreshed. The tags arrive in the next AMS push.
+    ///
+    /// Single-source (BambuStudio's `command_ams_read_all`); no ack evidence, so the command is
+    /// not ack-correlated and the handle settles on publish. Wire framing is unverified on
+    /// hardware.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for any `ams_id` but `33`; nothing is published.
+    pub async fn read_ams_rfid_tags(&mut self, ams_id: u8) -> Result<CommandHandle, Error> {
+        if !is_ams_3p_id(ams_id) {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "read_ams_rfid_tags: ams_id {ams_id} is not an AMS 3P (ams_id {AMS_3P_UNIT_ID}); \
+                     use scan_rfid to read one slot of another unit"
+                )
+                .into(),
+            ));
+        }
+        let ams_id = i32::from(ams_id);
+        self.dispatch(|seq| AmsGetSlotsRfidRequest::read_all(ams_id, seq))
+            .await
+    }
+
+    /// Changes one of the AMS-wide options `ams_user_setting` carries, keeping the other two at their reported values.
+    ///
+    /// The command always sends all three, so the other two are read from telemetry: the
+    /// `print.cfg` bit when the printer has sent `cfg` (bit 1 startup, bit 0 insert, bit 17
+    /// remaining capacity), else the `ams` object's `power_on_flag`, `insert_flag` or
+    /// `calibrate_remain_flag`. These are BambuStudio's two sources for the same values
+    /// (`MachineObject::parse_new_info`, `DevFilaSystemParser::ParseV1_0`). The `ams` flags are
+    /// named for other things elsewhere in this crate; BambuStudio reads them as these options.
+    ///
+    /// Applies to every AMS (`ams_id: -1`). `filament_tab_auto_read_rfid` is not sent. Single-source
+    /// (BambuStudio's `command_ams_user_settings`), no ack evidence, wire framing unverified on
+    /// hardware. Read the result back from telemetry.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when either of the other two options has not been reported yet:
+    /// sending a default for it would silently change the user's setting. Poll telemetry first.
+    pub async fn set_ams_user_option(
+        &mut self,
+        option: AmsUserOption,
+        enabled: bool,
+    ) -> Result<CommandHandle, Error> {
+        let (mut startup, mut insert, mut remain) = self.reported_ams_user_options();
+        // The option being changed needs no reported value; every other one does.
+        let changed = match option {
+            AmsUserOption::ReadOnStartup => &mut startup,
+            AmsUserOption::ReadOnInsert => &mut insert,
+            AmsUserOption::UpdateRemaining => &mut remain,
+        };
+        *changed = Some(enabled);
+        let (Some(startup), Some(insert), Some(remain)) = (startup, insert, remain) else {
+            return Err(Error::InvalidState(
+                "set_ams_user_option: the printer has not reported the AMS's other options yet; \
+                 poll telemetry first so they are sent back unchanged"
+                    .into(),
+            ));
+        };
+        self.dispatch(|seq| AmsUserSettingRequest::new(startup, insert, remain, seq))
+            .await
+    }
+
+    /// The reported `(startup, insert, remaining-capacity)` AMS options, each `None` until seen.
+    fn reported_ams_user_options(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
+        let cfg = self.core.cache.last_cfg.as_deref();
+        let ams = self.ams();
+        let reported =
+            |cfg_bit: u32, flag: Option<bool>| cfg.and_then(|cfg| hex_bit(cfg, cfg_bit)).or(flag);
+        (
+            reported(CFG_AMS_READ_ON_STARTUP, ams.and_then(|a| a.power_on_flag)),
+            reported(CFG_AMS_READ_ON_INSERT, ams.and_then(|a| a.insert_flag)),
+            reported(
+                CFG_AMS_REMAINING_CAPACITY,
+                ams.and_then(|a| a.calibrate_remain_flag),
+            ),
+        )
+    }
+
+    /// The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
+    ///
+    /// `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
+    /// option's state, not whether a unit supports it; see
+    /// [`ams_supports_filament_tab_auto_read_rfid`](Self::ams_supports_filament_tab_auto_read_rfid).
+    #[must_use]
+    pub fn filament_tab_auto_read_rfid(&self) -> Option<bool> {
+        AMS_FILAMENT_TAB_AUTO_READ_RFID.read(self.core.cache.last_cfg.as_deref(), None)
+    }
+
+    /// Whether any reported AMS unit supports the filament-tab auto-read RFID option.
+    ///
+    /// `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
+    /// `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
+    /// (`DevFilaAmsSetting.cpp`) is the same any-unit test.
+    #[must_use]
+    pub fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool> {
+        let units = self.ams()?.units();
+        if units.is_empty() {
+            return None;
+        }
+        Some(
+            units
+                .iter()
+                .any(|unit| unit.supports_filament_tab_auto_read_rfid() == Some(true)),
+        )
+    }
+
+    /// Sets the AMS "filament tab auto read RFID" option, keeping the other three options as reported.
+    ///
+    /// Sends `ams_user_setting` with the three base options at their reported values (the same
+    /// sources as [`set_ams_user_option`](Self::set_ams_user_option)) and
+    /// `filament_tab_auto_read_rfid`, as BambuStudio's `AMSSetting::on_filament_tab_auto_read_rfid`
+    /// does. Single-source, no ack evidence, wire framing unverified on hardware. Read the result
+    /// back with [`filament_tab_auto_read_rfid`](Self::filament_tab_auto_read_rfid).
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidState`] when no AMS unit has been reported, or the other three options
+    ///   have not been reported. Poll telemetry first.
+    /// * [`Error::ModelMismatch`] when units were reported but none has `info` bit 32.
+    pub async fn set_filament_tab_auto_read_rfid(
+        &mut self,
+        enabled: bool,
+    ) -> Result<CommandHandle, Error> {
+        match self.ams_supports_filament_tab_auto_read_rfid() {
+            None => {
+                return Err(Error::InvalidState(
+                    "set_filament_tab_auto_read_rfid: no AMS unit has been reported yet; poll \
+                     telemetry first"
+                        .into(),
+                ));
+            }
+            Some(false) => {
+                return Err(Error::ModelMismatch(
+                    "set_filament_tab_auto_read_rfid: no AMS unit reports support (info bit 32)"
+                        .into(),
+                ));
+            }
+            Some(true) => {}
+        }
+        let (Some(startup), Some(insert), Some(remain)) = self.reported_ams_user_options() else {
+            return Err(Error::InvalidState(
+                "set_filament_tab_auto_read_rfid: the printer has not reported the AMS's other \
+                 options yet; poll telemetry first so they are sent back unchanged"
+                    .into(),
+            ));
+        };
+        self.dispatch(|seq| {
+            AmsUserSettingRequest::new(startup, insert, remain, seq)
+                .with_filament_tab_auto_read_rfid(enabled)
+        })
+        .await
     }
 
     /// Sets the filament type, colour and nozzle temperature window of an AMS slot or external spool [REF-AMS-MAP].

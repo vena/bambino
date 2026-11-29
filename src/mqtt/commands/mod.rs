@@ -23,7 +23,8 @@ pub mod status;
 
 pub use ams::{
     AmsChangeFilamentRequest, AmsControlOp, AmsControlRequest, AmsFilamentDryingRequest,
-    AmsFilamentSettingRequest, AmsGetRfidRequest, ChangeTemps, DryingParams, FilamentSpec,
+    AmsFilamentSettingRequest, AmsGetRfidRequest, AmsGetSlotsRfidRequest, AmsUserOption,
+    AmsUserSettingRequest, ChangeTemps, DryingParams, FilamentSpec,
     MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, TrayFilamentDetails,
 };
 pub use control::{
@@ -1261,6 +1262,44 @@ mod tests {
         assert!(json.contains(r#""command":"ams_get_rfid"#));
         assert!(json.contains(r#""ams_id":0"#));
         assert!(json.contains(r#""slot_id":2"#));
+    }
+
+    #[test]
+    fn test_ams_get_slots_rfid_request_json() {
+        let read_all = serde_json::to_vec(&AmsGetSlotsRfidRequest::read_all(33, 10020)).unwrap();
+        assert_eq!(
+            read_all,
+            br#"{"print":{"command":"ams_get_slots_rfid","sequence_id":"10020","ams_id":33,"mode":1}}"#
+        );
+        let auto = serde_json::to_vec(&AmsGetSlotsRfidRequest::auto_refresh(33, 10021)).unwrap();
+        assert_eq!(
+            auto,
+            br#"{"print":{"command":"ams_get_slots_rfid","sequence_id":"10021","ams_id":33,"mode":0}}"#
+        );
+        let probe = serde_json::to_vec(&AmsGetSlotsRfidRequest::probe(33, 10022)).unwrap();
+        assert_eq!(
+            probe,
+            br#"{"print":{"command":"ams_get_slots_rfid","sequence_id":"10022","ams_id":33,"mode":0,"try":true}}"#
+        );
+    }
+
+    #[test]
+    fn test_ams_user_setting_request_json() {
+        let base =
+            serde_json::to_vec(&AmsUserSettingRequest::new(true, false, true, 10023)).unwrap();
+        assert_eq!(
+            base,
+            br#"{"print":{"command":"ams_user_setting","sequence_id":"10023","ams_id":-1,"startup_read_option":true,"tray_read_option":false,"calibrate_remain_flag":true}}"#
+        );
+        let with_tab = serde_json::to_vec(
+            &AmsUserSettingRequest::new(false, false, false, 10024)
+                .with_filament_tab_auto_read_rfid(true),
+        )
+        .unwrap();
+        assert_eq!(
+            with_tab,
+            br#"{"print":{"command":"ams_user_setting","sequence_id":"10024","ams_id":-1,"startup_read_option":false,"tray_read_option":false,"calibrate_remain_flag":false,"filament_tab_auto_read_rfid":true}}"#
+        );
     }
 
     #[test]

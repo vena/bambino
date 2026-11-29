@@ -28,6 +28,23 @@ const UNIT_MODELS: [UnitModelRow; 8] = [
 ];
 
 #[test]
+fn test_unit_info_rfid_support_bits_32_and_33() {
+    // AMS 3P info "140001007" (bambuddy P3C capture) has bit 32 set, bit 33 clear.
+    let unit = unit_with_info("140001007");
+    assert_eq!(unit.supports_filament_tab_auto_read_rfid(), Some(true));
+    assert_eq!(unit.supports_external_rfid_read(), Some(false));
+    assert_eq!(unit.unit_model(), Some(AmsUnitModel::Ams3P));
+    // Bit 33 alone.
+    let unit = unit_with_info("200000000");
+    assert_eq!(unit.supports_filament_tab_auto_read_rfid(), Some(false));
+    assert_eq!(unit.supports_external_rfid_read(), Some(true));
+    // No `info`: unknown, not unsupported.
+    let unit = AmsUnit::default();
+    assert_eq!(unit.supports_filament_tab_auto_read_rfid(), None);
+    assert_eq!(unit.supports_external_rfid_read(), None);
+}
+
+#[test]
 fn test_ams_nested_wire_format() {
     let json_data = r#"{
             "print": {

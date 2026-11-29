@@ -133,6 +133,8 @@ Each AMS unit object in the `print.ams.ams[]` array may include an `"info"` fiel
 | **20–21** | `0x300000` | Dry fan 2 status | Same values as fan 1 (BUG-120; `DevFilaSystem.cpp`, `bambutools.py`) |
 | **24–27** | `0xF000000` | `bind_switch_in` | Filament Track Switch inlet this unit feeds. `0` = inlet In-B, `1` = inlet In-A, any other value = not bound |
 | **30–31** | `0xC0000000` | Remain-estimate version | Which filament-remaining estimation algorithm the unit reports (`DevAms::RemainEstimateVersion`; `0` = Legacy) |
+| **32** | `1 << 32` | Supports filament-tab auto read RFID | BambuStudio `DevAms::SupportsFilamentTabAutoReadRfid`, read in `DevFilaSystem.cpp` as `get_flag_bits(info, 32)`. Single-source. Decoded as `AmsUnit::supports_filament_tab_auto_read_rfid`; the `info` string is wider than 32 bits, so it is read as a `u64` |
+| **33** | `1 << 33` | Supports reading an external spool's RFID | `DevAms::m_support_read_ext_rfid`, same function. Single-source. Decoded as `AmsUnit::supports_external_rfid_read` |
 
 ##### Unit-Type Nibble (bits 0–3)
 
@@ -235,6 +237,41 @@ For spools equipped with proprietary Bambu Lab RFID tags, the printer automatica
 #### RFID Tag Serialization
 *   `tag_uid`: Unique 16-character hexadecimal string read from the physical RFID tag.
 *   `tray_uuid`: Unique 32-character hexadecimal string representing the globally unique ID of the filament spool.
+
+#### Reading Every Slot's RFID Tag (`ams_get_slots_rfid`)
+Asks one AMS unit to read the tags of all its slots, where `ams_get_rfid` reads a single slot. **Single-source (BambuStudio); neither bambuddy nor ha-bambulab sends it** (grepped both). No ack capture, so it is not in `ACK_CORRELATED_COMMANDS`, and wire framing is unverified on hardware. Sent by `PrinterClient::read_ams_rfid_tags`, which accepts only the AMS 3P (unit `33`).
+
+```json
+{"print": {"command": "ams_get_slots_rfid", "sequence_id": "10020", "ams_id": 33, "mode": 1}}
+```
+
+| `mode` | `try` | Sender | Meaning |
+| :--- | :--- | :--- | :--- |
+| `1` | absent | `MachineObject::command_ams_read_all` | Read every slot now. Called with `1` from the device page's "read all" action (`PageFilament.cpp`, `DevicePageFilamentActionHandler::TryHandle`, skipped while the printer upgrades) and `SyncMachineInfoDialog::OnRefreshClicked`, each for every `ZMULTI_B` unit. The source comment: "Send mode only (no slot_bits): 1 = active mode, refresh all slots" |
+| `0` | absent | `DevAmsRfidRefreshCtrl::PublishAutoRefresh` | Automatic refresh. Sent when the "filament tab auto read RFID" option is on, the printer is neither printing nor upgrading (`CanRefresh`) and a unit is a `ZMULTI_B` that has `info` bit 32 set (`CollectTargetAmsId`) |
+| `0` | `true` | `DevAmsRfidRefreshCtrl::PublishProbe` | Probe. The reply's `result` is read by `ParseProbeReply`: `"success"` means a refresh is needed, `"fail"` that none is, anything else or no `try` echo means unknown |
+
+`sequence_id` is a string on the wire, `ams_id` and `mode` integers. bambino builds all three shapes (`AmsGetSlotsRfidRequest::read_all`, `auto_refresh`, `probe`) but its client sends only the first. BambuStudio's only caller of the other two is `MonitorPanel::on_activate` (`TriggerRefresh`, when the Monitor tab is shown), never a user action, and nothing calls `ProbeRefreshNeed`; a library has no tab to activate, so they stay request constructors.
+
+#### AMS User Options (`ams_user_setting`)
+Sets the AMS-wide RFID-read and remaining-capacity options in one command. **Single-source (BambuStudio `MachineObject::command_ams_user_settings`); neither bambuddy nor ha-bambulab sends it.** No ack capture, not in `ACK_CORRELATED_COMMANDS`, wire framing unverified on hardware.
+
+```json
+{"print": {"command": "ams_user_setting", "sequence_id": "10023", "ams_id": -1, "startup_read_option": true, "tray_read_option": false, "calibrate_remain_flag": true}}
+```
+
+`ams_id` is always `-1` ("all ams" in the source). The three booleans are always all sent, so changing one means resending the other two; BambuStudio's three AMS-settings checkboxes (`AMSSetting.cpp`) each send the current state of all three. `filament_tab_auto_read_rfid` is added only for its own checkbox.
+
+| Wire field | Option | Reported in `print.cfg` (np firmware) | Reported in `print.ams` |
+| :--- | :--- | :--- | :--- |
+| `startup_read_option` | Read RFID on startup | bit 1 | `power_on_flag` |
+| `tray_read_option` | Read RFID on spool insert | bit 0 | `insert_flag` |
+| `calibrate_remain_flag` | Update remaining capacity | bit 17 | `calibrate_remain_flag` |
+| `filament_tab_auto_read_rfid` | Read RFID when the filament tab opens | bit 54 | none |
+
+Sources: `MachineObject::parse_new_info` (`DeviceManager.cpp`, `get_flag_bits(cfg, 0/1/17/54)`) and `DevFilaSystemParser::ParseV1_0` (`DevFilaSystem.cpp`, `jj["ams"]["insert_flag"]`/`power_on_flag`/`calibrate_remain_flag`). BambuStudio ignores telemetry for these for a short hold after sending the command (`ams_user_setting_start`). `PrinterClient::set_ams_user_option` reads the other two options from `cfg` when the printer has sent it, else from the `ams` flags, and refuses when either is unreported.
+
+**`print.cfg` bit 54 is the option's current value, not support for it.** The printer-wide `cfg` bit does not say whether a unit has the feature: support is per unit, `info` bit 32 above. An earlier backlog note read bit 54 as the support flag; `SetFilamentTabAutoReadRfidEnabled(get_flag_bits(cfg, 54))` and the `DevAmsSystemSetting` accessor `IsFilamentTabAutoReadRfidEnabled` show it is the state. `PrinterClient::set_filament_tab_auto_read_rfid` is refused unless some reported unit has `info` bit 32 (BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`, the same any-unit test) and sends all four options, as `AMSSetting::on_filament_tab_auto_read_rfid` does; `filament_tab_auto_read_rfid()` reads bit 54.
 
 #### Remaining Filament (`remain`)
 `remain` is the AMS's estimate of the filament left on a spool, `0`–`100` percent, or `-1` when it has none. `remain_g` is a separate weight in grams (`-1` = not provided).

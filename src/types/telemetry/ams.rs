@@ -884,6 +884,10 @@ impl AmsUnitModel {
 }
 
 const AMS_UNIT_INFO_TYPE_MASK: u64 = 0xF;
+/// `info` bit 32: the unit supports the filament-tab auto-read RFID option (`DevAms::SupportsFilamentTabAutoReadRfid`).
+const AMS_UNIT_INFO_FILAMENT_TAB_AUTO_READ_RFID_BIT: u32 = 32;
+/// `info` bit 33: the unit can read an external spool's RFID (`DevAms::m_support_read_ext_rfid`).
+const AMS_UNIT_INFO_EXTERNAL_RFID_READ_BIT: u32 = 33;
 const AMS_UNIT_INFO_DRY_STATUS_SHIFT: u32 = 4;
 const AMS_UNIT_INFO_DRY_STATUS_MASK: u64 = 0xF;
 const AMS_UNIT_INFO_EXTRUDER_SHIFT: u32 = 8;
@@ -1019,6 +1023,30 @@ impl AmsUnit {
     #[must_use]
     pub fn parse_info(&self) -> Option<u64> {
         self.info.as_deref().and_then(super::bits::hex_u64)
+    }
+
+    /// Whether `info` bit `bit` is set, or `None` when `info` is absent or unparseable.
+    fn info_bit(&self, bit: u32) -> Option<bool> {
+        self.parse_info().map(|v| (v >> bit) & 1 == 1)
+    }
+
+    /// Whether the unit supports the filament-tab auto-read RFID option, from `info` bit 32.
+    ///
+    /// BambuStudio's `DevAms::SupportsFilamentTabAutoReadRfid` (`DevFilaSystem.cpp`, read as
+    /// `get_flag_bits(info, 32)`). Single-source. `None` when `info` is absent, which means
+    /// "don't assume support".
+    #[must_use]
+    pub fn supports_filament_tab_auto_read_rfid(&self) -> Option<bool> {
+        self.info_bit(AMS_UNIT_INFO_FILAMENT_TAB_AUTO_READ_RFID_BIT)
+    }
+
+    /// Whether the unit can read an external spool's RFID, from `info` bit 33.
+    ///
+    /// BambuStudio's `support_read_ext_rfid` (`DevFilaSystem.cpp`, `get_flag_bits(info, 33)`).
+    /// Single-source. `None` when `info` is absent.
+    #[must_use]
+    pub fn supports_external_rfid_read(&self) -> Option<bool> {
+        self.info_bit(AMS_UNIT_INFO_EXTERNAL_RFID_READ_BIT)
     }
 
     /// Extracts `(info >> shift) & mask`, every mask here being at most 4 bits wide.

@@ -308,6 +308,7 @@ Bit positions confirmed against BambuStudio's `/*cfg*/` block (`src/slic3r/GUI/D
 | 41 | Air-printing detection, non-visual (the second switch; see "Printer Settings" below) |
 | 42 | Liveview preview supported |
 | 43-44 | Smart nozzle blob detection (v2) mode (`0` off, `1` on, `2` auto) |
+| 54 | AMS "filament tab auto read RFID" option's current value (`SetFilamentTabAutoReadRfidEnabled`, `MachineObject::parse_new_info`). The value, not support: support is per AMS unit, `info` bit 32 (`reference/05_materials_ams.md`). Single-source; set with `ams_user_setting` |
 
 Bit 18's "AMS Filament Backup" name is the feature's user-facing label: BambuStudio stores the bit as `SetAutoRefillEnabled(...)` and `DevFilaSystem::CanShowFilamentBackup()` gates the "Filament Backup" UI on that same `IsAutoRefillEnabled()`. bambuddy reads the identical position in `parse_ams_filament_backup_from_cfg` (`backend/app/services/bambu_mqtt.py`), citing `get_flag_bits(cfg, 18)`.
 

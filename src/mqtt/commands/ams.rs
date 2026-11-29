@@ -368,6 +368,160 @@ impl AmsGetRfidRequest {
     }
 }
 
+/// `ams_get_slots_rfid` `mode` that has the unit read every slot's tag now.
+const RFID_MODE_READ_ALL: i32 = 1;
+/// `ams_get_slots_rfid` `mode` BambuStudio's automatic refresh and its probe send.
+const RFID_MODE_AUTO: i32 = 0;
+
+/// Asks an AMS unit to read the RFID tags of all its slots, or to say whether a read is needed.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmsGetSlotsRfidPayload {
+    /// Wire command name, always `"ams_get_slots_rfid"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// Target AMS unit.
+    pub ams_id: i32,
+    /// `1` reads every slot now; `0` is BambuStudio's automatic-refresh and probe mode.
+    pub mode: i32,
+    /// `true` on a probe, whose reply says whether a refresh is needed instead of reading; `None`
+    /// (omitted from the wire) otherwise.
+    #[serde(rename = "try", skip_serializing_if = "Option::is_none")]
+    pub probe: Option<bool>,
+}
+
+/// Requests an RFID read of every slot of one AMS unit, as BambuStudio does for an AMS 3P.
+///
+/// Single-source (BambuStudio `MachineObject::command_ams_read_all` and
+/// `DevAmsRfidRefreshCtrl::PublishAutoRefresh`/`PublishProbe`); neither bambuddy nor ha-bambulab
+/// sends it. No ack evidence, so it is not in `ACK_CORRELATED_COMMANDS`. Wire framing is
+/// unverified on hardware.
+pub type AmsGetSlotsRfidRequest = super::Print<AmsGetSlotsRfidPayload>;
+
+impl AmsGetSlotsRfidRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "ams_get_slots_rfid";
+
+    /// Builds a request reading every slot of the unit at `ams_id` now (`mode: 1`).
+    ///
+    /// This is `command_ams_read_all(ams_id, 1)`, which BambuStudio's device page and its
+    /// "Sync machine info" refresh send to each AMS 3P unit.
+    pub fn read_all(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(ams_id, RFID_MODE_READ_ALL, None, sequence_id)
+    }
+
+    /// Builds the automatic refresh request, `mode: 0`, as `DevAmsRfidRefreshCtrl::PublishAutoRefresh` sends.
+    ///
+    /// BambuStudio sends it only to an AMS 3P whose `info` bit 32 is set, when its
+    /// "filament tab auto read RFID" option is on and the printer is idle.
+    pub fn auto_refresh(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(ams_id, RFID_MODE_AUTO, None, sequence_id)
+    }
+
+    /// Builds the probe, `mode: 0` with `try: true`, as `DevAmsRfidRefreshCtrl::PublishProbe` sends.
+    ///
+    /// BambuStudio reads the reply's `result` (`"success"` means a refresh is needed, `"fail"`
+    /// that none is) and ignores anything else.
+    pub fn probe(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(ams_id, RFID_MODE_AUTO, Some(true), sequence_id)
+    }
+
+    fn build(
+        ams_id: i32,
+        mode: i32,
+        probe: Option<bool>,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Self {
+        Self {
+            print: AmsGetSlotsRfidPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                ams_id,
+                mode,
+                probe,
+            },
+        }
+    }
+}
+
+/// One of the AMS options `ams_user_setting` carries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmsUserOption {
+    /// Read RFID tags when the printer starts (`startup_read_option`).
+    ReadOnStartup,
+    /// Read the RFID tag when a spool is inserted (`tray_read_option`).
+    ReadOnInsert,
+    /// Update the remaining filament capacity (`calibrate_remain_flag`).
+    UpdateRemaining,
+}
+
+/// Sets the AMS-wide RFID-read and remaining-capacity options.
+#[derive(Debug, Clone, Serialize)]
+pub struct AmsUserSettingPayload {
+    /// Wire command name, always `"ams_user_setting"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// Always `-1`, meaning every AMS, as BambuStudio sends.
+    pub ams_id: i32,
+    /// Read RFID tags on startup.
+    pub startup_read_option: bool,
+    /// Read the RFID tag when a spool is inserted.
+    pub tray_read_option: bool,
+    /// Update the remaining filament capacity.
+    pub calibrate_remain_flag: bool,
+    /// Read RFID when the filament tab is opened; `None` (omitted from the wire) unless
+    /// [`AmsUserSettingRequest::with_filament_tab_auto_read_rfid`] is called.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filament_tab_auto_read_rfid: Option<bool>,
+}
+
+/// Sets all of the AMS's user options in one command.
+///
+/// The command always carries the three base options together, so changing one means sending
+/// the other two as well. Single-source (BambuStudio `MachineObject::command_ams_user_settings`);
+/// neither bambuddy nor ha-bambulab sends it. No ack evidence, so it is not in
+/// `ACK_CORRELATED_COMMANDS`. Wire framing is unverified on hardware.
+pub type AmsUserSettingRequest = super::Print<AmsUserSettingPayload>;
+
+/// `ams_user_setting` `ams_id` meaning every AMS (`command_ams_user_settings`).
+const AMS_USER_SETTING_ALL_AMS: i32 = -1;
+
+impl AmsUserSettingRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "ams_user_setting";
+
+    /// Builds a request setting the three base options, leaving `filament_tab_auto_read_rfid` off the wire.
+    pub fn new(
+        startup_read_option: bool,
+        tray_read_option: bool,
+        calibrate_remain_flag: bool,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Self {
+        Self {
+            print: AmsUserSettingPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                ams_id: AMS_USER_SETTING_ALL_AMS,
+                startup_read_option,
+                tray_read_option,
+                calibrate_remain_flag,
+                filament_tab_auto_read_rfid: None,
+            },
+        }
+    }
+
+    /// Adds `filament_tab_auto_read_rfid`, which BambuStudio sends only for that checkbox.
+    ///
+    /// Which units honour it is `info` bit 32 of the AMS unit (`DevAms::SupportsFilamentTabAutoReadRfid`);
+    /// the printer-wide `print.cfg` bit 54 reports its current value, not support.
+    #[must_use]
+    pub fn with_filament_tab_auto_read_rfid(mut self, enabled: bool) -> Self {
+        self.print.filament_tab_auto_read_rfid = Some(enabled);
+        self
+    }
+}
+
 /// Triggers filament load or unload sequences on physical AMS units or virtual external spools [REF-AMS-MAP].
 #[derive(Debug, Clone, Serialize)]
 pub struct AmsChangeFilamentPayload {

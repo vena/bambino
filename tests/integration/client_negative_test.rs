@@ -2123,6 +2123,206 @@ async fn test_scan_rfid_rejects_invalid_ams_id() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// `read_ams_rfid_tags` sends `ams_get_slots_rfid` with `mode: 1` to the AMS 3P.
+#[tokio::test]
+async fn test_read_ams_rfid_tags_wire_payload() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_get_slots_rfid");
+            assert_eq!(json["print"]["ams_id"], 33);
+            assert_eq!(json["print"]["mode"], 1);
+            assert!(json["print"].get("try").is_none());
+        })
+        .await;
+
+    client
+        .read_ams_rfid_tags(33)
+        .await
+        .expect("read_ams_rfid_tags failed");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Every unit but the AMS 3P is refused, the A2L-attached AMS Lite's both spellings included.
+#[tokio::test]
+async fn test_read_ams_rfid_tags_refuses_other_units() {
+    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+
+    for ams_id in [0, 3, 6, 16, 32, 128, 255] {
+        let result = client.read_ams_rfid_tags(ams_id).await;
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "ams_id {ams_id} must be refused"
+        );
+    }
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With `cfg` seen, the other two options are read from its bits and sent back unchanged.
+#[tokio::test]
+async fn test_set_ams_user_option_keeps_other_options_from_cfg() {
+    // cfg 0x20002: bit 1 (startup) and bit 17 (remaining capacity) set, bit 0 (insert) clear.
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","cfg":"20002"}}"#,
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_user_setting");
+            assert_eq!(json["print"]["ams_id"], -1);
+            assert_eq!(json["print"]["startup_read_option"], true);
+            assert_eq!(json["print"]["tray_read_option"], true);
+            assert_eq!(json["print"]["calibrate_remain_flag"], true);
+            assert!(json["print"].get("filament_tab_auto_read_rfid").is_none());
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    client
+        .set_ams_user_option(bambino::mqtt::commands::AmsUserOption::ReadOnInsert, true)
+        .await
+        .expect("set_ams_user_option failed");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Without `cfg`, the `ams` object's flags stand in for the options that are not changed.
+#[tokio::test]
+async fn test_set_ams_user_option_keeps_other_options_from_ams_flags() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","ams":{"insert_flag":true,"power_on_flag":false,"calibrate_remain_flag":true,"ams":[]}}}"#,
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_user_setting");
+            assert_eq!(json["print"]["startup_read_option"], false);
+            assert_eq!(json["print"]["tray_read_option"], true);
+            assert_eq!(json["print"]["calibrate_remain_flag"], false);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    client
+        .set_ams_user_option(
+            bambino::mqtt::commands::AmsUserOption::UpdateRemaining,
+            false,
+        )
+        .await
+        .expect("set_ams_user_option failed");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// An option the printer has not reported is not defaulted: nothing is sent.
+#[tokio::test]
+async fn test_set_ams_user_option_refuses_when_other_options_unreported() {
+    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+
+    let result = client
+        .set_ams_user_option(bambino::mqtt::commands::AmsUserOption::ReadOnStartup, true)
+        .await;
+    assert!(matches!(result, Err(Error::InvalidState(_))));
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// `set_filament_tab_auto_read_rfid` needs AMS telemetry, then a unit with `info` bit 32.
+#[tokio::test]
+async fn test_set_filament_tab_auto_read_rfid_gates() {
+    // No AMS seen.
+    let (mut client, broker_task) = connect_idle_client(PrinterModel::X1C).await;
+    let result = client.set_filament_tab_auto_read_rfid(true).await;
+    assert!(matches!(result, Err(Error::InvalidState(_))));
+    broker_task.await.expect("Broker task panicked");
+
+    // A unit without bit 32 (a plain AMS, `info` 1).
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","cfg":"2","ams":{"ams":[{"id":"0","info":"1"}]}}}"#,
+                )
+                .await;
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    assert_eq!(
+        client.ams_supports_filament_tab_auto_read_rfid(),
+        Some(false)
+    );
+    let result = client.set_filament_tab_auto_read_rfid(true).await;
+    assert!(matches!(result, Err(Error::ModelMismatch(_))));
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With a supporting unit the command carries all four options, the other three as reported.
+#[tokio::test]
+async fn test_set_filament_tab_auto_read_rfid_wire_payload() {
+    // cfg: bit 54 (the option, on) and bit 1 (startup); insert and remaining capacity clear.
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","cfg":"40000000000002","ams":{"ams":[{"id":"33","info":"140001007"}]}}}"#,
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_user_setting");
+            assert_eq!(json["print"]["ams_id"], -1);
+            assert_eq!(json["print"]["startup_read_option"], true);
+            assert_eq!(json["print"]["tray_read_option"], false);
+            assert_eq!(json["print"]["calibrate_remain_flag"], false);
+            assert_eq!(json["print"]["filament_tab_auto_read_rfid"], false);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    assert_eq!(client.filament_tab_auto_read_rfid(), Some(true));
+    assert_eq!(
+        client.ams_supports_filament_tab_auto_read_rfid(),
+        Some(true)
+    );
+    client
+        .set_filament_tab_auto_read_rfid(false)
+        .await
+        .expect("set_filament_tab_auto_read_rfid failed");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 #[tokio::test]
 async fn test_select_k_profile_wire_payload() {
     let (mut client, broker_task) =

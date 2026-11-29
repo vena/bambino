@@ -255,6 +255,14 @@ pub(crate) const AI_MONITORING: SettingBits = SettingBits {
     cfg: Some(15),
     home_flag: None,
 };
+/// `print.cfg` bit 54: the AMS "filament tab auto read RFID" option's current value, not support for it.
+///
+/// BambuStudio `MachineObject::parse_new_info` (`DeviceManager.cpp`) stores it with
+/// `SetFilamentTabAutoReadRfidEnabled`; support is per unit, `info` bit 32.
+pub(crate) const AMS_FILAMENT_TAB_AUTO_READ_RFID: SettingBits = SettingBits {
+    cfg: Some(54),
+    home_flag: None,
+};
 /// Low bit of `print.cfg`'s two-bit AI monitoring sensitivity (bits 13-14).
 pub(crate) const CFG_AI_MONITORING_SENSITIVITY: u32 = 13;
 /// `fun2` bit 4: air purification at print end supported.
@@ -368,6 +376,21 @@ mod tests {
         assert_eq!(PROMPT_SOUND.read(None, None), None);
         // A setting cfg doesn't carry reads home_flag even once cfg is seen.
         assert_eq!(AIR_PRINT_DETECT.read(Some("0"), Some(1 << 28)), Some(true));
+    }
+
+    #[test]
+    fn test_ams_filament_tab_auto_read_rfid_is_cfg_bit_54_only() {
+        // Bit 54 = nibble 13, bit 2 of it: 0x40 followed by 13 zero digits.
+        assert_eq!(
+            AMS_FILAMENT_TAB_AUTO_READ_RFID.read(Some("0x40000000000000"), None),
+            Some(true)
+        );
+        assert_eq!(
+            AMS_FILAMENT_TAB_AUTO_READ_RFID.read(Some("3FFFFFFFFFFFFF"), None),
+            Some(false)
+        );
+        // No cfg, and no home_flag fallback.
+        assert_eq!(AMS_FILAMENT_TAB_AUTO_READ_RFID.read(None, Some(!0)), None);
     }
 
     #[test]
