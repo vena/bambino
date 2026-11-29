@@ -411,6 +411,7 @@ enum PrinterModel {
     H2DPro,
     H2C,
     H3C,
+    P3C,
     H2S,
     Unknown,
 }
@@ -475,6 +476,10 @@ Enumeration of physical Bambu Lab printer models supported on the local interfac
 - **`H3C`**
 
   H3C (Tool-changer with a nine-dock hotend rack and no fixed hotend)
+
+- **`P3C`**
+
+  P3C (Tool-changer with a seven-dock hotend rack and no fixed hotend)
 
 - **`H2S`**
 

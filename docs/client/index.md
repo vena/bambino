@@ -1315,6 +1315,29 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) when `slot_id` is not one of the unit's nine slots (`0..=8`).
 
+- <span id="superprinterclient-unload-all-ams-3h-slots"></span>`async fn unload_all_ams_3h_slots(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Unloads every AMS 3H slot whose cached tray `state` reports filament in the hotend.
+
+  Reads the cached AMS telemetry for unit `32`, so poll telemetry first. A tray counts when
+  its `state & 0x1F` is `27` (in the hotend); `26`, a spool held at the AMS inlet, does not.
+  The low-five-bit mask is inferred, not verified (see `TRAY_STATE_LOW_BITS_MASK`): the H3C
+  capture in ha-bambulab's `MOCK-H3C.json` reports `283`, and bambuddy compares `== 27`
+  exactly.
+
+  One slot is sent as a plain `ams_change_filament` ([`unload_ams_3h_slot`](#printerclient)'s
+  request, `-1` temperatures, no `extruder_id`), as BambuStudio falls back to for a single
+  slot. Two or more are sent as one `multi_slot_ams_change_filament` with the slots in
+  ascending order.
+
+  **The AMS 3H cannot rewind the filament**, so the printer asks for the end of each to be
+  pulled out by hand (bambuddy). **Wire framing is unverified on hardware.**
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when no AMS 3H slot reports filament in the hotend, including when no
+  AMS snapshot or no unit `32` has been observed; nothing is published.
+
 - <span id="superprinterclient-supports-ams-remote-drying"></span>`fn supports_ams_remote_drying(&self) -> bool`
 
   Whether this printer supports remote AMS drying — the printer-side half of the gate.
@@ -2083,6 +2106,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Translates the percentage to the 0-255 PWM range of `M106`, on the fan's own port
   ([`FanTarget::write_port`](../types/control/index.md#fantarget)).
+
+  On a model with airduct modes, the current mode can hold a fan off or under firmware
+  control, and the firmware then ignores the `M106`. This method does not check that;
+  `AirductCollection::fan_control` answers it.
 
   # Errors
 

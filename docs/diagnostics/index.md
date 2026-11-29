@@ -361,7 +361,8 @@ the whole `extrusion_cali_get` reply, which `get_k_profiles` would then wait out
   System designation of the target hotend profile structure (e.g. `"HS00-0.4"`).
   
   **The leading two characters are a flow code**, not a hardware id: `HH` = high flow,
-  `HS` = standard. A printer can hold profiles for both against one diameter — an H2D was
+  `HS` = standard. BambuStudio also reads `HE` as high flow (P1 high-flow PA profiles);
+  `reference/07_diagnostics_hms.md` §7.2 lists every code. A printer can hold profiles for both against one diameter — an H2D was
   observed with 102 high-flow entries against 6 standard ones — and the same filament
   reads a different `k_value` through each, so the code is load-bearing when resolving a
   slot to a profile.

@@ -243,6 +243,50 @@ empty material with a 0–0 °C nozzle window to the tray, and the printer acks 
 
 - <span id="filamentspec-partialeq-eq"></span>`fn eq(&self, other: &FilamentSpec<'a>) -> bool` — [`FilamentSpec`](ams/index.md#filamentspec)
 
+### `MultiSlotChangeEntry`
+
+```rust
+struct MultiSlotChangeEntry {
+    pub ams_id: i32,
+    pub slot_id: i32,
+}
+```
+
+One slot of a [`MultiSlotAmsChangeFilamentRequest`](ams/index.md#multislotamschangefilamentrequest)'s `request_array`.
+
+#### Fields
+
+- **`ams_id`**: `i32`
+
+  Wire AMS unit id.
+
+- **`slot_id`**: `i32`
+
+  Slot as encoded for the direction: the plain slot on a load; on an unload `255 - slot` for a
+  rack unit and the `255` sentinel for any other.
+
+#### Trait Implementations
+
+##### `impl Clone for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-clone"></span>`fn clone(&self) -> MultiSlotChangeEntry` — [`MultiSlotChangeEntry`](ams/index.md#multislotchangeentry)
+
+##### `impl Copy for MultiSlotChangeEntry`
+
+##### `impl Debug for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for MultiSlotChangeEntry`
+
+##### `impl PartialEq for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-partialeq-eq"></span>`fn eq(&self, other: &MultiSlotChangeEntry) -> bool` — [`MultiSlotChangeEntry`](ams/index.md#multislotchangeentry)
+
+##### `impl Serialize for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `TrayFilamentDetails<'a>`
 
 ```rust
@@ -447,8 +491,8 @@ defaults for calibration flags.
 
   Bed plate type, as BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`) spells it.
   
-  `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"` or
-  `"supertack_plate"`; bambuddy sends `"auto"`.
+  `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"`,
+  `"supertack_plate"` or `"3d_effect_plate"`; bambuddy sends `"auto"`.
 
 - **`bed_leveling`**: `CalibrationMode`
 
@@ -941,6 +985,15 @@ The `print` namespace envelope a command payload is published in.
 
   Builds an `ams_control` request for `operation`.
 
+- <span id="print-resume-dont-remind"></span>`fn resume_dont_remind(sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a `resume` that also asks the printer not to remind about this fault again.
+
+  This is the AMS error dialog's "Ignore. Don't Remind Next Time" button (BambuStudio
+  `DeviceErrorDialog.cpp` `on_button_click`, `AMS_RESUME_REMIND`): `param: "resume"` with
+  `mc_remind_disable: true`. Unlike `command_dont_remind_next_time`, it needs no entry from
+  Bambu's cloud HMS dictionary, so it is the LAN-reachable way to silence an AMS error.
+
 - <span id="print-const-command"></span>`const COMMAND: &'static str`
 
 - <span id="print-new"></span>`fn new(ams_id: i32, slot_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
@@ -984,11 +1037,69 @@ The `print` namespace envelope a command payload is published in.
   [`unload`](#print). A slot past the unit's own is the caller's to refuse, as
   `PrinterClient` does.
 
+- <span id="print-without-temper-check"></span>`fn without_temper_check(self) -> Self`
+
+  Sets `temper_check: false`, so the printer skips its chamber-temperature check.
+
+  See [`AmsChangeFilamentPayload::temper_check`](ams/index.md#amschangefilamentpayload) for what BambuStudio's check compares and
+  when it sends this. Wire framing is unverified on hardware.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-load"></span>`fn load(slots: &[(u8, u8)], sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request loading each `(wire ams_id, local slot)` in `slots`, sent as the plain slot.
+
+  Mirrors BambuStudio's `MachineObject::command_multi_slot_ams_change_filament`
+  (`DeviceManager.cpp`), which falls back to `ams_change_filament` for a single slot; this
+  builder does not, so a caller with one slot should use [`AmsChangeFilamentRequest`](ams/index.md#amschangefilamentrequest).
+
+  **Wire framing is unverified on hardware.** See [`unload`](#print) for the two
+  shapes seen upstream.
+
+- <span id="print-unload"></span>`fn unload(slots: &[(u8, u8)], sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request unloading each `(wire ams_id, local slot)` in `slots`.
+
+  Each `slot_id` is `255 - slot` for a rack unit
+  (`is_rack_unit_id` in `src/ams/ids.rs`: `32` and `33`) and the plain `255`
+  sentinel for any other unit, as BambuStudio's `command_multi_slot_ams_change_filament`
+  encodes it.
+
+  The shape is BambuStudio's: `command`, `sequence_id`, `is_load` and `request_array`, plus
+  `temper_check` only when [`without_temper_check`](#print) is called.
+  The H3C's own touchscreen "Unload All", captured by bambuddy (`CAPTURED_UNLOAD_ALL` in
+  `test_h3c_ams3h.py`), also adds `soft_temp: 0` to every entry and at the top level, and an
+  explicit `temper_check: true`. This builder sends Studio's shape, not the touchscreen's.
+
+  **Wire framing is unverified on hardware.**
+
+- <span id="print-without-temper-check"></span>`fn without_temper_check(self) -> Self`
+
+  Sets `temper_check: false`, so the printer skips its chamber-temperature check.
+
+  See [`AmsChangeFilamentPayload::temper_check`](ams/index.md#amschangefilamentpayload).
+
 - <span id="print-const-command"></span>`const COMMAND: &'static str`
 
 - <span id="print-start"></span>`fn start(ams_id: i32, params: DryingParams, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`DryingParams`](ams/index.md#dryingparams), [`ClampedTaskId`](#clampedtaskid)
 
   Builds a request starting a drying cycle on the unit at `ams_id`.
+
+- <span id="print-start-on-ht-module"></span>`fn start_on_ht_module(ams_id: i32, params: DryingParams, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`DryingParams`](ams/index.md#dryingparams), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request starting a drying cycle on the `ht` module hosted by the AMS at `ams_id`.
+
+  Adds `is_ht: 1` and forces `zone_id` to `0` whatever `params.zone_id` holds, as
+  BambuStudio's `DevDryer::FillCommandTarget` does for a module. Wire framing unverified on
+  hardware.
+
+- <span id="print-stop-on-ht-module"></span>`fn stop_on_ht_module(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request stopping the drying cycle on the `ht` module hosted by the AMS at `ams_id`.
+
+  A stop carries no `zone_id` but does carry `is_ht: 1` (`DevDryer::CtrlStopDrying` calls
+  `FillCommandTarget` with no zone). Wire framing unverified on hardware.
 
 - <span id="print-stop"></span>`fn stop(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
 
@@ -1934,6 +2045,14 @@ type AmsGetRfidRequest = super::Print<AmsGetRfidPayload>;
 ```
 
 Requests an RFID tag scan on a specific AMS slot.
+
+### `MultiSlotAmsChangeFilamentRequest`
+
+```rust
+type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilamentPayload>;
+```
+
+Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
 
 ### `CalibrationRequest`
 

@@ -294,9 +294,12 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   The native state code representing filament routing status [REF-AMS-DECODE].
   
   A `u32`, not a byte: values above 255 occur on the H3C's AMS 3H (`283` on loaded trays,
-  `160` on empty ones; ha-bambulab `MOCK-H3C.json`). Their low-bit meaning is unrecorded,
-  and BambuStudio reads bits 5-7 as `remain_fetch_status` (`DevAmsTray`,
-  `ParseAmsTrayInfo` in `DevFilaSystem.cpp`). The loaded-spool rule compares the raw value
+  `160` on empty ones; ha-bambulab `MOCK-H3C.json`). BambuStudio reads bits 5-7 as
+  `remain_fetch_status` (`DevAmsTray`, `ParseAmsTrayInfo` in `DevFilaSystem.cpp`). On the
+  AMS 3H, bambuddy reads `27` as "filament in the hotend" and `26` as "held at the AMS
+  inlet" (`_RACK_TRAY_IN_HOTEND`, `rack_loaded_slots` in `bambu_mqtt.py`, from an H3C
+  capture); that `283` is `0x100 | 27` is inferred, not verified, and the meaning of the
+  remaining low-bit values is unrecorded. The loaded-spool rule compares the raw value
   against 0 / 9 / 10 only, so any other value falls through to the filament-metadata rule,
   as in bambuddy's `on_ams_change`.
 
@@ -1068,6 +1071,10 @@ enum AmsFilamentStep {
     PushSwitcherFila,
     PullSwitcherFila,
     SwitcherSwitch,
+    BatchPullFila,
+    NestingPrintTool,
+    PurgeFilament,
+    PurgeRemainFilament,
     Unknown(i64),
 }
 ```
@@ -1138,6 +1145,22 @@ the source enum). `Unknown` preserves any other raw value rather than failing to
 - **`SwitcherSwitch`**
 
   Switching the tool-changer's active position.
+
+- **`BatchPullFila`**
+
+  Pulling several filaments back in one batch (BambuStudio: "Batch pull back the filaments").
+
+- **`NestingPrintTool`**
+
+  Nesting the print tool (BambuStudio: "Nesting PrintTool").
+
+- **`PurgeFilament`**
+
+  Purging filament (BambuStudio: "Purge filament").
+
+- **`PurgeRemainFilament`**
+
+  Purging residual filament (BambuStudio: "Purge Residual Filament").
 
 - **`Unknown`**
 

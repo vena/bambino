@@ -19,6 +19,7 @@ one per `PrinterModel` variant.
   - [`h3`](h3/index.md)
   - [`p1`](p1/index.md)
   - [`p2`](p2/index.md)
+  - [`p3`](p3/index.md)
   - [`unknown`](unknown/index.md)
   - [`x1`](x1/index.md)
   - [`x2`](x2/index.md)
@@ -33,6 +34,7 @@ one per `PrinterModel` variant.
 | [`h3`](h3/index.md) | mod | # H3 Series (H3C) Quirks |
 | [`p1`](p1/index.md) | mod | # P1 Series (P1P & P1S CoreXY) Quirks |
 | [`p2`](p2/index.md) | mod | # P2 Series (P2S CoreXY) Quirks |
+| [`p3`](p3/index.md) | mod | # P3 Series (P3C) Quirks |
 | [`unknown`](unknown/index.md) | mod | # Unrecognized Model Fallback Quirks |
 | [`x1`](x1/index.md) | mod | # X1 Series (X1, X1C, X1E CoreXY) Quirks |
 | [`x2`](x2/index.md) | mod | # X2 Series (X2D CoreXY) Quirks |
@@ -45,6 +47,7 @@ one per `PrinterModel` variant.
 - [`h3`](h3/index.md) — # H3 Series (H3C) Quirks
 - [`p1`](p1/index.md) — # P1 Series (P1P & P1S CoreXY) Quirks
 - [`p2`](p2/index.md) — # P2 Series (P2S CoreXY) Quirks
+- [`p3`](p3/index.md) — # P3 Series (P3C) Quirks
 - [`unknown`](unknown/index.md) — # Unrecognized Model Fallback Quirks
 - [`x1`](x1/index.md) — # X1 Series (X1, X1C, X1E CoreXY) Quirks
 - [`x2`](x2/index.md) — # X2 Series (X2D CoreXY) Quirks

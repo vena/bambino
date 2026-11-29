@@ -311,9 +311,12 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   The native state code representing filament routing status [REF-AMS-DECODE].
   
   A `u32`, not a byte: values above 255 occur on the H3C's AMS 3H (`283` on loaded trays,
-  `160` on empty ones; ha-bambulab `MOCK-H3C.json`). Their low-bit meaning is unrecorded,
-  and BambuStudio reads bits 5-7 as `remain_fetch_status` (`DevAmsTray`,
-  `ParseAmsTrayInfo` in `DevFilaSystem.cpp`). The loaded-spool rule compares the raw value
+  `160` on empty ones; ha-bambulab `MOCK-H3C.json`). BambuStudio reads bits 5-7 as
+  `remain_fetch_status` (`DevAmsTray`, `ParseAmsTrayInfo` in `DevFilaSystem.cpp`). On the
+  AMS 3H, bambuddy reads `27` as "filament in the hotend" and `26` as "held at the AMS
+  inlet" (`_RACK_TRAY_IN_HOTEND`, `rack_loaded_slots` in `bambu_mqtt.py`, from an H3C
+  capture); that `283` is `0x100 | 27` is inferred, not verified, and the meaning of the
+  remaining low-bit values is unrecorded. The loaded-spool rule compares the raw value
   against 0 / 9 / 10 only, so any other value falls through to the filament-metadata rule,
   as in bambuddy's `on_ams_change`.
 
@@ -1014,6 +1017,23 @@ Climate parts collection nested within `device` parameters.
      `int(part["state"]) & 0xFF`. Without the mask a packed `306` clamps to 100 instead of
      decoding to its real 50.
 
+- <span id="airductcollection-fan-control"></span>`fn fan_control(&self, id: u32) -> Option<AirductFanControl>` — [`AirductFanControl`](device/index.md#airductfancontrol)
+
+  Who controls the fan reported as part `id` in the current `modeCur`.
+
+  Follows BambuStudio's `FanControlNew::update_mode` (`Widgets/FanControl.cpp`): a fan in
+  the current mode's `off` list is [`Off`](device/index.md#airductfancontrol), one absent from its
+  `ctrl` list is [`Auto`](device/index.md#airductfancontrol), any other is
+  [`Controllable`](device/index.md#airductfancontrol), and a negative `modeCur` leaves every
+  fan controllable. An absent list counts as empty, as in Studio. Ids are compared by fan
+  port (`id >> 4`), the shift `DevFan::ParseV3_0` applies to both `parts[].id` and the lists.
+
+  `None` when `modeCur` is unknown or no `modeList` entry matches it: this crate does not
+  guess there, where Studio would default the fan to Auto.
+
+  `PrinterClient::set_fan_speed` does not check this; an `M106` to an `Off` or `Auto` fan
+  is ignored by the firmware.
+
 #### Trait Implementations
 
 ##### `impl Clone for AirductCollection`
@@ -1039,6 +1059,8 @@ Climate parts collection nested within `device` parameters.
 ```rust
 struct AirductModeListEntry {
     pub mode_id: i32,
+    pub ctrl: Option<Vec<u32>>,
+    pub off: Option<Vec<u32>>,
 }
 ```
 
@@ -1048,7 +1070,18 @@ Entry in the airduct mode availability list reported by the printer.
 
 - **`mode_id`**: `i32`
 
-  Mode identifier (0=cooling, 1=heating, 2=laser).
+  Mode identifier (0 cooling, 1 heating, 2 exhaust, 3 full cooling; see `AirductMode`).
+
+- **`ctrl`**: `Option<Vec<u32>>`
+
+  Raw part ids (as in [`AirductPart::id`](device/index.md#airductpart)) whose fan the user controls in this mode.
+  
+  A fan in neither this list nor [`off`](device/index.md#airductmodelistentry) runs under firmware control. Read
+  through [`AirductCollection::fan_control`](device/index.md#airductcollection).
+
+- **`off`**: `Option<Vec<u32>>`
+
+  Raw part ids whose fan this mode holds off. Read through [`AirductCollection::fan_control`](device/index.md#airductcollection).
 
 #### Trait Implementations
 
@@ -1059,6 +1092,10 @@ Entry in the airduct mode availability list reported by the printer.
 ##### `impl Debug for AirductModeListEntry`
 
 - <span id="airductmodelistentry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for AirductModeListEntry`
+
+- <span id="airductmodelistentry-default"></span>`fn default() -> AirductModeListEntry` — [`AirductModeListEntry`](device/index.md#airductmodelistentry)
 
 ##### `impl Deserialize<'de> for AirductModeListEntry`
 
@@ -1208,6 +1245,7 @@ struct DeviceTelemetry {
     pub fire_ext: Option<serde_json::Value>,
     pub bed_temp: Option<u32>,
     pub aps: Option<AirPurifierTelemetry>,
+    pub ht: Option<Box<HtDryerTelemetry>>,
 }
 ```
 
@@ -1261,6 +1299,13 @@ Appears at two locations on the wire:
   Air purifier (APS) state; present only while the accessory reports.
   
   Whether the accessory is fitted is `print.aux` bit 37, not this object's presence.
+
+- **`ht`**: `Option<Box<HtDryerTelemetry>>`
+
+  Optional `ht` drying module (P3C) state; present only while the module reports.
+  
+  BambuStudio treats the object's presence as the module being online
+  (`DevDryerMgr::ParseV1_0`). Boxed for stack size, see this directory's `CLAUDE.md`.
 
 #### Trait Implementations
 
@@ -1531,6 +1576,118 @@ values > 500 encode `(target << 16) | actual`, values <= 500 are direct actual t
 ##### `impl Serialize for ExtruderInfo`
 
 - <span id="extruderinfo-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `HtDryerTelemetry`
+
+```rust
+struct HtDryerTelemetry {
+    pub temp_cur: Option<f32>,
+    pub temp_tar: Option<f32>,
+    pub humidity_level: Option<i32>,
+    pub humidity_raw: Option<i32>,
+    pub total_time: Option<i32>,
+    pub remain_time: Option<i32>,
+    pub state: Option<u32>,
+    pub forbid_reason: Option<Vec<i32>>,
+    pub filament: Option<String>,
+}
+```
+
+Optional `ht` drying module state from `device.ht`, per BambuStudio's
+`DevHtDryerModule::ParseV1_0` (`DevDryer.cpp`).
+
+BambuStudio reads each number as a JSON number or a decimal string, so every numeric field
+here does too. `total_time` and `remain_time` are minutes: Studio derives the drying hours
+as `(total_time + 30) / 60`. Only the P3C (`N11`) is known to carry the module.
+
+#### Fields
+
+- **`temp_cur`**: `Option<f32>`
+
+  Current module temperature in °C (`temp_cur`).
+
+- **`temp_tar`**: `Option<f32>`
+
+  Target temperature in °C (`temp_tar`); below `1` means no target.
+
+- **`humidity_level`**: `Option<i32>`
+
+  Humidity level (`humidity_level`).
+
+- **`humidity_raw`**: `Option<i32>`
+
+  Relative humidity in percent (`humidity_raw`).
+
+- **`total_time`**: `Option<i32>`
+
+  Total cycle length in minutes (`total_time`).
+
+- **`remain_time`**: `Option<i32>`
+
+  Remaining cycle time in minutes (`remain_time`).
+
+- **`state`**: `Option<u32>`
+
+  Packed state word; decode with the accessors on this type.
+
+- **`forbid_reason`**: `Option<Vec<i32>>`
+
+  Why the module will not dry (`forbid_reason`), as [`DryBlockReason`](ams/index.md#dryblockreason) codes; see
+  [`HtDryerTelemetry::forbid_reasons`](device/index.md#htdryertelemetry).
+
+- **`filament`**: `Option<String>`
+
+  Filament type being dried (`filament`).
+
+#### Implementations
+
+- <span id="htdryertelemetry-power-adapter-connected"></span>`fn power_adapter_connected(&self) -> Option<bool>`
+
+  Whether the module's power adapter is connected (`state` bits 0-1 equal `1`).
+
+- <span id="htdryertelemetry-dry-status"></span>`fn dry_status(&self) -> Option<AmsDryStatus>` — [`AmsDryStatus`](ams/index.md#amsdrystatus)
+
+  Drying status from `state` bits 2-5.
+
+- <span id="htdryertelemetry-damper-open"></span>`fn damper_open(&self) -> Option<bool>`
+
+  Whether the damper is open (`state` bit 6).
+
+- <span id="htdryertelemetry-dry-sub-status"></span>`fn dry_sub_status(&self) -> Option<AmsDrySubStatus>` — [`AmsDrySubStatus`](ams/index.md#amsdrysubstatus)
+
+  Drying sub-status from `state` bits 7-8.
+
+- <span id="htdryertelemetry-forbid-reasons"></span>`fn forbid_reasons(&self) -> Option<Vec<DryBlockReason>>` — [`DryBlockReason`](ams/index.md#dryblockreason)
+
+  Decodes [`forbid_reason`](device/index.md#htdryertelemetry) into typed reasons, in reported order.
+
+#### Trait Implementations
+
+##### `impl Clone for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-clone"></span>`fn clone(&self) -> HtDryerTelemetry` — [`HtDryerTelemetry`](device/index.md#htdryertelemetry)
+
+##### `impl Debug for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-default"></span>`fn default() -> HtDryerTelemetry` — [`HtDryerTelemetry`](device/index.md#htdryertelemetry)
+
+##### `impl Deserialize<'de> for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for HtDryerTelemetry`
+
+##### `impl PartialEq for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-partialeq-eq"></span>`fn eq(&self, other: &HtDryerTelemetry) -> bool` — [`HtDryerTelemetry`](device/index.md#htdryertelemetry)
+
+##### `impl Serialize for HtDryerTelemetry`
+
+- <span id="htdryertelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
 ### `NozzleCollection`
 
@@ -1968,7 +2125,11 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
 
 - **`ipcam_dev`**: `Option<String>`
 
-  Internal identifier or state of the hardware camera module.
+  State of the camera module.
+  
+  BambuStudio (`DevCamera::ParseIpcam`) reads `"1"` as ready, `"2"` as released (the
+  printer freed the camera for lack of resources; try again later) and anything else as
+  not present. See `reference/06_cameras.md` §6.2.
 
 - **`ipcam_record`**: `Option<String>`
 
@@ -3550,6 +3711,10 @@ enum AmsFilamentStep {
     PushSwitcherFila,
     PullSwitcherFila,
     SwitcherSwitch,
+    BatchPullFila,
+    NestingPrintTool,
+    PurgeFilament,
+    PurgeRemainFilament,
     Unknown(i64),
 }
 ```
@@ -3620,6 +3785,22 @@ the source enum). `Unknown` preserves any other raw value rather than failing to
 - **`SwitcherSwitch`**
 
   Switching the tool-changer's active position.
+
+- **`BatchPullFila`**
+
+  Pulling several filaments back in one batch (BambuStudio: "Batch pull back the filaments").
+
+- **`NestingPrintTool`**
+
+  Nesting the print tool (BambuStudio: "Nesting PrintTool").
+
+- **`PurgeFilament`**
+
+  Purging filament (BambuStudio: "Purge filament").
+
+- **`PurgeRemainFilament`**
+
+  Purging residual filament (BambuStudio: "Purge Residual Filament").
 
 - **`Unknown`**
 
@@ -3967,6 +4148,54 @@ a bare integer is a bug waiting to happen.
 ##### `impl PartialEq for FilamentSwitchInlet`
 
 - <span id="filamentswitchinlet-partialeq-eq"></span>`fn eq(&self, other: &FilamentSwitchInlet) -> bool` — [`FilamentSwitchInlet`](ams/index.md#filamentswitchinlet)
+
+### `AirductFanControl`
+
+```rust
+enum AirductFanControl {
+    Off,
+    Auto,
+    Controllable,
+}
+```
+
+Who controls an airduct fan in the current mode, from [`AirductCollection::fan_control`](device/index.md#airductcollection).
+
+#### Variants
+
+- **`Off`**
+
+  The mode holds the fan off; an `M106` to it is ignored.
+
+- **`Auto`**
+
+  The firmware drives the fan in this mode; an `M106` to it is ignored.
+
+- **`Controllable`**
+
+  The user sets the fan's speed.
+
+#### Trait Implementations
+
+##### `impl Clone for AirductFanControl`
+
+- <span id="airductfancontrol-clone"></span>`fn clone(&self) -> AirductFanControl` — [`AirductFanControl`](device/index.md#airductfancontrol)
+
+##### `impl Copy for AirductFanControl`
+
+##### `impl Debug for AirductFanControl`
+
+- <span id="airductfancontrol-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AirductFanControl`
+
+##### `impl Hash for AirductFanControl`
+
+- <span id="airductfancontrol-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AirductFanControl`
+
+- <span id="airductfancontrol-partialeq-eq"></span>`fn eq(&self, other: &AirductFanControl) -> bool` — [`AirductFanControl`](device/index.md#airductfancontrol)
 
 ### `SdcardState`
 

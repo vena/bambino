@@ -343,6 +343,50 @@ least `temp` and `duration_hours`.
 
 - <span id="dryingparams-partialeq-eq"></span>`fn eq(&self, other: &DryingParams) -> bool` — [`DryingParams`](commands/ams/index.md#dryingparams)
 
+### `MultiSlotChangeEntry`
+
+```rust
+struct MultiSlotChangeEntry {
+    pub ams_id: i32,
+    pub slot_id: i32,
+}
+```
+
+One slot of a [`MultiSlotAmsChangeFilamentRequest`](commands/ams/index.md#multislotamschangefilamentrequest)'s `request_array`.
+
+#### Fields
+
+- **`ams_id`**: `i32`
+
+  Wire AMS unit id.
+
+- **`slot_id`**: `i32`
+
+  Slot as encoded for the direction: the plain slot on a load; on an unload `255 - slot` for a
+  rack unit and the `255` sentinel for any other.
+
+#### Trait Implementations
+
+##### `impl Clone for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-clone"></span>`fn clone(&self) -> MultiSlotChangeEntry` — [`MultiSlotChangeEntry`](commands/ams/index.md#multislotchangeentry)
+
+##### `impl Copy for MultiSlotChangeEntry`
+
+##### `impl Debug for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for MultiSlotChangeEntry`
+
+##### `impl PartialEq for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-partialeq-eq"></span>`fn eq(&self, other: &MultiSlotChangeEntry) -> bool` — [`MultiSlotChangeEntry`](commands/ams/index.md#multislotchangeentry)
+
+##### `impl Serialize for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `NozzleRack`
 
 ```rust
@@ -434,8 +478,8 @@ defaults for calibration flags.
 
   Bed plate type, as BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`) spells it.
   
-  `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"` or
-  `"supertack_plate"`; bambuddy sends `"auto"`.
+  `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"`,
+  `"supertack_plate"` or `"3d_effect_plate"`; bambuddy sends `"auto"`.
 
 - **`bed_leveling`**: `CalibrationMode`
 
@@ -1163,6 +1207,14 @@ type LedCtrlRequest = super::System<LedCtrlPayload>;
 ```
 
 Turns chamber or toolhead LEDs on or off.
+
+### `MultiSlotAmsChangeFilamentRequest`
+
+```rust
+type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilamentPayload>;
+```
+
+Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
 
 ### `PrintSpeedRequest`
 

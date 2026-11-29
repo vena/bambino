@@ -17,6 +17,8 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
   - [`ChangeTemps`](#changetemps)
   - [`DryingParams`](#dryingparams)
   - [`FilamentSpec`](#filamentspec)
+  - [`MultiSlotAmsChangeFilamentPayload`](#multislotamschangefilamentpayload)
+  - [`MultiSlotChangeEntry`](#multislotchangeentry)
   - [`TrayFilamentDetails`](#trayfilamentdetails)
   - [`AmsControlOp`](#amscontrolop)
   - [`AmsChangeFilamentRequest`](#amschangefilamentrequest)
@@ -24,6 +26,7 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
   - [`AmsFilamentDryingRequest`](#amsfilamentdryingrequest)
   - [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest)
   - [`AmsGetRfidRequest`](#amsgetrfidrequest)
+  - [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest)
 
 ## Quick Reference
 
@@ -37,6 +40,8 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
 | [`ChangeTemps`](#changetemps) | struct | The nozzle temperatures an `ams_change_filament` carries, °C; `-1` lets the firmware decide. |
 | [`DryingParams`](#dryingparams) | struct | Everything a drying-cycle start carries besides the unit and the mode. |
 | [`FilamentSpec`](#filamentspec) | struct | The description an `ams_filament_setting` can't do without. |
+| [`MultiSlotAmsChangeFilamentPayload`](#multislotamschangefilamentpayload) | struct | Loads or unloads several AMS slots in one `multi_slot_ams_change_filament` command. |
+| [`MultiSlotChangeEntry`](#multislotchangeentry) | struct | One slot of a [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest)'s `request_array`. |
 | [`TrayFilamentDetails`](#trayfilamentdetails) | struct | The optional parts of an `ams_filament_setting`, each applied only when `Some`. |
 | [`AmsControlOp`](#amscontrolop) | enum | An `ams_control` operation on the AMS feed mechanism. |
 | [`AmsChangeFilamentRequest`](#amschangefilamentrequest) | type | Loads or unloads filament from an AMS slot or external spool to the toolhead. |
@@ -44,6 +49,7 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
 | [`AmsFilamentDryingRequest`](#amsfilamentdryingrequest) | type | Starts or stops a filament drying cycle on an AMS unit with a built-in heater. |
 | [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest) | type | Sets filament properties (type, color, temperature range) on an AMS tray or external spool. |
 | [`AmsGetRfidRequest`](#amsgetrfidrequest) | type | Requests an RFID tag scan on a specific AMS slot. |
+| [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest) | type | Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does. |
 
 ## Types
 
@@ -59,6 +65,7 @@ struct AmsChangeFilamentPayload {
     pub tar_temp: i32,
     pub sequence_id: super::ClampedTaskId,
     pub extruder_id: Option<u8>,
+    pub temper_check: Option<bool>,
 }
 ```
 
@@ -109,6 +116,17 @@ Triggers filament load or unload sequences on physical AMS units or virtual exte
   naming neither extruder is **discarded in silence**. On an H2C that presents as load
   and unload simply doing nothing.
 
+- **`temper_check`**: `Option<bool>`
+
+  `Some(false)` to skip the printer's chamber-temperature check on a load; `None` (omitted
+  from the wire) otherwise. Set by [`AmsChangeFilamentRequest::without_temper_check`](#amschangefilamentrequest).
+  
+  BambuStudio runs `check_chamber_soft_temp` before a load, comparing the chamber
+  temperature with the filament's softening temperature minus 5 °C (43 °C for an unknown
+  filament). After the user confirms the warning it re-sends with `temper_check: false`.
+  Studio only ever writes `false`, never `true`. What the firmware does with the field is
+  described only by Studio's own comments.
+
 #### Trait Implementations
 
 ##### `impl Clone for AmsChangeFilamentPayload`
@@ -130,6 +148,7 @@ struct AmsControlPayload {
     pub command: &'static str,
     pub param: &'static str,
     pub sequence_id: super::ClampedTaskId,
+    pub mc_remind_disable: Option<bool>,
 }
 ```
 
@@ -148,6 +167,14 @@ Commands standard AMS controllers to resume, pause, or reset physical material f
 - **`sequence_id`**: `super::ClampedTaskId`
 
   Request sequence ID, serialized as a string on the wire.
+
+- **`mc_remind_disable`**: `Option<bool>`
+
+  Whether the printer should stop reminding about the fault this resume answers; `None`
+  (omitted from the wire) except on [`AmsControlRequest::resume_dont_remind`](#amscontrolrequest).
+  
+  BambuStudio's `MachineObject::command_ams_control` (`DeviceManager.cpp`) writes
+  `mc_remind_disable` only when `AmsControlOptions` (`DeviceManager.hpp`) sets it.
 
 #### Trait Implementations
 
@@ -178,6 +205,7 @@ struct AmsFilamentDryingPayload {
     pub cooling_temp: u32,
     pub close_power_conflict: bool,
     pub zone_id: Option<u8>,
+    pub is_ht: Option<u8>,
     pub sequence_id: super::ClampedTaskId,
 }
 ```
@@ -241,6 +269,16 @@ incident #1447).
   BambuStudio writes `zone_id` on every start: `DevDryer::CtrlStartDrying` passes
   `zone_id.value_or(0)` to `DevDryer::FillCommandTarget`, so a unit without zones gets `0`;
   `DevDryer::CtrlStopDrying` passes none (`DevDryer.cpp`).
+
+- **`is_ht`**: `Option<u8>`
+
+  `1` when the target is the optional `ht` drying module rather than the AMS itself; `None`
+  (omitted from the wire) otherwise.
+  
+  BambuStudio's `DevDryer::FillCommandTarget` adds `"is_ht": 1` when the dryer is the
+  `DevHtDryerModule` (`DevDryer.cpp`), for the start and the stop alike, with `ams_id` the
+  module's host AMS. **Not verified on hardware:** this changes wire framing, and no capture
+  of an `ht`-targeted command exists.
 
 - **`sequence_id`**: `super::ClampedTaskId`
 
@@ -598,6 +636,101 @@ empty material with a 0–0 °C nozzle window to the tray, and the printer acks 
 
 - <span id="filamentspec-partialeq-eq"></span>`fn eq(&self, other: &FilamentSpec<'a>) -> bool` — [`FilamentSpec`](#filamentspec)
 
+### `MultiSlotAmsChangeFilamentPayload`
+
+```rust
+struct MultiSlotAmsChangeFilamentPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub is_load: bool,
+    pub temper_check: Option<bool>,
+    pub request_array: Vec<MultiSlotChangeEntry>,
+}
+```
+
+Loads or unloads several AMS slots in one `multi_slot_ams_change_filament` command.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"multi_slot_ams_change_filament"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`is_load`**: `bool`
+
+  `true` to load the listed slots, `false` to unload them.
+
+- **`temper_check`**: `Option<bool>`
+
+  `Some(false)` to skip the chamber-temperature check; `None` (omitted) otherwise. See
+  [`AmsChangeFilamentPayload::temper_check`](#amschangefilamentpayload).
+
+- **`request_array`**: `Vec<MultiSlotChangeEntry>`
+
+  The slots to act on.
+
+#### Trait Implementations
+
+##### `impl Clone for MultiSlotAmsChangeFilamentPayload`
+
+- <span id="multislotamschangefilamentpayload-clone"></span>`fn clone(&self) -> MultiSlotAmsChangeFilamentPayload` — [`MultiSlotAmsChangeFilamentPayload`](#multislotamschangefilamentpayload)
+
+##### `impl Debug for MultiSlotAmsChangeFilamentPayload`
+
+- <span id="multislotamschangefilamentpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for MultiSlotAmsChangeFilamentPayload`
+
+- <span id="multislotamschangefilamentpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `MultiSlotChangeEntry`
+
+```rust
+struct MultiSlotChangeEntry {
+    pub ams_id: i32,
+    pub slot_id: i32,
+}
+```
+
+One slot of a [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest)'s `request_array`.
+
+#### Fields
+
+- **`ams_id`**: `i32`
+
+  Wire AMS unit id.
+
+- **`slot_id`**: `i32`
+
+  Slot as encoded for the direction: the plain slot on a load; on an unload `255 - slot` for a
+  rack unit and the `255` sentinel for any other.
+
+#### Trait Implementations
+
+##### `impl Clone for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-clone"></span>`fn clone(&self) -> MultiSlotChangeEntry` — [`MultiSlotChangeEntry`](#multislotchangeentry)
+
+##### `impl Copy for MultiSlotChangeEntry`
+
+##### `impl Debug for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for MultiSlotChangeEntry`
+
+##### `impl PartialEq for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-partialeq-eq"></span>`fn eq(&self, other: &MultiSlotChangeEntry) -> bool` — [`MultiSlotChangeEntry`](#multislotchangeentry)
+
+##### `impl Serialize for MultiSlotChangeEntry`
+
+- <span id="multislotchangeentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `TrayFilamentDetails<'a>`
 
 ```rust
@@ -747,4 +880,12 @@ type AmsGetRfidRequest = super::Print<AmsGetRfidPayload>;
 ```
 
 Requests an RFID tag scan on a specific AMS slot.
+
+### `MultiSlotAmsChangeFilamentRequest`
+
+```rust
+type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilamentPayload>;
+```
+
+Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
 
