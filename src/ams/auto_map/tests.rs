@@ -232,12 +232,43 @@ fn test_remain_tie_break_prefers_less_filament() {
 fn test_single_colour_tray_beats_a_closer_gradient_tray() {
     let mut gradient = tray(0, "PLA", RED, "", None);
     gradient.cols = Some(vec!["FF0000FF".into(), "0000FFFF".into()]);
-    let mut single = tray(1, "PLA", BLUE, "", None);
-    single.cols = Some(vec!["0000FFFF".into()]);
+    let single = tray(1, "PLA", BLUE, "", None);
     let ams = report(vec![unit("0", None, vec![gradient, single])]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
     let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 1)]);
+}
+
+#[test]
+fn test_any_colour_list_or_colour_type_takes_the_penalty() {
+    // #697: BambuStudio e0cb39dc penalises a tray with one `cols` entry or a non-zero `ctype`
+    // too, because a sliced filament carries neither. So an exact red tray that reports either
+    // loses to a farther blue one that reports neither, and only `ctype: 0` with no `cols` is
+    // unpenalised.
+    let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
+    let pick = |red: AmsTray| {
+        let ams = report(vec![unit(
+            "0",
+            None,
+            vec![red, tray(1, "PLA", BLUE, "", None)],
+        )]);
+        sources(&derive_ams_mapping(
+            &file,
+            Some(&ams),
+            &[],
+            MappingNozzles::Single,
+        ))
+    };
+    let mut one_col = tray(0, "PLA", RED, "", None);
+    one_col.cols = Some(vec![RED.into()]);
+    assert_eq!(pick(one_col), [standard(0, 1)]);
+    let mut ctype = tray(0, "PLA", RED, "", None);
+    ctype.ctype = Some(2);
+    assert_eq!(pick(ctype), [standard(0, 1)]);
+    let mut plain = tray(0, "PLA", RED, "", None);
+    plain.ctype = Some(0);
+    plain.cols = Some(Vec::new());
+    assert_eq!(pick(plain), [standard(0, 0)]);
 }
 
 /// A candidate for the internal matcher.

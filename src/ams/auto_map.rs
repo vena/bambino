@@ -18,8 +18,8 @@
 //! For each filament and each loaded tray BambuStudio computes a distance, and picks the
 //! lowest. A tray of a different material is never picked (`type` is a hard condition). For the
 //! same material the distance is the colour distance (0 to 1000, CIELAB ΔE76 combined with the
-//! alpha difference; see [`color_distance`]), plus 2000 for a multi-colour tray
-//! (`kMultiColorPenalty`, `DevMapping.cpp`), plus 0 when the preset (`setting_id`) matches, 10000
+//! alpha difference; see [`color_distance`]), plus 2000 for a tray that reports a colour list or
+//! a colour type (`kMultiColorPenalty`, `DevMapping.cpp`, as `e0cb39dc` changed it), plus 0 when the preset (`setting_id`) matches, 10000
 //! when only the filament class (`filament_id`, the file's `tray_info_idx` against the tray's)
 //! matches, and 20000 otherwise. So preset beats class beats colour.
 //!
@@ -110,8 +110,13 @@ const COLOR_DISTANCE_MAX: f32 = 1000.0;
 const CLASS_DISTANCE_OFFSET: f32 = 10_000.0;
 /// Added when only the material matches, BambuStudio's `kTypeDistanceOffset`.
 const TYPE_DISTANCE_OFFSET: f32 = 20_000.0;
-/// Added when the tray holds a multi-colour filament, BambuStudio's `kMultiColorPenalty`
-/// (`DevMapping.cpp`), so a single-colour tray wins over a gradient one of the same material.
+/// Added to a tray that reports any `cols` or a non-zero `ctype`, BambuStudio's `kMultiColorPenalty` (`DevMapping.cpp`).
+///
+/// BambuStudio `e0cb39dc` adds it when the filament or the tray has a colour list whose length
+/// isn't 1, and then the `ctype`s or list lengths differ. A sliced filament never carries a
+/// colour list or `ctype` (`SelectMachineDialog` fills neither), so in effect every tray with a
+/// non-empty `cols` or a non-zero `ctype` is penalised, a plain single-colour tray that reports
+/// one `cols` entry included (#697). Its stated aim is that a gradient tray is a fallback.
 const MULTI_COLOR_PENALTY: f32 = 2000.0;
 // BambuStudio asserts the same orderings: the penalty outweighs any colour distance but never
 // reaches the class offset, so it can't change which of preset, class or type a pair falls in.
@@ -355,7 +360,7 @@ struct Candidate {
     setting_id: String,
     /// Percent remaining, `-1` when the firmware reports none.
     remain: i32,
-    /// Whether the tray holds a multi-colour filament (`cols` lists more than one colour).
+    /// Whether the tray takes [`MULTI_COLOR_PENALTY`]: it reports a non-empty `cols` or a non-zero `ctype`.
     multi_color: bool,
 }
 
@@ -494,7 +499,8 @@ fn candidate(order: u16, source: MaterialSource, tray: &AmsTray, material: &str)
         filament_id: info_idx.to_string(),
         setting_id: setting_id.to_string(),
         remain: tray.remain.unwrap_or(-1),
-        multi_color: tray.cols.as_ref().is_some_and(|cols| cols.len() > 1),
+        multi_color: tray.cols.as_ref().is_some_and(|cols| !cols.is_empty())
+            || tray.ctype.is_some_and(|ctype| ctype != 0),
     }
 }
 
