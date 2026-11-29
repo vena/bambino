@@ -88,8 +88,8 @@ where
     ///   external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C also takes
     ///   its per-dock external inputs `247..=253`
     ///   ([`ModelQuirks::external_spool_ids`](crate::quirks::ModelQuirks::external_spool_ids)),
-    ///   and its AMS 3H is unit `32`.
-    /// * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H), `254` for a
+    ///   and its AMS 3H is unit `32`. The P3C's AMS 3P is unit `33`.
+    /// * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P), `254` for a
     ///   single-nozzle external-spool load, or `255` to unload/retract (see `ams_change_filament`
     ///   examples in `reference/05_materials_ams.md` §5.3 [REF-AMS-MAP]). A `255` unload on the
     ///   AMS 3H is the plain sentinel and does not name a slot; use

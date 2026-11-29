@@ -24,7 +24,7 @@ const UNIT_MODELS: [UnitModelRow; 8] = [
     // Whether it dries is per zone, not per type (`test_ams_3h_zone_info_and_drying_support`);
     // the range is the zone's, BambuStudio's `ams_limits`.
     (6, AmsUnitModel::Ams3H, Some((45, 85)), Some(9)),
-    (7, AmsUnitModel::AmsB, None, None),
+    (7, AmsUnitModel::Ams3P, None, Some(7)),
 ];
 
 #[test]
@@ -380,10 +380,10 @@ fn test_ams_3h_zone_info_and_drying_support() {
     assert_eq!(unit.unit_model(), Some(AmsUnitModel::Ams3H));
     assert_eq!(unit.display_name().as_deref(), Some("AMS-3H"));
     // BambuStudio's `s_ams_display_formats` labels `ZMULTI_B` (type 7) "AMS-3P".
-    let ams_b = parse_report(r#"{"print":{"ams":{"ams":[{"id":"0","info":"7"}]}}}"#);
-    let ams_b = &ams_b.print.unwrap().ams.unwrap().ams.unwrap()[0];
-    assert_eq!(ams_b.unit_model(), Some(AmsUnitModel::AmsB));
-    assert_eq!(ams_b.display_name().as_deref(), Some("AMS-3P"));
+    let ams_3p = parse_report(r#"{"print":{"ams":{"ams":[{"id":"33","info":"7"}]}}}"#);
+    let ams_3p = &ams_3p.print.unwrap().ams.unwrap().ams.unwrap()[0];
+    assert_eq!(ams_3p.unit_model(), Some(AmsUnitModel::Ams3P));
+    assert_eq!(ams_3p.display_name().as_deref(), Some("AMS-3P"));
     assert_eq!(unit.tray.as_ref().unwrap().len(), 4);
     assert_eq!(ams.tray(32, 8).and_then(AmsTray::slot), Some(8));
 
@@ -506,8 +506,8 @@ fn test_ams_unit_model_table() {
         );
         // Both bounds, not just the ceiling — BambuStudio rejects sub-45 °C as well.
         assert_eq!(model.dry_temp_range(), dry_range, "{model:?}");
-        // Zoned types (AMS 3H, AMS-B) answer drying per zone, so the type says no.
-        let zoned = matches!(model, AmsUnitModel::Ams3H | AmsUnitModel::AmsB);
+        // Zoned types (AMS 3H, AMS 3P) answer drying per zone, so the type says no.
+        let zoned = matches!(model, AmsUnitModel::Ams3H | AmsUnitModel::Ams3P);
         assert_eq!(
             model.supports_drying(),
             dry_range.is_some() && !zoned,

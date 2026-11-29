@@ -9,6 +9,7 @@
 //! - standard units `0..=3` (4 slots each, trays `0..=15`)
 //! - an AMS Lite on an A2L, physical `16` and normalized `6` (4 slots, trays `24..=27`)
 //! - the AMS 3H, unit `32` (9 slots, trays `28..=36`; see [`AMS_3H_UNIT_ID`])
+//! - the AMS 3P, unit `33` (7 slots, trays `37..=43`; see [`AMS_3P_UNIT_ID`])
 //! - AMS-HT units `128..=135` (1 slot each, trays = the unit id)
 //! - external spool holders `254` / `255` (the H3C adds `247..=253`; see
 //!   [`ModelQuirks::external_spool_ids`](crate::quirks::ModelQuirks::external_spool_ids))
@@ -21,7 +22,7 @@ pub(crate) const AMS_SLOTS_PER_UNIT: u8 = 4;
 /// `ams_change_filament` slot (and target) meaning "unload / retract whatever is loaded".
 pub(crate) const SLOT_UNLOAD: u8 = 255;
 /// The `ams_id`s a caller may pass to an AMS command, as `InvalidArgument` messages state them.
-pub(crate) const VALID_AMS_IDS_TEXT: &str = "0..=3, 6 or 16 (AMS Lite on an A2L), 32 (AMS 3H), 128..=135, 254, 255 (and 247..=253 on the H3C)";
+pub(crate) const VALID_AMS_IDS_TEXT: &str = "0..=3, 6 or 16 (AMS Lite on an A2L), 32 (AMS 3H), 33 (AMS 3P), 128..=135, 254, 255 (and 247..=253 on the H3C)";
 /// Reverted from `7` back to `3` — the widening to `7` relied on
 /// bambuddy's `ck_ams_id_range` CHECK constraint (0-7), but that range predates bambuddy's
 /// own issue #1274 by a month with no cited evidence of a standard unit above id 3; #1274
@@ -78,16 +79,21 @@ pub(crate) const AMS_LITE_ON_A2L_NORMALIZED_ID: u8 = 6;
 /// Sources: ha-bambulab `MOCK-H3C.json` (`"id": "32"`) and bambuddy `utils/tray_ids.py`
 /// (`AMS3H_UNIT_ID`). BambuStudio never reads this id: it keys the 3H's tray arithmetic on the
 /// unit *type* (`DevAms::GetTrayId`), so helpers here that only have an id key on 32 instead.
-/// The AMS-B (type 7, `ZMULTI_B`, tray base 37) is deliberately absent from every id helper. It is
-/// the P3C's manually fed rack unit ("AMS-3P" in BambuStudio), not an H3C unit, and the unit id it
-/// reports is not recorded; inventing one would route a real unit's id onto the wrong tray block.
 pub(crate) const AMS_3H_UNIT_ID: u8 = 32;
-/// The second unit id BambuStudio's multi-slot unload encodes as a rack unit (`0x21`, 33).
+/// The unit id the P3C's AMS 3P (wire unit type 7, BambuStudio `ZMULTI_B`) reports.
 ///
-/// A rack unit in BambuStudio's unload encoding (`MachineObject::command_multi_slot_ams_change_filament`,
-/// `DeviceManager.cpp`), not otherwise modelled here: no unit reports this id in any capture
-/// bambino has, so it is in no id block above and `is_valid_ams_id` rejects it.
-pub(crate) const AMS_RACK_UNIT_ID_0X21: u8 = 33;
+/// Sources: bambuddy `backend/tests/unit/test_p3c_ams3p.py` `FRAME` (a P3C support-package capture,
+/// firmware 01.01.00.00), and BambuStudio's multi-slot unload encoding, which sends `0x21` (33) as
+/// the second rack unit id (`MachineObject::command_multi_slot_ams_change_filament`,
+/// `DeviceManager.cpp`). As with the AMS 3H, BambuStudio keys the tray arithmetic on the unit
+/// *type*, so helpers here that only have an id key on 33.
+pub(crate) const AMS_3P_UNIT_ID: u8 = 33;
+/// Slots of the AMS 3P, local `0..=6` (seven trays in the capture).
+pub(crate) const AMS_3P_SLOTS: u8 = 7;
+/// Global tray id and `tray_exist_bits` bit of the AMS 3P's slot 0 (`37 + slot`), BambuStudio's
+/// `DevAms::GetTrayId` / `DevAmsTray::get_tray_flag_bit` `ZMULTI_B` branch; also the flat
+/// `ams_mapping` channel (`DevMapping.cpp` `_parse_tray_info`, `DevFilaSystem::GetTrayIndexMap`).
+pub(crate) const AMS_3P_TRAY_BASE: u8 = 37;
 /// Slots of the AMS 3H, local `0..=8`.
 pub(crate) const AMS_3H_SLOTS: u8 = 9;
 /// Global tray id and `tray_exist_bits` bit of the AMS 3H's slot 0 (`28 + slot`), BambuStudio's
@@ -155,15 +161,20 @@ pub(crate) const fn is_ams_3h_id(ams_id: u8) -> bool {
     ams_id == AMS_3H_UNIT_ID
 }
 
+/// Returns true for the AMS 3P's unit id (`33`).
+#[must_use]
+pub(crate) const fn is_ams_3p_id(ams_id: u8) -> bool {
+    ams_id == AMS_3P_UNIT_ID
+}
+
 /// Returns true for the unit ids BambuStudio's multi-slot unload encodes as a rack unit: the AMS 3H
-/// (`32`) and [`AMS_RACK_UNIT_ID_0X21`] (`33`).
+/// (`32`) and the AMS 3P (`33`).
 ///
 /// On unload such a unit's slot is sent as `255 - slot` rather than the plain `255`
-/// (`MachineObject::command_multi_slot_ams_change_filament`, `DeviceManager.cpp`). Only the AMS
-/// 3H is modelled here; `33` is a rack unit in that encoding and nothing more.
+/// (`MachineObject::command_multi_slot_ams_change_filament`, `DeviceManager.cpp`).
 #[must_use]
 pub(crate) const fn is_rack_unit_id(ams_id: u8) -> bool {
-    ams_id == AMS_3H_UNIT_ID || ams_id == AMS_RACK_UNIT_ID_0X21
+    is_ams_3h_id(ams_id) || is_ams_3p_id(ams_id)
 }
 
 /// Returns true for an external spool holder id: `254` (deputy) or `255` (main).
@@ -182,13 +193,14 @@ pub(crate) const fn is_external_spool_id(ams_id: u8) -> bool {
 }
 
 /// Returns true if `ams_id` addresses a physical AMS bus unit: standard, AMS-HT, or an
-/// A2L-attached AMS Lite under either spelling, or the AMS 3H. External spools are excluded.
+/// A2L-attached AMS Lite under either spelling, the AMS 3H, or the AMS 3P. External spools are excluded.
 #[must_use]
 pub(crate) const fn is_bus_unit_id(ams_id: u8) -> bool {
     is_standard_id(ams_id)
         || is_ams_ht_id(ams_id)
         || is_ams_lite_on_a2l_id(ams_id)
         || is_ams_3h_id(ams_id)
+        || is_ams_3p_id(ams_id)
 }
 
 /// Returns true for the whole documented `ams_id` address space: a bus unit or an external
@@ -208,6 +220,8 @@ pub(crate) const fn unit_slot_count(ams_id: u8) -> Option<u8> {
         Some(1)
     } else if is_ams_3h_id(ams_id) {
         Some(AMS_3H_SLOTS)
+    } else if is_ams_3p_id(ams_id) {
+        Some(AMS_3P_SLOTS)
     } else if is_standard_id(ams_id) || is_ams_lite_on_a2l_id(ams_id) {
         Some(AMS_SLOTS_PER_UNIT)
     } else {
@@ -216,7 +230,7 @@ pub(crate) const fn unit_slot_count(ams_id: u8) -> Option<u8> {
 }
 
 /// Returns true if `slot_id` is a slot of the bus unit at `ams_id`: `0..=3` on a standard unit
-/// or an A2L-attached AMS Lite, only `0` on a single-slot AMS-HT, `0..=8` on the AMS 3H, nothing
+/// or an A2L-attached AMS Lite, only `0` on a single-slot AMS-HT, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P, nothing
 /// elsewhere.
 #[must_use]
 pub(crate) const fn is_unit_slot(ams_id: u8, slot_id: u8) -> bool {
@@ -254,6 +268,7 @@ mod tests {
                 is_ams_ht_id(id),
                 is_ams_lite_on_a2l_id(id),
                 is_ams_3h_id(id),
+                is_ams_3p_id(id),
                 is_external_spool_id(id),
             ];
             assert!(blocks.iter().filter(|&&b| b).count() <= 1, "{id}");
@@ -265,12 +280,15 @@ mod tests {
         assert_eq!(wire_ams_id(AMS_3H_UNIT_ID), AMS_3H_UNIT_ID);
         assert!(is_bus_unit_id(AMS_3H_UNIT_ID) && is_valid_ams_id(AMS_3H_UNIT_ID));
         assert_eq!(normalize_ams_unit_id(AMS_3H_UNIT_ID), AMS_3H_UNIT_ID);
+        assert_eq!(wire_ams_id(AMS_3P_UNIT_ID), AMS_3P_UNIT_ID);
+        assert!(is_bus_unit_id(AMS_3P_UNIT_ID) && is_valid_ams_id(AMS_3P_UNIT_ID));
+        assert_eq!(normalize_ams_unit_id(AMS_3P_UNIT_ID), AMS_3P_UNIT_ID);
     }
 
     #[test]
     fn test_is_rack_unit_id() {
         let racks: Vec<u8> = (0..=u8::MAX).filter(|&id| is_rack_unit_id(id)).collect();
-        assert_eq!(racks, [32, 33]);
+        assert_eq!(racks, [AMS_3H_UNIT_ID, AMS_3P_UNIT_ID]);
     }
 
     #[test]
@@ -281,6 +299,8 @@ mod tests {
         assert!(!is_unit_slot(255, 0) && !is_unit_slot(4, 0));
         assert!(is_unit_slot(32, 0) && is_unit_slot(32, 8) && !is_unit_slot(32, 9));
         assert_eq!(unit_slot_count(32), Some(9));
+        assert!(is_unit_slot(AMS_3P_UNIT_ID, 6) && !is_unit_slot(AMS_3P_UNIT_ID, AMS_3P_SLOTS));
+        assert_eq!(unit_slot_count(AMS_3P_UNIT_ID), Some(AMS_3P_SLOTS));
         assert_eq!(unit_slot_count(255), None);
     }
 }

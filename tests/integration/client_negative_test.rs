@@ -1053,6 +1053,66 @@ async fn test_start_drying_on_ams_3h_refuses_until_zones_are_reported() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// A synthetic AMS 3P report: unit `33`, type nibble `7`, one zone holding all seven slots, as in
+/// the P3C capture. `zones` false omits the unit's `zone_info`.
+fn ams_3p_snapshot(zones: bool) -> Vec<u8> {
+    let zone_info = if zones {
+        r#","zone_info":[{"zone_id":0,"zone_slots":[0,1,2,3,4,5,6]}]"#
+    } else {
+        ""
+    };
+    format!(
+        r#"{{"print":{{"ams":{{"ams":[{{"id":"33","temp":"25","humidity":"4","info":"7"{zone_info}}}]}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// The AMS 3P cannot dry by itself: unit 33 is refused unobserved and observed, with and without
+/// its seven-slot zone, instead of falling through to the AMS 2 Pro's 45-65°C range.
+#[tokio::test]
+async fn test_start_drying_on_ams_3p_is_refused() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, &ams_3p_snapshot(true))
+                .await;
+        })
+        .await;
+    // Nothing observed yet: unit 33 is still gated.
+    let err = client
+        .dry(33)
+        .temp(55)
+        .duration_hours(8)
+        .send()
+        .await
+        .expect_err("an unobserved AMS 3P must not dry");
+    assert!(matches!(err, Error::ModelMismatch(_)), "{err:?}");
+
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    for zone in [0, 1] {
+        let err = client
+            .dry(33)
+            .with_zone(zone)
+            .temp(55)
+            .duration_hours(8)
+            .send()
+            .await
+            .expect_err("an observed AMS 3P has no two-slot zone");
+        assert!(
+            matches!(err, Error::ModelMismatch(_) | Error::InvalidArgument(_)),
+            "zone {zone}: {err:?}"
+        );
+    }
+
+    drop(client);
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// The AMS 3H unload names the slot: `slot_id` is `255 - slot` and `target` stays `255`.
 #[tokio::test]
 async fn test_unload_ams_3h_slot_sends_complemented_slot_id() {

@@ -356,7 +356,7 @@ pub struct AmsUnit {
     /// Drying failure reason codes per slot (X2D).
     pub dry_sf_reason: Option<Vec<i32>>,
 
-    /// Per-zone climate and drying state of an AMS 3H or AMS-B, whose slots are split into
+    /// Per-zone climate and drying state of an AMS 3H or AMS 3P, whose slots are split into
     /// independent drying zones. Absent on every other unit type.
     ///
     /// `None` means the key was absent from this push, so cached zones stay as they were; a
@@ -366,7 +366,7 @@ pub struct AmsUnit {
     pub zone_info: Option<Vec<AmsZone>>,
 }
 
-/// One drying zone of an AMS 3H or AMS-B (`zone_info[]` on the wire).
+/// One drying zone of an AMS 3H or AMS 3P (`zone_info[]` on the wire).
 ///
 /// Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parsed in
 /// `ParseAmsInfo`. Field shapes are from ha-bambulab's `MOCK-H3C.json`: `zone_id` and
@@ -390,7 +390,7 @@ pub struct AmsZone {
     pub humidity: Option<String>,
 
     /// Relative humidity percentage, as a string (e.g. `"27"`). The AMS 3H reports a real
-    /// percentage (BambuStudio `SupportHumidityPercent` includes `ZMULTI_A`); the AMS-B is not
+    /// percentage (BambuStudio `SupportHumidityPercent` includes `ZMULTI_A`); the AMS 3P is not
     /// in that list, so read this only for a unit whose type is [`AmsUnitModel::Ams3H`].
     pub humidity_raw: Option<String>,
 
@@ -768,13 +768,14 @@ pub enum AmsUnitModel {
     /// reported as a percentage, and drying **per zone** rather than per unit: see
     /// [`AmsUnit::zone_info`] and [`AmsUnit::supports_drying`].
     Ams3H,
-    /// The P3C's rack unit, which BambuStudio labels "AMS-3P". Wire value `7` (BambuStudio
-    /// `ZMULTI_B`). Dries per zone like the [`Ams3H`](Self::Ams3H), but has no feeder motor:
-    /// BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for it, so its filament reaches the
-    /// hotend only when fed by hand. BambuStudio's `DevDryer.cpp` `s_module_profiles` gives it 7
-    /// host slots. The unit id it reports is not recorded, so the crate's id helpers don't
-    /// address it.
-    AmsB,
+    /// The P3C's AMS 3P, unit id `33` with seven slots. Wire value `7`. BambuStudio's type for
+    /// it is `ZMULTI_B` and its display name is "AMS-3P".
+    ///
+    /// It has no feeder motor: BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for it, so its
+    /// filament reaches the hotend only when fed by hand. It cannot dry by itself: its one
+    /// reported zone holds all seven slots, and a zone dries only with exactly two (BambuStudio
+    /// `DevAmsZone::SupportDrying`). The P3C's separate `ht` module dries.
+    Ams3P,
 }
 
 impl AmsUnitModel {
@@ -794,7 +795,7 @@ impl AmsUnitModel {
             4 => Some(Self::AmsHt),
             5 => Some(Self::AmsLiteMixed),
             6 => Some(Self::Ams3H),
-            7 => Some(Self::AmsB),
+            7 => Some(Self::Ams3P),
             _ => None,
         }
     }
@@ -803,7 +804,7 @@ impl AmsUnitModel {
     ///
     /// True for [`Ams2Pro`](Self::Ams2Pro) and [`AmsHt`](Self::AmsHt) only. The original AMS and
     /// both AMS Lite variants have no heater, so a drying command addressed to one cannot do
-    /// anything. **False for [`Ams3H`](Self::Ams3H) and [`AmsB`](Self::AmsB) because the type
+    /// anything. **False for [`Ams3H`](Self::Ams3H) and [`Ams3P`](Self::Ams3P) because the type
     /// alone doesn't settle it**: they dry only in a zone with exactly two slots, which
     /// [`AmsUnit::supports_drying`] reads from the reported zones. Confirmed by BambuStudio (`Widgets/AMSItem.hpp`,
     /// `support_drying() { return ams_type == N3S || ams_type == N3F; }`) and independently by
@@ -828,7 +829,7 @@ impl AmsUnitModel {
             | Self::AmsLite
             | Self::AmsLiteMixed
             | Self::Ams3H
-            | Self::AmsB => None,
+            | Self::Ams3P => None,
         }
     }
 
@@ -845,8 +846,9 @@ impl AmsUnitModel {
             Self::Ams2Pro => Some((AMS_DRY_TEMP_MIN, AMS_STANDARD_DRY_TEMP_MAX)),
             Self::AmsHt => Some((AMS_DRY_TEMP_MIN, AMS_HT_DRY_TEMP_MAX)),
             Self::Ams3H => Some((AMS_DRY_TEMP_MIN, AMS_3H_DRY_TEMP_MAX)),
-            // AMS-B dries per zone too, but BambuStudio's `ams_limits` records no range for it.
-            Self::ExternalSpool | Self::Ams | Self::AmsLite | Self::AmsLiteMixed | Self::AmsB => {
+            // The AMS 3P has no drying zone of its own (its one zone holds all seven slots); the
+            // P3C's separate `ht` module dries.
+            Self::ExternalSpool | Self::Ams | Self::AmsLite | Self::AmsLiteMixed | Self::Ams3P => {
                 None
             }
         }
@@ -855,20 +857,22 @@ impl AmsUnitModel {
     /// Spool slots this unit type has, or `None` where the type alone doesn't determine it.
     ///
     /// `1` for the AMS-HT, `4` for the original AMS, AMS Lite and AMS 2 Pro, `9` for the
-    /// [`Ams3H`](Self::Ams3H) (nine trays in the H3C capture; bambuddy's `tray_ids.py` agrees).
-    /// `None` for [`ExternalSpool`](Self::ExternalSpool), [`AmsLiteMixed`](Self::AmsLiteMixed)
-    /// and [`AmsB`](Self::AmsB): upstream has no static answer for those and falls back to the
-    /// observed tray count (BambuStudio `DevAms::GetSlotCount`), so count [`AmsUnit::tray`]
-    /// rather than trusting a number invented here. BambuStudio has no static answer for the
-    /// AMS 3H either; the 9 is this crate's, from the capture. For the AMS-B, `DevDryer.cpp`
-    /// gives 7 host slots, but only as a drying-panel layout fallback with no capture behind it.
+    /// [`Ams3H`](Self::Ams3H) (nine trays in the H3C capture; bambuddy's `tray_ids.py` agrees),
+    /// `7` for the [`Ams3P`](Self::Ams3P) (seven trays in bambuddy's P3C capture, firmware
+    /// 01.01.00.00; BambuStudio's `DevDryer.cpp` `s_module_profiles` also gives 7 host slots).
+    /// `None` for [`ExternalSpool`](Self::ExternalSpool) and
+    /// [`AmsLiteMixed`](Self::AmsLiteMixed): upstream has no static answer for those and falls
+    /// back to the observed tray count (BambuStudio `DevAms::GetSlotCount`), so count
+    /// [`AmsUnit::tray`] rather than trusting a number invented here. BambuStudio has no static
+    /// answer for the AMS 3H or AMS 3P either; the 9 and 7 are this crate's, from the captures.
     #[must_use]
     pub fn slot_count(self) -> Option<u8> {
         match self {
             Self::AmsHt => Some(1),
             Self::Ams | Self::AmsLite | Self::Ams2Pro => Some(crate::ams::ids::AMS_SLOTS_PER_UNIT),
             Self::Ams3H => Some(crate::ams::ids::AMS_3H_SLOTS),
-            Self::ExternalSpool | Self::AmsLiteMixed | Self::AmsB => None,
+            Self::Ams3P => Some(crate::ams::ids::AMS_3P_SLOTS),
+            Self::ExternalSpool | Self::AmsLiteMixed => None,
         }
     }
 }
@@ -1064,7 +1068,7 @@ impl AmsUnit {
         // Upstream's display formats for these two carry no unit number.
         match self.unit_model() {
             Some(AmsUnitModel::Ams3H) => return Some("AMS-3H".into()),
-            Some(AmsUnitModel::AmsB) => return Some("AMS-3P".into()),
+            Some(AmsUnitModel::Ams3P) => return Some("AMS-3P".into()),
             _ => {}
         }
         let number = if physical_id >= AMS_HT_ID_MIN {
@@ -1083,7 +1087,7 @@ impl AmsUnit {
                 AmsUnitModel::Ams
                 | AmsUnitModel::ExternalSpool
                 | AmsUnitModel::Ams3H
-                | AmsUnitModel::AmsB,
+                | AmsUnitModel::Ams3P,
             )
             | None => "AMS",
         };
@@ -1103,14 +1107,14 @@ impl AmsUnit {
     /// Whether this unit can dry: `None` when its type is unknown (no `info`, or a type newer
     /// than this crate), which is not the same as "can't dry".
     ///
-    /// For an [`Ams3H`](AmsUnitModel::Ams3H) or [`AmsB`](AmsUnitModel::AmsB) this is true when
+    /// For an [`Ams3H`](AmsUnitModel::Ams3H) or [`Ams3P`](AmsUnitModel::Ams3P) this is true when
     /// any reported [`zone`](Self::zone_info) can dry, BambuStudio's `DevAms::SupportDrying`;
     /// before any zone has been reported it is `false`.
     #[must_use]
     pub fn supports_drying(&self) -> Option<bool> {
         let model = self.unit_model()?;
         Some(match model {
-            AmsUnitModel::Ams3H | AmsUnitModel::AmsB => self
+            AmsUnitModel::Ams3H | AmsUnitModel::Ams3P => self
                 .zone_info
                 .as_deref()
                 .is_some_and(|zones| zones.iter().any(AmsZone::supports_drying)),

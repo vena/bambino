@@ -387,6 +387,7 @@ fn bus_candidates(
                     MaterialSource::AmsLite { slot_id: slot },
                 )
             } else {
+                // The AMS 3H (32) and AMS 3P (33) are deliberately not candidates (#681).
                 continue;
             };
             out.push(candidate(order, source, tray, material));

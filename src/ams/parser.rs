@@ -8,9 +8,10 @@
 #[cfg(test)]
 use super::ids::AMS_LITE_ON_A2L_PHYSICAL_ID;
 use super::ids::{
-    AMS_3H_SLOTS, AMS_3H_TRAY_BASE, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
-    AMS_HT_ID_MIN, AMS_LITE_ON_A2L_NORMALIZED_ID, AMS_SLOTS_PER_UNIT, is_ams_3h_id, is_ams_ht_id,
-    is_external_spool_id, is_standard_id, normalize_ams_unit_id,
+    AMS_3H_SLOTS, AMS_3H_TRAY_BASE, AMS_3P_SLOTS, AMS_3P_TRAY_BASE, AMS_EXTERNAL_SPOOL_DEPUTY_ID,
+    AMS_EXTERNAL_SPOOL_MAIN_ID, AMS_HT_ID_MIN, AMS_LITE_ON_A2L_NORMALIZED_ID, AMS_SLOTS_PER_UNIT,
+    is_ams_3h_id, is_ams_3p_id, is_ams_ht_id, is_external_spool_id, is_standard_id,
+    normalize_ams_unit_id,
 };
 use crate::types::AmsTray;
 use crate::types::telemetry::ams::AMS_TRAY_STATE_EMPTY;
@@ -62,19 +63,22 @@ pub fn evaluate_spool_presence(
 /// `ams_id * 4 + tray_id`. AMS-HT units (128-135) sit right after the standard block, at
 /// `16 + (ams_id - 128)`; they are single-slot and consecutive ids occupy consecutive bits, so
 /// any `tray_id` but 0 would alias onto a neighbouring unit's bit and is rejected. The AMS 3H
-/// (unit 32) takes `28 + tray_id` for `tray_id` `0..=8`, so its top five slots sit above bit 31.
-/// Every index is below 64. Accepts exactly the addresses [`resolve_global_tray_id`] accepts,
-/// minus the external spools.
+/// (unit 32) takes `28 + tray_id` for `tray_id` `0..=8`, so its top five slots sit above bit 31,
+/// and the AMS 3P (unit 33) takes `37 + tray_id` for `tray_id` `0..=6`. Every index is below 64.
+/// Accepts exactly the addresses [`resolve_global_tray_id`] accepts, minus the external spools.
 ///
 /// BambuStudio keys the AMS 3H's `28 + slot` on the unit *type* (`DevAms::GetTrayId`,
-/// `DevAmsTray::get_tray_flag_bit`); this takes only the id, so it keys on 32. The AMS-B
-/// (`37 + slot` upstream) is left out because the unit id it reports is not recorded.
+/// `DevAmsTray::get_tray_flag_bit`); this takes only the id, so it keys on 32. The AMS 3P's
+/// `37 + slot` is the same function's `ZMULTI_B` branch, keyed here on 33.
 fn tray_exist_bit_index(ams_id: u8, tray_id: u8) -> Option<u32> {
     if is_ams_ht_id(ams_id) {
         return (tray_id == 0).then(|| 16 + u32::from(ams_id - AMS_HT_ID_MIN));
     }
     if is_ams_3h_id(ams_id) {
         return (tray_id < AMS_3H_SLOTS).then(|| u32::from(AMS_3H_TRAY_BASE) + u32::from(tray_id));
+    }
+    if is_ams_3p_id(ams_id) {
+        return (tray_id < AMS_3P_SLOTS).then(|| u32::from(AMS_3P_TRAY_BASE) + u32::from(tray_id));
     }
     if (is_standard_id(ams_id) || ams_id == AMS_LITE_ON_A2L_NORMALIZED_ID)
         && tray_id < AMS_SLOTS_PER_UNIT
@@ -142,8 +146,9 @@ pub fn clean_stale_tray_data(tray: &mut AmsTray, ams_id: u8) {
 /// Computes the unique global channel identifier for a given expansion unit and local tray.
 ///
 /// Returns `None` if `ams_id` falls outside all valid ranges (standard 0–3, the
-/// A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, AMS-HT 128–135, external 254–255) or
-/// if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9` on the AMS 3H).
+/// A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, the AMS 3P's 33, AMS-HT 128–135,
+/// external 254–255) or if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9`
+/// on the AMS 3H, `>= 7` on the AMS 3P).
 ///
 /// The physical mapping aligns as:
 /// * **Standard AMS Slots**: Sized in blocks of 4 per expansion unit: `(ams_id * 4) + tray_id`.
@@ -151,8 +156,9 @@ pub fn clean_stale_tray_data(tray: &mut AmsTray, ams_id: u8) {
 ///   24–27. Its raw wire id 16 is rejected here — run it through [`normalize_ams_unit_id`]
 ///   first (`.claude/rules/ams-lite-on-a2l-unit-id.md`).
 /// * **AMS 3H** (unit 32): nine slots, global ids `28 + tray_id`, i.e. 28–36. BambuStudio keys
-///   this on the unit type; this keys on the id, and leaves out the AMS-B (`37 + slot`) because
-///   its unit id is unrecorded.
+///   this on the unit type; this keys on the id.
+/// * **AMS 3P** (unit 33): seven slots, global ids `37 + tray_id`, i.e. 37–43 (BambuStudio's
+///   `ZMULTI_B` branch of `DevAms::GetTrayId`).
 /// * **AMS-HT Units**: Single-slot systems where the channel ID equals the bus `ams_id` directly.
 /// * **Virtual Spools**: Channels mapped to the external spool holder (ID 254 or 255).
 ///
@@ -170,6 +176,8 @@ pub fn resolve_global_tray_id(ams_id: u8, tray_id: u8) -> Option<u8> {
         Some(ams_id)
     } else if is_ams_3h_id(ams_id) {
         (tray_id < AMS_3H_SLOTS).then(|| AMS_3H_TRAY_BASE + tray_id)
+    } else if is_ams_3p_id(ams_id) {
+        (tray_id < AMS_3P_SLOTS).then(|| AMS_3P_TRAY_BASE + tray_id)
     } else if (is_standard_id(ams_id) || ams_id == AMS_LITE_ON_A2L_NORMALIZED_ID)
         && tray_id < AMS_SLOTS_PER_UNIT
     {
@@ -204,7 +212,7 @@ pub fn resolve_global_tray_id_for(
 /// - a standard unit's slot is the unit's letter (`A` for id 0) and the 1-based slot, `A1`…`D4`
 /// - an A2L's AMS Lite is `Q1`…`Q4`; `ams_id` may be its physical 16 or its normalized 6
 /// - an AMS-HT is `HT-A`…`HT-H`, lettered from id 128
-/// - an AMS 3H slot has no label here: `None`
+/// - an AMS 3H or AMS 3P slot has no label here: `None`
 /// - an external spool is `Ext`, or `Ext-R` (255) and `Ext-L` (254) when `extruder_count` is 2
 ///
 /// These are the labels BambuStudio's print, mapping and sync dialogs show, which pass this same
@@ -223,10 +231,10 @@ pub fn slot_label(ams_id: u8, slot_id: u8, extruder_count: u8) -> Option<String>
 
     let ams_id = normalize_ams_unit_id(ams_id);
     let tray_id = resolve_global_tray_id(ams_id, slot_id)?;
-    // The AMS 3H's labels are BambuStudio's rack labels (`transition_tridid_rack`), which need
-    // the nozzle-rack position of the tray; the legacy formula below would print 28-36 as
-    // `H1`..`J1` / `Q5`.... No label beats a wrong one.
-    if is_ams_3h_id(ams_id) {
+    // The AMS 3H's and AMS 3P's labels are BambuStudio's rack labels (`transition_tridid_rack`),
+    // which need the nozzle-rack position of the tray; the legacy formula below would print 28-36
+    // as `H1`..`J1` / `Q5`... and 37-43 likewise. No label beats a wrong one.
+    if is_ams_3h_id(ams_id) || is_ams_3p_id(ams_id) {
         return None;
     }
     Some(match tray_id {
@@ -316,13 +324,28 @@ mod tests {
             evaluate_spool_presence("1000000000", 32, 8, true),
             Some(true)
         );
-        // Unit 31/33 are not the AMS 3H.
+        // Unit 31/34 are neither rack unit.
         assert_eq!(resolve_global_tray_id(31, 0), None);
-        assert_eq!(resolve_global_tray_id(33, 0), None);
+        assert_eq!(resolve_global_tray_id(34, 0), None);
         // No label for it: the legacy formula would mislabel 28-36.
         assert_eq!(slot_label(32, 0, 2), None);
         // `snow` carries the raw slot with unit 32; the normalizer leaves it alone.
         assert_eq!(resolve_printing_global_id(2, Some(0), &[32]), Some(30));
+    }
+
+    #[test]
+    fn test_ams_3p_global_tray_ids_and_exist_bits() {
+        // BambuStudio `DevAms::GetTrayId` ZMULTI_B: 37 + slot, slots 0..=6.
+        for slot in 0..7u8 {
+            assert_eq!(resolve_global_tray_id(33, slot), Some(37 + slot));
+            let mask = format!("{:x}", 1u64 << (37 + u32::from(slot)));
+            assert_eq!(evaluate_spool_presence(&mask, 33, slot, true), Some(true));
+            assert_eq!(evaluate_spool_presence("1", 33, slot, true), Some(false));
+            assert_eq!(slot_label(33, slot, 2), None);
+        }
+        assert_eq!(resolve_global_tray_id(33, 7), None);
+        assert_eq!(evaluate_spool_presence("ffffffffffff", 33, 7, true), None);
+        assert_eq!(resolve_printing_global_id(4, Some(0), &[33]), Some(41));
     }
 
     #[test]
@@ -916,13 +939,16 @@ mod tests {
                     resolve_global_tray_id(ams_id, tray_id).is_some(),
                     "({ams_id}, {tray_id})"
                 );
-                // 64-bit mask: the AMS 3H's slots 4..=8 are bits 32..=36.
+                // 64-bit mask: the AMS 3H's slots 4..=8 are bits 32..=36, the AMS 3P's 37..=43.
                 assert!(
                     bit.is_none_or(|b| b < 64),
                     "({ams_id}, {tray_id}) -> {bit:?}"
                 );
                 if bit.is_some_and(|b| b >= 32) {
-                    assert_eq!(ams_id, 32, "only the AMS 3H reaches past bit 31");
+                    assert!(
+                        is_ams_3h_id(ams_id) || is_ams_3p_id(ams_id),
+                        "only the AMS 3H and AMS 3P reach past bit 31"
+                    );
                 }
             }
         }

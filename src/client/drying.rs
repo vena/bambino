@@ -26,8 +26,8 @@ use crate::types::telemetry::{AmsUnit, AmsUnitModel};
 
 use super::{CommandHandle, PrinterClient};
 use crate::ams::ids::{
-    VALID_AMS_IDS_TEXT, is_ams_3h_id, is_ams_ht_id, is_valid_ams_id, normalize_ams_unit_id,
-    wire_ams_id,
+    VALID_AMS_IDS_TEXT, is_ams_3h_id, is_ams_3p_id, is_ams_ht_id, is_valid_ams_id,
+    normalize_ams_unit_id, wire_ams_id,
 };
 
 impl<
@@ -343,7 +343,7 @@ where
     /// Names the drying zone to start, for a unit that has several (the AMS 3H). Defaults to `0`.
     ///
     /// `0` is what BambuStudio sends for a unit without zones (`m_dry_zone_id.value_or(0)` in
-    /// `AMSDryControl.cpp`). On an AMS 3H or AMS-B, [`send()`](Self::send) checks the zone against
+    /// `AMSDryControl.cpp`). On an AMS 3H or AMS 3P, [`send()`](Self::send) checks the zone against
     /// the unit's reported `zone_info` and refuses one that does not exist or cannot dry (a zone
     /// dries only with exactly two slots). On any other unit the value is sent as set.
     pub fn with_zone(mut self, zone_id: u8) -> Self {
@@ -360,7 +360,7 @@ where
         self
     }
 
-    /// Refuses a cycle on a zoned unit (AMS 3H, AMS-B) whose zone cannot be shown to dry.
+    /// Refuses a cycle on a zoned unit (AMS 3H, AMS 3P) whose zone cannot be shown to dry.
     ///
     /// Fails safe when the unit's `zone_info` has not been reported: a zone id cannot be checked
     /// against zones nobody has seen.
@@ -423,9 +423,9 @@ where
     ///
     /// [`Error::InvalidArgument`] for an `ams_id` outside the documented address space.
     ///
-    /// On an AMS 3H or AMS-B, whose type alone does not settle drying, the cached unit decides:
+    /// On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
     /// [`Error::ModelMismatch`] when its `zone_info` has not been reported yet (this includes an
-    /// unobserved unit `32`), or when the [`with_zone()`](Self::with_zone) zone cannot dry;
+    /// unobserved unit `32` or `33`), or when the [`with_zone()`](Self::with_zone) zone cannot dry;
     /// [`Error::InvalidArgument`] when no reported zone has that id. No temperature range is
     /// enforced for these units, because none is recorded.
     ///
@@ -519,12 +519,13 @@ where
             .ams()
             .and_then(|ams| ams.unit(normalize_ams_unit_id(self.ams_id)));
         let unit_model = unit.and_then(AmsUnit::unit_model);
-        // A zoned unit (AMS 3H, AMS-B) dries per zone, so the type alone does not settle it:
-        // the cached unit's own `supports_drying()` and its zones do. The AMS 3H's id is as
-        // unambiguous as the AMS Lite's, so an unobserved unit 32 is gated here too rather
+        // A zoned unit (AMS 3H, AMS 3P) dries per zone, so the type alone does not settle it:
+        // the cached unit's own `supports_drying()` and its zones do. Their ids are as
+        // unambiguous as the AMS Lite's, so an unobserved unit 32 or 33 is gated here too rather
         // than passed through — a zone cannot be checked without its zones.
-        let zoned = matches!(unit_model, Some(AmsUnitModel::Ams3H | AmsUnitModel::AmsB))
-            || is_ams_3h_id(self.ams_id);
+        let zoned = matches!(unit_model, Some(AmsUnitModel::Ams3H | AmsUnitModel::Ams3P))
+            || is_ams_3h_id(self.ams_id)
+            || is_ams_3p_id(self.ams_id);
         if zoned {
             Self::check_zone(self.zone_id, unit)?;
         } else if let Some(model) = unit_model
@@ -539,10 +540,13 @@ where
         // `dry_temp_range()` is the authority when the unit is known. Unobserved, assume the
         // dryer the address implies — wrong for an original AMS or an AMS Lite at `0..=3`, but
         // that is exactly the case the gate above cannot rule on either. A zoned unit has passed
-        // `check_zone`, so it is cached and its type is known (unit 32 is the AMS 3H). A unit with
-        // no recorded range (AMS-B) is refused rather than sent an unbounded heater target.
+        // `check_zone`, so it is cached and its type is known (unit 32 is the AMS 3H, 33 the AMS 3P).
+        // A unit with no recorded range (AMS 3P) is refused rather than sent an unbounded heater
+        // target.
         let assumed_model = unit_model.unwrap_or(if is_ams_3h_id(self.ams_id) {
             AmsUnitModel::Ams3H
+        } else if is_ams_3p_id(self.ams_id) {
+            AmsUnitModel::Ams3P
         } else if is_ams_ht_id(self.ams_id) {
             AmsUnitModel::AmsHt
         } else {

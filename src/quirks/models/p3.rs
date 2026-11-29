@@ -4,7 +4,8 @@
 //! is a rack position (ids `16..=22`, [`ModelQuirks::rack_nozzle_ids`]). Its facts come from
 //! BambuStudio's `resources/printers/N11.json` (a copy of the H3C's `N10.json` with the
 //! differences listed on `P3C`) and its `Bambu Lab P3C 0.4 nozzle.json` machine profile; see
-//! `MODEL_MATRIX.csv`. Neither bambuddy nor ha-bambulab records the model.
+//! `MODEL_MATRIX.csv`. bambuddy records the model from a P3C support-package capture (firmware
+//! 01.01.00.00), and ha-bambulab has synthetic support.
 
 use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
@@ -32,7 +33,9 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 ///
 /// - **Rack** has 7 docks (`default_nozzle_count`), not 9. The nozzle ids `16..=22` and the
 ///   external input ids `249..=255` are derived from [`NozzleLayout::Rack`] with
-///   `fixed_hotend: false`, not stated by BambuStudio.
+///   `fixed_hotend: false`, not stated by BambuStudio's profiles. They are seen in the bambuddy
+///   capture (`vt_tray` `249..=255`, rack PrintTools `16..=20`) and agree with BambuStudio
+///   `DevNozzle::GetRelatedExtSlot` (`255 - addr_id`).
 /// - **Temperatures** top out at 300 °C nozzle and 110 °C bed (`nozzle_temp_range`,
 ///   `bed_temp_range`).
 /// - **Chamber temperature** is not editable (`support_chamber_temp_edit: false`, no edit
@@ -49,7 +52,7 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 /// - **Camera** is `Rtsps`, inferred: the `ipcam` block of `N11.json` is identical to the
 ///   H3C's, and no capture exists.
 /// - **AMS pool** is `Independent { 0, 0 }` because external AMS support is unrecorded. The
-///   built-in AMS-3P's unit id is unrecorded too.
+///   built-in AMS 3P is unit `33`.
 /// - **Drying** is `Unstated`: no vendor source states the P3C's drying release, so no firmware
 ///   version gates it. A reported `fun2` bit 5 decides; unreported, idle remote drying is assumed
 ///   allowed and drying while printing denied, as for any `Unstated` model.

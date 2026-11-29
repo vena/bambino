@@ -24,7 +24,8 @@ use super::ClampedTaskId;
 /// sentinel, logging each one.
 ///
 /// Valid ids are `-1` (unmapped), `0..=15` (4 standard units × 4 slots), `28..=36` (the AMS 3H's
-/// nine slots) and `128..=135` (AMS-HT). Firmware rejects anything else — `254`/`255` in particular — with a visible
+/// nine slots), `37..=43` (the AMS 3P's seven slots) and `128..=135` (AMS-HT). Firmware rejects
+/// anything else — `254`/`255` in particular — with a visible
 /// `0700_8012`/`07FF_8012` error (`reference/05_materials_ams.md`, "External Spool Flat-Mapping
 /// Restrictions").
 ///
@@ -820,8 +821,19 @@ mod tests {
         let kept: Vec<i32> = (28..=36).collect();
         assert_eq!(sanitize_flat_mapping(kept.clone(), "test"), kept);
         assert_eq!(
-            sanitize_flat_mapping(vec![27, 37, 28, 254], "test"),
+            sanitize_flat_mapping(vec![27, 44, 28, 254], "test"),
             vec![-1, -1, 28, -1]
+        );
+    }
+
+    #[test]
+    fn sanitize_flat_mapping_keeps_ams_3p_channels() {
+        // The AMS 3P's flat channels are its global tray ids 37..=43.
+        let kept: Vec<i32> = (37..=43).collect();
+        assert_eq!(sanitize_flat_mapping(kept.clone(), "test"), kept);
+        assert_eq!(
+            sanitize_flat_mapping(vec![36, 44, 37], "test"),
+            vec![36, -1, 37]
         );
     }
 
