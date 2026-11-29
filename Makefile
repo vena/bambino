@@ -172,12 +172,12 @@ check-embassy-probe:
 # `ModelQuirks` that had survived every gate indefinitely). For a published
 # crate the failure mode is a docs.rs page whose links go nowhere.
 #
-# Deliberately NOT part of check-fast, and invoked from .github/workflows/ci.yml
-# as its own step: rustdoc does not reuse `cargo build` artifacts, and the
-# pre-push hook already runs check-fast before every push. It is cheap (~9s warm
-# after a src/ touch, vs ~10min for check-fast), so folding it in would be
-# affordable -- the separation is about keeping a class of problem that never
-# blocks anything at commit time off the commit path, not about the 9s.
+# Not part of check-fast; scripts/hooks/pre-push runs it after check-fast (or
+# after a stamp skip of check-fast), and .github/workflows/ci.yml runs it as its
+# own step. It is cheap (~9s warm after a src/ touch, ~30s after a larger change,
+# vs ~8min for check-fast). It used to run only in CI, since a broken link blocks
+# nothing at commit time, until a private-item link reached main and failed CI.
+# Keeping it a separate target means check-fast's stamp never covers it.
 #
 # Default features on purpose, NOT `--features embassy` as the `docs` target
 # below uses. Two reasons: that combo (tokio+std+embassy) is one nothing else

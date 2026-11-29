@@ -29,9 +29,6 @@ jobs:
         with:
           key: ${{ steps.image.outputs.os }}
       - run: make check-fast
-      # Separate step, not folded into check-fast: rustdoc does not reuse
-      # cargo build's artifacts, and the pre-push hook runs check-fast before
-      # every push. Keeping it here is what catches a broken intra-doc link
-      # without adding it to the local hooks. See the check-docs comment in
-      # the Makefile.
+      # Separate step, not folded into check-fast; the pre-push hook runs
+      # both. See the check-docs comment in the Makefile.
       - run: make check-docs

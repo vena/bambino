@@ -10,7 +10,13 @@
 # pre-commit runs `make check-commit`, the ~55s subset; see the check-commit
 # comment in the Makefile for the measurements behind the split.
 #
-# check-fast, NOT check-all: `make check-esp-idf` is already path-filtered CI
+# Then `make check-docs`, the intra-doc link gate (~30s), on every push that runs
+# or stamp-skips check-fast. It used to live only in CI, on the reasoning that a
+# broken link blocks nothing at commit time; it still fails CI, and a push of a
+# private-item link to main proved the gap. It stays out of check-fast itself, so
+# the stamp skip never skips it.
+#
+# check-fast plus check-docs, NOT check-all: `make check-esp-idf` is already path-filtered CI
 # (.github/workflows/esp-idf.yml) and `make check-embassy-probe` is manual, both
 # deliberately kept off the commit path because they build whole external
 # toolchains. Adding them here would put ~5.5min of Docker back on every push.
@@ -114,9 +120,12 @@ if [ "$force_gate" -eq 0 ] && [ -n "$pushed_oids" ]; then
     done
     if [ "$all_match" -eq 1 ]; then
         echo "pre-push: tree $stamped_tree already passed 'make check-fast' with this toolchain — skipping it."
-        exit 0
+        echo "pre-push: running 'make check-docs'…"
+        exec make check-docs
     fi
 fi
 
 echo "pre-push: running 'make check-fast' (full feature matrix, several minutes)…"
-exec make check-fast
+make check-fast
+echo "pre-push: running 'make check-docs'…"
+exec make check-docs
