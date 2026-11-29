@@ -118,6 +118,43 @@ Carriage structural parameters are parsed from `device.nozzle.info` (refer to `[
 *   **Standard & Dual-Nozzle Systems (X1, P1, A1, P2S, H2D, H2D Pro, H2S)**: Actively evaluate extruder carriage IDs `0` (Right/Main) and `1` (Left/Deputy) to track physical temperature offsets and toolhead alignment during IDEX printing operations.
 *   **Vortek Tool Changer Systems (H2C)**: Interpret nozzle IDs `16` to `21` strictly as physical hotends resting inside the passive hotend storage rack. The `"stat"` parameter for these rack slots indicates tool status (such as `0` for empty, or bitmask states representing presence, alignment, and locking confirmations).
 
+#### Rack Hotend and Holder Telemetry (H3C, P3C)
+**Single-source.** Every layout below is read out of BambuStudio (`DeviceCore/DevNozzleSystem.cpp`, `DeviceCore/DevNozzleRack.cpp`/`.h`, `DeviceCore/DevExtruderSystem.cpp`); no wire capture decodes a non-zero rack job or a non-idle status. Field presence (not meaning) is corroborated by ha-bambulab's `MOCK-H3C.json`: `device.holder` = `{info:1, info2:16355, job:0, pos:2, stat:0, step:[0]}`, `device.nozzle` = `{exist:33488896, hc:511, state:2101248, src_id:255, tar_id:255}`, and per hotend `temp` (17 or 18), `stat` (160 on two hotends, 1 on the rest) and `c_t`.
+
+**Per-hotend, `device.nozzle.info[]`** (`DevNozzleSystemParser::ParseV2_0`):
+
+| Field | Layout |
+|---|---|
+| `temp` | Always packed: bits 0–15 current, bits 16–31 target, °C. No `> 500` threshold, unlike `extruder.info[].temp`. |
+| `c_t` | Hotend switch count (`m_nozzle_switch_count`). |
+| `stat` bits 3–4 | Rack temperature state: `0` idle, `1` heating, `2` keeping, `3` cooling (`DevNozzle::SetRackNozzleTempStatus`). Read only on a directly connected rack. |
+| `stat` bit 5, bits 6–8 | Inlet filament, as in `has_filament_at_inlet`. Bits 6–8 alone are the engagement (`DevNozzle::GetFilamentEngagementStatus`): `1` suspect, `2` engaged, anything else none; none for a hotend that is not present. |
+| `addr_id` | Dock address; position id is `0x10 + addr_id`. |
+
+**Collection, `device.nozzle`:**
+
+| Field | Layout |
+|---|---|
+| `exist` | Present bitmask indexed by the entry's `id` (`16..=24` on the H3C: `33488896` is bits 16–24). |
+| `hc` | Tool-connected bitmask indexed by `addr_id` (`511` is bits 0–8), read into `DevNozzle::m_hc_state`. `DevNozzle::IsToolLostInHolder` is `m_hc_state && !m_is_exist`. BambuStudio defaults both to true when the key is absent; bambino reports not lost instead. |
+| `state` bits 4–7 | Rack reading count (`m_reading_count`); `0` means no read. |
+| `state` bits 8–11 | Reading index (`m_reading_idx`). |
+| `state` bits 13–20 | Reading target (`m_reading_nozzle_id_flag`): `0` none, `0xFF` every hotend, otherwise the position id (`0x10 + addr_id`) of the hotend being read. It is a position id, not a bitmask. |
+
+**Holder, `device.holder`** (`DevNozzleRack::ParseRackInfoV1_0`):
+
+| Field | Layout |
+|---|---|
+| `stat` | Rack status (`RACK_STATUS_*`): `0` idle, `1` hotend centre, `2` toolhead centre, `3` calibrate hotend rack, `4` wait hotend heating, `5` cut material, `6` unlock hotend, `7` lift hotend rack, `8` place hotend, `9` pick hotend, `10` lock hotend, `11` move, `12` hotend info refresh. `-1`, a missing key and anything out of range read as unknown. |
+| `info` | Calibration status (`RackCaliStatus`): `-1` unknown, `0` not calibrated, `1` calibrated. Its presence alone sets the rack type to AB. |
+| `info2` | Bit 0 calibrated; bits 1–4 rack type (`0` AB, `1` A = `ZMULTI_A`/AMS 3H, `2` B = `ZMULTI_B`, `3` C). Overrides both `info` readings. `16355` is calibrated, type A. |
+| `job`, `step[]` | Rack job code and its step list (integers only). Code meanings are unrecorded. |
+| `pos` | Rack position; read only when the rack is not directly connected (type above AB). |
+
+A directly connected rack (`IsDirectConnectedRack`) is any type above AB.
+
+**Extruder, `device.extruder.info[].info` bits 11–12** (`decode_extrusion_direction`): `0` idle, `1` extruding, `2` retracting, `3` unknown.
+
 #### Fan Speed Telemetry Step-to-Percentage Conversions [REF-CLIM-FANS]
 The speed values for the cooling fans (excluding the X2D secondary auxiliary fan) are reported on the MQTTS status channel as discrete step integers on a scale of `0` to `15` (mapped in `[REF-CLIM-FANS]`). Receiving applications must map these steps (`S`) to standard percentage values:
 

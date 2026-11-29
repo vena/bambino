@@ -416,11 +416,14 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
                 snow: None,
                 addr_id: None,
                 bind_ams: None,
+                temp: None,
+                c_t: None,
             }]),
             exist: Some(1),
             state: None,
             src_id: None,
             tar_id: None,
+            hc: None,
         }),
         extruder: None,
         airduct: None,
@@ -431,6 +434,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         bed_temp: None,
         aps: None,
         ht: None,
+        holder: None,
     };
 
     let partial = DeviceTelemetry {
@@ -447,6 +451,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         bed_temp: None,
         aps: None,
         ht: None,
+        holder: None,
     };
 
     cached.merge_from(&partial);
@@ -530,6 +535,7 @@ fn test_ht_dryer_telemetry_merge_preserves_absent_fields() {
             state: Some(8),
             ..Default::default()
         })),
+        holder: None,
     };
     let partial: DeviceTelemetry =
         serde_json::from_str(r#"{ "ht": { "temp_cur": 55, "remain_time": 30 } }"#).unwrap();
@@ -569,11 +575,14 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
             snow: None,
             addr_id: None,
             bind_ams: None,
+            temp: None,
+            c_t: None,
         }]),
         exist: Some(1),
         state: None,
         src_id: None,
         tar_id: None,
+        hc: None,
     };
 
     let partial = NozzleCollection {
@@ -582,6 +591,7 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
         state: None,
         src_id: None,
         tar_id: None,
+        hc: None,
     };
 
     cached.merge_from(&partial);
@@ -620,11 +630,14 @@ fn test_nozzle_collection_merge_from_clears_info_on_present_empty() {
             snow: None,
             addr_id: None,
             bind_ams: None,
+            temp: None,
+            c_t: None,
         }]),
         exist: Some(1),
         state: None,
         src_id: None,
         tar_id: None,
+        hc: None,
     };
 
     let partial = NozzleCollection {
@@ -633,6 +646,7 @@ fn test_nozzle_collection_merge_from_clears_info_on_present_empty() {
         state: None,
         src_id: None,
         tar_id: None,
+        hc: None,
     };
 
     cached.merge_from(&partial);
@@ -972,6 +986,8 @@ fn test_nozzle_info_is_installed() {
         snow: None,
         addr_id: None,
         bind_ams: None,
+        temp: None,
+        c_t: None,
     };
     assert!(!empty_h2c.is_installed());
 

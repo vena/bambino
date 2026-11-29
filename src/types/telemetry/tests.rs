@@ -33,6 +33,8 @@ mod ctc;
 mod device;
 #[path = "tests/fun_field.rs"]
 mod fun_field;
+#[path = "tests/holder.rs"]
+mod holder;
 #[path = "tests/misc.rs"]
 mod misc;
 #[path = "tests/nozzle.rs"]

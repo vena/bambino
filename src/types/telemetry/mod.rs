@@ -41,7 +41,8 @@ pub use bits::{FUN2_REMOTE_DRY_BIT, hex_bit};
 pub use device::{
     AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
     BedInfo, BedTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
-    HtDryerTelemetry, NozzleCollection, NozzleFlow, NozzleInfo, NozzleTool,
+    ExtrusionDirection, FilamentEngagement, HolderTelemetry, HtDryerTelemetry, NozzleCollection,
+    NozzleFlow, NozzleInfo, NozzleTool, RackHotendTempState, RackStatus, RackType,
 };
 pub use diagnostics::{CtcInfo, CtcTelemetry, HmsEntry, IpcamTelemetry};
 pub(crate) use loose::{

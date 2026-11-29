@@ -67,6 +67,12 @@ pub struct DeviceTelemetry {
     /// (`DevDryerMgr::ParseV1_0`). Boxed for stack size, see this directory's `CLAUDE.md`.
     #[serde(default)]
     pub ht: Option<Box<HtDryerTelemetry>>,
+
+    /// Hotend rack status (H3C, P3C); absent on printers without a rack.
+    ///
+    /// Boxed for stack size, see this directory's `CLAUDE.md`.
+    #[serde(default)]
+    pub holder: Option<Box<HolderTelemetry>>,
 }
 
 /// Bits 0-1 of `ht.state`: `1` means the power adapter is connected.
@@ -321,6 +327,7 @@ impl Mergeable for DeviceTelemetry {
             bed_temp,
             aps,
             ht,
+            holder,
         } = incoming;
         merge_opt(&mut self.nozzle, nozzle.as_ref());
         merge_opt(&mut self.extruder, extruder.as_ref());
@@ -332,6 +339,197 @@ impl Mergeable for DeviceTelemetry {
         keep_new(&mut self.bed_temp, bed_temp);
         merge_opt(&mut self.aps, aps.as_ref());
         merge_opt(&mut self.ht, ht.as_ref());
+        merge_opt(&mut self.holder, holder.as_ref());
+    }
+}
+
+/// Shift of the rack type in `holder.info2`.
+const HOLDER_INFO2_TYPE_SHIFT: u32 = 1;
+/// Mask of the rack type, four bits.
+const HOLDER_INFO2_TYPE_MASK: u32 = 0xF;
+
+/// A hotend rack's operation, from `device.holder.stat`.
+///
+/// BambuStudio's `DevNozzleRack::RackStatus` (`RACK_STATUS_*`, `DevNozzleRack.h`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RackStatus {
+    /// Absent, `-1`, or out of range.
+    Unknown,
+    /// Idle (`0`).
+    Idle,
+    /// Hotend rack moving to centre (`1`).
+    HotendCentre,
+    /// Toolhead moving to centre (`2`).
+    ToolheadCentre,
+    /// Calibrating the hotend rack (`3`).
+    CalibrateHotendRack,
+    /// Waiting for a hotend to heat (`4`).
+    WaitHotendHeating,
+    /// Cutting material (`5`).
+    CutMaterial,
+    /// Unlocking a hotend (`6`).
+    UnlockHotend,
+    /// Lifting the hotend rack (`7`).
+    LiftHotendRack,
+    /// Placing a hotend (`8`).
+    PlaceHotend,
+    /// Picking a hotend (`9`).
+    PickHotend,
+    /// Locking a hotend (`10`).
+    LockHotend,
+    /// Moving (`11`).
+    Move,
+    /// Refreshing hotend information (`12`).
+    HotendInfoRefresh,
+}
+
+impl RackStatus {
+    /// Decodes `holder.stat`; `-1` and every value outside `0..=12` are [`RackStatus::Unknown`].
+    #[must_use]
+    pub const fn from_wire(code: i32) -> Self {
+        match code {
+            0 => Self::Idle,
+            1 => Self::HotendCentre,
+            2 => Self::ToolheadCentre,
+            3 => Self::CalibrateHotendRack,
+            4 => Self::WaitHotendHeating,
+            5 => Self::CutMaterial,
+            6 => Self::UnlockHotend,
+            7 => Self::LiftHotendRack,
+            8 => Self::PlaceHotend,
+            9 => Self::PickHotend,
+            10 => Self::LockHotend,
+            11 => Self::Move,
+            12 => Self::HotendInfoRefresh,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// A hotend rack's type, from `device.holder`.
+///
+/// BambuStudio's `DevNozzleRack::RackType`. `A` and `B` are the racks that are directly
+/// connected, paired with the `ZMULTI_A` (AMS 3H) and `ZMULTI_B` AMS types.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RackType {
+    /// The AB rack (`0`), which also reads as this when only `info` is present.
+    Ab,
+    /// Rack type A (`1`).
+    A,
+    /// Rack type B (`2`).
+    B,
+    /// Rack type C (`3`).
+    C,
+}
+
+/// Hotend rack state from `device.holder`, per BambuStudio's `DevNozzleRack::ParseRackInfoV1_0`.
+///
+/// Present on the H3C and P3C. Decode the packed fields through the accessors.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HolderTelemetry {
+    /// Rack status code (`stat`): `-1` unknown, else `0..=12`; read it through [`status`](Self::status).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub stat: Option<i32>,
+    /// Calibration status (`info`): `-1` unknown, `0` not calibrated, `1` calibrated.
+    ///
+    /// Its presence alone marks the rack as type AB when `info2` is absent.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub info: Option<i32>,
+    /// Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
+    #[serde(default)]
+    pub info2: Option<u32>,
+    /// Current rack job code (`job`); `0` means none. Meanings are unrecorded here.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub job: Option<i32>,
+    /// Job step codes (`step`); BambuStudio keeps only the integer entries.
+    #[serde(default)]
+    pub step: Option<Vec<i32>>,
+    /// Rack position (`pos`), which BambuStudio reads only when the rack is not directly connected.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub pos: Option<i32>,
+}
+
+impl HolderTelemetry {
+    /// The rack's operation; [`RackStatus::Unknown`] when `stat` is absent or out of range.
+    #[must_use]
+    pub fn status(&self) -> RackStatus {
+        self.stat.map_or(RackStatus::Unknown, RackStatus::from_wire)
+    }
+
+    /// The rack type: `info2` bits 1-4 when `info2` is present, else AB when `info` is.
+    ///
+    /// `None` when neither is present, or when `info2` carries a type BambuStudio does not define.
+    #[must_use]
+    pub fn rack_type(&self) -> Option<RackType> {
+        match self.info2 {
+            Some(info2) => match (info2 >> HOLDER_INFO2_TYPE_SHIFT) & HOLDER_INFO2_TYPE_MASK {
+                0 => Some(RackType::Ab),
+                1 => Some(RackType::A),
+                2 => Some(RackType::B),
+                3 => Some(RackType::C),
+                _ => None,
+            },
+            None => self.info.map(|_| RackType::Ab),
+        }
+    }
+
+    /// Whether the rack's hotend docking is calibrated: `info2` bit 0 when present, else `info`.
+    ///
+    /// `None` when unknown (`info` of `-1`, or neither field present).
+    #[must_use]
+    pub fn is_calibrated(&self) -> Option<bool> {
+        match (self.info2, self.info) {
+            (Some(info2), _) => Some(info2 & 1 != 0),
+            (None, Some(0)) => Some(false),
+            (None, Some(1)) => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether the rack is directly connected (type A, B or C), as BambuStudio's `IsDirectConnectedRack`.
+    ///
+    /// Only a directly connected rack reports hotend temperature state and engagement, and only
+    /// a rack that is not reports `pos`.
+    #[must_use]
+    pub fn is_direct_connected(&self) -> bool {
+        matches!(
+            self.rack_type(),
+            Some(RackType::A | RackType::B | RackType::C)
+        )
+    }
+}
+
+impl Mergeable for HolderTelemetry {
+    /// Merges a freshly-parsed `HolderTelemetry` into `self`, each field keeping its cached value when absent.
+    fn merge_from(&mut self, incoming: &Self) {
+        let Self {
+            stat,
+            info,
+            info2,
+            job,
+            step,
+            pos,
+        } = incoming;
+        keep_new(&mut self.stat, stat);
+        keep_new(&mut self.info, info);
+        keep_new(&mut self.info2, info2);
+        keep_new(&mut self.job, job);
+        keep_new(&mut self.step, step);
+        keep_new(&mut self.pos, pos);
     }
 }
 
@@ -472,6 +670,102 @@ pub struct NozzleCollection {
     /// Tool-change target nozzle ID.
     #[serde(default)]
     pub tar_id: Option<u32>,
+
+    /// Bitmask of hotends whose tool is connected, indexed by [`NozzleInfo::addr_id`] (`hc`).
+    ///
+    /// BambuStudio reads it into `DevNozzle::m_hc_state` (`DevNozzleSystemParser::ParseV2_0`).
+    /// Read it through [`is_tool_lost_in_holder`](Self::is_tool_lost_in_holder).
+    #[serde(default)]
+    pub hc: Option<u32>,
+}
+
+impl NozzleCollection {
+    /// Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`].
+    ///
+    /// `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+    /// default of present; this accessor leaves that choice to the caller.
+    #[must_use]
+    pub fn is_present(&self, nozzle: &NozzleInfo) -> Option<bool> {
+        Some(bit_set(self.exist?, u32::from(nozzle.id)))
+    }
+
+    /// Whether `nozzle`'s tool is connected but its hotend is gone (`hc` bit set, `exist` bit clear).
+    ///
+    /// BambuStudio's `DevNozzle::IsToolLostInHolder` is `m_hc_state && !m_is_exist`, and both
+    /// default to `true` when the push omits `hc`, `addr_id` or `exist`. This returns `false` in
+    /// those cases instead, so a push that never carried the rack fields cannot report a lost tool.
+    #[must_use]
+    pub fn is_tool_lost_in_holder(&self, nozzle: &NozzleInfo) -> bool {
+        let (Some(hc), Some(addr_id)) = (self.hc, nozzle.addr_id) else {
+            return false;
+        };
+        bit_set(hc, addr_id) && self.is_present(nozzle) == Some(false)
+    }
+
+    /// `nozzle`'s filament engagement, `None` for a hotend that is not present.
+    ///
+    /// Applies BambuStudio's `DevNozzle::GetFilamentEngagementStatus` rule that an empty
+    /// position reads [`FilamentEngagement::None`]. With `exist` absent the hotend counts as
+    /// present, as in BambuStudio.
+    #[must_use]
+    pub fn filament_engagement_of(&self, nozzle: &NozzleInfo) -> FilamentEngagement {
+        if self.is_present(nozzle) == Some(false) {
+            return FilamentEngagement::None;
+        }
+        nozzle.filament_engagement()
+    }
+
+    /// Number of hotends the rack is reading, `state` bits 4-7; `0` when idle.
+    ///
+    /// BambuStudio's `DevNozzleSystem::m_reading_count`. Non-zero means a read is in progress.
+    #[must_use]
+    pub fn rack_reading_count(&self) -> Option<u8> {
+        self.state_field(
+            NOZZLE_STATE_READING_COUNT_SHIFT,
+            NOZZLE_STATE_READING_COUNT_MASK,
+        )
+    }
+
+    /// Index of the hotend being read, `state` bits 8-11 (`m_reading_idx`).
+    #[must_use]
+    pub fn reading_index(&self) -> Option<u8> {
+        self.state_field(
+            NOZZLE_STATE_READING_INDEX_SHIFT,
+            NOZZLE_STATE_READING_INDEX_MASK,
+        )
+    }
+
+    /// Raw reading-target byte, `state` bits 13-20 (`m_reading_nozzle_id_flag`).
+    ///
+    /// `0` means no read, `0xFF` means every hotend, and any other value is the
+    /// position id (`0x10 + addr_id`) of the one hotend being read. It is a position id, not a
+    /// bitmask. See [`is_being_read`](Self::is_being_read).
+    #[must_use]
+    pub fn reading_nozzle_flag(&self) -> Option<u8> {
+        self.state_field(
+            NOZZLE_STATE_READING_TARGET_SHIFT,
+            NOZZLE_STATE_READING_TARGET_MASK,
+        )
+    }
+
+    /// Whether `nozzle` is being read: the target byte is `0xFF` or its position id.
+    ///
+    /// BambuStudio's `DevicePageHotendSlotStateResolver::ResolveOpState`.
+    #[must_use]
+    pub fn is_being_read(&self, nozzle: &NozzleInfo) -> bool {
+        self.reading_nozzle_flag()
+            .is_some_and(|flag| flag == NOZZLE_READING_ALL || nozzle.position_id() == Some(flag))
+    }
+
+    fn state_field(&self, shift: u32, mask: u32) -> Option<u8> {
+        Some(((self.state? >> shift) & mask) as u8)
+    }
+}
+
+/// Whether bit `index` of `bits` is set; an index past the word is clear.
+fn bit_set(bits: u32, index: u32) -> bool {
+    bits.checked_shr(index)
+        .is_some_and(|shifted| shifted & 1 != 0)
 }
 
 impl Mergeable for NozzleCollection {
@@ -491,7 +785,9 @@ impl Mergeable for NozzleCollection {
             state,
             src_id,
             tar_id,
+            hc,
         } = incoming;
+        keep_new(&mut self.hc, hc);
         keep_new(&mut self.info, info);
         keep_new(&mut self.exist, exist);
         keep_new(&mut self.state, state);
@@ -625,9 +921,84 @@ pub struct NozzleInfo {
     /// one exists, so that part of the port is untested against hardware.
     #[serde(default)]
     pub bind_ams: Option<Vec<u32>>,
+
+    /// Packed hotend temperature: bits 0-15 current, bits 16-31 target, in °C.
+    ///
+    /// Rack hotends send it always packed, never as a plain actual. Read it through
+    /// [`temperatures`](Self::temperatures).
+    #[serde(default)]
+    pub temp: Option<u32>,
+
+    /// Hotend switch count (`c_t`): how many times this hotend has been swapped in.
+    #[serde(default)]
+    pub c_t: Option<u32>,
 }
 
 impl NozzleInfo {
+    /// The hotend's current and target temperature, unpacked from [`temp`](Self::temp).
+    ///
+    /// BambuStudio's `DevNozzleSystemParser::ParseV2_0` splits it into 16-bit halves with no
+    /// threshold, unlike [`unpack_temperature`], which treats a value up to 500 as an actual
+    /// reading only. The two agree for any real reading, since a non-zero target puts the raw
+    /// value above 65535.
+    #[must_use]
+    pub fn temperatures(&self) -> Option<HeaterTemps> {
+        let raw = self.temp?;
+        Some(HeaterTemps {
+            actual: (raw & NOZZLE_TEMP_HALF_MASK) as u16,
+            target: (raw >> NOZZLE_TEMP_TARGET_SHIFT) as u16,
+        })
+    }
+
+    /// How many times this hotend has been swapped in, from [`c_t`](Self::c_t).
+    #[must_use]
+    pub fn switch_count(&self) -> Option<u32> {
+        self.c_t
+    }
+
+    /// The rack hotend's temperature state, `stat` bits 3-4; `None` when `stat` is absent.
+    ///
+    /// BambuStudio reads it only when the rack is directly connected
+    /// ([`HolderTelemetry::is_direct_connected`]) and ignores it otherwise, so gate on that.
+    #[must_use]
+    pub fn rack_temperature_state(&self) -> Option<RackHotendTempState> {
+        let field = (self.stat? >> NOZZLE_STAT_TEMP_STATE_SHIFT) & NOZZLE_STAT_TEMP_STATE_MASK;
+        Some(match field {
+            1 => RackHotendTempState::Heating,
+            2 => RackHotendTempState::Keeping,
+            3 => RackHotendTempState::Cooling,
+            _ => RackHotendTempState::Idle,
+        })
+    }
+
+    /// Filament engagement at the inlet, `stat` bits 6-8; [`FilamentEngagement::None`] when `stat` is absent.
+    ///
+    /// BambuStudio's `DevNozzle::GetFilamentEngagementStatus` also reports none for a hotend that
+    /// is not present; use [`NozzleCollection::filament_engagement_of`] for that.
+    #[must_use]
+    pub fn filament_engagement(&self) -> FilamentEngagement {
+        let field = self.stat.map_or(0, |stat| {
+            (stat >> NOZZLE_STAT_INLET_FIELD_SHIFT) & NOZZLE_STAT_INLET_FIELD_MASK
+        });
+        match field {
+            1 => FilamentEngagement::Suspect,
+            2 => FilamentEngagement::Engaged,
+            _ => FilamentEngagement::None,
+        }
+    }
+
+    /// The hotend's position id: `0x10 + addr_id` when it has a dock address, else [`id`](Self::id).
+    ///
+    /// BambuStudio's `DevNozzle::GetNozzlePosId`.
+    fn position_id(&self) -> Option<u8> {
+        match self.addr_id {
+            Some(addr) => addr
+                .checked_add(NOZZLE_POSITION_BASE)
+                .and_then(|pos| u8::try_from(pos).ok()),
+            None => Some(self.id),
+        }
+    }
+
     /// Currently routed `(ams_id, slot_id)`, decoded from [`snow`](Self::snow).
     ///
     /// Same layout and `0xFF` rule as [`ExtruderInfo::current_ams_slot`]; BambuStudio's
@@ -758,6 +1129,32 @@ impl NozzleInfo {
     }
 }
 
+/// A rack hotend's temperature state, from `device.nozzle.info[].stat` bits 3-4.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RackHotendTempState {
+    /// Not heating (`0`).
+    Idle,
+    /// Heating up (`1`).
+    Heating,
+    /// Holding its target (`2`).
+    Keeping,
+    /// Cooling down (`3`).
+    Cooling,
+}
+
+/// Whether filament is engaged at a hotend's inlet, from `device.nozzle.info[].stat` bits 6-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FilamentEngagement {
+    /// No filament, or a value BambuStudio does not name.
+    None,
+    /// Filament may be engaged (`1`).
+    Suspect,
+    /// Filament is engaged (`2`).
+    Engaged,
+}
+
 /// What a `device.nozzle.info[]` entry is, from its `type`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -861,6 +1258,30 @@ const NOZZLE_STAT_INLET_BIT: u32 = 1 << 5;
 const NOZZLE_STAT_INLET_FIELD_SHIFT: u32 = 6;
 /// Mask of that field, three bits.
 const NOZZLE_STAT_INLET_FIELD_MASK: u32 = 0x7;
+/// Shift of the `stat` field holding a rack hotend's temperature state.
+const NOZZLE_STAT_TEMP_STATE_SHIFT: u32 = 3;
+/// Mask of that field, two bits.
+const NOZZLE_STAT_TEMP_STATE_MASK: u32 = 0x3;
+/// Mask of one 16-bit half of a packed rack hotend `temp`.
+const NOZZLE_TEMP_HALF_MASK: u32 = 0xFFFF;
+/// Shift of the target half of a packed rack hotend `temp`.
+const NOZZLE_TEMP_TARGET_SHIFT: u32 = 16;
+/// Added to a rack dock's `addr_id` to give its position id.
+const NOZZLE_POSITION_BASE: u32 = 0x10;
+/// Shift of the rack reading count in `nozzle.state`.
+const NOZZLE_STATE_READING_COUNT_SHIFT: u32 = 4;
+/// Mask of the rack reading count, four bits.
+const NOZZLE_STATE_READING_COUNT_MASK: u32 = 0xF;
+/// Shift of the rack reading index in `nozzle.state`.
+const NOZZLE_STATE_READING_INDEX_SHIFT: u32 = 8;
+/// Mask of the rack reading index, four bits.
+const NOZZLE_STATE_READING_INDEX_MASK: u32 = 0xF;
+/// Shift of the reading-target byte in `nozzle.state`.
+const NOZZLE_STATE_READING_TARGET_SHIFT: u32 = 13;
+/// Mask of the reading-target byte, eight bits.
+const NOZZLE_STATE_READING_TARGET_MASK: u32 = 0xFF;
+/// Reading-target byte meaning every hotend is being read.
+const NOZZLE_READING_ALL: u8 = 0xFF;
 
 /// Whether `nozzle_type` is a hotend code that carries a flow letter: `H` and four or more characters.
 fn is_hotend_code(nozzle_type: &str) -> bool {
@@ -1005,6 +1426,25 @@ pub struct ExtruderInfo {
     pub z_bias: Option<f64>,
 }
 
+/// Shift of the extrusion direction in `extruder.info[].info`.
+const EXTRUDER_INFO_DIRECTION_SHIFT: u32 = 11;
+/// Mask of the extrusion direction, two bits.
+const EXTRUDER_INFO_DIRECTION_MASK: u32 = 0x3;
+
+/// An extruder's feed direction, from `device.extruder.info[].info` bits 11-12.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ExtrusionDirection {
+    /// Not feeding (`0`).
+    Idle,
+    /// Feeding forward (`1`).
+    Extruding,
+    /// Feeding backward (`2`).
+    Retracting,
+    /// Any other value (`3`).
+    Unknown,
+}
+
 /// Decodes an AMS-routing field (`snow`/`spre`/`star`) into `(ams_id, slot_id)`.
 /// Confirmed against BambuStudio's `ExtderSystemParser::ParseV2_0`
 /// (`DevExtruderSystem.cpp`): low 8 bits = slot_id, next 8 bits = ams_id.
@@ -1061,6 +1501,20 @@ fn decode_ams_slot_field(raw: Option<u32>) -> Option<(u8, u8)> {
 }
 
 impl ExtruderInfo {
+    /// Which way the extruder is feeding, from `info` bits 11-12; `None` when `info` is absent.
+    ///
+    /// BambuStudio's `decode_extrusion_direction` (`DeviceCore/DevExtruderSystem.cpp`).
+    #[must_use]
+    pub fn extrusion_direction(&self) -> Option<ExtrusionDirection> {
+        let field = (self.info? >> EXTRUDER_INFO_DIRECTION_SHIFT) & EXTRUDER_INFO_DIRECTION_MASK;
+        Some(match field {
+            0 => ExtrusionDirection::Idle,
+            1 => ExtrusionDirection::Extruding,
+            2 => ExtrusionDirection::Retracting,
+            _ => ExtrusionDirection::Unknown,
+        })
+    }
+
     /// Unpacks the composite `temp`; `None` when it is absent.
     #[must_use]
     pub fn temperatures(&self) -> Option<HeaterTemps> {

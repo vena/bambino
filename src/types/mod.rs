@@ -19,10 +19,11 @@ pub use telemetry::{
     AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
     AmsDryFanStatus, AmsDrySetting, AmsDryStatus, AmsDrySubStatus, AmsFilamentStep,
     AmsStatusReport, AmsTray, AmsUnit, AmsUnitModel, AmsZone, BedInfo, BedTelemetry, CtcInfo,
-    CtcTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo, HmsEntry,
-    HtDryerTelemetry, IpcamTelemetry, LightReport, NetInfo, NozzleCollection, NozzleFlow,
-    NozzleInfo, NozzleTool, PrinterTelemetry, SdcardState, TelemetryReport, VirtualTray,
-    XcamDetector, XcamSensitivity, XcamTelemetry, is_developer_mode,
+    CtcTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
+    ExtrusionDirection, FilamentEngagement, HmsEntry, HolderTelemetry, HtDryerTelemetry,
+    IpcamTelemetry, LightReport, NetInfo, NozzleCollection, NozzleFlow, NozzleInfo, NozzleTool,
+    PrinterTelemetry, RackHotendTempState, RackStatus, RackType, SdcardState, TelemetryReport,
+    VirtualTray, XcamDetector, XcamSensitivity, XcamTelemetry, is_developer_mode,
 };
 pub use telemetry::{HeaterTemps, NozzleTemps, hex_bit, unpack_temperature};
 pub use version::{VersionInfo, VersionModule};
