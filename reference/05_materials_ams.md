@@ -314,6 +314,8 @@ The integer values within the flat `ams_mapping` array represent absolute physic
 ##### External Spool Flat-Mapping Restrictions
 The flat `ams_mapping` array cannot accept absolute external spool IDs (`254` or `255`). To print from an external spool, the flat array must assign `-1` (unmapped) to the respective index, and let the structured `ams_mapping2` array handle specific external routing. Passing virtual external spool IDs directly into the flat array triggers a `"Failed to get AMS mapping table"` exception (such as error `0700_8012` or `07FF_8012`) on the motion board.
 
+**A rack printer's other external inputs keep their id.** On the H3C (`247..=255`) and P3C (`249..=255`), BambuStudio `SelectMachineDialog::get_ams_mapping_result` (`SelectMachine.cpp`) writes each pick's `tray_id` into the flat array, and rewrites only `VIRTUAL_TRAY_MAIN_ID`/`VIRTUAL_TRAY_DEPUTY_ID` (255/254) to `-1`. For an external tray, `_parse_tray_info` (`DeviceCore/DevMapping.cpp`) sets that `tray_id` to the input's own id, so input 248 goes out as `248`, with `{ams_id: 248, slot_id: 0}` in `ams_mapping2`. bambuddy's dispatch (`bambu_mqtt.py`, the rack-input branch) sends `-1` instead, with a comment claiming that's what Studio sends. That claim contradicts BambuStudio's source. bambino follows BambuStudio, the authoritative source (#698). Neither source records what the firmware does with `-1` there.
+
 #### Structured `ams_mapping2` Array
 The `"ams_mapping2"` parameter is a JSON array of structured objects that maintains a direct 1-to-1 index pairing with `"ams_mapping"`. It defines detailed unit and slot routing:
 

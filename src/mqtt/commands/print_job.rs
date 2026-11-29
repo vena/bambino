@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ams::ids::{
     AMS_EXTERNAL_INPUT_ID_MIN, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
-    normalize_ams_unit_id,
+    is_external_spool_id, normalize_ams_unit_id,
 };
 use crate::ams::mapping::{AmsMapping2Entry, MaterialSource, flat_channel_id_for_entry};
 use crate::ams::{
@@ -44,14 +44,27 @@ use super::ClampedTaskId;
 /// `0700_8012`/`07FF_8012` error (`reference/05_materials_ams.md`, "External Spool Flat-Mapping
 /// Restrictions").
 ///
+/// `keep_input` also keeps an external input id. A rack printer's `247..=253` goes out as its own
+/// id, as BambuStudio's `SelectMachineDialog::get_ams_mapping_result` (`SelectMachine.cpp`)
+/// writes it, which turns only `254`/`255` into `-1` (#698).
+///
 /// Called from both `PrintJobConfig::with_ams` and `ProjectFileRequest::from_config`: the
 /// builder is only a convenience, and `from_config` is the actual enforcement point, since
 /// `ams_mapping` is a public field on a struct that is not `#[non_exhaustive]` (issue #120).
-fn sanitize_flat_mapping(mapping: Vec<i32>, ctx: &str) -> Vec<i32> {
+/// `with_ams` has no model, so it keeps every `247..=253`. `from_config` keeps only the model's
+/// own inputs.
+fn sanitize_flat_mapping(
+    mapping: Vec<i32>,
+    ctx: &str,
+    keep_input: impl Fn(u8) -> bool,
+) -> Vec<i32> {
     mapping
         .into_iter()
         .map(|v| {
-            if v == -1 || crate::ams::mapping::is_physical_flat_channel(v) {
+            if v == -1
+                || crate::ams::mapping::is_physical_flat_channel(v)
+                || u8::try_from(v).is_ok_and(|id| is_rack_input_id(id) && keep_input(id))
+            {
                 v
             } else {
                 log::warn!("{ctx}: out-of-range flat channel id {v}, mapping to -1 (unmapped)");
@@ -59,6 +72,23 @@ fn sanitize_flat_mapping(mapping: Vec<i32>, ctx: &str) -> Vec<i32> {
             }
         })
         .collect()
+}
+
+/// Whether `id` is a per-hotend external input outside the legacy `254`/`255`: `247..=253`.
+fn is_rack_input_id(id: u8) -> bool {
+    id >= AMS_EXTERNAL_INPUT_ID_MIN && !is_external_spool_id(id)
+}
+
+/// The flat `ams_mapping` channel for `entry` on `quirks`'s model.
+///
+/// As [`flat_channel_id_for_entry`], except that one of the model's own inputs `247..=253` is
+/// its own id rather than `-1`, as BambuStudio's `get_ams_mapping_result` sends it (#698).
+fn flat_channel_for_model(entry: &AmsMapping2Entry, quirks: &crate::quirks::ModelQuirks) -> i32 {
+    if is_rack_input_id(entry.ams_id) && quirks.is_external_spool_id(entry.ams_id) {
+        i32::from(entry.ams_id)
+    } else {
+        flat_channel_id_for_entry(entry)
+    }
 }
 
 /// Tri-state calibration setting: force every print, skip entirely, or let the firmware decide
@@ -449,10 +479,14 @@ impl PrintJobConfig {
 
     /// Enables AMS and sets the flat slot-mapping array (`ams_mapping`).
     ///
-    /// Values outside the documented flat channel space (`0..=15` standard AMS, `128..=135`
-    /// AMS-HT, or `-1` unmapped) are folded to `-1` with a `log::warn!` — firmware rejects
-    /// out-of-range values (254/255 in particular) with a visible error (`0700_8012`/
-    /// `07FF_8012`; `reference/05_materials_ams.md`, "External Spool Flat-Mapping Restrictions").
+    /// Values outside the documented flat channel space are folded to `-1` with a `log::warn!`.
+    /// The space is `0..=15` standard AMS, `28..=36` AMS 3H, `37..=43` AMS 3P, `128..=135`
+    /// AMS-HT, and `-1` unmapped. Firmware rejects out-of-range values (254/255 in particular)
+    /// with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
+    /// Spool Flat-Mapping Restrictions").
+    ///
+    /// A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
+    /// on a model that has that input, and sends `-1` elsewhere (#698).
     /// The `with_ams_mapping2`-derived path
     /// already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
     /// (issue #56).
@@ -465,7 +499,11 @@ impl PrintJobConfig {
     /// Replaces any mapping set by [`with_ams_mapping2`](Self::with_ams_mapping2).
     #[must_use]
     pub fn with_ams(mut self, mapping: Vec<i32>) -> Self {
-        self.ams = Some(AmsSource::Flat(sanitize_flat_mapping(mapping, "with_ams")));
+        self.ams = Some(AmsSource::Flat(sanitize_flat_mapping(
+            mapping,
+            "with_ams",
+            |_| true,
+        )));
         self
     }
 
@@ -833,11 +871,16 @@ impl ProjectFileRequest {
         };
         let mapping = match (&config.ams, &mapping2) {
             _ if !use_ams => AmsMappingTable::Inactive,
-            (_, Some(mapping2)) => {
-                AmsMappingTable::Active(mapping2.iter().map(flat_channel_id_for_entry).collect())
-            }
+            (_, Some(mapping2)) => AmsMappingTable::Active(
+                mapping2
+                    .iter()
+                    .map(|entry| flat_channel_for_model(entry, quirks))
+                    .collect(),
+            ),
             (Some(AmsSource::Flat(flat)), _) => {
-                AmsMappingTable::Active(sanitize_flat_mapping(flat.clone(), "from_config"))
+                AmsMappingTable::Active(sanitize_flat_mapping(flat.clone(), "from_config", |id| {
+                    quirks.is_external_spool_id(id)
+                }))
             }
             _ => AmsMappingTable::Inactive,
         };
@@ -1422,9 +1465,9 @@ mod tests {
     fn sanitize_flat_mapping_keeps_ams_3h_channels() {
         // The AMS 3H's flat channels are its global tray ids 28..=36.
         let kept: Vec<i32> = (28..=36).collect();
-        assert_eq!(sanitize_flat_mapping(kept.clone(), "test"), kept);
+        assert_eq!(sanitize_flat_mapping(kept.clone(), "test", |_| true), kept);
         assert_eq!(
-            sanitize_flat_mapping(vec![27, 44, 28, 254], "test"),
+            sanitize_flat_mapping(vec![27, 44, 28, 254], "test", |_| true),
             vec![-1, -1, 28, -1]
         );
     }
@@ -1433,9 +1476,9 @@ mod tests {
     fn sanitize_flat_mapping_keeps_ams_3p_channels() {
         // The AMS 3P's flat channels are its global tray ids 37..=43.
         let kept: Vec<i32> = (37..=43).collect();
-        assert_eq!(sanitize_flat_mapping(kept.clone(), "test"), kept);
+        assert_eq!(sanitize_flat_mapping(kept.clone(), "test", |_| true), kept);
         assert_eq!(
-            sanitize_flat_mapping(vec![36, 44, 37], "test"),
+            sanitize_flat_mapping(vec![36, 44, 37], "test", |_| true),
             vec![36, -1, 37]
         );
     }

@@ -222,6 +222,50 @@ mod tests {
     }
 
     #[test]
+    fn test_rack_external_inputs_keep_their_id_in_the_flat_mapping() {
+        // #698: BambuStudio's `get_ams_mapping_result` turns only 254/255 into -1, so a rack
+        // printer's input 248 goes out as 248. Another model has no input 248, so it stays -1.
+        let base =
+            || PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let entries = vec![
+            crate::ams::AmsMapping2Entry {
+                ams_id: 248,
+                slot_id: 0,
+            },
+            crate::ams::AmsMapping2Entry {
+                ams_id: 255,
+                slot_id: 0,
+            },
+            crate::ams::AmsMapping2Entry {
+                ams_id: 32,
+                slot_id: 1,
+            },
+        ];
+        let flat = |model: PrinterModel, config: &PrintJobConfig| {
+            let json =
+                serde_json::to_value(ProjectFileRequest::from_config(config, 1, model)).unwrap();
+            json["print"]["ams_mapping"].clone()
+        };
+        let structured = base().with_ams_mapping2(entries);
+        assert_eq!(
+            flat(PrinterModel::H3C, &structured),
+            serde_json::json!([248, -1, 29])
+        );
+        let raw = base().with_ams(vec![248, 255, 29]);
+        assert_eq!(
+            flat(PrinterModel::H3C, &raw),
+            serde_json::json!([248, -1, 29])
+        );
+        // 248 is not a P3C input (249..=255). Channel 29 is model-free, so it passes as before.
+        assert_eq!(
+            flat(PrinterModel::P3C, &raw),
+            serde_json::json!([-1, -1, 29])
+        );
+        let raw = base().with_ams(vec![248, 0]);
+        assert_eq!(flat(PrinterModel::H2D, &raw), serde_json::json!([-1, 0]));
+    }
+
+    #[test]
     fn test_ams_mapping_all_external_spool_overrides_use_ams_false_single_nozzle() {
         // reference/05_materials_ams.md [REF-AMS-USEAMS]: on single-nozzle printers, dispatching
         // `use_ams: true` when every mapped filament is actually on the external spool

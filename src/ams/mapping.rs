@@ -80,8 +80,13 @@ pub enum MaterialSource {
     /// external tray (`DevMapping.cpp`, `try_add` with `slot_id` 0). Build it through
     /// [`ModelQuirks::external_input_source`](crate::quirks::ModelQuirks::external_input_source),
     /// which checks the id against the model; this enum has no model, so an id below `247`, the
-    /// lowest any model reports, becomes the unmapped entry. Like every external spool, the
-    /// flat `ams_mapping` carries `-1` for it.
+    /// lowest any model reports, becomes the unmapped entry.
+    ///
+    /// In the flat `ams_mapping`, `254`/`255` carry `-1` like every external spool. A rack input
+    /// `247..=253` carries its own id when the job is built for a model that has it (#698,
+    /// BambuStudio `get_ams_mapping_result`). [`flat_channel_id`](Self::flat_channel_id) has no
+    /// model, so it answers `-1`.
+    /// `ProjectFileRequest::from_config` applies the model's rule.
     ExternalInput {
         /// The input's `vir_slot` id, `247..=255` on the H3C.
         ams_id: u8,
