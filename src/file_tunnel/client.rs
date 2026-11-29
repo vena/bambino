@@ -42,8 +42,12 @@ pub(crate) const FILE_TUNNEL_READ_TIMEOUT_SECS: u64 = 30;
 pub(crate) const FILE_TUNNEL_WRITE_TIMEOUT_SECS: u64 = 30;
 /// Frames skipped while waiting for one reply (notifies, stale replies) before the session is declared desynced.
 const MAX_SKIPPED_FRAMES: usize = 64;
-/// Frames skipped while waiting for a `TASK_CANCEL` reply: the abandoned stream's in-flight fragments come first.
+/// Frames skipped, per reply read, because their `sequence` belongs to a cancelled stream or to a
+/// cancel's own reply: the cancelled stream's in-flight fragments can be many. Counted apart from
+/// [`MAX_SKIPPED_FRAMES`].
 const CANCEL_MAX_SKIPPED_FRAMES: usize = 256;
+/// Most stale sequences remembered at once; the oldest is dropped when a new one would exceed it.
+const MAX_STALE_SEQUENCES: usize = 16;
 /// `mem:/` index of a member of the running job's `.3mf` (Studio's `PrinterFileSystem::GetPickImage`).
 pub(crate) const MEM_PROJECT_FILE_INDEX: u32 = 16;
 /// The command name a running-job member read reports in its errors.
@@ -58,7 +62,9 @@ const HANDSHAKE_MAX_FRAME_PAYLOAD: usize = 1024;
 /// request would misread. The client then sets `poisoned`; every public method returns
 /// [`Error::ProtocolViolation`] after that, and the only way back is a new connection. A stream
 /// the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL` instead,
-/// and poisons the session only if the cancel gets no answer. A failure `result` the printer
+/// as Studio does: the cancel is sent without waiting for its reply, and the cancelled stream's
+/// late frames and the cancel's reply are discarded by `sequence` during later reads. Only a
+/// failure to send the cancel poisons the session. A failure `result` the printer
 /// sends in full (`FILE_NO_EXIST`) is [`Error::TunnelReply`] and leaves the session usable.
 ///
 /// **Timer.** Every method takes the timer that bounds its reads and writes, as the camera
@@ -82,6 +88,8 @@ pub struct FileTunnelClient<S: AsyncIo> {
     frame_seq: u32,
     /// The JSON `sequence` of the next request; `0` belongs to the setup frame.
     next_sequence: u32,
+    /// Sequences of cancelled streams and of cancels, whose frames later reads discard (bounded).
+    stale_sequences: Vec<u32>,
     poisoned: bool,
 }
 
@@ -251,6 +259,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             max_frame_payload: super::DEFAULT_MAX_FRAME_PAYLOAD,
             frame_seq,
             next_sequence: 1,
+            stale_sequences: Vec::new(),
             poisoned: false,
         })
     }
@@ -323,7 +332,10 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             .await
     }
 
-    /// [`read_reply_frame`](Self::read_reply_frame) with its own budget of skipped frames.
+    /// [`read_reply_frame`](Self::read_reply_frame) with its own budget of unrelated skipped frames.
+    ///
+    /// A frame whose `sequence` is in `stale_sequences` is skipped against a separate budget of
+    /// [`CANCEL_MAX_SKIPPED_FRAMES`]; a terminal one (any `result` but `CONTINUE`) retires its sequence.
     async fn read_reply_frame_within<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -331,7 +343,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         sequence: u32,
         max_skipped: usize,
     ) -> Result<Vec<u8>, Error> {
-        for _ in 0..=max_skipped {
+        let mut skipped = 0usize;
+        let mut stale_skipped = 0usize;
+        loop {
             let (header, payload) = match read_frame(
                 &mut self.stream,
                 timer,
@@ -361,56 +375,65 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             if head.sequence == Some(sequence) && head.cmdtype.is_none_or(|c| c == cmdtype) {
                 return Ok(payload);
             }
+            if let Some(stale) = head.sequence.filter(|s| self.stale_sequences.contains(s)) {
+                if head.result != Some(result::CONTINUE) {
+                    self.stale_sequences.retain(|s| *s != stale);
+                }
+                log::debug!("file tunnel discarded a frame of cancelled sequence {stale}");
+                stale_skipped += 1;
+                if stale_skipped > CANCEL_MAX_SKIPPED_FRAMES {
+                    return self.poison(Error::ProtocolViolation(
+                        format!(
+                            "file tunnel sent {CANCEL_MAX_SKIPPED_FRAMES} frames of a cancelled stream without answering"
+                        )
+                        .into(),
+                    ));
+                }
+                continue;
+            }
             log::debug!(
                 "file tunnel skipped a stale frame (cmdtype {:?}, sequence {:?}) waiting for {cmdtype}/{sequence}",
                 head.cmdtype,
                 head.sequence
             );
+            skipped += 1;
+            if skipped > max_skipped {
+                return self.poison(Error::ProtocolViolation(
+                    format!("file tunnel sent {max_skipped} unrelated frames without answering")
+                        .into(),
+                ));
+            }
         }
-        self.poison(Error::ProtocolViolation(
-            format!("file tunnel sent {max_skipped} unrelated frames without answering").into(),
-        ))
     }
 
     /// Stops an unfinished streamed reply with `TASK_CANCEL`, as Studio's `CancelRequest` does, so the session stays usable.
     ///
-    /// Frames of the abandoned stream that arrive before the cancel's reply are skipped as stale.
-    /// If the cancel can't be sent or answered, the session is poisoned instead.
+    /// Like Studio, this does not wait for the cancel's reply: it records the stream's `sequence` and
+    /// the cancel's own as stale, and later reads discard their frames by `sequence`. Only a failure
+    /// to send the cancel poisons the session (`send_request` does that itself).
     async fn abandon<T: TimerProvider>(&mut self, timer: &T, sequence: u32) {
         let tasks = [sequence];
-        let cancelled = match self
+        let sent = self
             .send_request(
                 timer,
                 cmd::TASK_CANCEL,
                 &TaskCancelReq { tasks: &tasks },
                 &[],
             )
-            .await
-        {
-            Ok(cancel_seq) => {
-                match self
-                    .read_reply_frame_within(
-                        timer,
-                        cmd::TASK_CANCEL,
-                        cancel_seq,
-                        CANCEL_MAX_SKIPPED_FRAMES,
-                    )
-                    .await
-                {
-                    Ok(payload) => {
-                        let (json, _) = p::split_payload(&payload);
-                        p::parse_envelope::<IgnoredAny>(json, "TASK_CANCEL")
-                            .is_ok_and(|env| env.result == Some(result::SUCCESS))
-                    }
-                    Err(_) => false,
-                }
-            }
-            Err(_) => false,
-        };
-        if !cancelled {
-            log::debug!("file tunnel could not cancel sequence {sequence}; session poisoned");
-            self.poisoned = true;
+            .await;
+        self.mark_stale(sequence);
+        match sent {
+            Ok(cancel_seq) => self.mark_stale(cancel_seq),
+            Err(_) => log::debug!("file tunnel could not send the cancel of sequence {sequence}"),
         }
+    }
+
+    /// Remembers a sequence whose frames are to be discarded, dropping the oldest past the cap.
+    fn mark_stale(&mut self, sequence: u32) {
+        if self.stale_sequences.len() >= MAX_STALE_SEQUENCES {
+            self.stale_sequences.remove(0);
+        }
+        self.stale_sequences.push(sequence);
     }
 
     /// Sends a single-reply request and parses its reply body.
@@ -507,7 +530,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// and the MD5 of the bytes must match the final frame's `file_md5`. A mismatch is reported
     /// after `sink` has seen every byte, so a caller writing to storage should treat its output as
     /// provisional until this returns `Ok`. An error from `sink` stops the transfer: the client
-    /// cancels the rest with `TASK_CANCEL`, and poisons the session only if that fails.
+    /// cancels the rest with `TASK_CANCEL` without waiting for its reply, and poisons the session
+    /// only if the cancel can't be sent.
     pub async fn download<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -535,7 +559,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// (`PartSkipDialog::DownloadPartsFile`). A member larger than `max_bytes` is refused before
     /// any of it is buffered. A member the printer doesn't have is refused with
     /// [`Error::TunnelReply`]; Studio treats every refusal here as "no such file". The client
-    /// cancels whatever the printer would still send, and poisons the session only if that fails.
+    /// cancels whatever the printer would still send, without waiting for the reply, and poisons the
+    /// session only if the cancel can't be sent.
     pub async fn read_running_job_member<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -1586,7 +1611,13 @@ mod tests {
                 .await,
             Err(Error::TunnelReply { result: 2, .. })
         ));
-        assert!(client.is_poisoned());
+        // The stream is cancelled without waiting for a reply, so the session stays usable.
+        assert!(!client.is_poisoned());
+        let sent = written_frames(client.stream());
+        assert_eq!(
+            core::str::from_utf8(&sent[3].1).unwrap(),
+            r#"{"mtype":12289,"cmdtype":4096,"sequence":2,"req":{"tasks":[1]}}"#
+        );
     }
 
     fn listed(path: Option<&str>, storage: Option<&str>) -> TunnelFile {
@@ -1606,7 +1637,7 @@ mod tests {
                 r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":0,"total":8,"size":4}}"#,
                 b"abcd",
             ),
-            // A fragment already in flight when the cancel goes out, skipped as stale.
+            // A fragment already in flight when the cancel goes out, discarded by sequence.
             reply_with(
                 r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":4,"total":8,"size":4}}"#,
                 b"efgh",
@@ -1632,6 +1663,90 @@ mod tests {
             client.media_ability(&DummyTimer).await.unwrap(),
             vec!["emmc"]
         );
+    }
+
+    /// A download whose sink fails on the first fragment: the cancel goes out as sequence 2.
+    fn sink_failure_script(then: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        let mut frames = vec![reply_with(
+            r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":0,"total":8,"size":4}}"#,
+            b"abcd",
+        )];
+        frames.extend_from_slice(then);
+        frames
+    }
+
+    async fn fail_sink<S: AsyncIo>(client: &mut FileTunnelClient<S>) {
+        let err = client
+            .download(&DummyTimer, &listed(Some("/a"), None), |_| {
+                Err(Error::InvalidArgument("disk full".into()))
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)));
+    }
+
+    #[tokio::test]
+    async fn unanswered_cancel_does_not_poison_the_session() {
+        let mut client = connected(&sink_failure_script(&[reply(
+            r#"{"cmdtype":7,"result":0,"sequence":3,"reply":{"storage":["emmc"]}}"#,
+        )]))
+        .await;
+        fail_sink(&mut client).await;
+        assert!(!client.is_poisoned());
+        // The next request is answered although the cancel never was.
+        assert_eq!(
+            client.media_ability(&DummyTimer).await.unwrap(),
+            vec!["emmc"]
+        );
+        assert!(!client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn next_request_discards_late_frames_of_the_cancelled_stream_and_the_cancel_reply() {
+        let mut client = connected(&sink_failure_script(&[
+            reply_with(
+                r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":4,"total":8,"size":4}}"#,
+                b"efgh",
+            ),
+            reply(r#"{"cmdtype":4096,"result":0,"sequence":2,"reply":{"tasks":[1]}}"#),
+            reply_with(
+                r#"{"cmdtype":4,"result":0,"sequence":1,"reply":{"offset":8,"total":8,"size":0}}"#,
+                b"",
+            ),
+            reply(r#"{"cmdtype":7,"result":0,"sequence":3,"reply":{"storage":["emmc"]}}"#),
+        ]))
+        .await;
+        fail_sink(&mut client).await;
+        assert_eq!(
+            client.media_ability(&DummyTimer).await.unwrap(),
+            vec!["emmc"]
+        );
+        assert!(!client.is_poisoned());
+        // Both terminal frames retired their sequences; the cancelled stream's is gone.
+        assert!(client.stale_sequences.is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_frames_past_their_budget_poison_the_session() {
+        let mut script = Vec::new();
+        for _ in 0..=CANCEL_MAX_SKIPPED_FRAMES {
+            script.push(reply_with(
+                r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":4,"total":8,"size":4}}"#,
+                b"efgh",
+            ));
+        }
+        let mut client = connected(&sink_failure_script(&script)).await;
+        fail_sink(&mut client).await;
+        assert!(client.media_ability(&DummyTimer).await.is_err());
+        assert!(client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn failing_to_send_the_cancel_poisons_the_session() {
+        let mut client = connected(&[]).await;
+        client.stream = MockIo::failing(embedded_io_async::ErrorKind::BrokenPipe);
+        client.abandon(&DummyTimer, 1).await;
+        assert!(client.is_poisoned());
     }
 
     #[tokio::test]
