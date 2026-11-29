@@ -40,8 +40,10 @@ pub use hardware::{
     StoreSentFilesRequest, XcamControlRequest,
 };
 pub use print_job::{
-    AmsMappingTable, AmsSource, CalibrationMode, JobFileLocation, NozzleRack, PrintJobConfig,
-    ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
+    AmsMappingTable, AmsSource, AutoNozzleMappingPayload, AutoNozzleMappingReply,
+    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, CalibrationMode,
+    FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack, NozzleRouting,
+    PrintJobConfig, ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
 };
 pub use status::{GetAccessCodeRequest, GetVersionRequest, PushAllRequest};
 
@@ -794,6 +796,82 @@ mod tests {
                 .unwrap()
                 .contains("nozzle_mapping")
         );
+    }
+
+    #[test]
+    fn test_with_nozzle_mapping_truncates_and_sends_only_to_a_rack_model() {
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let long: Vec<i32> = (0..40).collect();
+        let with_mapping = config.clone().with_nozzle_mapping(long.clone());
+        assert_eq!(
+            with_mapping.nozzle_routing,
+            Some(NozzleRouting::Firmware(long[..32].to_vec()))
+        );
+
+        // Sent as it is, on every model with a rack.
+        for model in [PrinterModel::H2C, PrinterModel::H3C, PrinterModel::P3C] {
+            let request = ProjectFileRequest::from_config(&with_mapping, 1, model);
+            assert_eq!(
+                request.print.nozzle_mapping.as_deref(),
+                Some(&long[..32]),
+                "{model}"
+            );
+        }
+        // A model with no rack never gets one.
+        for model in [PrinterModel::P1S, PrinterModel::H2D] {
+            let request = ProjectFileRequest::from_config(&with_mapping, 1, model);
+            assert!(request.print.nozzle_mapping.is_none(), "{model}");
+            assert!(
+                !serde_json::to_string(&request)
+                    .unwrap()
+                    .contains("nozzle_mapping")
+            );
+        }
+        // An empty reply sends none.
+        let empty = config.clone().with_nozzle_mapping(Vec::new());
+        let request = ProjectFileRequest::from_config(&empty, 1, PrinterModel::H3C);
+        assert!(request.print.nozzle_mapping.is_none());
+    }
+
+    #[test]
+    fn test_the_last_nozzle_builder_wins() {
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let rack_last = config
+            .clone()
+            .with_nozzle_mapping(vec![16, 1])
+            .with_nozzle_rack(vec![0, 1], 17, PrinterModel::H2C)
+            .expect("17 is a rack position");
+        assert!(matches!(
+            rack_last.nozzle_routing,
+            Some(NozzleRouting::Rack(_))
+        ));
+        let h2c = ProjectFileRequest::from_config(&rack_last, 1, PrinterModel::H2C);
+        assert_eq!(h2c.print.nozzle_mapping.as_ref().map(|m| m.len()), Some(32));
+
+        let mapping_last = config
+            .with_nozzle_rack(vec![0, 1], 17, PrinterModel::H2C)
+            .expect("17 is a rack position")
+            .with_nozzle_mapping(vec![16, 1]);
+        assert_eq!(
+            mapping_last.nozzle_routing,
+            Some(NozzleRouting::Firmware(vec![16, 1]))
+        );
+        let h2c = ProjectFileRequest::from_config(&mapping_last, 1, PrinterModel::H2C);
+        assert_eq!(h2c.print.nozzle_mapping, Some(vec![16, 1]));
+    }
+
+    #[test]
+    fn test_with_nozzle_rack_still_refuses_h3c_and_names_the_replacement() {
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        for model in [PrinterModel::H3C, PrinterModel::P3C] {
+            match config.clone().with_nozzle_rack(vec![0, -1], 16, model) {
+                Err(crate::error::Error::InvalidArgument(message)) => {
+                    assert!(message.contains("get_auto_nozzle_mapping"), "{message}");
+                    assert!(message.contains("with_nozzle_mapping"), "{message}");
+                }
+                other => panic!("{model}: {other:?}"),
+            }
+        }
     }
 
     #[test]

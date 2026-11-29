@@ -143,6 +143,7 @@ fn fil(id: u32, kind: &str, color: &str) -> PlateFilament {
         tray_info_idx: "GFA00".into(),
         nozzle_diameter: None,
         nozzle_volume_type: None,
+        nozzle_groups: Vec::new(),
     }
 }
 
@@ -162,6 +163,8 @@ fn plate(filaments: Vec<PlateFilament>, maps: Option<Vec<u8>>) -> PlateFilaments
         filaments,
         filament_maps: maps,
         printer_model_id: None,
+        dynamic_nozzle_map: false,
+        nozzles: Vec::new(),
     }
 }
 

@@ -1,6 +1,8 @@
 //! Print job dispatch (file selection, AMS material mapping, plate/timelapse config).
 
 #[cfg(not(feature = "std"))]
+use alloc::collections::BTreeMap;
+#[cfg(not(feature = "std"))]
 use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};
@@ -8,15 +10,28 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use core::ops::RangeInclusive;
+#[cfg(feature = "std")]
+use std::collections::BTreeMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-use crate::ams::ids::{AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID};
-use crate::ams::mapping::{AmsMapping2Entry, flat_channel_id_for_entry};
-use crate::ams::{is_external_spool_safety_valid, is_external_spool_safety_valid_flat};
+use crate::ams::ids::{
+    AMS_EXTERNAL_INPUT_ID_MIN, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
+    normalize_ams_unit_id,
+};
+use crate::ams::mapping::{AmsMapping2Entry, MaterialSource, flat_channel_id_for_entry};
+use crate::ams::{
+    AmsMappingResult, is_external_spool_safety_valid, is_external_spool_safety_valid_flat,
+};
 use crate::error::Error;
+use crate::ftps::project::{PlateFilaments, SlicedNozzle};
 use crate::models::PrinterModel;
-use crate::quirks::NozzleLayout;
+use crate::quirks::{NozzleLayout, RACK_NOZZLE_ID_BASE};
+use crate::types::telemetry::{
+    AmsStatusReport, AmsTray, NozzleCollection, NozzleFlow, NozzleInfo, VirtualTray,
+    deserialize_permissive_opt_int, deserialize_permissive_opt_string,
+    deserialize_permissive_string,
+};
 
 use super::ClampedTaskId;
 
@@ -97,6 +112,11 @@ pub(crate) const RACK_FIXED_EXTRUDER_ID: i32 = 1;
 pub(crate) const RACK_RACK_EXTRUDER_ID: i32 = 0;
 /// Fixed length of the `nozzle_mapping` array on the wire, padded with `-1`.
 pub(crate) const RACK_WIRE_SLOTS: usize = 32;
+/// BambuStudio's `MAX_PHYSICAL_FILAMENT_COUNT`: the most filaments its printer protocol addresses.
+///
+/// It caps the `nozzle_mapping` a job sends and bounds the filament ids of a
+/// `get_auto_nozzle_mapping` request.
+pub(crate) const NOZZLE_MAPPING_MAX_ENTRIES: usize = 32;
 
 /// Returns whether `id` is a dock id in `ids`.
 fn rack_id_in_range(id: i32, ids: &RangeInclusive<u8>) -> bool {
@@ -123,7 +143,9 @@ fn rack_id_in_range(id: i32, ids: &RangeInclusive<u8>) -> bool {
 ///   slots, so one caller-given rack nozzle can't route its filaments. BambuStudio sends those
 ///   printers only the mapping their firmware returns for `get_auto_nozzle_mapping`
 ///   (`DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`), and no mapping when it has none
-///   (`SelectMachineDialog::on_send_print`);
+///   (`SelectMachineDialog::on_send_print`). bambino's equivalent is
+///   [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+///   with [`PrintJobConfig::with_nozzle_mapping`];
 /// - no slot actually needs the rack — BambuStudio omits `nozzle_mapping` for a fixed-hotend-only
 ///   plate, so this matches rather than naming a nozzle it need not name;
 /// - a slot names a carriage an H2C does not have, meaning the file was mapped for another
@@ -203,6 +225,21 @@ pub struct NozzleRack {
     /// the mounted hotend can change between slicing and dispatch, and bambino does not model
     /// rack telemetry.
     pub rack_nozzle_id: i32,
+}
+
+/// How a print job's `nozzle_mapping` is chosen: the H2C's rack routing, or what the printer's firmware returned.
+///
+/// Set by [`PrintJobConfig::with_nozzle_rack`] or [`PrintJobConfig::with_nozzle_mapping`]; the
+/// last of the two called wins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NozzleRouting {
+    /// The H2C's rack routing, resolved by [`resolve_rack_nozzle_mapping`].
+    Rack(NozzleRack),
+    /// A `mapping` the firmware returned for `get_auto_nozzle_mapping`, sent as `nozzle_mapping`
+    /// as it is, on a model with a nozzle rack.
+    ///
+    /// From [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping).
+    Firmware(Vec<i32>),
 }
 
 /// Where the printer finds a job's `.3mf`, which decides the start command's `url` [REF-MQTT-LIFECYCLE].
@@ -304,12 +341,12 @@ pub struct PrintJobConfig {
     pub nozzle_offset_cali: Option<CalibrationMode>,
     /// AMS routing; `None` prints from the external spool (`use_ams: false`).
     pub ams: Option<AmsSource>,
-    /// Tool-changer rack routing, set via [`PrintJobConfig::with_nozzle_rack`].
+    /// Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`] or [`PrintJobConfig::with_nozzle_mapping`].
     ///
     /// Only consulted on a model whose quirks report [`has_nozzle_rack`].
     ///
     /// [`has_nozzle_rack`]: crate::quirks::ModelQuirks::has_nozzle_rack
-    pub nozzle_rack: Option<NozzleRack>,
+    pub nozzle_routing: Option<NozzleRouting>,
     /// BambuStudio's per-job "Nozzles and filaments of the same type share the same PA profile" switch; `None` sends nothing.
     ///
     /// Set it with [`pa_profile_sharing`](Self::pa_profile_sharing), which describes the wire
@@ -365,7 +402,7 @@ impl PrintJobConfig {
             layer_inspect: true,
             nozzle_offset_cali: None,
             ams: None,
-            nozzle_rack: None,
+            nozzle_routing: None,
             pa_profile_shared_by_type: None,
             file_location: JobFileLocation::Card,
             sliced_for: SlicedFor::NotSupplied,
@@ -504,7 +541,11 @@ impl PrintJobConfig {
     ///   dock ids, rather than silently sending no mapping.
     /// - [`Error::InvalidArgument`] on a rack with no fixed hotend (H3C, P3C), where each hotend
     ///   feeds its own slots and one rack nozzle can't route the job: see
-    ///   [`resolve_rack_nozzle_mapping`].
+    ///   [`resolve_rack_nozzle_mapping`]. Ask the printer instead with
+    ///   [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+    ///   and pass the reply to [`with_nozzle_mapping`](Self::with_nozzle_mapping).
+    ///
+    /// Replaces any mapping set by [`with_nozzle_mapping`](Self::with_nozzle_mapping).
     pub fn with_nozzle_rack(
         mut self,
         slot_extruders: Vec<i32>,
@@ -519,7 +560,9 @@ impl PrintJobConfig {
             return Err(Error::InvalidArgument(
                 format!(
                     "{model} binds each rack hotend to its own slots, so a single rack nozzle \
-                     can't route its filaments: start the job without with_nozzle_rack"
+                     can't route its filaments: ask the printer with \
+                     PrinterClient::get_auto_nozzle_mapping and pass the reply to \
+                     PrintJobConfig::with_nozzle_mapping, or start the job without a mapping"
                 )
                 .into(),
             ));
@@ -536,11 +579,43 @@ impl PrintJobConfig {
                 .into(),
             ));
         }
-        self.nozzle_rack = Some(NozzleRack {
+        self.nozzle_routing = Some(NozzleRouting::Rack(NozzleRack {
             slot_extruders,
             rack_nozzle_id,
-        });
+        }));
         Ok(self)
+    }
+
+    /// Supplies the `nozzle_mapping` the printer's firmware chose, from [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping).
+    ///
+    /// `mapping` is the reply's `mapping`, one nozzle position per filament index, and is sent
+    /// as it is. Only the first 32 entries are kept, BambuStudio's `MAX_PHYSICAL_FILAMENT_COUNT`
+    /// cap in `SelectMachineDialog::on_send_print`. It is sent only to a model with a nozzle rack
+    /// ([`has_nozzle_rack`](crate::quirks::ModelQuirks::has_nozzle_rack)), and an empty one sends
+    /// none, which leaves the choice to the firmware.
+    ///
+    /// Single-source (BambuStudio) and unverified on hardware.
+    ///
+    /// Replaces any routing set by [`with_nozzle_rack`](Self::with_nozzle_rack).
+    #[must_use]
+    pub fn with_nozzle_mapping(mut self, mut mapping: Vec<i32>) -> Self {
+        mapping.truncate(NOZZLE_MAPPING_MAX_ENTRIES);
+        self.nozzle_routing = Some(NozzleRouting::Firmware(mapping));
+        self
+    }
+
+    /// The `extrude_cali_manual_mode` this job sends: `0` when same-type nozzles and filaments share a PA profile, `1` when they don't, `None` when the job doesn't say.
+    ///
+    /// Shared by `project_file` and the `get_auto_nozzle_mapping` request, which BambuStudio
+    /// gives the same value.
+    pub(crate) fn extrude_cali_manual_mode(&self) -> Option<i32> {
+        self.pa_profile_shared_by_type.map(|shared| {
+            if shared {
+                PA_PROFILE_SHARED_BY_TYPE
+            } else {
+                PA_PROFILE_EXACT_MATCH
+            }
+        })
     }
 
     /// Sets BambuStudio's per-job PA profile switch, sent as `extrude_cali_manual_mode`.
@@ -782,13 +857,22 @@ impl ProjectFileRequest {
         // Both inputs are required and the resolver declines rather than guesses — every path
         // that cannot name the right physical nozzle with confidence lands on `None`, which omits
         // the field and returns firmware to its own pick.
-        let nozzle_mapping = config.nozzle_rack.as_ref().and_then(|rack| {
-            resolve_rack_nozzle_mapping(
+        let nozzle_mapping = match &config.nozzle_routing {
+            Some(NozzleRouting::Rack(rack)) => resolve_rack_nozzle_mapping(
                 &rack.slot_extruders,
                 rack.rack_nozzle_id,
                 quirks.nozzle_layout(),
-            )
-        });
+            ),
+            // The firmware's own answer, sent as it is, but only to a printer that has a rack: a
+            // job for another model never asked for one, and BambuStudio sends none for an empty
+            // reply.
+            Some(NozzleRouting::Firmware(mapping))
+                if quirks.has_nozzle_rack() && !mapping.is_empty() =>
+            {
+                Some(mapping.clone())
+            }
+            _ => None,
+        };
 
         // subtask_id/project_id/task_id all share one value — bambuddy mints a
         // single fresh ID per submission and reuses it for all three; see ProjectFilePayload's
@@ -825,11 +909,508 @@ impl ProjectFileRequest {
                 // `ams_mapping2` array) — see [REF-MQTT-LIFECYCLE] for the firmware error
                 // (`0700_8012`) this shape causes.
                 ams_mapping2: mapping2.filter(|_| use_ams),
-                extrude_cali_manual_mode: config
-                    .pa_profile_shared_by_type
-                    .map(|shared| if shared { 0 } else { 1 }),
+                extrude_cali_manual_mode: config.extrude_cali_manual_mode(),
             },
         }
+    }
+}
+
+// ============================================================================
+// get_auto_nozzle_mapping
+// ============================================================================
+
+/// The `version` a version 1 `get_auto_nozzle_mapping` request names; version 0 sends none.
+const NOZZLE_MAPPING_VERSION_1: u32 = 1;
+/// The value of an `ams_mapping` entry no filament maps to, which the printer asks to be filled in.
+const AMS_MAPPING_UNSET: i32 = 0xFFFF;
+/// `extrude_cali_manual_mode` when same-type nozzles and filaments share a PA profile, BambuStudio's default.
+const PA_PROFILE_SHARED_BY_TYPE: i32 = 0;
+/// `extrude_cali_manual_mode` when a PA profile applies only to its exact filament and nozzle.
+const PA_PROFILE_EXACT_MATCH: i32 = 1;
+/// The `ams_mapping` entry of a filament that matched no tray: BambuStudio's `tray_id` for it.
+const AMS_MAPPING_UNMATCHED: i32 = -1;
+/// Shift that packs the unit id above the slot in an `ams_mapping` entry.
+const AMS_MAPPING_UNIT_SHIFT: u32 = 8;
+/// The `filament_seq` entry of a filament that never appears in the change sequence.
+const FILAMENT_SEQ_UNSET: i32 = -1;
+/// A `<nozzle>`'s `extruder_id` for the left extruder, as the file writes it (1-based).
+const NOZZLE_EXTRUDER_LEFT: u32 = 1;
+/// A `<nozzle>`'s `extruder_id` for the right extruder, as the file writes it (1-based).
+const NOZZLE_EXTRUDER_RIGHT: u32 = 2;
+/// A `fila_info` entry's `direction` for a nozzle on the left extruder.
+const DIRECTION_LEFT: u8 = 1;
+/// A `fila_info` entry's `direction` for a nozzle on the right extruder.
+const DIRECTION_RIGHT: u8 = 2;
+/// The bits of `nozzle.exist` are indexed by an entry's raw `id`, so only this many exist.
+const NOZZLE_EXIST_BITS: u8 = 32;
+/// Shift of the `stat` field that reports a hotend as abnormal or unknown.
+const NOZZLE_STAT_FAULT_SHIFT: u32 = 1;
+/// Mask of that field, two bits. `DevNozzle::IsNormal` wants it zero (`DevNozzleSystem.cpp`).
+const NOZZLE_STAT_FAULT_MASK: u32 = 0x3;
+/// An entry's `id` carries its position in the low nibble, as `NozzleInfo::is_rack_stored` reads it.
+const NOZZLE_ID_POSITION_MASK: u8 = 0xF;
+/// The `pos` of the main extruder's hotend, which `nozzle.tar_id` stands in for during a swap.
+const NOZZLE_POS_MAIN_EXTRUDER: i32 = 0;
+
+/// One `group_info` entry of a version 1 request: a logical nozzle group the slice used.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct NozzleGroupInfo {
+    /// The group id, a `<nozzle>`'s `id`.
+    pub id: u32,
+    /// The extruder, the file's 1-based `extruder_id`.
+    pub ext: u32,
+    /// The nozzle diameter in mm.
+    pub dia: f64,
+    /// The flow: `"Standard"`, `"High Flow"`, `"TPU Flow"` (BambuStudio's spelling) or `"E3D High Flow"`.
+    pub vol: &'static str,
+}
+
+/// One `fila_info` entry of a version 0 request: a filament and one nozzle group it prints with.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct FilamentNozzleInfo {
+    /// The project filament id, 1-based.
+    pub id: u32,
+    /// `1` for a nozzle on the left extruder, `2` otherwise.
+    pub direction: u8,
+    /// The nozzle's group id.
+    pub group: u32,
+    /// The nozzle diameter with two decimals, such as `"0.40"`.
+    pub nozzle_d: String,
+    /// The nozzle's flow, `"Standard"`, `"High Flow"`, `"TPU High Flow"`, `"TPU285"` or `"E3D High Flow"`; empty for a mixed one.
+    pub nozzle_v: String,
+    /// The `tray_info_idx` of the tray the filament matched, else the filament's own.
+    pub cate: String,
+    /// The matched tray's `tray_color`; empty when the filament matched none.
+    pub color: String,
+}
+
+/// One `nozzle_info` entry of a version 0 request: a hotend the printer reports as normal.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct HotendInfo {
+    /// The hotend's position: its carriage index, or `0x10` above its rack dock.
+    pub pos: i32,
+    /// The diameter with two decimals.
+    pub nozzle_d: String,
+    /// The flow, as in [`FilamentNozzleInfo::nozzle_v`]; empty when the hotend reports none.
+    pub nozzle_v: String,
+    /// The wear value.
+    pub wear: f32,
+    /// The `fila_id` of the filament in the hotend.
+    pub cate: String,
+    /// The `color_m` of the filament in the hotend.
+    pub color: String,
+}
+
+/// Payload of the `get_auto_nozzle_mapping` request, in either of its two versions.
+///
+/// Version 1 sends `version` and `group_info`; version 0 sends the rest and no `version`. Build
+/// it with [`AutoNozzleMappingRequest::v1`] or [`AutoNozzleMappingRequest::v0`]. Single-source
+/// (BambuStudio's `DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`) and unverified on
+/// hardware.
+#[derive(Debug, Clone, Serialize)]
+pub struct AutoNozzleMappingPayload {
+    /// Wire command name, always `"get_auto_nozzle_mapping"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// `1` for a version 1 request, absent for version 0.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<u32>,
+    /// Version 1: one entry per distinct nozzle group of the slice.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub group_info: Option<Vec<NozzleGroupInfo>>,
+    /// Version 0: the job's flow calibration, `0` off, `1` on, `2` auto.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub calibration: Option<i32>,
+    /// Version 0: the job's `extrude_cali_manual_mode`, or BambuStudio's default `0` (profiles shared by type) when the job sets none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extrude_cali_manual_mode: Option<i32>,
+    /// Version 0: the position in the change sequence each filament first appears at, indexed by
+    /// 1-based filament id, `-1` for one that doesn't; `[-1]` for no sequence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filament_seq: Option<Vec<i32>>,
+    /// Version 0: 33 entries indexed by 1-based filament id, `(ams_id << 8) | slot_id` for a matched filament, `-1` for an unmatched one and `65535` for an index no filament uses.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ams_mapping: Option<Vec<i32>>,
+    /// Version 0: one entry per filament and nozzle group it prints with.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fila_info: Option<Vec<FilamentNozzleInfo>>,
+    /// Version 0: the printer's hotends that report normal, carriage first, then rack.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_info: Option<Vec<HotendInfo>>,
+}
+
+/// Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE].
+///
+/// Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. Not in
+/// `ACK_CORRELATED_COMMANDS`: its reply is the answer, matched by `sequence_id` in
+/// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping).
+pub type AutoNozzleMappingRequest = super::Print<AutoNozzleMappingPayload>;
+
+/// What a version 0 `get_auto_nozzle_mapping` request is built from.
+///
+/// Every field is data the caller already holds, so [`AutoNozzleMappingRequest::v0`] does no I/O.
+#[derive(Debug, Clone, Copy)]
+pub struct AutoNozzleMappingV0Input<'a> {
+    /// The job the mapping is for, which supplies the flow calibration and PA switch.
+    pub job: &'a PrintJobConfig,
+    /// The plate's filaments and `<nozzle>` elements.
+    pub plate: &'a PlateFilaments,
+    /// The plate's filament change order, 1-based, from
+    /// [`read_filament_sequence`](crate::ftps::project::read_filament_sequence).
+    pub filament_sequence: &'a [u32],
+    /// The AMS mapping [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) found.
+    pub ams: &'a AmsMappingResult,
+    /// The cached AMS telemetry, which supplies the matched trays' preset and colour.
+    pub ams_report: Option<&'a AmsStatusReport>,
+    /// The cached external spools (`vir_slot`).
+    pub external_spools: &'a [VirtualTray],
+    /// The cached `device.nozzle` telemetry, which supplies `nozzle_info`.
+    pub nozzles: Option<&'a NozzleCollection>,
+}
+
+impl AutoNozzleMappingRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "get_auto_nozzle_mapping";
+
+    /// Builds a version 1 request from the plate's `<nozzle>` elements, `None` when it has none.
+    ///
+    /// BambuStudio's `CtrlGetAutoNozzleMappingV1`: one `group_info` entry per distinct group id,
+    /// in order. An entry with an empty diameter is skipped, and so is one whose volume type
+    /// BambuStudio can't name here (`TPU285`, `Hybrid`). The first nozzle of a group decides
+    /// whether the group is skipped.
+    #[must_use]
+    pub fn v1(plate: &PlateFilaments, sequence_id: impl Into<ClampedTaskId>) -> Option<Self> {
+        if plate.nozzles.is_empty() {
+            return None;
+        }
+        let mut seen: Vec<u32> = Vec::new();
+        let mut group_info = Vec::new();
+        for nozzle in &plate.nozzles {
+            if seen.contains(&nozzle.group_id) {
+                continue;
+            }
+            seen.push(nozzle.group_id);
+            if nozzle.diameter.is_empty() {
+                log::debug!("get_auto_nozzle_mapping: empty nozzle diameter, skipped");
+                continue;
+            }
+            let Some(vol) = group_volume(nozzle) else {
+                log::debug!(
+                    "get_auto_nozzle_mapping: volume type {:?} has no version 1 spelling, skipped",
+                    nozzle.volume_type
+                );
+                continue;
+            };
+            group_info.push(NozzleGroupInfo {
+                id: nozzle.group_id,
+                ext: nozzle.extruder_id,
+                dia: nozzle.diameter.trim().parse().unwrap_or_default(),
+                vol,
+            });
+        }
+        Some(Self {
+            print: AutoNozzleMappingPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                version: Some(NOZZLE_MAPPING_VERSION_1),
+                group_info: Some(group_info),
+                calibration: None,
+                extrude_cali_manual_mode: None,
+                filament_seq: None,
+                ams_mapping: None,
+                fila_info: None,
+                nozzle_info: None,
+            },
+        })
+    }
+
+    /// Builds a version 0 request, `None` where BambuStudio sends nothing.
+    ///
+    /// BambuStudio's `CtrlGetAutoNozzleMappingV0`. Nothing is sent when no `<nozzle>` is on the
+    /// right extruder (`extruder_id` 2), or when the AMS mapping is empty. A filament id outside
+    /// `1..=32` is left out of `ams_mapping` and `fila_info`, and out of `filament_seq`.
+    #[must_use]
+    pub fn v0(
+        input: &AutoNozzleMappingV0Input<'_>,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Option<Self> {
+        let uses_right_extruder = input
+            .plate
+            .nozzles
+            .iter()
+            .any(|n| n.extruder_id == NOZZLE_EXTRUDER_RIGHT);
+        if !uses_right_extruder || input.ams.matches.is_empty() {
+            return None;
+        }
+        Some(Self {
+            print: AutoNozzleMappingPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                version: None,
+                group_info: None,
+                calibration: Some(input.job.run_flow_calibration.as_wire_i32()),
+                // BambuStudio always sends it, from a switch that defaults to on (`0`), so an
+                // unset job sends that default rather than leaving it out as `project_file` does.
+                extrude_cali_manual_mode: Some(
+                    input
+                        .job
+                        .extrude_cali_manual_mode()
+                        .unwrap_or(PA_PROFILE_SHARED_BY_TYPE),
+                ),
+                filament_seq: Some(filament_seq(input.filament_sequence)),
+                ams_mapping: Some(ams_mapping_entries(input.ams)),
+                fila_info: Some(filament_nozzle_infos(input)),
+                nozzle_info: Some(input.nozzles.map(hotend_infos).unwrap_or_default()),
+            },
+        })
+    }
+}
+
+/// The `vol` of a version 1 `group_info` entry, `None` for a volume type that gets no entry.
+fn group_volume(nozzle: &SlicedNozzle) -> Option<&'static str> {
+    match slice_flow(nozzle) {
+        Some(NozzleFlow::Standard) => Some("Standard"),
+        Some(NozzleFlow::HighFlow) => Some("High Flow"),
+        // BambuStudio's own spelling, not the `TPU High Flow` of everything else.
+        Some(NozzleFlow::TpuHighFlow) => Some("TPU Flow"),
+        Some(NozzleFlow::E3dHighFlow) => Some("E3D High Flow"),
+        // `Hybrid` and `TPU285` are asserted against in BambuStudio and skipped.
+        Some(NozzleFlow::Tpu285) | None => None,
+    }
+}
+
+/// The flow of a `<nozzle>`'s `volume_type`: unknown text reads as standard, as BambuStudio's importer does, and `Hybrid` has none.
+fn slice_flow(nozzle: &SlicedNozzle) -> Option<NozzleFlow> {
+    let text = nozzle.volume_type.trim();
+    if text == NozzleFlow::HYBRID_VOLUME_TYPE {
+        return None;
+    }
+    Some(NozzleFlow::from_volume_type(text).unwrap_or(NozzleFlow::Standard))
+}
+
+/// `filament_seq`: the change-order index each 1-based filament id first appears at, `-1` for the gaps.
+fn filament_seq(sequence: &[u32]) -> Vec<i32> {
+    let mut first_at: [Option<i32>; NOZZLE_MAPPING_MAX_ENTRIES + 1] =
+        [None; NOZZLE_MAPPING_MAX_ENTRIES + 1];
+    let mut highest = 0usize;
+    for (index, &id) in sequence.iter().enumerate() {
+        // The file's ids are 1-based, which is already BambuStudio's `fila_id + 1`.
+        let slot = usize::try_from(id).unwrap_or(usize::MAX);
+        if !(1..=NOZZLE_MAPPING_MAX_ENTRIES).contains(&slot) {
+            log::debug!("get_auto_nozzle_mapping: filament id {id} is out of filament_seq range");
+            continue;
+        }
+        if first_at[slot].is_none() {
+            first_at[slot] = i32::try_from(index).ok();
+            highest = highest.max(slot);
+        }
+    }
+    first_at[..=highest]
+        .iter()
+        .map(|at| at.unwrap_or(FILAMENT_SEQ_UNSET))
+        .collect()
+}
+
+/// The 0-based index of 1-based filament `id` in the protocol's arrays, `None` when it is out of range.
+fn physical_filament(id: u32) -> Option<usize> {
+    let index = usize::try_from(id.checked_sub(1)?).ok()?;
+    (index < NOZZLE_MAPPING_MAX_ENTRIES).then_some(index)
+}
+
+/// The tray a mapped feed location is, from the cached telemetry.
+fn mapped_tray<'a>(
+    entry: &AmsMapping2Entry,
+    ams_report: Option<&'a AmsStatusReport>,
+    external_spools: &'a [VirtualTray],
+) -> Option<&'a AmsTray> {
+    if entry.ams_id >= AMS_EXTERNAL_INPUT_ID_MIN {
+        return external_spools
+            .iter()
+            .find(|tray| tray.id.trim().parse::<u8>() == Ok(entry.ams_id));
+    }
+    ams_report?.tray(normalize_ams_unit_id(entry.ams_id), entry.slot_id)
+}
+
+/// The `ams_mapping` array: `(ams_id << 8) | slot_id` per matched filament, `-1` per unmatched one.
+fn ams_mapping_entries(ams: &AmsMappingResult) -> Vec<i32> {
+    let mut entries = Vec::with_capacity(NOZZLE_MAPPING_MAX_ENTRIES + 1);
+    entries.resize(NOZZLE_MAPPING_MAX_ENTRIES + 1, AMS_MAPPING_UNSET);
+    for found in &ams.matches {
+        let Some(index) = physical_filament(found.filament_id) else {
+            log::debug!(
+                "get_auto_nozzle_mapping: filament id {} is out of ams_mapping range",
+                found.filament_id
+            );
+            continue;
+        };
+        entries[index + 1] = match found.source.map(|s| s.to_mapping2_entry()) {
+            Some(entry) if entry != AmsMapping2Entry::UNMAPPED => {
+                (i32::from(entry.ams_id) << AMS_MAPPING_UNIT_SHIFT) | i32::from(entry.slot_id)
+            }
+            _ => AMS_MAPPING_UNMATCHED,
+        };
+    }
+    entries
+}
+
+/// A diameter with two decimals; the text itself when it isn't a number, as BambuStudio's `s_get_diameter_str` returns it.
+fn diameter_text(raw: &str) -> String {
+    match raw.trim().parse::<f32>() {
+        Ok(diameter) => format!("{diameter:.2}"),
+        Err(_) => String::from(raw),
+    }
+}
+
+/// A flow's `nozzle_v` string, BambuStudio's `ToNozzleFlowString`: empty when there is none.
+fn flow_text(flow: Option<NozzleFlow>) -> String {
+    flow.map(NozzleFlow::volume_type)
+        .map(String::from)
+        .unwrap_or_default()
+}
+
+/// The `fila_info` array: one entry per mapped filament and nozzle group it prints with.
+fn filament_nozzle_infos(input: &AutoNozzleMappingV0Input<'_>) -> Vec<FilamentNozzleInfo> {
+    let mut infos = Vec::new();
+    for found in &input.ams.matches {
+        if physical_filament(found.filament_id).is_none() {
+            continue;
+        }
+        let Some(filament) = input
+            .plate
+            .filaments
+            .iter()
+            .find(|f| f.id == found.filament_id)
+        else {
+            continue;
+        };
+        let tray = found
+            .source
+            .map(|source: MaterialSource| source.to_mapping2_entry())
+            .filter(|entry| *entry != AmsMapping2Entry::UNMAPPED)
+            .and_then(|entry| mapped_tray(&entry, input.ams_report, input.external_spools));
+        let cate = tray
+            .and_then(|t| t.tray_info_idx.clone())
+            .unwrap_or_else(|| filament.tray_info_idx.clone());
+        let color = tray.and_then(|t| t.tray_color.clone()).unwrap_or_default();
+        for &group in &filament.nozzle_groups {
+            for nozzle in input.plate.nozzles.iter().filter(|n| n.group_id == group) {
+                infos.push(FilamentNozzleInfo {
+                    id: found.filament_id,
+                    direction: if nozzle.extruder_id == NOZZLE_EXTRUDER_LEFT {
+                        DIRECTION_LEFT
+                    } else {
+                        DIRECTION_RIGHT
+                    },
+                    group: nozzle.group_id,
+                    nozzle_d: diameter_text(&nozzle.diameter),
+                    nozzle_v: flow_text(slice_flow(nozzle)),
+                    cate: cate.clone(),
+                    color: color.clone(),
+                });
+            }
+        }
+    }
+    infos
+}
+
+/// Whether `info` is a hotend BambuStudio's `DevNozzle::IsNormal` accepts: it exists and reports no fault.
+fn hotend_is_normal(collection: &NozzleCollection, info: &NozzleInfo) -> bool {
+    // `IsExist`: the entry's raw `id` is a set bit of `exist`, and every entry exists when
+    // `exist` is absent.
+    let exists = collection
+        .exist
+        .is_none_or(|bits| info.id < NOZZLE_EXIST_BITS && (bits >> info.id) & 1 == 1);
+    let fault = (info.stat.unwrap_or_default() >> NOZZLE_STAT_FAULT_SHIFT) & NOZZLE_STAT_FAULT_MASK;
+    exists && fault == 0
+}
+
+/// The `nozzle_info` array: the carriage's hotends, then the rack's, each only if it reports normal.
+fn hotend_infos(collection: &NozzleCollection) -> Vec<HotendInfo> {
+    // Keyed by position, the last entry for a position winning, as BambuStudio's tables are.
+    let mut carriage: BTreeMap<u8, &NozzleInfo> = BTreeMap::new();
+    let mut rack: BTreeMap<u8, &NozzleInfo> = BTreeMap::new();
+    for info in collection.info.as_deref().unwrap_or_default() {
+        let table = if info.is_rack_stored() {
+            &mut rack
+        } else {
+            &mut carriage
+        };
+        table.insert(info.id & NOZZLE_ID_POSITION_MASK, info);
+    }
+    let tar_id = collection.tar_id.and_then(|id| i32::try_from(id).ok());
+    let positioned =
+        carriage
+            .into_iter()
+            .map(|(position, info)| (i32::from(position), info))
+            .chain(rack.into_iter().map(|(position, info)| {
+                (i32::from(position) + i32::from(RACK_NOZZLE_ID_BASE), info)
+            }));
+    positioned
+        .filter(|(_, info)| hotend_is_normal(collection, info))
+        .map(|(position, info)| HotendInfo {
+            // The firmware names the main extruder's hotend by `tar_id` while it swaps.
+            pos: match tar_id {
+                Some(tar) if position == NOZZLE_POS_MAIN_EXTRUDER => tar,
+                _ => position,
+            },
+            nozzle_d: format!("{:.2}", info.effective_diameter()),
+            nozzle_v: flow_text(info.flow()),
+            wear: info.wear.unwrap_or_default(),
+            cate: info.fila_id.clone().unwrap_or_default(),
+            color: info.color_m.clone().unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// A `get_auto_nozzle_mapping` reply, the whole `print` message.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoNozzleMappingResponse {
+    /// The reply's `print` object.
+    pub print: AutoNozzleMappingReply,
+}
+
+/// The `print` object of a `get_auto_nozzle_mapping` reply.
+///
+/// BambuStudio's `ParseAutoNozzleMapping` also reads `detail`, which is left out here.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AutoNozzleMappingReply {
+    /// Wire command name, `"get_auto_nozzle_mapping"`.
+    pub command: String,
+    /// The request's `sequence_id`, which pairs the reply with it.
+    #[serde(deserialize_with = "deserialize_permissive_string")]
+    pub sequence_id: String,
+    /// The verdict; `"fail"` and `"failed"` are refusals, which BambuStudio also treats as blocking.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
+    pub result: Option<String>,
+    /// The printer's free-text reason for a refusal.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
+    pub reason: Option<String>,
+    /// The printer's per-command error code.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
+    pub errno: Option<i32>,
+    /// The reply's `type`.
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "deserialize_permissive_opt_string"
+    )]
+    pub kind: Option<String>,
+    /// The version the reply answers.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
+    pub version: Option<i32>,
+    /// The nozzle position of each filament index; absent on a refusal.
+    #[serde(default)]
+    pub mapping: Option<Vec<i32>>,
+}
+
+impl AutoNozzleMappingReply {
+    /// Whether `result` is one of the refusals BambuStudio blocks Send on, `"fail"` or `"failed"`.
+    #[must_use]
+    pub fn is_failure(&self) -> bool {
+        self.result
+            .as_deref()
+            .is_some_and(|r| r.eq_ignore_ascii_case("fail") || r.eq_ignore_ascii_case("failed"))
     }
 }
 
@@ -872,5 +1453,293 @@ mod tests {
         );
         assert_eq!(internal.print.url, "brtc://emmc/job.gcode.3mf");
         assert_eq!(internal.print.file, "job.gcode.3mf");
+    }
+
+    // ------------------------------------------------------------------
+    // get_auto_nozzle_mapping
+    // ------------------------------------------------------------------
+
+    use crate::ams::FilamentMatch;
+    use crate::ftps::project::parse_slice_info;
+
+    fn wire(request: &AutoNozzleMappingRequest) -> serde_json::Value {
+        serde_json::from_slice(&serde_json::to_vec(request).unwrap()).unwrap()
+    }
+
+    fn parsed(text: &str) -> serde_json::Value {
+        serde_json::from_str(text).unwrap()
+    }
+
+    fn plate(xml: &str) -> PlateFilaments {
+        parse_slice_info(xml, 1).expect("plate 1")
+    }
+
+    fn job() -> PrintJobConfig {
+        PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "auto")
+    }
+
+    const V1_XML: &str = r##"<config><plate>
+        <metadata key="index" value="1"/>
+        <metadata key="enable_filament_dynamic_map" value="true"/>
+        <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+        <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="TPU High Flow"/>
+        <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="TPU High Flow"/>
+        <nozzle id="2" extruder_id="2" nozzle_diameter="0.4" volume_type="TPU285"/>
+        <nozzle id="3" extruder_id="2" nozzle_diameter="" volume_type="Standard"/>
+        <nozzle id="4" extruder_id="1" nozzle_diameter="0.8" volume_type="Hybrid"/>
+        <nozzle id="5" extruder_id="2" nozzle_diameter="0.4" volume_type="E3D High Flow"/>
+        <nozzle id="6" extruder_id="1" nozzle_diameter="0.4" volume_type="High Flow"/>
+    </plate></config>"##;
+
+    #[test]
+    fn v1_request_dedupes_groups_and_skips_what_studio_skips() {
+        let request = AutoNozzleMappingRequest::v1(&plate(V1_XML), 7u64).expect("has nozzles");
+        // No V0 fields, and `version` present. TPU285 (group 2), the empty diameter (group 3) and
+        // Hybrid (group 4) are skipped; group 1's duplicate is dropped; "TPU Flow" is Studio's
+        // own spelling.
+        assert_eq!(
+            wire(&request),
+            parsed(
+                r#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":"7","version":1,
+                "group_info":[
+                  {"id":0,"ext":1,"dia":0.4,"vol":"Standard"},
+                  {"id":1,"ext":2,"dia":0.6,"vol":"TPU Flow"},
+                  {"id":5,"ext":2,"dia":0.4,"vol":"E3D High Flow"},
+                  {"id":6,"ext":1,"dia":0.4,"vol":"High Flow"}]}}"#
+            )
+        );
+    }
+
+    #[test]
+    fn v1_request_sends_nothing_without_nozzles() {
+        let none = plate(r#"<config><plate><metadata key="index" value="1"/></plate></config>"#);
+        assert!(AutoNozzleMappingRequest::v1(&none, 1u64).is_none());
+    }
+
+    const V0_XML: &str = r##"<config><plate>
+        <metadata key="index" value="1"/>
+        <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+        <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="TPU High Flow"/>
+        <nozzle id="6" extruder_id="1" nozzle_diameter="0.4" volume_type="High Flow"/>
+        <filament id="1" tray_info_idx="GFA00" type="PLA" color="#FFFFFF" group_id="0,1"/>
+        <filament id="3" tray_info_idx="GFB00" type="PETG" color="#FF0000" group_id="6"/>
+        <filament id="5" tray_info_idx="GFC00" type="PLA" color="#00FF00"/>
+    </plate></config>"##;
+
+    fn found(filament_id: u32, source: Option<MaterialSource>) -> FilamentMatch {
+        FilamentMatch {
+            filament_id,
+            source,
+            distance: source.map(|_| 0.0),
+        }
+    }
+
+    fn ams_result() -> AmsMappingResult {
+        AmsMappingResult {
+            mapping2: Vec::new(),
+            matches: vec![
+                found(
+                    1,
+                    Some(MaterialSource::StandardAms {
+                        ams_id: 0,
+                        slot_id: 1,
+                    }),
+                ),
+                found(3, None),
+                // A filament with no slice nozzle contributes no `fila_info` entry.
+                found(
+                    5,
+                    Some(MaterialSource::StandardAms {
+                        ams_id: 1,
+                        slot_id: 2,
+                    }),
+                ),
+                // Outside BambuStudio's 32-filament range: left out of every array.
+                found(
+                    40,
+                    Some(MaterialSource::StandardAms {
+                        ams_id: 0,
+                        slot_id: 0,
+                    }),
+                ),
+            ],
+        }
+    }
+
+    fn ams_report() -> AmsStatusReport {
+        serde_json::from_str(
+            r#"{"ams":[{"id":"0","tray":[
+                {"id":"1","tray_info_idx":"GFA01","tray_color":"FF0000FF"}]}]}"#,
+        )
+        .expect("ams report")
+    }
+
+    fn collection(text: &str) -> NozzleCollection {
+        serde_json::from_str(text).expect("nozzle collection")
+    }
+
+    /// A carriage hotend 0 (standard), a faulted carriage hotend 1, a rack hotend 16
+    /// (high flow) and a rack position 17 the `exist` mask doesn't list.
+    const NOZZLES: &str = r#"{"exist":65539,"info":[
+        {"id":0,"type":"HS01-0.4","wear":0.0,"fila_id":"GFA00","color_m":"FFFFFFFF","stat":0},
+        {"id":1,"type":"HS01-0.4","wear":0.0,"stat":2},
+        {"id":16,"type":"HH01-0.6","wear":1.5,"fila_id":"GFB00","color_m":"FF0000FF","stat":0},
+        {"id":17,"type":"HS01-0.4","wear":0.0,"stat":0}]}"#;
+
+    fn v0_input<'a>(
+        job: &'a PrintJobConfig,
+        plate: &'a PlateFilaments,
+        sequence: &'a [u32],
+        ams: &'a AmsMappingResult,
+        report: &'a AmsStatusReport,
+        nozzles: &'a NozzleCollection,
+    ) -> AutoNozzleMappingV0Input<'a> {
+        AutoNozzleMappingV0Input {
+            job,
+            plate,
+            filament_sequence: sequence,
+            ams,
+            ams_report: Some(report),
+            external_spools: &[],
+            nozzles: Some(nozzles),
+        }
+    }
+
+    #[test]
+    fn v0_request_matches_the_studio_shape() {
+        let job = job().pa_profile_sharing(true);
+        let plate = plate(V0_XML);
+        let ams = ams_result();
+        let report = ams_report();
+        let nozzles = collection(NOZZLES);
+        let input = v0_input(&job, &plate, &[3, 1, 3], &ams, &report, &nozzles);
+        let request = AutoNozzleMappingRequest::v0(&input, 9u64).expect("sent");
+
+        // 33 entries: 65535 unless a filament maps there. Filament 1 is tray (0, 1), filament 3
+        // matched nothing (-1), filament 5 is (1, 2), and 40 is out of range.
+        let mut ams_mapping = vec![65535; 33];
+        ams_mapping[1] = 1;
+        ams_mapping[3] = -1;
+        ams_mapping[5] = (1 << 8) | 2;
+        let ams_mapping = serde_json::to_string(&ams_mapping).unwrap();
+
+        assert_eq!(
+            wire(&request),
+            parsed(&format!(
+                r#"{{"print":{{"command":"get_auto_nozzle_mapping","sequence_id":"9",
+                "calibration":1,"extrude_cali_manual_mode":0,
+                "filament_seq":[-1,1,-1,0],
+                "ams_mapping":{ams_mapping},
+                "fila_info":[
+                  {{"id":1,"direction":1,"group":0,"nozzle_d":"0.40","nozzle_v":"Standard","cate":"GFA01","color":"FF0000FF"}},
+                  {{"id":1,"direction":2,"group":1,"nozzle_d":"0.60","nozzle_v":"TPU High Flow","cate":"GFA01","color":"FF0000FF"}},
+                  {{"id":3,"direction":1,"group":6,"nozzle_d":"0.40","nozzle_v":"High Flow","cate":"GFB00","color":""}}],
+                "nozzle_info":[
+                  {{"pos":0,"nozzle_d":"0.40","nozzle_v":"Standard","wear":0.0,"cate":"GFA00","color":"FFFFFFFF"}},
+                  {{"pos":16,"nozzle_d":"0.60","nozzle_v":"High Flow","wear":1.5,"cate":"GFB00","color":"FF0000FF"}}]}}}}"#
+            ))
+        );
+    }
+
+    #[test]
+    fn v0_request_carries_the_jobs_calibration_and_defaults_an_unset_pa_switch() {
+        let plate = plate(V0_XML);
+        let ams = ams_result();
+        let report = ams_report();
+        let nozzles = collection(NOZZLES);
+        let job = job().flow_calibration(CalibrationMode::Auto);
+        let input = v0_input(&job, &plate, &[], &ams, &report, &nozzles);
+        let json = wire(&AutoNozzleMappingRequest::v0(&input, 1u64).unwrap());
+        assert_eq!(json["print"]["calibration"], 2);
+        // BambuStudio always sends the switch, defaulting to on (`0`).
+        assert_eq!(json["print"]["extrude_cali_manual_mode"], 0);
+        assert!(json["print"].get("version").is_none());
+        assert!(json["print"].get("group_info").is_none());
+        // No sequence at all is `[-1]`.
+        assert_eq!(json["print"]["filament_seq"], parsed("[-1]"));
+
+        let job = self::job().pa_profile_sharing(false);
+        let input = v0_input(&job, &plate, &[], &ams, &report, &nozzles);
+        let json = wire(&AutoNozzleMappingRequest::v0(&input, 1u64).unwrap());
+        assert_eq!(json["print"]["extrude_cali_manual_mode"], 1);
+    }
+
+    #[test]
+    fn v0_nozzle_info_substitutes_tar_id_for_the_main_extruder() {
+        let plate = plate(V0_XML);
+        let ams = ams_result();
+        let report = ams_report();
+        let job = job();
+        let swapping = collection(&NOZZLES.replacen("{\"exist\"", "{\"tar_id\":18,\"exist\"", 1));
+        let input = v0_input(&job, &plate, &[], &ams, &report, &swapping);
+        let json = wire(&AutoNozzleMappingRequest::v0(&input, 1u64).unwrap());
+        let pos: Vec<i64> = json["print"]["nozzle_info"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["pos"].as_i64().unwrap())
+            .collect();
+        // The carriage's position 0 is named by `tar_id`; the rack's 16 is not 0 and stays.
+        assert_eq!(pos, vec![18, 16]);
+    }
+
+    #[test]
+    fn v0_request_sends_nothing_where_studio_sends_nothing() {
+        let ams = ams_result();
+        let report = ams_report();
+        let nozzles = collection(NOZZLES);
+        let job = job();
+
+        // No `<nozzle>` on the right extruder (`extruder_id` 2).
+        let left_only = plate(
+            r#"<config><plate><metadata key="index" value="1"/>
+            <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+            </plate></config>"#,
+        );
+        let input = v0_input(&job, &left_only, &[], &ams, &report, &nozzles);
+        assert!(AutoNozzleMappingRequest::v0(&input, 1u64).is_none());
+
+        // An empty AMS mapping.
+        let plate = plate(V0_XML);
+        let empty = AmsMappingResult {
+            mapping2: Vec::new(),
+            matches: Vec::new(),
+        };
+        let input = v0_input(&job, &plate, &[], &empty, &report, &nozzles);
+        assert!(AutoNozzleMappingRequest::v0(&input, 1u64).is_none());
+    }
+
+    #[test]
+    fn filament_seq_marks_gaps_and_skips_out_of_range_ids() {
+        assert_eq!(filament_seq(&[]), vec![-1]);
+        assert_eq!(filament_seq(&[2, 2, 1]), vec![-1, 2, 0]);
+        // 0 and 33 are not filaments; 32 is the last.
+        let seq = filament_seq(&[0, 33, 32]);
+        assert_eq!(seq.len(), 33);
+        assert_eq!(seq[32], 2);
+        assert!(seq[..32].iter().all(|&at| at == -1));
+    }
+
+    #[test]
+    fn reply_parses_a_success_a_failure_and_loose_fields() {
+        let ok: AutoNozzleMappingResponse = serde_json::from_str(
+            r#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":"7","result":"success",
+            "errno":0,"type":"auto","version":1,"detail":{"x":1},"mapping":[16,0,-1]}}"#,
+        )
+        .unwrap();
+        assert!(!ok.print.is_failure());
+        assert_eq!(ok.print.mapping.as_deref(), Some(&[16, 0, -1][..]));
+        assert_eq!(ok.print.kind.as_deref(), Some("auto"));
+        assert_eq!(ok.print.version, Some(1));
+
+        let failed: AutoNozzleMappingResponse = serde_json::from_str(
+            r#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":7,"result":"failed",
+            "reason":"no nozzle","errno":"5"}}"#,
+        )
+        .unwrap();
+        assert!(failed.print.is_failure());
+        assert_eq!(failed.print.sequence_id, "7");
+        assert_eq!(failed.print.errno, Some(5));
+        assert!(failed.print.mapping.is_none());
     }
 }

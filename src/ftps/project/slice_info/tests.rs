@@ -41,6 +41,7 @@ fn test_parse_single_nozzle_plate() {
             tray_info_idx: "GFA00".into(),
             nozzle_diameter: None,
             nozzle_volume_type: None,
+            nozzle_groups: Vec::from([0]),
         }
     );
     // ids stay 1-based and gaps stay gaps: filament 2 isn't used on this plate.
@@ -495,4 +496,146 @@ fn test_group_id_splits_on_spaces_and_a_malformed_nozzle_is_skipped() {
         plate.filaments[0].nozzle_volume_type.as_deref(),
         Some("Standard")
     );
+}
+
+#[test]
+fn test_parse_reads_dynamic_nozzle_map_nozzles_and_groups() {
+    let xml = r##"<config>
+      <plate>
+        <metadata key="index" value="1"/>
+        <metadata key="enable_filament_dynamic_map" value="TRUE"/>
+        <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+        <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="High &amp; Odd"/>
+        <nozzle id=2 extruder_id="2"/>
+        <filament id="1" type="PLA" color="#FFFFFF" group_id="0,1"/>
+        <filament id="2" type="PLA" color="#FFFFFF" group_id="x 1"/>
+        <filament id="3" type="PLA" color="#FFFFFF"/>
+      </plate>
+      <plate>
+        <metadata key="index" value="2"/>
+        <metadata key="enable_filament_dynamic_map" value="false"/>
+      </plate>
+      <plate>
+        <metadata key="index" value="3"/>
+        <metadata key="enable_filament_dynamic_map" value="1"/>
+      </plate>
+      <plate>
+        <metadata key="index" value="4"/>
+      </plate>
+    </config>"##;
+    let plate = parse_slice_info(xml, 1).expect("plate 1");
+    assert!(plate.dynamic_nozzle_map);
+    // The malformed `<nozzle id=2 .../>` is skipped; the rest keep the file's text and order.
+    assert_eq!(plate.nozzles.len(), 2);
+    assert_eq!(plate.nozzles[0].group_id, 0);
+    assert_eq!(plate.nozzles[0].extruder_id, 1);
+    assert_eq!(plate.nozzles[0].diameter, "0.4");
+    assert_eq!(plate.nozzles[0].volume_type, "Standard");
+    assert_eq!(plate.nozzles[1].group_id, 1);
+    assert_eq!(plate.nozzles[1].extruder_id, 2);
+    assert_eq!(plate.nozzles[1].diameter, "0.6");
+    assert_eq!(plate.nozzles[1].volume_type, "High & Odd");
+    assert_eq!(plate.filaments[0].nozzle_groups, Vec::from([0, 1]));
+    assert_eq!(plate.filaments[1].nozzle_groups, Vec::from([1]));
+    assert!(plate.filaments[2].nozzle_groups.is_empty());
+
+    for (index, wanted) in [(2, false), (3, false), (4, false)] {
+        let other = parse_slice_info(xml, index).expect("plate");
+        assert_eq!(other.dynamic_nozzle_map, wanted, "plate {index}");
+        assert!(other.nozzles.is_empty(), "plate {index}");
+    }
+}
+
+const SEQUENCE_JSON: &str = r#"{
+  "plate_1": {"filament_sequence": [1, 3, 1, 2], "nozzle_sequence": [0, 1]},
+  "plate_2": {"sequence": [2, 1]},
+  "plate_3": {"filament_sequence": [4], "sequence": [9]},
+  "plate_4": {"nozzle_sequence": [0]}
+}"#;
+
+#[test]
+fn test_parse_filament_sequence_keys_and_missing_plate() {
+    assert_eq!(
+        parse_filament_sequence(SEQUENCE_JSON, 1).unwrap(),
+        Vec::from([1, 3, 1, 2])
+    );
+    // The older key, used when a plate has no `filament_sequence`.
+    assert_eq!(
+        parse_filament_sequence(SEQUENCE_JSON, 2).unwrap(),
+        Vec::from([2, 1])
+    );
+    // `filament_sequence` wins when both are there.
+    assert_eq!(
+        parse_filament_sequence(SEQUENCE_JSON, 3).unwrap(),
+        Vec::from([4])
+    );
+    // A plate with neither key, and a plate the file doesn't list.
+    assert!(
+        parse_filament_sequence(SEQUENCE_JSON, 4)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        parse_filament_sequence(SEQUENCE_JSON, 9)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn test_parse_filament_sequence_refuses_bad_json() {
+    for bad in [
+        "not json",
+        "",
+        r#"{"plate_1": {"filament_sequence": [1, "x"]}}"#,
+        r#"{"plate_1": {"filament_sequence": [-1]}}"#,
+    ] {
+        let result = parse_filament_sequence(bad, 1);
+        assert!(
+            matches!(result, Err(Error::ProtocolViolation(_))),
+            "{bad:?}: {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_read_filament_sequence_from_the_archive() {
+    let file = zip(
+        &[
+            ("Metadata/slice_info.config", 8, XML.as_bytes()),
+            (
+                "Metadata/filament_sequence.json",
+                8,
+                SEQUENCE_JSON.as_bytes(),
+            ),
+        ],
+        b"",
+    );
+    assert_eq!(
+        read_filament_sequence(&file[..], 2).await.expect("read"),
+        Vec::from([2, 1])
+    );
+    assert!(
+        read_filament_sequence(&file[..], 9)
+            .await
+            .expect("read")
+            .is_empty()
+    );
+
+    // No member: empty, where a missing `slice_info.config` is an error.
+    let without = zip(&[("Metadata/slice_info.config", 8, XML.as_bytes())], b"");
+    assert!(
+        read_filament_sequence(&without[..], 1)
+            .await
+            .expect("read")
+            .is_empty()
+    );
+    assert!(read_plate_filaments(&without[..], 1).await.is_ok());
+
+    // A member that isn't JSON is a protocol violation.
+    let broken = zip(&[("Metadata/filament_sequence.json", 0, b"{")], b"");
+    assert!(matches!(
+        read_filament_sequence(&broken[..], 1).await,
+        Err(Error::ProtocolViolation(_))
+    ));
 }

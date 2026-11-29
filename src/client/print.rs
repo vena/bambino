@@ -1,18 +1,23 @@
 #[cfg(not(feature = "std"))]
 use alloc::format;
 #[cfg(not(feature = "std"))]
-use alloc::string::String;
+use alloc::string::{String, ToString};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
 use super::{CommandHandle, PrinterClient};
+use crate::ams::AmsMappingResult;
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
+use crate::ftps::project::PlateFilaments;
 use crate::ftps::project::{SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, parse_sliced_for};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
-use crate::mqtt::commands::{IdleIgnoreScope, StandardCommand};
+use crate::mqtt::commands::{
+    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, IdleIgnoreScope,
+    StandardCommand,
+};
 use crate::mqtt::{JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
 use crate::quirks::Support;
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
@@ -468,6 +473,129 @@ where
         }
         self.dispatch(|seq| crate::mqtt::ProjectFileRequest::from_config(config, seq, model))
             .await
+    }
+
+    /// Asks the printer's firmware which nozzle each filament of `plate` should use, as BambuStudio does before it sends a job to a printer with a nozzle rack.
+    ///
+    /// Returns the reply's `mapping`, one nozzle position per filament index, for
+    /// [`PrintJobConfig::with_nozzle_mapping`]. The call sequence for a rack printer:
+    ///
+    /// 1. [`derive_ams_mapping`](Self::derive_ams_mapping), for `ams`.
+    /// 2. `get_auto_nozzle_mapping`.
+    /// 3. [`PrintJobConfig::with_nozzle_mapping`] with the result.
+    /// 4. [`start_print`](Self::start_print).
+    ///
+    /// **Single-source (BambuStudio's `DevNozzleMappingCtrl`) and unverified on hardware**: no
+    /// reply was ever captured. BambuStudio keeps Send disabled until this reply comes back, and
+    /// a `fail` reply blocks Send too. bambino doesn't enforce that: a job started without the
+    /// mapping leaves the choice to the firmware. The cached AMS, external spool and
+    /// `device.nozzle` telemetry are what the request reads, so poll telemetry first.
+    ///
+    /// Which request goes out follows `plate`: version 1 (the plate's nozzle groups) when
+    /// [`dynamic_nozzle_map`](PlateFilaments::dynamic_nozzle_map) is set, else version 0 (the
+    /// filament sequence, the AMS mapping and the hotends). `filament_sequence` is
+    /// [`read_filament_sequence`](crate::ftps::project::read_filament_sequence)'s result for the
+    /// plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`] and
+    /// [`AutoNozzleMappingRequest::v1`] for what each sends.
+    ///
+    /// `Ok(None)` means the printer wasn't asked, or didn't answer with a mapping, and the job
+    /// should go without one:
+    ///
+    /// - version 1 with no `<nozzle>` element on the plate;
+    /// - version 0 with no nozzle on the right extruder, or an empty `ams` mapping;
+    /// - a reply with no `mapping`, or an empty one (logged at `warn`).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] when this printer has no nozzle rack. Nothing is sent.
+    /// - [`Error::ProtocolViolation`] when the printer answers `result` `"fail"` or `"failed"`,
+    ///   carrying its `reason` and `errno`. The crate has no variant for a refused command that
+    ///   carries them, and the printer's reply is what broke the exchange.
+    /// - [`Error::Timeout`] when no reply with this request's `sequence_id` arrives within
+    ///   [`set_command_timeout`](Self::set_command_timeout).
+    pub async fn get_auto_nozzle_mapping(
+        &mut self,
+        job: &PrintJobConfig,
+        plate: &PlateFilaments,
+        filament_sequence: &[u32],
+        ams: &AmsMappingResult,
+    ) -> Result<Option<Vec<i32>>, Error> {
+        if !self.quirks().has_nozzle_rack() {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "get_auto_nozzle_mapping: {} has no nozzle rack",
+                    self.core.identity.model
+                )
+                .into(),
+            ));
+        }
+        let seq = self.next_sequence_id();
+        let request = if plate.dynamic_nozzle_map {
+            AutoNozzleMappingRequest::v1(plate, seq)
+        } else {
+            AutoNozzleMappingRequest::v0(
+                &AutoNozzleMappingV0Input {
+                    job,
+                    plate,
+                    filament_sequence,
+                    ams,
+                    ams_report: self.ams(),
+                    external_spools: self.vir_slot().unwrap_or(&[]),
+                    nozzles: self.device().and_then(|device| device.nozzle.as_ref()),
+                },
+                seq,
+            )
+        };
+        let Some(request) = request else {
+            log::debug!("get_auto_nozzle_mapping: nothing to ask, no request sent");
+            return Ok(None);
+        };
+        self.publish_request(&request).await?;
+
+        let expected_seq = seq.to_string();
+        let command = AutoNozzleMappingRequest::COMMAND;
+        let reply = self
+            .poll_until_command_timeout(|msg| {
+                let resp: AutoNozzleMappingResponse = match serde_json::from_slice(&msg.payload) {
+                    Ok(resp) => resp,
+                    Err(e) => {
+                        // Most frames on this topic are unrelated telemetry, so a parse failure
+                        // is normally just "not our message". One that *names* this command and
+                        // still fails would otherwise read as an unexplained timeout.
+                        if msg
+                            .payload
+                            .windows(command.len())
+                            .any(|w| w == command.as_bytes())
+                        {
+                            log::debug!("{command} reply failed to deserialize: {e}");
+                        }
+                        return None;
+                    }
+                };
+                (resp.print.command == command && resp.print.sequence_id == expected_seq)
+                    .then_some(resp.print)
+            })
+            .await?;
+
+        if reply.is_failure() {
+            return Err(Error::ProtocolViolation(
+                format!(
+                    "{command} refused: result {:?}, reason {:?}, errno {:?}",
+                    reply.result, reply.reason, reply.errno
+                )
+                .into(),
+            ));
+        }
+        match reply.mapping {
+            Some(mapping) if !mapping.is_empty() => Ok(Some(mapping)),
+            _ => {
+                log::warn!(
+                    "{command}: reply (result {:?}) carries no mapping, so the job goes without one",
+                    reply.result
+                );
+                Ok(None)
+            }
+        }
     }
 
     /// Finds what model an on-printer file was sliced for when the config doesn't say, through the file tunnel as BambuStudio does.

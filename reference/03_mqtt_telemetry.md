@@ -607,11 +607,46 @@ Passing an extruder index where a physical ID belongs is silently wrong rather t
 
 *   **The array is a fixed 32 entries**, padded with `-1` for slots the plate does not print — *not* the plate's filament count.
 *   **Omission is the correct failure mode.** BambuStudio omits `nozzle_mapping` entirely for a plate sliced for the fixed hotend only, and any client that cannot resolve the routing with confidence should do the same rather than guess. Firmware auto-pick is suboptimal; a wrong physical ID is destructive.
-*   **Not for a rack with no fixed hotend (H3C, P3C).** There each hotend feeds its own AMS slot and external input, so the H2C model of one rack carriage picking one nozzle does not apply. BambuStudio sends those printers only the mapping their firmware returns for `get_auto_nozzle_mapping` (`DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0`/`V1`, `ParseAutoNozzleMapping`, `DeviceCore/DevMappingNozzle.cpp`), and no `nozzle_mapping` when that result is empty (`SelectMachineDialog::on_send_print`, `SelectMachine.cpp`). bambino has not ported that request, so `PrintJobConfig::with_nozzle_rack` refuses these models and their jobs carry no `nozzle_mapping` (#699).
+*   **Not for a rack with no fixed hotend (H3C, P3C).** There each hotend feeds its own AMS slot and external input, so the H2C model of one rack carriage picking one nozzle does not apply. BambuStudio sends those printers only the mapping their firmware returns for `get_auto_nozzle_mapping` (`DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV0`/`V1`, `ParseAutoNozzleMapping`, `DeviceCore/DevMappingNozzle.cpp`), and no `nozzle_mapping` when that result is empty (`SelectMachineDialog::on_send_print`, `SelectMachine.cpp`). `PrintJobConfig::with_nozzle_rack` refuses these models (#699); the caller asks the printer with `PrinterClient::get_auto_nozzle_mapping` and passes the reply to `PrintJobConfig::with_nozzle_mapping` (see "Automatic Nozzle Mapping" below). A job that carries no mapping leaves the choice to the firmware.
 
 **Two prior claims here were wrong and are corrected above — re-read this table rather than trusting older notes.** Upstream initially had the extruder polarity inverted (fixed = `0`, rack = `1`), which dispatched a plate to the carriage that had not been levelled and printed its first layer in mid-air; it was corrected to fixed = `1`, rack = `0` (bambuddy `45dc139c`, 2026-08-14). Upstream also briefly derived the array length from the plate's filament count on the strength of a single 3-entry capture, then reverted to a fixed 32 after observing a real 3-filament project dispatch as 32 entries (`[16, 1, 18, -1 ×29]`, captured 2026-08-13); the 3-entry capture had been a calibration job, so its length tracked what Studio was doing rather than the filament count.
 
 **Verification source:** bambuddy's hardware-measured constants (`3954d3a7`, `45dc139c`, `dfeac792`, `ec26cba9`), cross-checked against their `ams_extruder_map` telemetry and native BambuStudio dispatch captures on the maintainer's H2C. **Not verified here — no H2C is available.** bambino implements this in `resolve_rack_nozzle_mapping`, gated by `ModelQuirks::has_nozzle_rack()`.
+
+###### Automatic Nozzle Mapping (`get_auto_nozzle_mapping`)
+**Single-source (BambuStudio, checked against `23a33758`) and unverified on hardware: no reply has been captured.** open-bamboo-networking's `research/12.14-nozzle-rack.md` documents the same request, also derived from BambuStudio's source. It is not in `ACK_CORRELATED_COMMANDS`: the reply is the answer, matched by `sequence_id` (`PrinterClient::get_auto_nozzle_mapping`).
+
+**When BambuStudio asks.** `SelectMachineDialog::CheckErrorSyncNozzleMappingResultV1`/`V0` (`SelectMachine.cpp`) run only when the nozzle rack is supported (H2C, H3C, P3C; bambino's `has_nozzle_rack()`), and not for a file already on the printer (`FROM_SDCARD_VIEW`).
+
+*   **Version 1** when the slice context's `support_dynamic_nozzle_map` is set. For a file that is the plate's `<metadata key="enable_filament_dynamic_map" value="true"/>` in `slice_info.config` (`ENABLE_FILAMENT_DYNAMIC_MAP_ATTR`, `bbs_3mf.cpp`).
+*   **Version 0** otherwise, and only if some slice nozzle is on the right extruder: no `<nozzle>` with `extruder_id="2"` means nothing is sent. Nothing is sent either for an empty AMS mapping.
+*   Until a reply arrives BambuStudio keeps Send disabled, and a reply with `result` `"fail"` or `"failed"` blocks it too. An empty `mapping` sends the job without one (`SelectMachineDialog::on_send_print` copies `mapping`, capped at 32 entries, into `task_nozzle_mapping`).
+
+**Version 1 request** (`DevNozzleMappingCtrl::CtrlGetAutoNozzleMappingV1`, `DeviceCore/DevMappingNozzle.cpp`):
+
+```json
+{"print": {"command": "get_auto_nozzle_mapping", "sequence_id": "<seq>", "version": 1,
+  "group_info": [{"id": 0, "ext": 1, "dia": 0.4, "vol": "Standard"}]}}
+```
+
+*   One `group_info` entry per distinct `<nozzle id>` (group id) of the plate, in file order. `ext` is the file's 1-based `extruder_id`, `dia` a JSON number.
+*   A nozzle with an empty `nozzle_diameter` is skipped. `vol` is `"High Flow"`, `"Standard"`, `"TPU Flow"` (BambuStudio's spelling for TPU high flow, not the `"TPU High Flow"` the file uses) or `"E3D High Flow"`. Any other volume type (`TPU285`, `Hybrid`) skips the entry; BambuStudio asserts on it. A group is decided by its first nozzle.
+*   Nothing is sent when the plate has no `<nozzle>`.
+
+**Version 0 request** (`CtrlGetAutoNozzleMappingV0`); it has no `version` field:
+
+| Field | Value |
+| :--- | :--- |
+| `calibration` | The job's flow calibration, `0` off, `1` on, `2` auto (`extrude_cali_flag`'s encoding). |
+| `extrude_cali_manual_mode` | The value `project_file` sends. Omitted by bambino when the job sets none. |
+| `filament_seq` | From `Metadata/filament_sequence.json`, key `plate_N` then `filament_sequence`, falling back to `sequence`, a list of 1-based ids (`_BBS_3MF_Importer`, `bbs_3mf.cpp`). Index `id` holds the position the filament first appears at; every other index up to the highest id is `-1`; ids outside `1..=32` are skipped. No sequence is `[-1]`. |
+| `ams_mapping` | 33 ints, all `65535` by default. Index `id` (1-based) holds `(ams_id << 8) \| slot_id` of the matched tray, or `-1` for a filament that matched none. |
+| `fila_info` | For each AMS-mapping entry and each slice nozzle in that filament's `group_id` list: `id` (1-based), `direction` (`1` for a nozzle on the left extruder, `extruder_id` 1 in the file, else `2`), `group`, `nozzle_d` (`"%.2f"`), `nozzle_v` (the file's volume type; empty for `Hybrid`), `cate` and `color`. A filament with no slice nozzle contributes none. |
+| `nozzle_info` | The carriage's hotends, then the rack's, each only if `DevNozzle::IsNormal` (`DevNozzleSystem.cpp`): it exists (its `id` is a set bit of `nozzle.exist`) and `(stat >> 1) & 0x3 == 0`. `pos` is `id & 0xF`, plus `0x10` for a rack hotend, and `nozzle.tar_id` replaces a `pos` of `0` while it is present. `nozzle_d` (`"%.2f"`), `nozzle_v` (`ToNozzleFlowString`, empty for no flow), `wear`, `cate` (the hotend's `fila_id`) and `color` (`color_m`). |
+
+`cate` and `color` in `fila_info` come from the AMS-mapping result, which `_assign_mapping_result_from_tray` (`DevMapping.cpp`) fills with the matched tray's `tray_info_idx` and colour. A filament that matched no tray keeps its own `tray_info_idx` and an empty colour.
+
+**Reply** (`ParseAutoNozzleMapping`): a `print` message with `command` `get_auto_nozzle_mapping` and the request's `sequence_id`. Fields: `result`, `reason`, `errno`, `detail`, `type`, `version`, and `mapping`, an int array from filament index to nozzle position. bambino reads all but `detail`. A reply with no `mapping`, or an empty one, sends the job without a `nozzle_mapping`.
 
 ###### Deliberately Omitted Fields (`md5`, `cfg`)
 Upstream bambuddy has sent two fields in `project_file` that bambino does not, both as fixed defaults: `"md5": ""` and `"cfg": "0"` (bambuddy has since dropped `cfg`). **The omission is deliberate, not an oversight — do not "fix" it without new evidence.**

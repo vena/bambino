@@ -22,8 +22,8 @@
 mod slice_info;
 
 pub use slice_info::{
-    PlateFilament, PlateFilaments, parse_slice_info, parse_sliced_for, read_plate_filaments,
-    read_sliced_for,
+    PlateFilament, PlateFilaments, SlicedNozzle, parse_filament_sequence, parse_slice_info,
+    parse_sliced_for, read_filament_sequence, read_plate_filaments, read_sliced_for,
 };
 pub(crate) use slice_info::{SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER};
 

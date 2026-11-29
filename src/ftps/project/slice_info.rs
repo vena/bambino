@@ -61,6 +61,18 @@ const READ_WINDOW: usize = 4096;
 /// Which extruder the slicer assigned a project filament to, as `filament_maps` encodes it.
 const FILAMENT_MAP_DEPUTY: u8 = 1;
 
+/// The member that lists each plate's filament change order.
+pub(crate) const FILAMENT_SEQUENCE_MEMBER: &str = "Metadata/filament_sequence.json";
+
+/// The plate metadata key that turns on version 1 of the nozzle mapping request.
+const DYNAMIC_NOZZLE_MAP_KEY: &str = "enable_filament_dynamic_map";
+
+/// The key BambuStudio reads a plate's filament order from, before falling back to [`FILAMENT_SEQUENCE_FALLBACK_KEY`].
+const FILAMENT_SEQUENCE_KEY: &str = "filament_sequence";
+
+/// The older key a plate's filament order is written under.
+const FILAMENT_SEQUENCE_FALLBACK_KEY: &str = "sequence";
+
 /// One filament a plate uses, as `slice_info.config` lists it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlateFilament {
@@ -98,6 +110,33 @@ pub struct PlateFilament {
     /// `volume_type` reads as `"Standard"`, as in BambuStudio's `_handle_start_config_nozzle`; the
     /// filament's own attribute is kept as written.
     pub nozzle_volume_type: Option<String>,
+    /// The `group_id` list of this filament's `<filament>` element, the ids of the plate's
+    /// [`<nozzle>`](SlicedNozzle) elements it prints with, in the order the file lists them.
+    ///
+    /// Empty when the attribute is absent or empty. A value that isn't an unsigned integer is
+    /// dropped, as BambuStudio's `parse_int_list` (`bbs_3mf.cpp`) drops what it can't read.
+    pub nozzle_groups: Vec<u32>,
+}
+
+/// One `<nozzle>` element of a plate in `slice_info.config`: a logical nozzle the slice used.
+///
+/// BambuStudio's `_handle_start_config_nozzle` (`bbs_3mf.cpp`) reads `id`, `extruder_id`,
+/// `nozzle_diameter` and `volume_type` from it. The text fields are as the file wrote them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SlicedNozzle {
+    /// The `id`, which a filament's [`nozzle_groups`](PlateFilament::nozzle_groups) names; `0`
+    /// when it doesn't parse, as BambuStudio's `atoi` gives.
+    pub group_id: u32,
+    /// The `extruder_id` as the file writes it, **1-based**: `1` is the left (deputy) extruder
+    /// and `2` the right (main) one. `0` when it doesn't parse.
+    pub extruder_id: u32,
+    /// The `nozzle_diameter` text, such as `"0.4"`; empty when absent.
+    pub diameter: String,
+    /// The `volume_type` text, such as `"Standard"` or `"High Flow"`; empty when absent.
+    ///
+    /// BambuStudio reads an unknown one as `Standard`.
+    pub volume_type: String,
 }
 
 /// The filaments one plate uses, and the extruder each project filament was assigned to.
@@ -120,6 +159,15 @@ pub struct PlateFilaments {
     /// Whether a printer accepts it is
     /// [`ModelQuirks::accepts_sliced_for`](crate::quirks::ModelQuirks::accepts_sliced_for).
     pub printer_model_id: Option<String>,
+    /// Whether the slicer assigned filaments to nozzles dynamically.
+    ///
+    /// The plate's `<metadata key="enable_filament_dynamic_map" value="true"/>`
+    /// (`ENABLE_FILAMENT_DYNAMIC_MAP_ATTR`, `bbs_3mf.cpp`); absent or any other value is `false`.
+    /// It selects version 1 of the `get_auto_nozzle_mapping` request
+    /// ([`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)).
+    pub dynamic_nozzle_map: bool,
+    /// The plate's `<nozzle>` elements, in file order. A malformed one is skipped.
+    pub nozzles: Vec<SlicedNozzle>,
 }
 
 impl PlateFilaments {
@@ -182,6 +230,66 @@ pub async fn read_sliced_for(mut source: impl UploadSource) -> Result<Option<Str
     let text = core::str::from_utf8(&bytes)
         .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
     parse_sliced_for(text)
+}
+
+/// Reads plate `plate`'s filament change order from the `.3mf` in `source`, found as [`read_plate_filaments`] finds `slice_info.config`.
+///
+/// The member is `Metadata/filament_sequence.json`. Returns the filament ids in the order the
+/// slice changes to them, **1-based as the file writes them**, which is what
+/// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+/// takes. A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
+/// sends the printer an empty filament sequence.
+///
+/// # Errors
+///
+/// - [`Error::ProtocolViolation`] when the member isn't JSON this reader follows, or for the
+///   unreadable archives [`read_plate_filaments`] refuses.
+///
+/// Whatever `source`'s own read fails with.
+pub async fn read_filament_sequence(
+    mut source: impl UploadSource,
+    plate: u32,
+) -> Result<Vec<u32>, Error> {
+    let Some(bytes) = read_member_opt(&mut source, FILAMENT_SEQUENCE_MEMBER).await? else {
+        return Ok(Vec::new());
+    };
+    let text = core::str::from_utf8(&bytes)
+        .map_err(|_| violation("filament_sequence.json is not valid UTF-8"))?;
+    parse_filament_sequence(text, plate)
+}
+
+/// Parses plate `plate`'s filament change order out of an already inflated `filament_sequence.json`.
+///
+/// The file is `{"plate_N": {"filament_sequence": [1, 2, ...]}}`, and BambuStudio falls back to
+/// the key `"sequence"` when a plate has no `"filament_sequence"` (`_BBS_3MF_Importer`,
+/// `bbs_3mf.cpp`). The ids are returned as written, 1-based. A missing plate, or a plate with
+/// neither key, gives an empty list.
+///
+/// # Errors
+///
+/// [`Error::ProtocolViolation`] when the text isn't JSON, or a sequence holds anything but an
+/// unsigned integer.
+pub fn parse_filament_sequence(text: &str, plate: u32) -> Result<Vec<u32>, Error> {
+    let root: serde_json::Value = serde_json::from_slice(text.as_bytes())
+        .map_err(|_| violation("filament_sequence.json is not valid JSON"))?;
+    let Some(entry) = root.get(format!("plate_{plate}")) else {
+        return Ok(Vec::new());
+    };
+    let Some(sequence) = entry
+        .get(FILAMENT_SEQUENCE_KEY)
+        .or_else(|| entry.get(FILAMENT_SEQUENCE_FALLBACK_KEY))
+        .and_then(serde_json::Value::as_array)
+    else {
+        return Ok(Vec::new());
+    };
+    sequence
+        .iter()
+        .map(|id| {
+            id.as_u64()
+                .and_then(|id| u32::try_from(id).ok())
+                .ok_or_else(|| violation("filament_sequence.json holds a non-integer filament id"))
+        })
+        .collect()
 }
 
 /// Parses plate `plate`'s filaments out of an already inflated `slice_info.config`.
@@ -267,10 +375,9 @@ fn no_such_plate(plate: u32, plates_seen: &[u32]) -> Error {
 fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Result<(), Error> {
     let mut in_plate = false;
     let mut current = empty_plate();
-    // What each filament and `<nozzle>` of the open plate said about nozzles. `<nozzle>` may come
-    // before or after the `<filament>`s, so they are resolved when the plate closes.
+    // What each filament of the open plate said about its own nozzle. `<nozzle>` may come before
+    // or after the `<filament>`s, so they are resolved when the plate closes.
     let mut hints: Vec<FilamentNozzleHint> = Vec::new();
-    let mut nozzles: Vec<SlicedNozzle> = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('<') {
         rest = &rest[open..];
@@ -291,9 +398,8 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
         if let Some(name) = tag.strip_prefix('/') {
             if name.trim() == "plate" && in_plate {
                 in_plate = false;
-                resolve_nozzles(&mut current.filaments, &hints, &nozzles);
+                resolve_nozzles(&mut current.filaments, &hints, &current.nozzles);
                 hints.clear();
-                nozzles.clear();
                 if visit(core::mem::replace(&mut current, empty_plate())) {
                     return Ok(());
                 }
@@ -310,7 +416,6 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                 in_plate = true;
                 current = empty_plate();
                 hints.clear();
-                nozzles.clear();
             }
             "nozzle" if in_plate => {
                 // Optional detail: a malformed `<nozzle>` is skipped, not fatal, as BambuStudio's
@@ -319,16 +424,17 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                     log::debug!("slice_info.config: unreadable <nozzle> attributes, skipped");
                     continue;
                 };
-                nozzles.push(SlicedNozzle {
+                current.nozzles.push(SlicedNozzle {
                     group_id: attrs
                         .get("id")
                         .and_then(|v| v.trim().parse().ok())
                         .unwrap_or_default(),
-                    diameter: parse_diameter(&attrs.get("nozzle_diameter")).unwrap_or_default(),
-                    volume_type: attrs
-                        .get("volume_type")
-                        .and_then(|v| known_volume_type(v.trim()))
-                        .unwrap_or(NozzleFlow::Standard.volume_type()),
+                    extruder_id: attrs
+                        .get("extruder_id")
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or_default(),
+                    diameter: attrs.get("nozzle_diameter").unwrap_or_default(),
+                    volume_type: attrs.get("volume_type").unwrap_or_default(),
                 });
             }
             "metadata" if in_plate => {
@@ -349,6 +455,11 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                             .map(|v| String::from(v.trim()))
                             .filter(|v| !v.is_empty());
                     }
+                    Some(DYNAMIC_NOZZLE_MAP_KEY) => {
+                        current.dynamic_nozzle_map = attrs
+                            .get("value")
+                            .is_some_and(|v| v.trim().eq_ignore_ascii_case("true"));
+                    }
                     _ => {}
                 }
             }
@@ -366,9 +477,7 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                     tray_info_idx: attrs.get("tray_info_idx").unwrap_or_default(),
                     nozzle_diameter: None,
                     nozzle_volume_type: None,
-                });
-                hints.push(FilamentNozzleHint {
-                    groups: attrs
+                    nozzle_groups: attrs
                         .get("group_id")
                         .map(|v| {
                             v.split(FILAMENT_GROUP_SEPARATORS)
@@ -377,6 +486,8 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                                 .collect()
                         })
                         .unwrap_or_default(),
+                });
+                hints.push(FilamentNozzleHint {
                     diameter: parse_diameter(&attrs.get("nozzle_diameter")),
                     volume_type: attrs.get("volume_type").filter(|v| !v.is_empty()),
                 });
@@ -387,24 +498,12 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
     Ok(())
 }
 
-/// What a `<filament>` says about its nozzle: the groups it prints with and its own attributes.
+/// What a `<filament>` says about its nozzle in its own attributes, which a filament matching no `<nozzle>` keeps.
 struct FilamentNozzleHint {
-    /// The `group_id` list, naming the plate's `<nozzle>` elements.
-    groups: Vec<i64>,
     /// The filament's own `nozzle_diameter`, when it parses to more than zero.
     diameter: Option<f32>,
     /// The filament's own `volume_type`, when not empty.
     volume_type: Option<String>,
-}
-
-/// One `<nozzle id=".." nozzle_diameter=".." volume_type=".."/>` of a plate.
-struct SlicedNozzle {
-    /// The `id`, which a filament's `group_id` list names.
-    group_id: i64,
-    /// The `nozzle_diameter`; `0.0` when it doesn't parse, as BambuStudio's conversion gives.
-    diameter: f32,
-    /// The `volume_type`, `Standard` when it isn't one BambuStudio knows.
-    volume_type: &'static str,
 }
 
 /// Separate the ids in a `<filament>`'s `group_id` (`"0,1"`), as BambuStudio's `parse_int_list` (`bbs_3mf.cpp`) splits them.
@@ -437,8 +536,8 @@ fn resolve_nozzles(
     nozzles: &[SlicedNozzle],
 ) {
     for (filament, hint) in filaments.iter_mut().zip(hints) {
-        let matched: Vec<&SlicedNozzle> = hint
-            .groups
+        let matched: Vec<&SlicedNozzle> = filament
+            .nozzle_groups
             .iter()
             .flat_map(|g| nozzles.iter().filter(move |n| n.group_id == *g))
             .collect();
@@ -449,16 +548,29 @@ fn resolve_nozzles(
         };
         let smallest = matched
             .iter()
-            .map(|n| n.diameter)
+            .map(|n| nozzle_diameter_mm(n))
             .fold(f32::INFINITY, f32::min);
         filament.nozzle_diameter = Some(smallest).filter(|d| *d > 0.0);
-        let differs = matched.iter().any(|n| n.volume_type != first.volume_type);
+        let first_volume = nozzle_volume_type(first);
+        let differs = matched
+            .iter()
+            .any(|n| nozzle_volume_type(n) != first_volume);
         filament.nozzle_volume_type = Some(String::from(if differs {
             NozzleFlow::HYBRID_VOLUME_TYPE
         } else {
-            first.volume_type
+            first_volume
         }));
     }
+}
+
+/// A `<nozzle>`'s diameter in mm; `0.0` when it doesn't parse, as BambuStudio's conversion gives.
+fn nozzle_diameter_mm(nozzle: &SlicedNozzle) -> f32 {
+    parse_diameter(&Some(nozzle.diameter.clone())).unwrap_or_default()
+}
+
+/// A `<nozzle>`'s `volume_type` as BambuStudio reads it: `Standard` when it isn't one it knows.
+fn nozzle_volume_type(nozzle: &SlicedNozzle) -> &'static str {
+    known_volume_type(nozzle.volume_type.trim()).unwrap_or(NozzleFlow::Standard.volume_type())
 }
 
 /// A plate with nothing read into it yet.
@@ -468,6 +580,8 @@ fn empty_plate() -> PlateFilaments {
         filaments: Vec::new(),
         filament_maps: None,
         printer_model_id: None,
+        dynamic_nozzle_map: false,
+        nozzles: Vec::new(),
     }
 }
 
@@ -639,6 +753,16 @@ struct MemberLocation {
 
 /// Returns the bytes of the archive member `name`, inflated if it is deflated and checked against its CRC-32.
 async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<u8>, Error> {
+    read_member_opt(source, name)
+        .await?
+        .ok_or_else(|| Error::ProtocolViolation(format!("the .3mf has no {name}").into()))
+}
+
+/// Returns the bytes of the archive member `name` as [`read_member`] does, or `None` when the archive has no such member.
+async fn read_member_opt<S: UploadSource>(
+    source: &mut S,
+    name: &str,
+) -> Result<Option<Vec<u8>>, Error> {
     let len = source.len();
     let mut window = Window::new();
 
@@ -691,7 +815,7 @@ async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<
     }
 
     // Central directory: find the member's entry.
-    let location = find_central_entry(
+    let Some(location) = find_central_entry(
         source,
         &mut window,
         u64::from(cd_offset),
@@ -700,7 +824,9 @@ async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<
         name.as_bytes(),
     )
     .await?
-    .ok_or_else(|| violation("the .3mf has no Metadata/slice_info.config"))?;
+    else {
+        return Ok(None);
+    };
 
     if location.compressed_size == ZIP64_SIZE_MARKER
         || location.uncompressed_size == ZIP64_SIZE_MARKER
@@ -711,7 +837,7 @@ async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<
     if location.compressed_size as usize > SLICE_INFO_MAX_BYTES
         || location.uncompressed_size as usize > SLICE_INFO_MAX_BYTES
     {
-        return Err(violation("slice_info.config is larger than the read cap"));
+        return Err(member_violation(name, "is larger than the read cap"));
     }
 
     // Local header: only to learn where the data starts. Its sizes are zero when the entry has a
@@ -748,18 +874,24 @@ async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<
         }
         ZIP_METHOD_DEFLATE => {
             miniz_oxide::inflate::decompress_to_vec_with_limit(&data, SLICE_INFO_MAX_BYTES)
-                .map_err(|_| violation("slice_info.config fails to inflate"))?
+                .map_err(|_| member_violation(name, "fails to inflate"))?
         }
         _ => {
-            return Err(violation(
-                "slice_info.config uses a compression method other than stored or deflate",
+            return Err(member_violation(
+                name,
+                "uses a compression method other than stored or deflate",
             ));
         }
     };
     if bytes.len() != location.uncompressed_size as usize || crc32(&bytes) != location.crc {
-        return Err(violation("slice_info.config fails its size or CRC-32"));
+        return Err(member_violation(name, "fails its size or CRC-32"));
     }
-    Ok(bytes)
+    Ok(Some(bytes))
+}
+
+/// A [`Error::ProtocolViolation`] about archive member `name`, so the message names the member actually read.
+fn member_violation(name: &str, what: &str) -> Error {
+    Error::ProtocolViolation(format!("{name} {what}").into())
 }
 
 /// Walks the central directory for an entry named `name`, ignoring ASCII case as BambuStudio does.

@@ -35,6 +35,7 @@ mod client_files_test;
 mod client_gcode_test;
 mod client_job_test;
 mod client_negative_test;
+mod client_nozzle_mapping_test;
 mod client_reconnect_test;
 mod client_session_test;
 mod client_telemetry_cache_test;

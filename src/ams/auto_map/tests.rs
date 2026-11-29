@@ -46,6 +46,7 @@ fn filament(id: u32, filament_type: &str, color: &str, idx: &str) -> PlateFilame
         tray_info_idx: idx.into(),
         nozzle_diameter: None,
         nozzle_volume_type: None,
+        nozzle_groups: Vec::new(),
     }
 }
 
@@ -55,6 +56,8 @@ fn plate(filaments: Vec<PlateFilament>, maps: Option<Vec<u8>>) -> PlateFilaments
         filaments,
         filament_maps: maps,
         printer_model_id: None,
+        dynamic_nozzle_map: false,
+        nozzles: Vec::new(),
     }
 }
 
