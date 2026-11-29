@@ -17,6 +17,7 @@
 
 mod ams;
 mod camera;
+mod camera_control;
 pub mod capabilities;
 pub mod command;
 mod connect;

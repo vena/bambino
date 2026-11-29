@@ -1,7 +1,7 @@
 //! Diagnostic telemetry types (HMS alerts, light reports).
 
 #[cfg(not(feature = "std"))]
-use alloc::string::String;
+use alloc::{string::String, vec::Vec};
 
 use super::merge::{Mergeable, keep_new, merge_opt};
 use super::temps::{HeaterTemps, unpack_temperature};
@@ -110,6 +110,32 @@ pub struct IpcamTelemetry {
     /// RTSP streaming URL (e.g. `"rtsps://192.168.1.64/streaming/live/1"`).
     #[serde(default)]
     pub rtsp_url: Option<String>,
+
+    /// The camera the live view currently shows, an integer id (4 and 5 on printers with a
+    /// birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
+    ///
+    /// BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+    #[serde(default)]
+    pub current_liveview: Option<i32>,
+
+    /// Ids of the cameras the live view can show (`support_liveview_cams`).
+    #[serde(default)]
+    pub support_liveview_cams: Option<Vec<i32>>,
+
+    /// Ids of the cameras that can record (`support_record_cams`).
+    #[serde(default)]
+    pub support_record_cams: Option<Vec<i32>>,
+
+    /// Ids of the cameras currently recording (`enable_record_cams`).
+    #[serde(default)]
+    pub enable_record_cams: Option<Vec<i32>>,
+
+    /// Ids of the cameras the printer reports as fitted (`cam_present`), kept as the raw list.
+    ///
+    /// ha-bambulab's H3C capture shows an id list (`[1, 4]`), not a bitmask or a count.
+    /// BambuStudio never reads this field, so its meaning is unverified.
+    #[serde(default)]
+    pub cam_present: Option<Vec<i32>>,
 }
 
 /// Decodes a wire `"enable"`/`"disable"` toggle; `None` for absent or any other value.
@@ -157,6 +183,11 @@ impl Mergeable for IpcamTelemetry {
             resolution,
             tutk_server,
             rtsp_url,
+            current_liveview,
+            support_liveview_cams,
+            support_record_cams,
+            enable_record_cams,
+            cam_present,
         } = incoming;
         keep_new(&mut self.ipcam_dev, ipcam_dev);
         keep_new(&mut self.ipcam_record, ipcam_record);
@@ -165,6 +196,11 @@ impl Mergeable for IpcamTelemetry {
         keep_new(&mut self.resolution, resolution);
         keep_new(&mut self.tutk_server, tutk_server);
         keep_new(&mut self.rtsp_url, rtsp_url);
+        keep_new(&mut self.current_liveview, current_liveview);
+        keep_new(&mut self.support_liveview_cams, support_liveview_cams);
+        keep_new(&mut self.support_record_cams, support_record_cams);
+        keep_new(&mut self.enable_record_cams, enable_record_cams);
+        keep_new(&mut self.cam_present, cam_present);
     }
 }
 

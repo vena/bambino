@@ -162,6 +162,34 @@ fn test_camera_fields_deserialization() {
 }
 
 #[test]
+fn test_multi_camera_fields_deserialization() {
+    // Shape of `print.ipcam` in ha-bambulab's MOCK-H3C capture.
+    let report = parse_report(
+        r#"{"print":{"ipcam":{
+            "cam_present":[1,4],
+            "current_liveview":4,
+            "enable_record_cams":[4],
+            "ipcam_dev":"1",
+            "ipcam_record":"enable",
+            "support_liveview_cams":[4],
+            "support_record_cams":[4]
+        }}}"#,
+    );
+    let ipcam = report.print.unwrap().ipcam.unwrap();
+    assert_eq!(ipcam.current_liveview, Some(4));
+    assert_eq!(ipcam.support_liveview_cams, Some(vec![4]));
+    assert_eq!(ipcam.support_record_cams, Some(vec![4]));
+    assert_eq!(ipcam.enable_record_cams, Some(vec![4]));
+    assert_eq!(ipcam.cam_present, Some(vec![1, 4]));
+
+    // Printers without the fields leave them unset.
+    let report = parse_report(r#"{"print":{"ipcam":{"ipcam_dev":"1"}}}"#);
+    let ipcam = report.print.unwrap().ipcam.unwrap();
+    assert_eq!(ipcam.current_liveview, None);
+    assert_eq!(ipcam.support_liveview_cams, None);
+}
+
+#[test]
 fn test_ipcam_telemetry_merge_from_preserves_fields_on_absence() {
     // A partial `print.ipcam` push (e.g. just `ipcam_record` toggling) must not
     // clobber previously-known fields the push didn't repeat.
@@ -173,6 +201,11 @@ fn test_ipcam_telemetry_merge_from_preserves_fields_on_absence() {
         resolution: Some("1080p".into()),
         tutk_server: Some("disable".into()),
         rtsp_url: Some("rtsps://192.168.1.64/streaming/live/1".into()),
+        current_liveview: Some(4),
+        support_liveview_cams: Some(vec![4, 5]),
+        support_record_cams: Some(vec![4]),
+        enable_record_cams: Some(vec![4]),
+        cam_present: Some(vec![1, 4]),
     };
 
     let partial = IpcamTelemetry {
@@ -183,9 +216,22 @@ fn test_ipcam_telemetry_merge_from_preserves_fields_on_absence() {
         resolution: None,
         tutk_server: None,
         rtsp_url: None,
+        current_liveview: None,
+        support_liveview_cams: None,
+        support_record_cams: None,
+        enable_record_cams: Some(vec![]),
+        cam_present: None,
     };
 
     cached.merge_from(&partial);
+    assert_eq!(cached.current_liveview, Some(4));
+    assert_eq!(cached.support_liveview_cams, Some(vec![4, 5]));
+    assert_eq!(cached.cam_present, Some(vec![1, 4]));
+    assert_eq!(
+        cached.enable_record_cams,
+        Some(vec![]),
+        "an empty list is a report, not an absence"
+    );
 
     assert_eq!(
         cached.ipcam_record.as_deref(),

@@ -73,3 +73,34 @@ P2S printers running firmware `01.02.00.00` suffer from two distinct RTSP stream
 
 #### X1C RTSP Sessions End After About a Minute
 A stock X1C ends every RTSP session after roughly one minute. A long-lived viewer must reconnect, and any reconnect limit must count *consecutive* failures (reset by a session that delivered frames), not reconnects over the stream's lifetime — a lifetime cap stops an X1C live view for good after about half an hour. *(Verification source: bambuddy `camera_profiles.py` `rtsp_reconnect_max`; single source.)*
+
+---
+
+### 6.5 Multiple Cameras (H3C) [REF-CAM-MULTI]
+
+A printer with several cameras reports which one the live view shows and which can record, and takes commands to change both. Sources: BambuStudio `DeviceManager.cpp` (`MachineObject::parse_json`, `command_switch_camera`, `command_ipcam_record_cam`, `command_ipcam_record`) and ha-bambulab's `MOCK-H3C.json` capture. ha-bambulab (`pybambu/commands.py`, `SWITCH_LIVEVIEW_CAMERA_TEMPLATE`, and `pybambu/models.py`, `_update_liveview_cameras`) agrees on `change_liveview_cam_idx` and `current_liveview`/`support_liveview_cams`. bambuddy has no reference to any of these (checked 2026-11-29). No bambino capture; the commands are unverified on hardware.
+
+**Telemetry**, inside `print.ipcam`. All ids are JSON integers; the lists are arrays of integers:
+
+| Field | Type | Meaning |
+| :--- | :--- | :--- |
+| `current_liveview` | int | Camera the live view shows. BambuStudio reads it only when numeric, and resets to -1 when absent. |
+| `support_liveview_cams` | int[] | Cameras that can be shown live. |
+| `support_record_cams` | int[] | Cameras that can record. |
+| `enable_record_cams` | int[] | Cameras currently recording. |
+| `cam_present` | int[] | In the H3C capture `[1, 4]`, while `support_liveview_cams` and `support_record_cams` are `[4]`: an id list, not a bitmask or count. BambuStudio never reads it, so its meaning is unverified. bambino keeps it raw. |
+
+ha-bambulab names id 4 "main" and id 5 "birdseye" (`LIVEVIEW_CAMERAS` in `pybambu/const.py`, citing Bambu Studio's `LiveviewCameraType`). The H3C capture itself only shows id 4 and id 1.
+
+**Commands**, both published under the `camera` envelope (`{"camera": {...}}`), not `print`:
+
+| Command | Fields |
+| :--- | :--- |
+| `change_liveview_cam_idx` | `sequence_id` (string), `camera_id` (int), `peer_name: "studio"`, `version: 1` |
+| `ipcam_record_set` | `sequence_id` (string), `camera_id` (int), `control: "enable"` or `"disable"` |
+
+`ipcam_record_set` without `camera_id` is BambuStudio's whole-printer recording toggle (`command_ipcam_record`), under the same envelope; it sends only `command`, `sequence_id` and `control`. bambino sends both: `CameraRecordRequest::whole_printer` / `PrinterClient::set_camera_recording_all` pairs with `IpcamTelemetry::recording` (`print.ipcam.ipcam_record`), and `per_camera` / `set_camera_recording` pairs with `enable_record_cams`. BambuStudio handles an echo of `ipcam_record_set` by checking for `camera_id` (per-camera, updates `enable_record_cams`) or not (whole-printer), but it does not match the echo's `sequence_id`, so no sequence-echo evidence exists and neither command is in `ACK_CORRELATED_COMMANDS`. BambuStudio does not read a `change_liveview_cam_idx` echo at all.
+
+bambino refuses `set_liveview_camera` and `set_camera_recording` (not the whole-printer form, which BambuStudio does not guard either) client-side unless `camera_id` is in the reported `support_liveview_cams` / `support_record_cams`.
+
+**Unverified:** whether the RTSPS stream (Port 322) or the JPEG stream (Port 6000) follows the selected live-view camera, and whether `change_liveview_cam_idx` affects anything beyond Bambu's own live view.

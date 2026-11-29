@@ -14,6 +14,7 @@
 //!   to 32-bit signed integer limits to prevent memory allocation overflows on hardware boards.
 
 pub mod ams;
+pub mod camera;
 pub mod control;
 pub mod gcode;
 pub mod hardware;
@@ -27,6 +28,7 @@ pub use ams::{
     AmsUserSettingRequest, ChangeTemps, DryingParams, FilamentSpec,
     MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, TrayFilamentDetails,
 };
+pub use camera::{CameraRecordRequest, SwitchLiveviewCameraRequest};
 pub use control::{
     CalibrationRequest, CleanPrintErrorRequest, HmsActionRequest, IdleIgnoreRequest,
     IdleIgnoreScope, PrintSpeedRequest, SkipObjectsRequest, StandardCommand,
@@ -117,6 +119,7 @@ envelope!(System, system, "system");
 envelope!(Pushing, pushing, "pushing");
 envelope!(Info, info, "info");
 envelope!(Xcam, xcam, "xcam");
+envelope!(Camera, camera, "camera");
 
 #[cfg(test)]
 mod tests {
