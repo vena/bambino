@@ -276,8 +276,8 @@ pub struct PrintJobConfig {
     pub raw_subtask_id: u64,
     /// Bed plate type, as BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`) spells it.
     ///
-    /// `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"` or
-    /// `"supertack_plate"`; bambuddy sends `"auto"`.
+    /// `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"`,
+    /// `"supertack_plate"` or `"3d_effect_plate"`; bambuddy sends `"auto"`.
     pub bed_type: String,
     /// Whether to run automatic bed leveling before the print.
     pub bed_leveling: CalibrationMode,

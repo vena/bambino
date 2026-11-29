@@ -14,7 +14,7 @@ Bambu Lab printers support video streaming via two different protocol interfaces
 ### 6.2 Over-the-Wire Telemetry Payload Schema (The Read Stream)
 
 The state of the camera is reported on the report topic under the `"print"` or `"ipcam"` structure:
-*   `ipcam_dev`: Internal identifier or state of the hardware camera module.
+*   `ipcam_dev`: State of the camera module, a string. BambuStudio `DevCamera::ParseIpcam` (`DeviceCore/DevCamera.cpp`) maps `"1"` to ready, `"2"` to released (the printer freed the camera for lack of resources; Studio shows "Camera preparing, please try again later"), and anything else to not present. BambuStudio alone.
 *   `ipcam_record`: Indicates whether the local user stream or camera live feed is active (`"enable"` or `"disable"`).
 *   `timelapse`: Indicates whether frame-by-layer timelapse recording is active (`"enable"` or `"disable"`).
 *   `rtsp_url`: The RTSPS streaming URL (e.g. `"rtsps://192.168.1.64/streaming/live/1"`) or `"disable"` when RTSP streaming is turned off. On the H2 series and the X2D, Port 322 is closed by default in factory firmware and this field reports `"disable"` until "LAN Only LiveView" is enabled manually via the physical touchscreen interface. Clients should check this field before attempting an RTSPS connection.

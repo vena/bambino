@@ -83,7 +83,11 @@ impl Mergeable for CtcInfo {
 /// Camera and recording state telemetry, nested as `print.ipcam` on the wire.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcamTelemetry {
-    /// Internal identifier or state of the hardware camera module.
+    /// State of the camera module.
+    ///
+    /// BambuStudio (`DevCamera::ParseIpcam`) reads `"1"` as ready, `"2"` as released (the
+    /// printer freed the camera for lack of resources; try again later) and anything else as
+    /// not present. See `reference/06_cameras.md` §6.2.
     pub ipcam_dev: Option<String>,
 
     /// Camera live feed recording status (`"enable"` or `"disable"`); see

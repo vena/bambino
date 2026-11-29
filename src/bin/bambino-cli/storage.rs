@@ -184,7 +184,7 @@ pub enum FilesAction {
         /// Bed plate type sent with the job, passed through unchecked
         ///
         /// Bambu Studio sends the plate the file was sliced for: textured_plate, hot_plate (smooth
-        /// PEI), cool_plate, eng_plate or supertack_plate. bambuddy sends auto.
+        /// PEI), cool_plate, eng_plate, supertack_plate or 3d_effect_plate. bambuddy sends auto.
         #[arg(long, value_name = "TYPE", requires = "print")]
         bed_type: Option<String>,
         /// With --print, start the job even if some filament matched no loaded tray
