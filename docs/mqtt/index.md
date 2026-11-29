@@ -662,8 +662,11 @@ defaults for calibration flags.
 
   # Errors
 
-  [`Error::InvalidArgument`](../error/index.md#error) when `model` has a rack and `rack_nozzle_id` is outside its
-  dock ids, rather than silently sending no mapping.
+  - [`Error::InvalidArgument`](../error/index.md#error) when `model` has a rack and `rack_nozzle_id` is outside its
+    dock ids, rather than silently sending no mapping.
+  - [`Error::InvalidArgument`](../error/index.md#error) on a rack with no fixed hotend (H3C, P3C), where each hotend
+    feeds its own slots and one rack nozzle can't route the job: see
+    [`resolve_rack_nozzle_mapping`](commands/print_job/index.md#resolve-rack-nozzle-mapping).
 
 - <span id="printjobconfig-pa-profile-sharing"></span>`fn pa_profile_sharing(self, shared_by_type: bool) -> Self`
 
@@ -1334,10 +1337,14 @@ print with another millimetres off the bed. Upstream reached that failure twice,
 declines rather than guesses when any of the following holds:
 
 - the slot list is empty, or longer than the wire format carries;
-- `layout` is not [`NozzleLayout::Rack`](../quirks/index.md#nozzlelayout), or `rack_nozzle_id` is outside its dock ids;
+- `layout` is not a [`NozzleLayout::Rack`](../quirks/index.md#nozzlelayout) with a fixed hotend (the H2C), or `rack_nozzle_id`
+  is outside its dock ids. A rack with no fixed hotend (H3C, P3C) binds each hotend to its own
+  slots, so one caller-given rack nozzle can't route its filaments. BambuStudio sends those
+  printers only the mapping their firmware returns for `get_auto_nozzle_mapping`
+  (`DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`), and no mapping when it has none
+  (`SelectMachineDialog::on_send_print`);
 - no slot actually needs the rack — BambuStudio omits `nozzle_mapping` for a fixed-hotend-only
   plate, so this matches rather than naming a nozzle it need not name;
-- a slot names the fixed hotend's extruder on a rack with no fixed hotend (H3C);
 - a slot names a carriage an H2C does not have, meaning the file was mapped for another
   machine and forwarding the value raw would name a physical nozzle by a foreign index.
 
@@ -1349,8 +1356,7 @@ H2C the *fixed* hotend is extruder index `1` and physical ID `1`; the *rack* is 
 this function exists to prevent.
 
 `layout` is the model's [`NozzleLayout`](../quirks/index.md#nozzlelayout), which sets the dock range
-([`NozzleLayout::rack_nozzle_ids`]: `16..=21` on an H2C, `16..=24` on an H3C). On a rack with
-no fixed hotend (H3C) there is only the rack extruder `0`, so extruder `1` is refused.
+([`NozzleLayout::rack_nozzle_ids`]: `16..=21` on an H2C).
 
 **Unverified on hardware here** — no H2C is available. Every value above is taken from
 bambuddy's hardware-measured constants; see `reference/03_mqtt_telemetry.md` for the
