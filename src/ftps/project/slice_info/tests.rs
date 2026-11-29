@@ -39,6 +39,8 @@ fn test_parse_single_nozzle_plate() {
             filament_type: "PLA".into(),
             color: "#FFFFFF".into(),
             tray_info_idx: "GFA00".into(),
+            nozzle_diameter: None,
+            nozzle_volume_type: None,
         }
     );
     // ids stay 1-based and gaps stay gaps: filament 2 isn't used on this plate.
@@ -421,4 +423,58 @@ async fn test_read_sliced_for_from_a_zip() {
         read_sliced_for(&file[..]).await,
         Err(Error::ProtocolViolation(_))
     ));
+}
+
+/// Nozzle elements come after the filaments in one plate and before them in the other.
+const NOZZLE_XML: &str = r##"<config>
+  <plate>
+    <metadata key="index" value="1"/>
+    <filament id="1" tray_info_idx="GFA00" type="PLA" color="#FFFFFF" group_id="0,1" nozzle_diameter="0.8" volume_type="High Flow"/>
+    <filament id="2" tray_info_idx="GFA00" type="PLA" color="#000000" group_id="1" nozzle_diameter="0.8" volume_type="High Flow"/>
+    <filament id="3" tray_info_idx="GFA00" type="PLA" color="#000000" group_id="7" nozzle_diameter="0.6" volume_type="TPU285"/>
+    <filament id="4" tray_info_idx="GFA00" type="PLA" color="#000000" group_id="" nozzle_diameter="0.0" volume_type=""/>
+    <filament id="5" tray_info_idx="GFA00" type="PLA" color="#000000" group_id="2" nozzle_diameter="0.4"/>
+    <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+    <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="High Flow"/>
+    <nozzle id="2" extruder_id="2" nozzle_diameter="bad" volume_type="odd"/>
+  </plate>
+  <plate>
+    <metadata key="index" value="2"/>
+    <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+    <nozzle id="1" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+    <filament id="1" tray_info_idx="GFA00" type="PLA" color="#FFFFFF" group_id="0,1" nozzle_diameter="0.8" volume_type="High Flow"/>
+  </plate>
+</config>
+"##;
+
+#[test]
+fn test_nozzle_info_resolves_from_the_groups() {
+    let plate = parse_slice_info(NOZZLE_XML, 1).expect("plate 1");
+    let nozzle = |i: usize| {
+        (
+            plate.filaments[i].nozzle_diameter,
+            plate.filaments[i].nozzle_volume_type.as_deref(),
+        )
+    };
+    // Groups 0 and 1: the smaller diameter, and Hybrid because the flows differ.
+    assert_eq!(nozzle(0), (Some(0.4), Some("Hybrid")));
+    // Group 1 alone: its nozzle, not the filament's own attributes.
+    assert_eq!(nozzle(1), (Some(0.6), Some("High Flow")));
+    // Group 7 names no nozzle: the filament's own attributes.
+    assert_eq!(nozzle(2), (Some(0.6), Some("TPU285")));
+    // No group, a zero diameter and an empty volume type: none.
+    assert_eq!(nozzle(3), (None, None));
+    // Group 2 matches a nozzle whose diameter is unreadable (0 in BambuStudio, so none) and
+    // whose unknown volume type reads as Standard.
+    assert_eq!(nozzle(4), (None, Some("Standard")));
+}
+
+#[test]
+fn test_nozzle_elements_may_precede_the_filaments() {
+    let plate = parse_slice_info(NOZZLE_XML, 2).expect("plate 2");
+    assert_eq!(plate.filaments[0].nozzle_diameter, Some(0.4));
+    assert_eq!(
+        plate.filaments[0].nozzle_volume_type.as_deref(),
+        Some("Standard")
+    );
 }

@@ -63,6 +63,15 @@
 //! is a candidate on both sides, and, as in BambuStudio, the two sides don't see each other's
 //! picks. On a single-nozzle printer the external spool is never a candidate.
 //!
+//! # Printers with a hotend rack (H3C, P3C)
+//!
+//! A directly connected rack ([`MappingNozzles::DirectRack`]) takes a separate path, BambuStudio's
+//! `_run_hotend_rack_color_mapping`: each filament independently picks the closest slot a rack
+//! hotend reaches, slots may be shared, and `filament_maps` is ignored. It needs the printer's
+//! `device.nozzle` telemetry to know which slots each hotend reaches; the `rack` submodule's doc
+//! has the rules. **This path is single-source (BambuStudio only) and unverified on hardware.**
+//! The H2C's rack has a fixed hotend and maps as [`MappingNozzles::Dual`].
+//!
 //! # Using the result
 //!
 //! A filament with no match is [`AmsMapping2Entry::UNMAPPED`] in the array, and sending it does
@@ -88,7 +97,10 @@ use super::ids::{
 };
 use super::mapping::{AMS_MAX_PROJECT_FILAMENTS, AmsMapping2Entry, MaterialSource};
 use crate::ftps::project::{PlateFilament, PlateFilaments};
-use crate::types::telemetry::{AmsStatusReport, AmsTray, AmsUnit, VirtualTray};
+use crate::quirks::NozzleLayout;
+use crate::types::telemetry::{AmsStatusReport, AmsTray, AmsUnit, NozzleCollection, VirtualTray};
+
+mod rack;
 
 /// Smallest colour distance, BambuStudio's `kColorDistanceMin`.
 const COLOR_DISTANCE_MIN: f32 = 0.0;
@@ -168,16 +180,69 @@ impl AmsMappingResult {
     }
 }
 
+/// How a printer's hotends are arranged, as the automatic mapping needs to know it.
+///
+/// Build it with [`MappingNozzles::for_model`].
+#[derive(Debug, Clone, Copy)]
+#[non_exhaustive]
+pub enum MappingNozzles<'a> {
+    /// One nozzle: every unit is a candidate and the external spool never is.
+    Single,
+    /// Two extruders: filaments are split by `filament_maps` and units by their extruder binding.
+    Dual,
+    /// A directly connected hotend rack (H3C, P3C): each hotend reaches its own slots.
+    DirectRack(RackMapping<'a>),
+}
+
+/// What the rack path of the mapping reads: the rack's size and the hotends' telemetry.
+#[derive(Debug, Clone, Copy)]
+pub struct RackMapping<'a> {
+    /// The rack's docks, [`NozzleLayout::Rack::docks`]: `9` on the H3C, `7` on the P3C.
+    pub docks: u8,
+    /// The printer's `device.nozzle` telemetry. `None` leaves every filament unmatched, since no
+    /// hotend is known to reach any slot.
+    pub nozzles: Option<&'a NozzleCollection>,
+    /// Whether a slot that needs a manual step (the AMS 3P, an external input, or any slot behind
+    /// a hotend already holding filament from a rack AMS or an external spool) may be picked.
+    ///
+    /// BambuStudio's `SelectMachineDialog::do_ams_mapping` leaves it `false`, and so does
+    /// [`MappingNozzles::for_model`].
+    pub allow_manual_feed: bool,
+}
+
+impl<'a> MappingNozzles<'a> {
+    /// The arrangement for a model's `layout` and its cached `device.nozzle` telemetry.
+    ///
+    /// A rack with no fixed hotend is [`DirectRack`](Self::DirectRack), BambuStudio's
+    /// `DevNozzleRack::IsDirectConnectedRack`; the H2C's rack keeps its fixed hotend and maps as
+    /// [`Dual`](Self::Dual). `nozzles` is read only for a direct rack.
+    #[must_use]
+    pub fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>) -> Self {
+        match layout {
+            NozzleLayout::Rack {
+                docks,
+                fixed_hotend: false,
+            } => Self::DirectRack(RackMapping {
+                docks,
+                nozzles,
+                allow_manual_feed: false,
+            }),
+            _ if layout.nozzle_count() > 1 => Self::Dual,
+            _ => Self::Single,
+        }
+    }
+}
+
 /// Derives an `ams_mapping2` for `filaments` from the AMS telemetry in `ams` and the external spools in `external_spools`.
 ///
 /// `ams` is [`PrinterClient::ams`](crate::client::PrinterClient::ams) and `external_spools` is
 /// [`vir_slot`](crate::client::PrinterClient::vir_slot) (empty on a single-nozzle printer, which
-/// never maps to its external spool). `dual_nozzle` is whether the printer has more than one
-/// nozzle, `quirks().physical_nozzle_count() > 1`. `None` for `ams`, or no loaded tray, leaves
-/// every filament unmatched; it is not an error.
+/// never maps to its external spool). `nozzles` is the printer's arrangement, from
+/// [`MappingNozzles::for_model`]. `None` for `ams`, or no loaded tray, leaves every filament
+/// unmatched; it is not an error.
 ///
 /// Prefer [`PrinterClient::derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping),
-/// which supplies all three. See the module doc for the match and where it differs from
+/// which supplies all four. See the module doc for the match and where it differs from
 /// BambuStudio. A filament whose `id` is 0 or above 32 (BambuStudio's project limit) is left
 /// unmatched and out of the array.
 #[must_use]
@@ -185,7 +250,7 @@ pub fn derive_ams_mapping(
     filaments: &PlateFilaments,
     ams: Option<&AmsStatusReport>,
     external_spools: &[VirtualTray],
-    dual_nozzle: bool,
+    nozzles: MappingNozzles<'_>,
 ) -> AmsMappingResult {
     let wanted: Vec<Wanted<'_>> = filaments.filaments.iter().map(Wanted::from_file).collect();
     let mut picks: Vec<Option<(MaterialSource, f32)>> = vec![None; wanted.len()];
@@ -199,20 +264,31 @@ pub fn derive_ams_mapping(
     };
 
     let usable: Vec<usize> = (0..wanted.len()).filter(|&i| valid(&wanted[i])).collect();
-    if dual_nozzle {
-        for (map_value, extruder) in [
-            (FILAMENT_MAP_DEPUTY, EXTRUDER_DEPUTY),
-            (FILAMENT_MAP_MAIN, EXTRUDER_MAIN),
-        ] {
-            let side: Vec<usize> = usable
-                .iter()
-                .copied()
-                .filter(|&i| filaments.extruder_of(wanted[i].id) == Some(map_value))
-                .collect();
-            run(&side, &extruder_candidates(ams, external_spools, extruder));
+    match nozzles {
+        MappingNozzles::Dual => {
+            for (map_value, extruder) in [
+                (FILAMENT_MAP_DEPUTY, EXTRUDER_DEPUTY),
+                (FILAMENT_MAP_MAIN, EXTRUDER_MAIN),
+            ] {
+                let side: Vec<usize> = usable
+                    .iter()
+                    .copied()
+                    .filter(|&i| filaments.extruder_of(wanted[i].id) == Some(map_value))
+                    .collect();
+                run(&side, &extruder_candidates(ams, external_spools, extruder));
+            }
         }
-    } else {
-        run(&usable, &single_nozzle_candidates(ams));
+        MappingNozzles::DirectRack(rack) => {
+            let group: Vec<&Wanted<'_>> = usable.iter().map(|&i| &wanted[i]).collect();
+            for (&i, pick) in
+                usable
+                    .iter()
+                    .zip(rack::match_rack(&group, &rack, ams, external_spools))
+            {
+                picks[i] = pick;
+            }
+        }
+        MappingNozzles::Single => run(&usable, &single_nozzle_candidates(ams)),
     }
 
     let mut allocations = Vec::new();
@@ -248,6 +324,10 @@ struct Wanted<'a> {
     filament_id: &'a str,
     /// BambuStudio's `setting_id`: the preset, which a file does not carry.
     setting_id: &'a str,
+    /// The nozzle diameter the file was sliced for, which only the rack path checks.
+    nozzle_diameter: Option<f32>,
+    /// The flow (`volume_type`) the file was sliced for, which only the rack path checks.
+    nozzle_volume: Option<&'a str>,
 }
 
 impl<'a> Wanted<'a> {
@@ -258,6 +338,8 @@ impl<'a> Wanted<'a> {
             color: parse_color(&filament.color),
             filament_id: &filament.tray_info_idx,
             setting_id: "",
+            nozzle_diameter: filament.nozzle_diameter,
+            nozzle_volume: filament.nozzle_volume_type.as_deref(),
         }
     }
 }
@@ -387,7 +469,8 @@ fn bus_candidates(
                     MaterialSource::AmsLite { slot_id: slot },
                 )
             } else {
-                // The AMS 3H (32) and AMS 3P (33) are deliberately not candidates (#681).
+                // The AMS 3H (32) and AMS 3P (33) are candidates only on the rack path, which
+                // builds its own (`rack.rs`), so a printer without a direct rack skips them.
                 continue;
             };
             out.push(candidate(order, source, tray, material));

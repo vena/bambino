@@ -435,3 +435,96 @@ fn test_nozzle_info_accessors_fall_back_across_wire_spellings() {
         assert_eq!(NozzleInfo::filament_id(nozzle), Some("GFA00"));
     }
 }
+
+fn nozzle_of_type(nozzle_type: Option<&str>) -> NozzleInfo {
+    let mut value = serde_json::json!({ "id": 16 });
+    if let Some(nozzle_type) = nozzle_type {
+        value["type"] = serde_json::json!(nozzle_type);
+    }
+    serde_json::from_value(value).unwrap()
+}
+
+#[test]
+fn test_nozzle_tool_and_flow_from_type() {
+    use NozzleFlow::{E3dHighFlow, HighFlow, Standard, Tpu285, TpuHighFlow};
+    use NozzleTool::{Cutter, Hotend};
+    for (code, tool, flow) in [
+        ("HS01", Some(Hotend), Some(Standard)),
+        ("HH01", Some(Hotend), Some(HighFlow)),
+        ("HE00", Some(Hotend), Some(HighFlow)),
+        ("HU00", Some(Hotend), Some(TpuHighFlow)),
+        ("HT01", Some(Hotend), Some(Tpu285)),
+        ("HB00", Some(Hotend), Some(E3dHighFlow)),
+        ("HA00", Some(Hotend), Some(Standard)),
+        ("HX00", Some(Hotend), Some(Standard)),
+        ("HQ00", Some(Hotend), Some(Standard)),
+        ("N/A", Some(Hotend), None),
+        ("hardened_steel", Some(Hotend), Some(Standard)),
+        ("CA00", Some(Cutter), None),
+        ("XA00", None, None),
+        // A short unrecognised string is no tool but keeps the standard flow.
+        ("CA", None, Some(Standard)),
+        ("", None, Some(Standard)),
+    ] {
+        let nozzle = nozzle_of_type(Some(code));
+        assert_eq!((nozzle.tool(), nozzle.flow()), (tool, flow), "{code:?}");
+    }
+    let absent = nozzle_of_type(None);
+    assert_eq!((absent.tool(), absent.flow()), (None, None));
+}
+
+#[test]
+fn test_nozzle_effective_diameter() {
+    let mut nozzle = nozzle_of_type(Some("HS01-0.6"));
+    assert_eq!(nozzle.effective_diameter(), 0.6);
+    nozzle.nozzle_type = Some("HS01-0.64".into());
+    assert_eq!(nozzle.effective_diameter(), 0.6);
+    nozzle.nozzle_type = Some("HS01".into());
+    assert_eq!(nozzle.effective_diameter(), 0.0);
+    nozzle.diameter = Some(0.4);
+    assert_eq!(nozzle.effective_diameter(), 0.4);
+    nozzle.nozzle_type = Some("HS01-0.8".into());
+    assert_eq!(nozzle.effective_diameter(), 0.8);
+}
+
+#[test]
+fn test_nozzle_filament_at_inlet() {
+    let mut nozzle = nozzle_of_type(None);
+    assert!(!nozzle.has_filament_at_inlet());
+    for (stat, expected) in [(160, true), (64, true), (32, true), (1, false), (0, false)] {
+        nozzle.stat = Some(stat);
+        assert_eq!(nozzle.has_filament_at_inlet(), expected, "{stat}");
+    }
+}
+
+#[test]
+fn test_nozzle_flow_from_volume_type() {
+    for flow in [
+        NozzleFlow::Standard,
+        NozzleFlow::HighFlow,
+        NozzleFlow::TpuHighFlow,
+        NozzleFlow::Tpu285,
+        NozzleFlow::E3dHighFlow,
+    ] {
+        assert_eq!(NozzleFlow::from_volume_type(flow.volume_type()), Some(flow));
+    }
+    assert_eq!(NozzleFlow::from_volume_type("Hybrid"), None);
+    assert_eq!(NozzleFlow::from_volume_type("odd"), None);
+}
+
+/// bambuddy's P3C `FRAME` carries `vt_tray` as an array of seven holders (`vir_slot` ids
+/// 249 to 255), but `PrinterTelemetry::vt_tray` is a single `VirtualTray`.
+#[test]
+fn test_push_status_with_an_array_vt_tray() {
+    let json = r#"{"print": {"command": "push_status", "vt_tray": [
+        {"id": "249", "tray_type": "", "remain": -1},
+        {"id": "250", "tray_type": "", "remain": -1}
+    ]}}"#;
+    let parsed = serde_json::from_str::<TelemetryReport>(json);
+    // Records what happens today; the finding is in the report on #681.
+    // It fails with "invalid type: map, expected a string" at the first element.
+    assert!(parsed.is_err(), "array vt_tray now parses: {parsed:?}");
+    // The same frame with one holder as an object parses.
+    let control = r#"{"print": {"command": "push_status", "vt_tray": {"id": "249"}}}"#;
+    assert!(serde_json::from_str::<TelemetryReport>(control).is_ok());
+}

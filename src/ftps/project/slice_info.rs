@@ -30,6 +30,7 @@ use super::{
     ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_SIZE_MARKER, crc32, le_u16, le_u32, violation,
 };
 use crate::error::Error;
+use crate::types::telemetry::NozzleFlow;
 use crate::upload::{UploadSource, read_next};
 
 /// The member that lists each plate's filaments.
@@ -61,7 +62,7 @@ const READ_WINDOW: usize = 4096;
 const FILAMENT_MAP_DEPUTY: u8 = 1;
 
 /// One filament a plate uses, as `slice_info.config` lists it.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlateFilament {
     /// The project filament index, **1-based**, as the file writes it.
     ///
@@ -78,10 +79,29 @@ pub struct PlateFilament {
     /// BambuStudio's `filament_id`, which it matches against a tray's `tray_info_idx`. The file
     /// has no `setting_id`, so BambuStudio's finer preset match never fires for a file's filament.
     pub tray_info_idx: String,
+    /// The nozzle diameter in mm the slicer printed this filament with, `None` when the file
+    /// records none (absent, unparseable or not above zero).
+    ///
+    /// Resolved as BambuStudio's `fill_slicing_nozzle_info` does for a file
+    /// (`SelectMachine.cpp`): the filament's `group_id` list selects the plate's `<nozzle>`
+    /// elements and the smallest of their `nozzle_diameter` values wins; with no `<nozzle>`
+    /// matched, the filament's own `nozzle_diameter` attribute is used. BambuStudio's last
+    /// fallback, the machine's nozzle-mapping result and the preset bundle, has no counterpart
+    /// here. A hotend rack's automatic mapping reads it; `None` skips the nozzle check.
+    pub nozzle_diameter: Option<f32>,
+    /// The flow the slicer printed this filament with, as the file spells it (`"Standard"`,
+    /// `"High Flow"`, `"TPU High Flow"`, `"TPU285"`, `"E3D High Flow"`), or
+    /// [`NozzleFlow::HYBRID_VOLUME_TYPE`] when the filament's nozzles differ in flow; `None`
+    /// when the file records none.
+    ///
+    /// Resolved like [`nozzle_diameter`](Self::nozzle_diameter). A `<nozzle>` element's unknown
+    /// `volume_type` reads as `"Standard"`, as in BambuStudio's `_handle_start_config_nozzle`; the
+    /// filament's own attribute is kept as written.
+    pub nozzle_volume_type: Option<String>,
 }
 
 /// The filaments one plate uses, and the extruder each project filament was assigned to.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PlateFilaments {
     /// The plate, 1-based, as telemetry's `plate_idx` reports it.
     pub plate: u32,
@@ -247,6 +267,10 @@ fn no_such_plate(plate: u32, plates_seen: &[u32]) -> Error {
 fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Result<(), Error> {
     let mut in_plate = false;
     let mut current = empty_plate();
+    // What each filament and `<nozzle>` of the open plate said about nozzles. `<nozzle>` may come
+    // before or after the `<filament>`s, so they are resolved when the plate closes.
+    let mut hints: Vec<FilamentNozzleHint> = Vec::new();
+    let mut nozzles: Vec<SlicedNozzle> = Vec::new();
     let mut rest = text;
     while let Some(open) = rest.find('<') {
         rest = &rest[open..];
@@ -267,6 +291,9 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
         if let Some(name) = tag.strip_prefix('/') {
             if name.trim() == "plate" && in_plate {
                 in_plate = false;
+                resolve_nozzles(&mut current.filaments, &hints, &nozzles);
+                hints.clear();
+                nozzles.clear();
                 if visit(core::mem::replace(&mut current, empty_plate())) {
                     return Ok(());
                 }
@@ -282,6 +309,22 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
             "plate" => {
                 in_plate = true;
                 current = empty_plate();
+                hints.clear();
+                nozzles.clear();
+            }
+            "nozzle" if in_plate => {
+                let attrs = Attributes::new(attrs)?;
+                nozzles.push(SlicedNozzle {
+                    group_id: attrs
+                        .get("id")
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or_default(),
+                    diameter: parse_diameter(&attrs.get("nozzle_diameter")).unwrap_or_default(),
+                    volume_type: attrs
+                        .get("volume_type")
+                        .and_then(|v| known_volume_type(v.trim()))
+                        .unwrap_or(NozzleFlow::Standard.volume_type()),
+                });
             }
             "metadata" if in_plate => {
                 let attrs = Attributes::new(attrs)?;
@@ -316,12 +359,100 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                     filament_type: attrs.get("type").unwrap_or_default(),
                     color: attrs.get("color").unwrap_or_default(),
                     tray_info_idx: attrs.get("tray_info_idx").unwrap_or_default(),
+                    nozzle_diameter: None,
+                    nozzle_volume_type: None,
+                });
+                hints.push(FilamentNozzleHint {
+                    groups: attrs
+                        .get("group_id")
+                        .map(|v| {
+                            v.split(FILAMENT_GROUP_SEPARATOR)
+                                .filter_map(|g| g.trim().parse().ok())
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    diameter: parse_diameter(&attrs.get("nozzle_diameter")),
+                    volume_type: attrs.get("volume_type").filter(|v| !v.is_empty()),
                 });
             }
             _ => {}
         }
     }
     Ok(())
+}
+
+/// What a `<filament>` says about its nozzle: the groups it prints with and its own attributes.
+struct FilamentNozzleHint {
+    /// The `group_id` list, naming the plate's `<nozzle>` elements.
+    groups: Vec<i64>,
+    /// The filament's own `nozzle_diameter`, when it parses to more than zero.
+    diameter: Option<f32>,
+    /// The filament's own `volume_type`, when not empty.
+    volume_type: Option<String>,
+}
+
+/// One `<nozzle id=".." nozzle_diameter=".." volume_type=".."/>` of a plate.
+struct SlicedNozzle {
+    /// The `id`, which a filament's `group_id` list names.
+    group_id: i64,
+    /// The `nozzle_diameter`; `0.0` when it doesn't parse, as BambuStudio's conversion gives.
+    diameter: f32,
+    /// The `volume_type`, `Standard` when it isn't one BambuStudio knows.
+    volume_type: &'static str,
+}
+
+/// Separates the ids in a `<filament>`'s `group_id` (`"0,1"`).
+const FILAMENT_GROUP_SEPARATOR: char = ',';
+
+/// The `volume_type` spelling BambuStudio knows that `value` is, `None` when it is unknown.
+fn known_volume_type(value: &str) -> Option<&'static str> {
+    if value == NozzleFlow::HYBRID_VOLUME_TYPE {
+        return Some(NozzleFlow::HYBRID_VOLUME_TYPE);
+    }
+    NozzleFlow::from_volume_type(value).map(NozzleFlow::volume_type)
+}
+
+/// Parses a `nozzle_diameter`, `None` when it is absent, not a number or not above zero.
+fn parse_diameter(value: &Option<String>) -> Option<f32> {
+    value
+        .as_deref()
+        .and_then(|v| v.trim().parse::<f32>().ok())
+        .filter(|d| *d > 0.0)
+}
+
+/// Fills each filament's nozzle diameter and volume type from the plate's `<nozzle>` elements.
+///
+/// BambuStudio's `fill_nozzle_info_from_nozzles` (`SelectMachine.cpp`) over the nozzles a
+/// filament's `group_id` list names: the smallest diameter, and `Hybrid` when their volume types
+/// differ. A filament that matches no `<nozzle>` keeps its own attributes.
+fn resolve_nozzles(
+    filaments: &mut [PlateFilament],
+    hints: &[FilamentNozzleHint],
+    nozzles: &[SlicedNozzle],
+) {
+    for (filament, hint) in filaments.iter_mut().zip(hints) {
+        let matched: Vec<&SlicedNozzle> = hint
+            .groups
+            .iter()
+            .flat_map(|g| nozzles.iter().filter(move |n| n.group_id == *g))
+            .collect();
+        let Some(first) = matched.first() else {
+            filament.nozzle_diameter = hint.diameter;
+            filament.nozzle_volume_type = hint.volume_type.clone();
+            continue;
+        };
+        let smallest = matched
+            .iter()
+            .map(|n| n.diameter)
+            .fold(f32::INFINITY, f32::min);
+        filament.nozzle_diameter = Some(smallest).filter(|d| *d > 0.0);
+        let differs = matched.iter().any(|n| n.volume_type != first.volume_type);
+        filament.nozzle_volume_type = Some(String::from(if differs {
+            NozzleFlow::HYBRID_VOLUME_TYPE
+        } else {
+            first.volume_type
+        }));
+    }
 }
 
 /// A plate with nothing read into it yet.

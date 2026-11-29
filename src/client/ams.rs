@@ -354,8 +354,11 @@ where
     /// holds, or built by the caller. The result's
     /// [`mapping2`](crate::ams::AmsMappingResult::mapping2) goes to
     /// [`PrintJobConfig::with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2).
-    /// `ams()` and `vir_slot()` (dual-nozzle models only) are what it matches against, so poll
-    /// telemetry first: with none cached, every filament is unmatched, which is not an error.
+    /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
+    /// model never maps to its own) and, on an H3C or P3C, `device().nozzle` (which slots each rack
+    /// hotend reaches) are what it matches against, so poll telemetry first: with none cached,
+    /// every filament is unmatched, which is not an error. The rack path is single-source
+    /// (BambuStudio) and unverified on hardware.
     ///
     /// **Check [`unmatched`](crate::ams::AmsMappingResult::unmatched) before starting the job.**
     /// A filament nothing loaded matched is an unmapped entry, and sending one does not fail
@@ -373,7 +376,10 @@ where
             filaments,
             self.ams(),
             self.vir_slot().unwrap_or(&[]),
-            self.quirks().physical_nozzle_count() > 1,
+            crate::ams::MappingNozzles::for_model(
+                self.quirks().nozzle_layout(),
+                self.device().and_then(|device| device.nozzle.as_ref()),
+            ),
         )
     }
 

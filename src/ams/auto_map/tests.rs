@@ -44,6 +44,8 @@ fn filament(id: u32, filament_type: &str, color: &str, idx: &str) -> PlateFilame
         filament_type: filament_type.into(),
         color: color.into(),
         tray_info_idx: idx.into(),
+        nozzle_diameter: None,
+        nozzle_volume_type: None,
     }
 }
 
@@ -112,7 +114,7 @@ fn test_type_mismatch_is_never_picked() {
         vec![tray(0, "PETG", RED, "GFG00", None)],
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [None]);
     assert!(!result.is_complete());
     assert_eq!(result.unmatched().count(), 1);
@@ -131,7 +133,7 @@ fn test_class_match_beats_colour() {
         ],
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 1)]);
     let distance = result.matches[0].distance.unwrap();
     assert!((10_000.0..11_000.0).contains(&distance), "{distance}");
@@ -149,12 +151,17 @@ fn test_colour_decides_within_a_class_and_without_one() {
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
     assert_eq!(
-        sources(&derive_ams_mapping(&file, Some(&ams), &[], false)),
+        sources(&derive_ams_mapping(
+            &file,
+            Some(&ams),
+            &[],
+            MappingNozzles::Single
+        )),
         [standard(0, 1)]
     );
     // No class id on the file: both trays are 20000 plus colour, and colour decides.
     let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 1)]);
     assert!(result.matches[0].distance.unwrap() >= 20_000.0);
 }
@@ -171,7 +178,7 @@ fn test_exact_ties_take_the_lowest_tray_without_a_class() {
     )]);
     // Remaining only breaks a tie between exact class matches; the empty ids here aren't one.
     let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 0)]);
 }
 
@@ -189,7 +196,14 @@ fn test_remain_tie_break_prefers_less_filament() {
         )])
     };
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
-    let pick = |ams: &AmsStatusReport| sources(&derive_ams_mapping(&file, Some(ams), &[], false));
+    let pick = |ams: &AmsStatusReport| {
+        sources(&derive_ams_mapping(
+            &file,
+            Some(ams),
+            &[],
+            MappingNozzles::Single,
+        ))
+    };
     // Less filament left wins among reporting trays.
     assert_eq!(
         pick(&trays([Some(80), Some(20), Some(50)])),
@@ -222,7 +236,7 @@ fn test_single_colour_tray_beats_a_closer_gradient_tray() {
     single.cols = Some(vec!["0000FFFF".into()]);
     let ams = report(vec![unit("0", None, vec![gradient, single])]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 1)]);
 }
 
@@ -252,6 +266,8 @@ fn wanted<'a>(id: u32, color: [u8; 4], filament_id: &'a str, setting_id: &'a str
         color,
         filament_id,
         setting_id,
+        nozzle_diameter: None,
+        nozzle_volume: None,
     }
 }
 
@@ -300,7 +316,7 @@ fn test_used_tray_retry_when_nothing_unused_matches() {
         ],
         None,
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 2), standard(0, 2), None]);
     assert_eq!(
         result
@@ -330,7 +346,7 @@ fn test_greedy_rounds_take_the_closest_pair_first() {
         ],
         None,
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 1), standard(0, 0)]);
 }
 
@@ -348,7 +364,7 @@ fn test_mapping2_is_sized_by_the_highest_id_with_gaps_unmapped() {
         ],
         None,
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(result.mapping2.len(), 4);
     assert_eq!(
         result.mapping2[0],
@@ -366,10 +382,10 @@ fn test_mapping2_is_sized_by_the_highest_id_with_gaps_unmapped() {
 #[test]
 fn test_no_ams_leaves_everything_unmatched() {
     let file = plate(vec![filament(2, "PLA", "#FF0000", "GFA00")], None);
-    let result = derive_ams_mapping(&file, None, &[], false);
+    let result = derive_ams_mapping(&file, None, &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [None]);
     assert_eq!(result.mapping2, [AmsMapping2Entry::UNMAPPED; 2]);
-    let empty = derive_ams_mapping(&plate(Vec::new(), None), None, &[], false);
+    let empty = derive_ams_mapping(&plate(Vec::new(), None), None, &[], MappingNozzles::Single);
     assert!(empty.mapping2.is_empty() && empty.is_complete());
 }
 
@@ -388,7 +404,7 @@ fn test_ids_outside_the_project_range_are_left_out() {
         ],
         None,
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [None, None, standard(0, 0)]);
     assert_eq!(result.mapping2.len(), 1);
 }
@@ -405,7 +421,7 @@ fn test_empty_trays_and_single_nozzle_external_spool_are_not_candidates() {
     }];
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
     // The only AMS tray is emptied, and a single-nozzle printer never maps to the spool.
-    let result = derive_ams_mapping(&file, Some(&ams), &external, false);
+    let result = derive_ams_mapping(&file, Some(&ams), &external, MappingNozzles::Single);
     assert_eq!(sources(&result), [None]);
 }
 
@@ -423,7 +439,7 @@ fn test_ams_ht_and_ams_lite_on_an_a2l_use_their_own_ids() {
         ],
         None,
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(
         sources(&result),
         [
@@ -451,7 +467,7 @@ fn test_ams_ht_and_ams_lite_on_an_a2l_use_their_own_ids() {
         None,
         vec![tray(1, "PLA", BLUE, "GFA00", None)],
     )]);
-    let result = derive_ams_mapping(&file, Some(&raw16), &[], false);
+    let result = derive_ams_mapping(&file, Some(&raw16), &[], MappingNozzles::Single);
     assert_eq!(
         result.matches[1].source,
         Some(MaterialSource::AmsLite { slot_id: 1 })
@@ -473,7 +489,7 @@ fn test_dual_nozzle_filaments_use_only_their_extruders_units() {
         ],
         Some(vec![2, 1]),
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], true);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
     assert_eq!(sources(&result), [standard(1, 0), standard(0, 0)]);
 }
 
@@ -498,7 +514,7 @@ fn test_dual_nozzle_external_spool_only_when_no_unit_is_bound() {
         Some("003"),
         vec![tray(1, "PLA", BLUE, "GFA00", None)],
     )]);
-    let result = derive_ams_mapping(&file, Some(&ams), &external, true);
+    let result = derive_ams_mapping(&file, Some(&ams), &external, MappingNozzles::Dual);
     assert_eq!(
         sources(&result),
         [Some(MaterialSource::ExternalSpoolLeft), standard(0, 1)]
@@ -511,7 +527,7 @@ fn test_dual_nozzle_external_spool_only_when_no_unit_is_bound() {
         }
     );
     // No AMS at all: each side takes its own external spool.
-    let result = derive_ams_mapping(&file, None, &external, true);
+    let result = derive_ams_mapping(&file, None, &external, MappingNozzles::Dual);
     assert_eq!(
         sources(&result),
         [
@@ -540,7 +556,7 @@ fn test_dual_nozzle_filament_switch_unit_reaches_both_extruders() {
         ],
         Some(vec![1, 2]),
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], true);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
     // Both sides reach unit 0, and the sides don't see each other's picks.
     assert_eq!(sources(&result), [standard(0, 0), standard(0, 0)]);
 }
@@ -553,12 +569,17 @@ fn test_dual_nozzle_without_filament_maps_leaves_filaments_unmatched() {
         vec![tray(0, "PLA", RED, "GFA00", None)],
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], true);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
     assert_eq!(sources(&result), [None]);
     // A value that is neither extruder is left out as well.
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], Some(vec![3]));
     assert_eq!(
-        sources(&derive_ams_mapping(&file, Some(&ams), &[], true)),
+        sources(&derive_ams_mapping(
+            &file,
+            Some(&ams),
+            &[],
+            MappingNozzles::Dual
+        )),
         [None]
     );
 }
@@ -572,6 +593,6 @@ fn test_single_nozzle_ignores_the_units_extruder_binding() {
         vec![tray(0, "PLA", RED, "GFA00", None)],
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], Some(vec![2]));
-    let result = derive_ams_mapping(&file, Some(&ams), &[], false);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
     assert_eq!(sources(&result), [standard(0, 0)]);
 }

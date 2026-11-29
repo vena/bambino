@@ -604,18 +604,25 @@ pub struct NozzleInfo {
     #[serde(default)]
     pub snow: Option<u32>,
 
-    /// Address id of this nozzle entry (raw; `0`, `1`, `2` on the H3C's `MOCK-H3C.json`).
+    /// The rack dock address of this hotend (`0..=8` on the H3C's `MOCK-H3C.json`).
     ///
-    /// BambuStudio reads it as an integer (`DevNozzleSystemParser::ParseV2_0`,
-    /// `DevNozzleSystem.cpp`). Its meaning is not established here.
+    /// The dock's position is `0x10 + addr_id`. It survives a pick-up: a mounted hotend reports
+    /// `id: 0` and keeps its `addr_id`, which is how BambuStudio finds it again
+    /// (`DevNozzleSystem::GetNozzleOptByAddrId`, `DevNozzleSystem.cpp`). It also names the hotend's
+    /// own rack AMS slot and external input (`255 - addr_id`), which the rack's automatic mapping
+    /// follows: see [`crate::ams::MappingNozzles`]. BambuStudio reads it as an integer
+    /// (`DevNozzleSystemParser::ParseV2_0`).
     #[serde(default)]
     pub addr_id: Option<u32>,
 
     /// AMS ids bound to this nozzle (raw list).
     ///
-    /// `null` on some entries and `[]` on others in `MOCK-H3C.json`; BambuStudio reads an int
-    /// list (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). Issue #681 waits on a
-    /// capture with a non-empty one, so nothing decodes it.
+    /// Sub-AMS units (an AMS, AMS 2 Pro or AMS-HT attached to the hotend) whose every tray the
+    /// hotend can reach. `null` on some entries and `[]` on others in `MOCK-H3C.json`, which
+    /// means no sub-AMS; BambuStudio reads an int list (`DevNozzleSystemParser::ParseV2_0`,
+    /// `DevNozzleSystem.cpp`). The rack's automatic mapping reads it
+    /// (`_collect_mapping_hotend_item_candidates`, `DevMapping.cpp`); no capture with a non-empty
+    /// one exists, so that part of the port is untested against hardware.
     #[serde(default)]
     pub bind_ams: Option<Vec<u32>>,
 }
@@ -697,6 +704,192 @@ impl NozzleInfo {
         let rating_says_empty = self.max_temp_c().unwrap_or(0) == 0;
 
         !(serial_says_empty && rating_says_empty)
+    }
+
+    /// What kind of tool this entry is, decoded from [`nozzle_type`](Self::nozzle_type), or `None`
+    /// when the type is absent or not recognised as a tool.
+    ///
+    /// BambuStudio's `s_parse_nozzle_type` (`DevNozzleSystem.cpp`): a legacy material name or
+    /// `"N/A"` is a hotend; a code of four or more characters is a hotend for `H`, a cutter for
+    /// `C`, a laser for `L` and a fan for `F`, and no tool for any other letter. A shorter
+    /// unrecognised string is no tool.
+    #[must_use]
+    pub fn tool(&self) -> Option<NozzleTool> {
+        parse_nozzle_type(self.nozzle_type.as_deref()).0
+    }
+
+    /// The flow type, decoded from [`nozzle_type`](Self::nozzle_type), or `None` when it has none.
+    ///
+    /// BambuStudio's `s_parse_nozzle_type` never resets its flow, which starts as standard, so a
+    /// legacy material name, an `H` code with an unknown flow letter and a short unrecognised
+    /// string are all [`NozzleFlow::Standard`]. Only `"N/A"`, a code of four or more characters
+    /// that doesn't start with `H`, and an absent type have none.
+    #[must_use]
+    pub fn flow(&self) -> Option<NozzleFlow> {
+        parse_nozzle_type(self.nozzle_type.as_deref()).1
+    }
+
+    /// The orifice diameter in mm that BambuStudio uses: a `-<diameter>` suffix of an `H` code
+    /// (`"HS01-0.6"`, rounded to 0.1), else [`diameter`](Self::diameter), else `0.0`.
+    #[must_use]
+    pub fn effective_diameter(&self) -> f32 {
+        let from_type = self
+            .nozzle_type
+            .as_deref()
+            .filter(|t| is_hotend_code(t))
+            .and_then(|t| t.split_once(NOZZLE_DIAMETER_SEPARATOR))
+            .and_then(|(_, d)| d.trim().parse::<f32>().ok())
+            .filter(|d| *d > 0.0)
+            .map(|d| libm::roundf(d * NOZZLE_DIAMETER_ROUND) / NOZZLE_DIAMETER_ROUND);
+        from_type.or(self.diameter).unwrap_or(0.0)
+    }
+
+    /// Whether filament is engaged at this hotend's inlet, decoded from [`stat`](Self::stat).
+    ///
+    /// BambuStudio sets `HasFilamentAtNozzleInlet` on a directly connected rack when `stat` is
+    /// present and bit 5 is set or bits 6 to 8 are not zero (`DevNozzleSystemParser::ParseV2_0`).
+    /// With no `stat` it is `false`.
+    #[must_use]
+    pub fn has_filament_at_inlet(&self) -> bool {
+        self.stat.is_some_and(|stat| {
+            stat & NOZZLE_STAT_INLET_BIT != 0
+                || (stat >> NOZZLE_STAT_INLET_FIELD_SHIFT) & NOZZLE_STAT_INLET_FIELD_MASK != 0
+        })
+    }
+}
+
+/// What a `device.nozzle.info[]` entry is, from its `type`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NozzleTool {
+    /// A hotend.
+    Hotend,
+    /// A cutter.
+    Cutter,
+    /// A laser.
+    Laser,
+    /// A fan.
+    Fan,
+}
+
+/// A hotend's flow type, as BambuStudio's `NozzleFlowType` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum NozzleFlow {
+    /// Standard flow (`S_FLOW`).
+    Standard,
+    /// High flow (`H_FLOW`).
+    HighFlow,
+    /// TPU high flow (`U_FLOW`).
+    TpuHighFlow,
+    /// TPU285 (`T_FLOW`).
+    Tpu285,
+    /// E3D high flow (`E_FLOW`).
+    E3dHighFlow,
+}
+
+impl NozzleFlow {
+    /// The `volume_type` a slice file writes for a filament sliced over several flows.
+    pub const HYBRID_VOLUME_TYPE: &'static str = "Hybrid";
+
+    /// The `volume_type` string a slice file writes for this flow.
+    #[must_use]
+    pub const fn volume_type(self) -> &'static str {
+        match self {
+            Self::Standard => "Standard",
+            Self::HighFlow => "High Flow",
+            Self::TpuHighFlow => "TPU High Flow",
+            Self::Tpu285 => "TPU285",
+            Self::E3dHighFlow => "E3D High Flow",
+        }
+    }
+
+    /// Decodes a slice file's `volume_type` string, or `None` for one it doesn't know.
+    ///
+    /// BambuStudio's `DevNozzle::ToNozzleFlowType(const std::string&)`: `Standard`, `High Flow`,
+    /// `TPU High Flow`, `TPU285` and `E3D High Flow`. `Hybrid` and anything else are `None`.
+    #[must_use]
+    pub fn from_volume_type(volume_type: &str) -> Option<Self> {
+        [
+            Self::Standard,
+            Self::HighFlow,
+            Self::TpuHighFlow,
+            Self::Tpu285,
+            Self::E3dHighFlow,
+        ]
+        .into_iter()
+        .find(|flow| flow.volume_type() == volume_type)
+    }
+}
+
+/// Legacy material names BambuStudio's `NozzleTypeStrToEumn` accepts as a hotend `type`.
+const LEGACY_NOZZLE_TYPES: [&str; 6] = [
+    "undefine",
+    "hardened_steel",
+    "stainless_steel",
+    "tungsten_carbide",
+    "brass",
+    "E3D",
+];
+/// The `type` the firmware reports for a hotend it cannot identify.
+const NOZZLE_TYPE_UNKNOWN: &str = "N/A";
+/// Shortest packed tool code (`"HS01"`) BambuStudio's `s_parse_nozzle_type` reads.
+const NOZZLE_TYPE_CODE_MIN_LEN: usize = 4;
+/// The tool letter of a hotend code.
+const NOZZLE_TYPE_HOTEND: u8 = b'H';
+/// The tool letter of a cutter code.
+const NOZZLE_TYPE_CUTTER: u8 = b'C';
+/// The tool letter of a laser code.
+const NOZZLE_TYPE_LASER: u8 = b'L';
+/// The tool letter of a fan code.
+const NOZZLE_TYPE_FAN: u8 = b'F';
+/// Separates a hotend code from its diameter suffix (`"HS01-0.6"`).
+const NOZZLE_DIAMETER_SEPARATOR: char = '-';
+/// Scale of the diameter rounding, one decimal place.
+const NOZZLE_DIAMETER_ROUND: f32 = 10.0;
+/// `stat` bit that reports filament at the inlet.
+const NOZZLE_STAT_INLET_BIT: u32 = 1 << 5;
+/// Shift of the `stat` field whose non-zero value reports filament at the inlet.
+const NOZZLE_STAT_INLET_FIELD_SHIFT: u32 = 6;
+/// Mask of that field, three bits.
+const NOZZLE_STAT_INLET_FIELD_MASK: u32 = 0x7;
+
+/// Whether `nozzle_type` is a hotend code that carries a flow letter: `H` and four or more characters.
+fn is_hotend_code(nozzle_type: &str) -> bool {
+    nozzle_type.len() >= NOZZLE_TYPE_CODE_MIN_LEN && nozzle_type.as_bytes()[0] == NOZZLE_TYPE_HOTEND
+}
+
+/// Decodes a nozzle `type` into its tool and flow, as BambuStudio's `s_parse_nozzle_type` does.
+fn parse_nozzle_type(nozzle_type: Option<&str>) -> (Option<NozzleTool>, Option<NozzleFlow>) {
+    let Some(nozzle_type) = nozzle_type else {
+        return (None, None);
+    };
+    if LEGACY_NOZZLE_TYPES.contains(&nozzle_type) {
+        return (Some(NozzleTool::Hotend), Some(NozzleFlow::Standard));
+    }
+    if nozzle_type == NOZZLE_TYPE_UNKNOWN {
+        return (Some(NozzleTool::Hotend), None);
+    }
+    if nozzle_type.len() < NOZZLE_TYPE_CODE_MIN_LEN {
+        return (None, Some(NozzleFlow::Standard));
+    }
+    let bytes = nozzle_type.as_bytes();
+    match bytes[0] {
+        NOZZLE_TYPE_HOTEND => {
+            let flow = match bytes[1] {
+                b'H' | b'E' => NozzleFlow::HighFlow,
+                b'U' => NozzleFlow::TpuHighFlow,
+                b'T' => NozzleFlow::Tpu285,
+                b'B' => NozzleFlow::E3dHighFlow,
+                // `S`, `A`, `X` and every unknown letter keep the standard default.
+                _ => NozzleFlow::Standard,
+            };
+            (Some(NozzleTool::Hotend), Some(flow))
+        }
+        NOZZLE_TYPE_CUTTER => (Some(NozzleTool::Cutter), None),
+        NOZZLE_TYPE_LASER => (Some(NozzleTool::Laser), None),
+        NOZZLE_TYPE_FAN => (Some(NozzleTool::Fan), None),
+        _ => (None, None),
     }
 }
 

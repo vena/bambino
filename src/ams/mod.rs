@@ -11,7 +11,10 @@ pub(crate) mod ids;
 pub mod mapping;
 pub mod parser;
 
-pub use auto_map::{AmsMappingResult, FilamentMatch, color_distance, derive_ams_mapping};
+pub use auto_map::{
+    AmsMappingResult, FilamentMatch, MappingNozzles, RackMapping, color_distance,
+    derive_ams_mapping,
+};
 pub use ids::normalize_ams_unit_id;
 pub use mapping::{
     AmsEntryKind, AmsLiteSlot, AmsMapping2Entry, AmsPoolComposition, MaterialSource,
