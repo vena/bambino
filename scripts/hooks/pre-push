@@ -15,6 +15,11 @@
 # deliberately kept off the commit path because they build whole external
 # toolchains. Adding them here would put ~5.5min of Docker back on every push.
 #
+# Skips the gate when nothing is pushed, the pushed range changes no files, the
+# range is docs-only (scripts/check-inert-paths.sh), or every pushed tip's tree is
+# the one `make check-fast` last passed on with the same toolchain (the stamp
+# written by scripts/check-fast-stamp.sh, #694). Everything else runs the gate.
+#
 # .git/hooks/ isn't tracked by git, so scripts/install-hooks.sh is what makes
 # this survive a fresh clone. GitHub CI remains the backstop after the push.
 #
@@ -31,6 +36,7 @@ zero='0000000000000000000000000000000000000000'
 changed=''
 force_gate=0
 saw_ref=0
+pushed_oids=''
 
 while read -r _local_ref local_oid _remote_ref remote_oid; do
     [ -z "${local_oid:-}" ] && continue
@@ -40,6 +46,7 @@ while read -r _local_ref local_oid _remote_ref remote_oid; do
     if [ "$local_oid" = "$zero" ]; then
         continue
     fi
+    pushed_oids="$pushed_oids $local_oid"
 
     if [ "$remote_oid" = "$zero" ]; then
         # New branch on the remote. There is no remote tip to diff against, and
@@ -80,6 +87,33 @@ if [ "$force_gate" -eq 0 ]; then
         scripts/check-doc-latex.sh
         echo "pre-push: docs-only push — skipping 'make check-fast'."
         echo "pre-push: (changed paths matched the inert allowlist in scripts/check-inert-paths.sh)"
+        exit 0
+    fi
+fi
+
+# Skip when every pushed tip's tree is exactly the one check-fast last passed on,
+# with the same toolchain (#694). This checks only the pushed tips' trees, which
+# is all the gate below verifies anyway. Any doubt -- no stamp, an unreadable
+# one, a mismatch, a tip we can't resolve -- falls through to the gate. A commit
+# added after the gate passed (a docs regen, say) changes the tip tree, so that
+# push runs the gate again; that is intended.
+#
+# This reads pushed_oids, which the loop above can leave incomplete when it
+# breaks early on force_gate; a ref it never reached would go unchecked, so a
+# forced gate is never skipped here.
+if [ "$force_gate" -eq 0 ] && [ -n "$pushed_oids" ]; then
+    stamped_tree=''
+    all_match=1
+    for oid in $pushed_oids; do
+        if ! tree="$(git rev-parse --verify --quiet "$oid^{tree}")" \
+            || ! scripts/check-fast-stamp.sh matches "$tree"; then
+            all_match=0
+            break
+        fi
+        stamped_tree="$tree"
+    done
+    if [ "$all_match" -eq 1 ]; then
+        echo "pre-push: tree $stamped_tree already passed 'make check-fast' with this toolchain — skipping it."
         exit 0
     fi
 fi

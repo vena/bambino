@@ -90,7 +90,12 @@ check-commit:
 # check-commit's plain `cargo clippy` lints it without. It stays out of
 # check-commit: 77s against the 49s pair, too much for the per-commit budget
 # above.
+#
+# The first and last lines record the tree that passed (scripts/check-fast-stamp.sh),
+# so pre-push can skip re-running this on a tree that just passed it (#694). The
+# stamp is written last, so a failed or interrupted run leaves none.
 check-fast:
+	scripts/check-fast-stamp.sh begin
 	cargo fmt --check
 	scripts/check-rules-globs.sh
 	scripts/check-doc-latex.sh
@@ -103,6 +108,7 @@ check-fast:
 	cargo check --features embassy --lib
 	$(MAKE) test-embassy-host
 	cargo clippy --all-targets --features cli
+	scripts/check-fast-stamp.sh commit
 
 # Runs the embassy backend's code on the host, which the `cargo check`es above cannot: a check
 # proves io/embassy.rs compiles, never that it behaves. It runs in the `embassy` + `std`
