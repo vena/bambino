@@ -685,10 +685,14 @@ defaults for calibration flags.
 
   Enables AMS and sets the flat slot-mapping array (`ams_mapping`).
 
-  Values outside the documented flat channel space (`0..=15` standard AMS, `128..=135`
-  AMS-HT, or `-1` unmapped) are folded to `-1` with a `log::warn!` — firmware rejects
-  out-of-range values (254/255 in particular) with a visible error (`0700_8012`/
-  `07FF_8012`; `reference/05_materials_ams.md`, "External Spool Flat-Mapping Restrictions").
+  Values outside the documented flat channel space are folded to `-1` with a `log::warn!`.
+  The space is `0..=15` standard AMS, `28..=36` AMS 3H, `37..=43` AMS 3P, `128..=135`
+  AMS-HT, and `-1` unmapped. Firmware rejects out-of-range values (254/255 in particular)
+  with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
+  Spool Flat-Mapping Restrictions").
+
+  A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
+  on a model that has that input, and sends `-1` elsewhere (#698).
   The `with_ams_mapping2`-derived path
   already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
   (issue #56).

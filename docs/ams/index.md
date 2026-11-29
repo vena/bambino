@@ -563,8 +563,13 @@ Enumeration of possible physical feed locations for loaded spools.
   external tray (`DevMapping.cpp`, `try_add` with `slot_id` 0). Build it through
   [`ModelQuirks::external_input_source`](../quirks/index.md#modelquirks),
   which checks the id against the model; this enum has no model, so an id below `247`, the
-  lowest any model reports, becomes the unmapped entry. Like every external spool, the
-  flat `ams_mapping` carries `-1` for it.
+  lowest any model reports, becomes the unmapped entry.
+  
+  In the flat `ams_mapping`, `254`/`255` carry `-1` like every external spool. A rack input
+  `247..=253` carries its own id when the job is built for a model that has it (#698,
+  BambuStudio `get_ams_mapping_result`). [`flat_channel_id`](mapping/index.md#materialsource) has no
+  model, so it answers `-1`.
+  `ProjectFileRequest::from_config` applies the model's rule.
 
 - **`Unmapped`**
 
