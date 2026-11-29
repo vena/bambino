@@ -1115,7 +1115,7 @@ async fn test_start_drying_on_ams_3p_is_refused() {
 
 /// The AMS 3H unload names the slot: `slot_id` is `255 - slot` and `target` stays `255`.
 #[tokio::test]
-async fn test_unload_ams_3h_slot_sends_complemented_slot_id() {
+async fn test_unload_rack_ams_slot_sends_complemented_slot_id() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
@@ -1128,11 +1128,11 @@ async fn test_unload_ams_3h_slot_sends_complemented_slot_id() {
         .await;
 
     assert!(matches!(
-        client.unload_ams_3h_slot(9, -1, -1, None).await,
+        client.unload_rack_ams_slot(32, 9, -1, -1, None).await,
         Err(Error::InvalidArgument(_))
     ));
     client
-        .unload_ams_3h_slot(3, -1, -1, None)
+        .unload_rack_ams_slot(32, 3, -1, -1, None)
         .await
         .expect("AMS 3H slot 3 must unload");
 
@@ -1154,7 +1154,7 @@ fn ams_3h_trays_snapshot(trays: &[(u8, u32)]) -> Vec<u8> {
 
 /// With nothing in the hotend, an unobserved unit and a unit without in-hotend trays both refuse.
 #[tokio::test]
-async fn test_unload_all_ams_3h_slots_refuses_without_in_hotend_slots() {
+async fn test_unload_all_rack_ams_slots_refuses_without_in_hotend_slots() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
             let mut reports = ReportPublisher::new(SERIAL);
@@ -1172,7 +1172,7 @@ async fn test_unload_all_ams_3h_slots_refuses_without_in_hotend_slots() {
 
     // No AMS snapshot yet.
     let err = client
-        .unload_all_ams_3h_slots()
+        .unload_all_rack_ams_slots()
         .await
         .expect_err("no snapshot means no slot in the hotend");
     assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
@@ -1182,7 +1182,7 @@ async fn test_unload_all_ams_3h_slots_refuses_without_in_hotend_slots() {
         .await
         .expect("poll_telemetry failed");
     let err = client
-        .unload_all_ams_3h_slots()
+        .unload_all_rack_ams_slots()
         .await
         .expect_err("no tray in state 27");
     assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
@@ -1194,7 +1194,7 @@ async fn test_unload_all_ams_3h_slots_refuses_without_in_hotend_slots() {
 
 /// One in-hotend slot is sent as a plain `ams_change_filament` with `slot_id` `255 - slot`.
 #[tokio::test]
-async fn test_unload_all_ams_3h_slots_with_one_slot_falls_back_to_change_filament() {
+async fn test_unload_all_rack_ams_slots_with_one_slot_falls_back_to_change_filament() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
             let mut reports = ReportPublisher::new(SERIAL);
@@ -1218,7 +1218,7 @@ async fn test_unload_all_ams_3h_slots_with_one_slot_falls_back_to_change_filamen
         .await
         .expect("poll_telemetry failed");
     client
-        .unload_all_ams_3h_slots()
+        .unload_all_rack_ams_slots()
         .await
         .expect("one slot in the hotend must unload");
 
@@ -1227,7 +1227,7 @@ async fn test_unload_all_ams_3h_slots_with_one_slot_falls_back_to_change_filamen
 
 /// Two or more are one `multi_slot_ams_change_filament`, ascending, masking the high state bits.
 #[tokio::test]
-async fn test_unload_all_ams_3h_slots_sends_one_multi_slot_command() {
+async fn test_unload_all_rack_ams_slots_sends_one_multi_slot_command() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
             let mut reports = ReportPublisher::new(SERIAL);
@@ -1258,7 +1258,7 @@ async fn test_unload_all_ams_3h_slots_sends_one_multi_slot_command() {
         .await
         .expect("poll_telemetry failed");
     let handle = client
-        .unload_all_ams_3h_slots()
+        .unload_all_rack_ams_slots()
         .await
         .expect("two slots in the hotend must unload");
     // Not ack-correlated, so it settles on publish.
@@ -1267,6 +1267,128 @@ async fn test_unload_all_ams_3h_slots_sends_one_multi_slot_command() {
         bambino::client::AckExpectation::SettlesOnPublish
     );
 
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// The AMS 3P unload names the slot like the AMS 3H: `255 - slot`, `target` `255`. Only rack units
+/// and their own slots are accepted, and a refusal publishes nothing.
+#[tokio::test]
+async fn test_unload_rack_ams_slot_on_ams_3p() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P3C, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_change_filament");
+            assert_eq!(json["print"]["ams_id"], 33);
+            assert_eq!(json["print"]["slot_id"], 249);
+            assert_eq!(json["print"]["target"], 255);
+        })
+        .await;
+
+    for (ams_id, slot_id) in [(33, 7), (0, 0)] {
+        assert!(
+            matches!(
+                client
+                    .unload_rack_ams_slot(ams_id, slot_id, -1, -1, None)
+                    .await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "({ams_id}, {slot_id}) must be refused"
+        );
+    }
+    client
+        .unload_rack_ams_slot(33, 6, -1, -1, None)
+        .await
+        .expect("AMS 3P slot 6 must unload");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A synthetic P3C report: an AMS 3P whose seven trays all read `state` 27, plus, when
+/// `nozzle_snows` is given, `device.nozzle.info` entries carrying those `snow` values.
+fn ams_3p_loaded_snapshot(nozzle_snows: Option<&[u32]>) -> Vec<u8> {
+    let trays = (0..7)
+        .map(|slot| format!(r#"{{"id":"{slot}","state":27}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    let device = nozzle_snows.map_or_else(String::new, |snows| {
+        let info = snows
+            .iter()
+            .enumerate()
+            .map(|(i, snow)| format!(r#"{{"id":{i},"addr_id":{i},"bind_ams":null,"snow":{snow}}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#","device":{{"nozzle":{{"info":[{info}]}}}}"#)
+    });
+    format!(
+        r#"{{"print":{{"ams":{{"ams":[{{"id":"33","temp":"25","humidity":"4","info":"7","tray":[{trays}]}}]}}{device}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// AMS 3P slots are found from the nozzle `snow`, never the tray `state` (27 on every slot).
+#[tokio::test]
+async fn test_unload_all_rack_ams_slots_on_ams_3p_reads_nozzle_snow() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // Slot 4 listed before slot 1; 65535 names no slot.
+            reports
+                .publish(
+                    &mut server_stream,
+                    &ams_3p_loaded_snapshot(Some(&[(33 << 8) | 4, (33 << 8) | 1, 65535])),
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "multi_slot_ams_change_filament");
+            assert_eq!(json["print"]["is_load"], false);
+            assert_eq!(
+                json["print"]["request_array"],
+                serde_json::json!([
+                    {"ams_id": 33, "slot_id": 254},
+                    {"ams_id": 33, "slot_id": 251},
+                ])
+            );
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    client
+        .unload_all_rack_ams_slots()
+        .await
+        .expect("two AMS 3P slots in a hotend must unload");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Without `device.nozzle` the AMS 3P has no loaded signal, even though every tray reads 27.
+#[tokio::test]
+async fn test_unload_all_rack_ams_slots_on_ams_3p_without_nozzle_refuses() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, &ams_3p_loaded_snapshot(None))
+                .await;
+            server_stream
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    let err = client
+        .unload_all_rack_ams_slots()
+        .await
+        .expect_err("trays at 27 are not a loaded signal on the AMS 3P");
+    assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
+
+    drop(client);
     broker_task.await.expect("Broker task panicked");
 }
 

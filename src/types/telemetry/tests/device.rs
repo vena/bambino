@@ -413,6 +413,9 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
                 fila_id: None,
                 stat: None,
                 p_t: None,
+                snow: None,
+                addr_id: None,
+                bind_ams: None,
             }]),
             exist: Some(1),
             state: None,
@@ -563,6 +566,9 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
             fila_id: None,
             stat: None,
             p_t: None,
+            snow: None,
+            addr_id: None,
+            bind_ams: None,
         }]),
         exist: Some(1),
         state: None,
@@ -611,6 +617,9 @@ fn test_nozzle_collection_merge_from_clears_info_on_present_empty() {
             fila_id: None,
             stat: None,
             p_t: None,
+            snow: None,
+            addr_id: None,
+            bind_ams: None,
         }]),
         exist: Some(1),
         state: None,
@@ -960,6 +969,9 @@ fn test_nozzle_info_is_installed() {
         fila_id: None,
         stat: Some(0), // reads 0 on occupied entries too; not usable for presence
         p_t: None,
+        snow: None,
+        addr_id: None,
+        bind_ams: None,
     };
     assert!(!empty_h2c.is_installed());
 
@@ -1049,4 +1061,27 @@ fn test_device_aps_merge_keeps_absent_fields() {
         (aps.kind, aps.pm, aps.gear, aps.rpm),
         (Some(1), Some(40), Some(2), Some(900))
     );
+}
+
+#[test]
+fn test_nozzle_info_decodes_snow_addr_id_and_bind_ams() {
+    // The first three `print.device.nozzle.info[]` entries of ha-bambulab's MOCK-H3C.json.
+    let info: Vec<NozzleInfo> = serde_json::from_str(
+        r#"[{"id":16,"addr_id":0,"bind_ams":[],"snow":8192},
+            {"id":17,"addr_id":1,"bind_ams":null,"snow":8193},
+            {"id":18,"addr_id":2,"bind_ams":null,"snow":65023}]"#,
+    )
+    .expect("nozzle info parses");
+    assert_eq!(info[0].current_ams_slot(), Some((32, 0)));
+    assert_eq!(info[1].current_ams_slot(), Some((32, 1)));
+    // 0xFDFF: slot byte 0xFF means no slot.
+    assert_eq!(info[2].current_ams_slot(), None);
+    assert_eq!(info[0].bind_ams, Some(vec![]));
+    assert_eq!(info[1].bind_ams, None);
+    assert_eq!(info[2].addr_id, Some(2));
+
+    let bare: NozzleInfo = serde_json::from_str(r#"{"id":0}"#).expect("bare entry parses");
+    assert_eq!((bare.snow, bare.addr_id), (None, None));
+    assert_eq!(bare.bind_ams, None);
+    assert_eq!(bare.current_ams_slot(), None);
 }

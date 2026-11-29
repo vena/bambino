@@ -586,6 +586,12 @@ pub struct AmsTray {
     /// remaining low-bit values is unrecorded. The loaded-spool rule compares the raw value
     /// against 0 / 9 / 10 only, so any other value falls through to the filament-metadata rule,
     /// as in bambuddy's `on_ams_change`.
+    ///
+    /// **Not a loaded signal on the P3C's AMS 3P (unit `33`).** It reports low bits `27` on every
+    /// slot, loaded or not, so its loaded state comes from the nozzle `snow`
+    /// ([`NozzleInfo::snow`](super::NozzleInfo::snow)). bambuddy's capture
+    /// `backend/tests/unit/test_p3c_ams3p.py` `FRAME` has loaded slots at `283` and empty ones at
+    /// `27`.
     pub state: Option<u32>,
 
     /// Material class abbreviation (e.g. "PLA", "PETG", "PA-CF").

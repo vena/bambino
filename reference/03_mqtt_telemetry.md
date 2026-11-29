@@ -223,6 +223,12 @@ The structured array nested within `device.nozzle.info` contains nozzle characte
     *   `"fila_id"`: Filament profile preset identifier.
     *   `"p_t"`: Cumulative print time **in seconds** for this individual hotend. A wear/usage counter tied to the physical hotend rather than the position it occupies, which is what makes it meaningful on a rack machine where hotends are swapped between slots. Divide by 3600 for hours. *(Verification source: ha-bambulab PR #2094, which surfaces it as an hours sensor.)*
 
+*   **Rack-AMS routing keys (H3C, P3C)**:
+    On every `nozzle.info[]` entry of ha-bambulab's `MOCK-H3C.json`, and read by BambuStudio's `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`):
+    *   `"snow"`: Packed AMS routing, integer. Low byte is the slot (`0xFF` = no slot), next byte is the `ams_id`. `8192` is unit 32 slot 0, `8193` is unit 32 slot 1, `65023` (`0xFDFF`) has slot byte `0xFF` and means no slot. bambuddy (`utils/tray_ids.py` `rack_slot_in_hotend`, P3C issue #3737, tested on a P3C) uses `snow == (33 << 8) | slot` as the AMS 3P's only loaded signal. bambino: `NozzleInfo::snow` / `current_ams_slot()`.
+    *   `"addr_id"`: Integer address id (`0`, `1`, `2` in the capture). Meaning not established. bambino: `NozzleInfo::addr_id`.
+    *   `"bind_ams"`: Integer list of bound AMS ids; `[]` or `null` in the capture. Issue #681 waits on a capture with a non-empty one. bambino: `NozzleInfo::bind_ams`.
+
 ##### Empty Hotend Reporting and Stale `diameter`
 An **empty mounted position is still reported** in `nozzle_info`, and it keeps the **diameter of the nozzle it last held**. Measured on an idle H2C, an unoccupied position read `diameter: 0.4`, `max_temp: 0`, serial `"N/A"`. Two consequences:
 

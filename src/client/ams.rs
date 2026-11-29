@@ -6,9 +6,10 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use crate::ams::ids::{
-    AMS_3H_UNIT_ID, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_SLOTS_PER_UNIT, SLOT_UNLOAD,
-    VALID_AMS_IDS_TEXT, is_bus_unit_id, is_external_spool_id, is_unit_slot, is_valid_ams_id,
-    normalize_ams_unit_id, wire_ams_id,
+    AMS_3H_SLOTS, AMS_3H_UNIT_ID, AMS_3P_SLOTS, AMS_3P_UNIT_ID, AMS_EXTERNAL_SPOOL_DEPUTY_ID,
+    AMS_SLOTS_PER_UNIT, SLOT_UNLOAD, VALID_AMS_IDS_TEXT, is_ams_3p_id, is_bus_unit_id,
+    is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id, normalize_ams_unit_id,
+    wire_ams_id,
 };
 use crate::diagnostics::ExtrusionCaliGetResponse;
 use crate::error::Error;
@@ -18,7 +19,7 @@ use crate::types::VersionInfo;
 
 use super::{CommandHandle, PrinterClient};
 
-use crate::types::telemetry::AmsUnitModel;
+use crate::types::telemetry::{AmsUnitModel, NozzleInfo};
 
 /// `change_filament` slot meaning "load from the single-nozzle external spool".
 const SLOT_EXTERNAL_LOAD: u8 = 254;
@@ -92,8 +93,8 @@ where
     /// * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P), `254` for a
     ///   single-nozzle external-spool load, or `255` to unload/retract (see `ams_change_filament`
     ///   examples in `reference/05_materials_ams.md` §5.3 [REF-AMS-MAP]). A `255` unload on the
-    ///   AMS 3H is the plain sentinel and does not name a slot; use
-    ///   [`unload_ams_3h_slot`](Self::unload_ams_3h_slot).
+    ///   rack AMS (unit `32` or `33`) is the plain sentinel and does not name a slot; use
+    ///   [`unload_rack_ams_slot`](Self::unload_rack_ams_slot).
     /// * `curr_temp` / `tar_temp`: Nozzle temperatures (`-1` = let firmware decide).
     ///
     /// The wire's `target` field is derived, not caller-supplied — see
@@ -102,6 +103,12 @@ where
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for an address no unit answers to.
+    ///
+    /// **A load on the AMS 3P (unit `33`) is accepted, but the printer then asks for the filament
+    /// to be fed in by hand.** BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for `ZMULTI_B`,
+    /// while bambuddy's `ams_load_filament` sends the load anyway (tested on a P3C). Either rack
+    /// unit's unload ends with a hand pull; see
+    /// [`unload_rack_ams_slot`](Self::unload_rack_ams_slot).
     ///
     /// `extruder_id` names the hotend to feed — `Some(0)` for right/main, `Some(1)` for
     /// left/deputy. Pass `None` on any printer without a Filament Track Switch, where the
@@ -164,18 +171,20 @@ where
         .await
     }
 
-    /// Retracts one slot of the H3C's AMS 3H (unit `32`), sending `slot_id` as `255 - slot_id`.
+    /// Retracts one slot of a rack AMS: the H3C's AMS 3H (unit `32`) or the P3C's AMS 3P (unit `33`).
     ///
-    /// [`change_filament`](Self::change_filament) with `slot_id` `255` sends the plain unload
-    /// sentinel, which the firmware reads as "unload whatever is loaded"; a rack AMS slot needs
-    /// the `255 - slot` encoding so that slot's own feeder retracts. BambuStudio's web device
-    /// page does this for every AMS slot and keeps `255` only for an external spool
-    /// (`PageFilament.cpp` `s_command_unload_filament`, `ViewModelActions.cpp`
-    /// `command_unload_slot`); bambuddy sends it for the AMS 3H and tested it on an H3C
-    /// (`bambu_mqtt.py` `_rack_change_filament`). **Which other models need this encoding is
-    /// unrecorded**, so no other unit has a method for it.
+    /// Sends `slot_id` as `255 - slot_id`. [`change_filament`](Self::change_filament) with
+    /// `slot_id` `255` sends the plain unload sentinel, which the firmware reads as "unload
+    /// whatever is loaded"; a rack AMS slot needs the `255 - slot` encoding so that slot's own
+    /// feeder retracts. BambuStudio's web device page does this for every AMS slot and keeps
+    /// `255` only for an external spool (`PageFilament.cpp` `s_command_unload_filament`,
+    /// `ViewModelActions.cpp` `command_unload_slot`), and its multi-slot unload encodes units
+    /// `32` and `33` alike (`MachineObject::command_multi_slot_ams_change_filament`,
+    /// `DeviceManager.cpp`). bambuddy sends it for the AMS 3H (tested on an H3C) and the AMS 3P
+    /// (tested on a P3C) (`bambu_mqtt.py` `_rack_change_filament`). **Which other models need
+    /// this encoding is unrecorded**, so no other unit has a method for it.
     ///
-    /// **The AMS 3H cannot rewind the filament**, so the unload ends with pulling it out by hand
+    /// **Neither unit can rewind the filament**, so the unload ends with pulling it out by hand
     /// (bambuddy's note on the same code). `extruder_id`, `curr_temp` and `tar_temp` are as for
     /// [`change_filament`](Self::change_filament).
     ///
@@ -183,18 +192,26 @@ where
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] when `slot_id` is not one of the unit's nine slots (`0..=8`).
-    pub async fn unload_ams_3h_slot(
+    /// [`Error::InvalidArgument`] when `ams_id` is not a rack unit (`32` or `33`) or `slot_id` is
+    /// not one of that unit's slots (`0..=8` on the AMS 3H, `0..=6` on the AMS 3P).
+    pub async fn unload_rack_ams_slot(
         &mut self,
+        ams_id: u8,
         slot_id: u8,
         curr_temp: i32,
         tar_temp: i32,
         extruder_id: Option<u8>,
     ) -> Result<CommandHandle, Error> {
-        if !is_unit_slot(AMS_3H_UNIT_ID, slot_id) {
+        if !is_rack_unit_id(ams_id) || !is_unit_slot(ams_id, slot_id) {
             return Err(Error::InvalidArgument(
-                format!("unload_ams_3h_slot: slot_id {slot_id} is not an AMS 3H slot (0..=8)")
-                    .into(),
+                format!(
+                    "unload_rack_ams_slot: ams_id {ams_id} slot_id {slot_id} is not a rack AMS \
+                     slot (ams_id {AMS_3H_UNIT_ID} (AMS 3H) slot 0..={}, ams_id {AMS_3P_UNIT_ID} \
+                     (AMS 3P) slot 0..={})",
+                    AMS_3H_SLOTS - 1,
+                    AMS_3P_SLOTS - 1,
+                )
+                .into(),
             ));
         }
         let temps = ChangeTemps {
@@ -203,7 +220,7 @@ where
         };
         self.dispatch(|seq| {
             crate::mqtt::AmsChangeFilamentRequest::unload_slot(
-                AMS_3H_UNIT_ID,
+                ams_id,
                 slot_id,
                 temps,
                 extruder_id,
@@ -213,50 +230,74 @@ where
         .await
     }
 
-    /// Unloads every AMS 3H slot whose cached tray `state` reports filament in the hotend.
+    /// Unloads every rack AMS slot (AMS 3H unit `32`, AMS 3P unit `33`) whose filament is in a hotend.
     ///
-    /// Reads the cached AMS telemetry for unit `32`, so poll telemetry first. A tray counts when
-    /// its `state & 0x1F` is `27` (in the hotend); `26`, a spool held at the AMS inlet, does not.
-    /// The low-five-bit mask is inferred, not verified (see `TRAY_STATE_LOW_BITS_MASK`): the H3C
-    /// capture in ha-bambulab's `MOCK-H3C.json` reports `283`, and bambuddy compares `== 27`
-    /// exactly.
+    /// Reads cached telemetry, so poll it first. How a slot is found differs by unit:
     ///
-    /// One slot is sent as a plain `ams_change_filament` ([`unload_ams_3h_slot`](Self::unload_ams_3h_slot)'s
+    /// * **AMS 3H:** the cached tray `state & 0x1F` is `27` (in the hotend); `26`, a spool held at
+    ///   the AMS inlet, does not count. The low-five-bit mask is inferred, not verified (see
+    ///   `TRAY_STATE_LOW_BITS_MASK`): the H3C capture in ha-bambulab's `MOCK-H3C.json` reports
+    ///   `283`, and bambuddy compares `== 27` exactly.
+    /// * **AMS 3P:** the tray `state` is never read, because the AMS 3P reports low bits `27` on
+    ///   every slot, loaded or not (bambuddy's `test_p3c_ams3p.py` `FRAME`: `283` loaded, `27`
+    ///   empty, so the mask cannot tell them apart either). A slot counts when a cached
+    ///   `device.nozzle.info[]` entry's [`snow`](crate::types::telemetry::NozzleInfo::snow) names it
+    ///   ([`current_ams_slot`](crate::types::telemetry::NozzleInfo::current_ams_slot)), as
+    ///   bambuddy's `rack_slot_in_hotend` does (tested on a P3C).
+    ///
+    /// One slot is sent as a plain `ams_change_filament` ([`unload_rack_ams_slot`](Self::unload_rack_ams_slot)'s
     /// request, `-1` temperatures, no `extruder_id`), as BambuStudio falls back to for a single
-    /// slot. Two or more are sent as one `multi_slot_ams_change_filament` with the slots in
-    /// ascending order.
+    /// slot. Two or more are sent as one `multi_slot_ams_change_filament` with the entries in
+    /// ascending (unit, slot) order.
     ///
-    /// **The AMS 3H cannot rewind the filament**, so the printer asks for the end of each to be
+    /// **Neither unit can rewind the filament**, so the printer asks for the end of each to be
     /// pulled out by hand (bambuddy). **Wire framing is unverified on hardware.**
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidState`] when no AMS 3H slot reports filament in the hotend, including when no
-    /// AMS snapshot or no unit `32` has been observed; nothing is published.
-    pub async fn unload_all_ams_3h_slots(&mut self) -> Result<CommandHandle, Error> {
-        let mut slots: Vec<u8> = self
-            .ams()
-            .and_then(|ams| ams.unit(AMS_3H_UNIT_ID))
-            .and_then(|unit| unit.tray.as_deref())
-            .unwrap_or_default()
-            .iter()
-            .filter(|tray| {
-                tray.state
-                    .is_some_and(|s| s & TRAY_STATE_LOW_BITS_MASK == AMS_3H_TRAY_STATE_IN_HOTEND)
-            })
-            .filter_map(|tray| tray.slot())
-            .filter(|&slot| is_unit_slot(AMS_3H_UNIT_ID, slot))
-            .collect();
-        slots.sort_unstable();
-        slots.dedup();
-        match slots.as_slice() {
+    /// [`Error::InvalidState`] when no rack AMS slot reports filament in a hotend, including when
+    /// no AMS snapshot, no rack unit, or (for the AMS 3P) no `device.nozzle` has been observed;
+    /// nothing is published.
+    pub async fn unload_all_rack_ams_slots(&mut self) -> Result<CommandHandle, Error> {
+        let mut entries: Vec<(u8, u8)> = Vec::new();
+        if let Some(ams) = self.ams() {
+            let in_hotend_3h = ams
+                .unit(AMS_3H_UNIT_ID)
+                .and_then(|unit| unit.tray.as_deref())
+                .unwrap_or_default()
+                .iter()
+                .filter(|tray| {
+                    tray.state.is_some_and(|s| {
+                        s & TRAY_STATE_LOW_BITS_MASK == AMS_3H_TRAY_STATE_IN_HOTEND
+                    })
+                })
+                .filter_map(|tray| tray.slot());
+            entries.extend(in_hotend_3h.map(|slot| (AMS_3H_UNIT_ID, slot)));
+            if ams.unit(AMS_3P_UNIT_ID).is_some() {
+                let nozzles = self
+                    .device()
+                    .and_then(|device| device.nozzle.as_ref())
+                    .and_then(|nozzle| nozzle.info.as_deref())
+                    .unwrap_or_default();
+                entries.extend(
+                    nozzles
+                        .iter()
+                        .filter_map(NozzleInfo::current_ams_slot)
+                        .filter(|&(unit, _)| is_ams_3p_id(unit)),
+                );
+            }
+        }
+        entries.retain(|&(unit, slot)| is_unit_slot(unit, slot));
+        entries.sort_unstable();
+        entries.dedup();
+        match entries.as_slice() {
             [] => Err(Error::InvalidState(
-                "no AMS 3H slot reports filament in the hotend".into(),
+                "no rack AMS slot reports filament in a hotend".into(),
             )),
-            &[slot] => {
+            &[(unit, slot)] => {
                 self.dispatch(|seq| {
                     crate::mqtt::AmsChangeFilamentRequest::unload_slot(
-                        AMS_3H_UNIT_ID,
+                        unit,
                         slot,
                         ChangeTemps::FIRMWARE,
                         None,
@@ -266,8 +307,6 @@ where
                 .await
             }
             _ => {
-                let entries: Vec<(u8, u8)> =
-                    slots.iter().map(|&slot| (AMS_3H_UNIT_ID, slot)).collect();
                 self.dispatch(|seq| {
                     crate::mqtt::MultiSlotAmsChangeFilamentRequest::unload(&entries, seq)
                 })

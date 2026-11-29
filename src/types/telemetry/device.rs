@@ -591,9 +591,46 @@ pub struct NozzleInfo {
     /// 3600 for an hours sensor (`definitions.py`).
     #[serde(default)]
     pub p_t: Option<u64>,
+
+    /// Packed AMS routing for this nozzle: low byte = slot, next byte = `ams_id`, low byte `0xFF`
+    /// = no slot. Read it through [`current_ams_slot`](Self::current_ams_slot).
+    ///
+    /// Sent on every `nozzle.info[]` entry of an H3C (ha-bambulab's `MOCK-H3C.json`, e.g.
+    /// `{"id":16,"addr_id":0,"bind_ams":[],"snow":8192}`, which is unit 32 slot 0). BambuStudio
+    /// reads it in `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`). It is the only
+    /// signal that an AMS 3P slot's filament is in a hotend: bambuddy's `rack_slot_in_hotend`
+    /// (`utils/tray_ids.py`, P3C issue #3737, tested on a P3C) compares it with
+    /// `(33 << 8) | slot`, because the AMS 3P's tray `state` does not change with loading.
+    #[serde(default)]
+    pub snow: Option<u32>,
+
+    /// Address id of this nozzle entry (raw; `0`, `1`, `2` on the H3C's `MOCK-H3C.json`).
+    ///
+    /// BambuStudio reads it as an integer (`DevNozzleSystemParser::ParseV2_0`,
+    /// `DevNozzleSystem.cpp`). Its meaning is not established here.
+    #[serde(default)]
+    pub addr_id: Option<u32>,
+
+    /// AMS ids bound to this nozzle (raw list).
+    ///
+    /// `null` on some entries and `[]` on others in `MOCK-H3C.json`; BambuStudio reads an int
+    /// list (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). Issue #681 waits on a
+    /// capture with a non-empty one, so nothing decodes it.
+    #[serde(default)]
+    pub bind_ams: Option<Vec<u32>>,
 }
 
 impl NozzleInfo {
+    /// Currently routed `(ams_id, slot_id)`, decoded from [`snow`](Self::snow).
+    ///
+    /// Same layout and `0xFF` rule as [`ExtruderInfo::current_ams_slot`]; BambuStudio's
+    /// `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`) documents the nozzle field the
+    /// same way (low byte slot, `0xff` = none, next byte `ams_id`).
+    #[must_use]
+    pub fn current_ams_slot(&self) -> Option<(u8, u8)> {
+        decode_ams_slot_field(self.snow)
+    }
+
     /// Maximum rated temperature in °C, from `max_temp` (IDEX spelling) or else `tm`.
     #[must_use]
     pub fn max_temp_c(&self) -> Option<u32> {
@@ -767,6 +804,61 @@ pub struct ExtruderInfo {
     pub z_bias: Option<f64>,
 }
 
+/// Decodes an AMS-routing field (`snow`/`spre`/`star`) into `(ams_id, slot_id)`.
+/// Confirmed against BambuStudio's `ExtderSystemParser::ParseV2_0`
+/// (`DevExtruderSystem.cpp`): low 8 bits = slot_id, next 8 bits = ams_id.
+///
+/// Any value whose slot byte (low 8 bits) is `0xFF` decodes to `None`, on every extruder
+/// count — deliberately, not an oversight. This covers `0xFFFF` and values such as
+/// `0x01FF`. BambuStudio's `ExtderSystemParser::ParseV2_0` (`DevExtruderSystem.cpp`) now
+/// treats any value whose slot byte is `0xff` as empty, but only on single-extruder
+/// printers; an older revision special-cased only `0xffff`, and only when
+/// `m_total_extder_count == 1`. bambino applies the rule everywhere because slot 255 is
+/// not a real slot on any machine. bambuddy diverges from the literal gating the same way,
+/// with a stated rationale
+/// (`bambu_mqtt.py`): "0xFFFF decodes to AMS 255 slot 255 and slot 255 is not a
+/// real slot on any machine, so treating it as empty everywhere is strictly safer than
+/// reading it as the external spool." Re-litigated without new evidence in the
+/// 2026-09-08 telemetry review sweep, same conclusion — don't reopen without a wire
+/// capture showing a genuine `ams_id=255, slot_id=255` combo in the wild.
+///
+/// The decoded `ams_id` goes through
+/// [`normalize_ams_unit_id`](crate::ams::normalize_ams_unit_id) before it is returned, so
+/// an AMS Lite **attached to an A2L** — which reports physical id 16 rather than the 0 the
+/// same unit uses as an A1's only AMS, since on an A2L it coexists with up to four
+/// shared-pool units already holding ids 0-3 — arrives as the 6 the rest of the crate
+/// addresses it by. Without it `resolve_global_tray_id(16, slot)` — which accepts only
+/// 0-3, 6, 128-135 and 254/255 — fell through to `None`, and `printing_tray_global_id()`
+/// reported "no active tray" on an A2L printing from that unit.
+///
+/// That the `snow`/`spre`/`star` byte shares an id space with the AMS unit's own `id`
+/// field is confirmed by both upstreams: BambuStudio compares the two directly and
+/// unnormalized (`DevAms::GetCurrentExtruderId`, `DevFilaSystem.cpp`, testing
+/// `extruder.GetSlotNow().ams_id == m_ams_id`, where `m_ams_id` is the raw reported `id`
+/// from `DevFilaSystem.cpp`), and bambuddy records that id as 16 for this combination
+/// (`_normalize_a2l_am_units`, `services/bambu_mqtt.py`).
+///
+/// Neither upstream normalizes this decode path. BambuStudio does not need to: it gives
+/// this combination its own unit type — `AMS_LITE_MIXED = 5`, commented "AMS-Lite for N9",
+/// N9 being the A2L's dev token, read straight from the unit's own `info` type nibble —
+/// and computes `24 + slot_id` for it, ignoring `ams_id` entirely
+/// (`DevFilaSystem.cpp`). That is the same global tray id this crate reaches through
+/// `6 * 4 + slot`, so the two agree on the answer while disagreeing on the route.
+///
+/// Normalizing here rather than widening `resolve_global_tray_id` keeps the promise
+/// [`normalize_ams_unit_id`](crate::ams::normalize_ams_unit_id) already makes — that the
+/// inbound telemetry boundary owns this remap — instead of adding a fourth site that
+/// re-derives the id ranges by hand.
+fn decode_ams_slot_field(raw: Option<u32>) -> Option<(u8, u8)> {
+    let raw = raw?;
+    if raw & 0xFF == 0xFF {
+        return None;
+    }
+    let slot_id = (raw & 0xFF) as u8;
+    let ams_id = crate::ams::ids::normalize_ams_unit_id(((raw >> 8) & 0xFF) as u8);
+    Some((ams_id, slot_id))
+}
+
 impl ExtruderInfo {
     /// Unpacks the composite `temp`; `None` when it is absent.
     #[must_use]
@@ -774,79 +866,24 @@ impl ExtruderInfo {
         Some(unpack_temperature(f64::from(self.temp?)))
     }
 
-    /// Decodes an AMS-routing field (`snow`/`spre`/`star`) into `(ams_id, slot_id)`.
-    /// Confirmed against BambuStudio's `ExtderSystemParser::ParseV2_0`
-    /// (`DevExtruderSystem.cpp`): low 8 bits = slot_id, next 8 bits = ams_id.
-    ///
-    /// Any value whose slot byte (low 8 bits) is `0xFF` decodes to `None`, on every extruder
-    /// count — deliberately, not an oversight. This covers `0xFFFF` and values such as
-    /// `0x01FF`. BambuStudio's `ExtderSystemParser::ParseV2_0` (`DevExtruderSystem.cpp`) now
-    /// treats any value whose slot byte is `0xff` as empty, but only on single-extruder
-    /// printers; an older revision special-cased only `0xffff`, and only when
-    /// `m_total_extder_count == 1`. bambino applies the rule everywhere because slot 255 is
-    /// not a real slot on any machine. bambuddy diverges from the literal gating the same way,
-    /// with a stated rationale
-    /// (`bambu_mqtt.py`): "0xFFFF decodes to AMS 255 slot 255 and slot 255 is not a
-    /// real slot on any machine, so treating it as empty everywhere is strictly safer than
-    /// reading it as the external spool." Re-litigated without new evidence in the
-    /// 2026-09-08 telemetry review sweep, same conclusion — don't reopen without a wire
-    /// capture showing a genuine `ams_id=255, slot_id=255` combo in the wild.
-    ///
-    /// The decoded `ams_id` goes through
-    /// [`normalize_ams_unit_id`](crate::ams::normalize_ams_unit_id) before it is returned, so
-    /// an AMS Lite **attached to an A2L** — which reports physical id 16 rather than the 0 the
-    /// same unit uses as an A1's only AMS, since on an A2L it coexists with up to four
-    /// shared-pool units already holding ids 0-3 — arrives as the 6 the rest of the crate
-    /// addresses it by. Without it `resolve_global_tray_id(16, slot)` — which accepts only
-    /// 0-3, 6, 128-135 and 254/255 — fell through to `None`, and `printing_tray_global_id()`
-    /// reported "no active tray" on an A2L printing from that unit.
-    ///
-    /// That the `snow`/`spre`/`star` byte shares an id space with the AMS unit's own `id`
-    /// field is confirmed by both upstreams: BambuStudio compares the two directly and
-    /// unnormalized (`DevAms::GetCurrentExtruderId`, `DevFilaSystem.cpp`, testing
-    /// `extruder.GetSlotNow().ams_id == m_ams_id`, where `m_ams_id` is the raw reported `id`
-    /// from `DevFilaSystem.cpp`), and bambuddy records that id as 16 for this combination
-    /// (`_normalize_a2l_am_units`, `services/bambu_mqtt.py`).
-    ///
-    /// Neither upstream normalizes this decode path. BambuStudio does not need to: it gives
-    /// this combination its own unit type — `AMS_LITE_MIXED = 5`, commented "AMS-Lite for N9",
-    /// N9 being the A2L's dev token, read straight from the unit's own `info` type nibble —
-    /// and computes `24 + slot_id` for it, ignoring `ams_id` entirely
-    /// (`DevFilaSystem.cpp`). That is the same global tray id this crate reaches through
-    /// `6 * 4 + slot`, so the two agree on the answer while disagreeing on the route.
-    ///
-    /// Normalizing here rather than widening `resolve_global_tray_id` keeps the promise
-    /// [`normalize_ams_unit_id`](crate::ams::normalize_ams_unit_id) already makes — that the
-    /// inbound telemetry boundary owns this remap — instead of adding a fourth site that
-    /// re-derives the id ranges by hand.
-    fn decode_ams_slot_field(raw: Option<u32>) -> Option<(u8, u8)> {
-        let raw = raw?;
-        if raw & 0xFF == 0xFF {
-            return None;
-        }
-        let slot_id = (raw & 0xFF) as u8;
-        let ams_id = crate::ams::ids::normalize_ams_unit_id(((raw >> 8) & 0xFF) as u8);
-        Some((ams_id, slot_id))
-    }
-
     /// Currently routed `(ams_id, slot_id)`, decoded from `snow` — the preferred source for
     /// resolving which physical tray is feeding this extruder right now, confirmed
     /// against BambuStudio's `ExtderSystemParser::ParseV2_0` (`DevExtruderSystem.cpp`), which
     /// decodes `snow` directly with no extruder-map inversion needed.
     pub fn current_ams_slot(&self) -> Option<(u8, u8)> {
-        Self::decode_ams_slot_field(self.snow)
+        decode_ams_slot_field(self.snow)
     }
 
     /// Previously routed `(ams_id, slot_id)`, decoded from `spre`. See
     /// [`ExtruderInfo::current_ams_slot`]'s doc comment for the shared bit layout.
     pub fn previous_ams_slot(&self) -> Option<(u8, u8)> {
-        Self::decode_ams_slot_field(self.spre)
+        decode_ams_slot_field(self.spre)
     }
 
     /// Target `(ams_id, slot_id)` for an in-progress filament change, decoded from `star`. See
     /// [`ExtruderInfo::current_ams_slot`]'s doc comment for the shared bit layout.
     pub fn target_ams_slot(&self) -> Option<(u8, u8)> {
-        Self::decode_ams_slot_field(self.star)
+        decode_ams_slot_field(self.star)
     }
 }
 
