@@ -2,6 +2,8 @@
 use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
 
 use crate::ams::ids::{
     AMS_3H_UNIT_ID, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_SLOTS_PER_UNIT, SLOT_UNLOAD,
@@ -20,6 +22,22 @@ use crate::types::telemetry::AmsUnitModel;
 
 /// `change_filament` slot meaning "load from the single-nozzle external spool".
 const SLOT_EXTERNAL_LOAD: u8 = 254;
+
+/// AMS 3H tray `state` (low bits) meaning the filament is in the hotend; `26` is a spool held at
+/// the AMS inlet.
+///
+/// From bambuddy's `_RACK_TRAY_IN_HOTEND` and `rack_loaded_slots` (`bambu_mqtt.py`), taken from an
+/// H3C capture.
+const AMS_3H_TRAY_STATE_IN_HOTEND: u32 = 27;
+
+/// Mask for the low five bits of a tray `state`, which [`AMS_3H_TRAY_STATE_IN_HOTEND`] is compared
+/// against.
+///
+/// **Inferred, not verified.** ha-bambulab's `MOCK-H3C.json` reports `283` (`0x100 | 27`) on
+/// loaded trays, and BambuStudio reads bits 5-7 of `state` as `remain_fetch_status`
+/// (`ParseAmsTrayInfo`, `DevFilaSystem.cpp`), so bambuddy's exact `== 27` would miss such a
+/// tray.
+const TRAY_STATE_LOW_BITS_MASK: u32 = 0x1F;
 
 /// `ams.tray_now` value meaning no filament is loaded to the toolhead.
 const AMS_TRAY_NOW_UNLOADED: &str = "255";
@@ -193,6 +211,69 @@ where
             )
         })
         .await
+    }
+
+    /// Unloads every AMS 3H slot whose cached tray `state` reports filament in the hotend.
+    ///
+    /// Reads the cached AMS telemetry for unit `32`, so poll telemetry first. A tray counts when
+    /// its `state & 0x1F` is `27` (in the hotend); `26`, a spool held at the AMS inlet, does not.
+    /// The low-five-bit mask is inferred, not verified (see `TRAY_STATE_LOW_BITS_MASK`): the H3C
+    /// capture in ha-bambulab's `MOCK-H3C.json` reports `283`, and bambuddy compares `== 27`
+    /// exactly.
+    ///
+    /// One slot is sent as a plain `ams_change_filament` ([`unload_ams_3h_slot`](Self::unload_ams_3h_slot)'s
+    /// request, `-1` temperatures, no `extruder_id`), as BambuStudio falls back to for a single
+    /// slot. Two or more are sent as one `multi_slot_ams_change_filament` with the slots in
+    /// ascending order.
+    ///
+    /// **The AMS 3H cannot rewind the filament**, so the printer asks for the end of each to be
+    /// pulled out by hand (bambuddy). **Wire framing is unverified on hardware.**
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when no AMS 3H slot reports filament in the hotend, including when no
+    /// AMS snapshot or no unit `32` has been observed; nothing is published.
+    pub async fn unload_all_ams_3h_slots(&mut self) -> Result<CommandHandle, Error> {
+        let mut slots: Vec<u8> = self
+            .ams()
+            .and_then(|ams| ams.unit(AMS_3H_UNIT_ID))
+            .and_then(|unit| unit.tray.as_deref())
+            .unwrap_or_default()
+            .iter()
+            .filter(|tray| {
+                tray.state
+                    .is_some_and(|s| s & TRAY_STATE_LOW_BITS_MASK == AMS_3H_TRAY_STATE_IN_HOTEND)
+            })
+            .filter_map(|tray| tray.slot())
+            .filter(|&slot| is_unit_slot(AMS_3H_UNIT_ID, slot))
+            .collect();
+        slots.sort_unstable();
+        slots.dedup();
+        match slots.as_slice() {
+            [] => Err(Error::InvalidState(
+                "no AMS 3H slot reports filament in the hotend".into(),
+            )),
+            &[slot] => {
+                self.dispatch(|seq| {
+                    crate::mqtt::AmsChangeFilamentRequest::unload_slot(
+                        AMS_3H_UNIT_ID,
+                        slot,
+                        ChangeTemps::FIRMWARE,
+                        None,
+                        seq,
+                    )
+                })
+                .await
+            }
+            _ => {
+                let entries: Vec<(u8, u8)> =
+                    slots.iter().map(|&slot| (AMS_3H_UNIT_ID, slot)).collect();
+                self.dispatch(|seq| {
+                    crate::mqtt::MultiSlotAmsChangeFilamentRequest::unload(&entries, seq)
+                })
+                .await
+            }
+        }
     }
 
     /// Whether this printer supports remote AMS drying — the printer-side half of the gate.

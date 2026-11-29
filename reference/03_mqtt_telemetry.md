@@ -1003,6 +1003,7 @@ Clears active error codes from the printer's active status state.
 | `ignore` | `err`, `param: "reserve"`, `job_id` | Skip the next re-check of this fault **and** resume | `ignore_error_and_resume` |
 | `resume` / `stop` | `err`, `param: "reserve"`, `job_id` | Resume or stop, naming the fault | `resume_print_after_error` / `stop_print_after_error` |
 | `idle_ignore` | `err`, `type` (`0` once, `1` permanently) | Dismiss a non-pausing warning without resuming | `dismiss_error` |
+| `ams_control` | `param: "resume"`, `mc_remind_disable: true` | AMS error dialog's "Ignore. Don't Remind Next Time" (`AMS_RESUME_REMIND`); needs no cloud HMS dictionary | `AmsControlRequest::resume_dont_remind` (no client method) |
 | `refresh_nozzle` | — | Re-read nozzle information | `refresh_nozzle` |
 | `close_air_filt` | — | Turn off air purification | `disable_air_purification` |
 | `auto_stop_ams_dry` | — | Stop AMS drying (a different command from `ams_filament_drying` mode `0`; equivalence unknown) | `auto_stop_ams_drying` |

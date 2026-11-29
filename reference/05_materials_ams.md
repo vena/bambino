@@ -463,6 +463,30 @@ Initiates the filament cutting and physical extraction sequence, returning the a
 
 **A rack AMS slot is unloaded with `slot_id = 255 - slot`, not `255`.** BambuStudio's new web device page (`DeviceWeb/ViewModels/DevicePage/AmsFilamentHotend/PageFilament.cpp` `s_command_unload_filament`, and `ConnectedSlots/ViewModelActions.cpp` `command_unload_slot`) sends `ams_id` = the unit, `target: 255` and `slot_id: 255 - slot` for an AMS slot, keeping `255` only for an external spool. Its comment: plain `slot_id 255` "the N-series firmware reads as 'unload whatever is loaded'. A real AMS slot needs the 255-slot_id encoding so the right feeder retracts." bambuddy sends the same for the H3C's AMS 3H (`ams_id: 32`, `slot_id: 255 - k`; loading is `ams_id: 32, target: 32, slot_id: k`) and notes that the AMS 3H cannot rewind, so an unload ends with pulling the filament out by hand (`bambu_mqtt.py` `_rack_change_filament`). Which models besides the H3C need this encoding is not recorded.
 
+**`temper_check` (optional, on `ams_change_filament` and `multi_slot_ams_change_filament`).** BambuStudio's `command_ams_change_filament` and `command_multi_slot_ams_change_filament` first run `check_chamber_soft_temp` on a load: the chamber temperature against the filament's softening temperature minus 5 °C, or 43 °C for an unknown filament. After the user confirms the warning, Studio re-sends with `"temper_check": false`; it only ever writes `false`, and omits the key otherwise. `DevNozzleRack::CtrlNozzleExchange` does the same when taking a hotend from the rack (`from >= 0x10`). The firmware side is described only by Studio's own comments. bambino: `AmsChangeFilamentRequest::without_temper_check`, `MultiSlotAmsChangeFilamentRequest::without_temper_check`. Wire framing unverified on hardware.
+
+##### 5. Multi-Slot Load / Unload (`multi_slot_ams_change_filament`)
+Acts on several slots in one command; BambuStudio uses it for a rack's "Unload All". Shape per `MachineObject::command_multi_slot_ams_change_filament` (`DeviceManager.cpp`):
+```json
+{
+  "print": {
+    "command": "multi_slot_ams_change_filament",
+    "sequence_id": "40011",
+    "is_load": false,
+    "request_array": [
+      {"ams_id": 32, "slot_id": 255},
+      {"ams_id": 32, "slot_id": 254}
+    ]
+  }
+}
+```
+*   **Encoding.** On a load each `slot_id` is the plain local slot. On an unload it is `255 - slot` for unit `0x20` (32, the AMS 3H) or `0x21` (33), and the plain `255` for any other unit. Unit `33` is a rack unit in Studio's encoding and is not otherwise modelled by bambino.
+*   **Single slot.** With one slot Studio falls back to `ams_change_filament` rather than sending this command; bambino's `unload_all_ams_3h_slots` does the same.
+*   **H3C touchscreen variant.** bambuddy's `CAPTURED_UNLOAD_ALL` (`test_h3c_ams3h.py`), the printer's own Unload All captured on an H3C, adds `"soft_temp": 0` to every `request_array` entry and at the top level, and an explicit `"temper_check": true`. Studio sends neither `soft_temp` nor `temper_check: true`; bambino sends Studio's shape. Both agree on the command, `is_load`, `request_array` and the `255 - slot` encoding.
+*   **Which slots.** bambuddy (`rack_loaded_slots`, `bambu_mqtt.py`) lists the AMS 3H slots whose tray `state` is `27`. Nothing shows the printer acks this command, so bambino does not treat it as ack-correlated. The AMS 3H cannot rewind, so the printer asks for a hand pull at the end (bambuddy `ams_unload_all`). Wire framing is unverified on hardware.
+
+**AMS 3H tray `state`.** In the same H3C capture, `27` means the filament is in the hotend and `26` a spool held at the AMS inlet (bambuddy `_RACK_TRAY_IN_HOTEND`, `rack_loaded_slots`). ha-bambulab's `MOCK-H3C.json` reports `283` on loaded trays. Inferred, not verified: `283` is `0x100 | 27`, and BambuStudio reads bits 5-7 as `remain_fetch_status` (`ParseAmsTrayInfo`, `DevFilaSystem.cpp`), so the low five bits (`state & 0x1F`) carry the filament position. bambino compares `state & 0x1F == 27`; bambuddy's exact `== 27` would miss `283`.
+
 ---
 
 ### 5.4 Dry-Chamber Operations [REF-AMS-DRYER]

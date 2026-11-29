@@ -23,7 +23,7 @@ pub mod status;
 pub use ams::{
     AmsChangeFilamentRequest, AmsControlOp, AmsControlRequest, AmsFilamentDryingRequest,
     AmsFilamentSettingRequest, AmsGetRfidRequest, ChangeTemps, DryingParams, FilamentSpec,
-    TrayFilamentDetails,
+    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, TrayFilamentDetails,
 };
 pub use control::{
     CalibrationRequest, CleanPrintErrorRequest, HmsActionRequest, IdleIgnoreRequest,
@@ -459,6 +459,53 @@ mod tests {
         let plain: serde_json::Value = serde_json::to_value(&plain).unwrap();
         assert_eq!(plain["print"]["slot_id"], 255);
         assert_eq!(plain["print"]["target"], 255);
+    }
+
+    #[test]
+    fn test_ams_change_filament_temper_check_omitted_unless_false() {
+        let req = AmsChangeFilamentRequest::load(0, 1, ChangeTemps::FIRMWARE, None, 40011);
+        let json = serde_json::to_value(&req).unwrap();
+        assert!(json["print"].get("temper_check").is_none());
+        let json = serde_json::to_value(req.without_temper_check()).unwrap();
+        assert_eq!(json["print"]["temper_check"], false);
+    }
+
+    #[test]
+    fn test_multi_slot_unload_encodes_per_unit() {
+        // Rack units 32 and 33 send `255 - slot`; any other unit sends the plain sentinel.
+        let req =
+            MultiSlotAmsChangeFilamentRequest::unload(&[(32, 0), (32, 3), (33, 2), (0, 1)], 40012);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["print"]["command"], "multi_slot_ams_change_filament");
+        assert_eq!(json["print"]["sequence_id"], "40012");
+        assert_eq!(json["print"]["is_load"], false);
+        assert!(json["print"].get("temper_check").is_none());
+        assert_eq!(
+            json["print"]["request_array"],
+            serde_json::json!([
+                {"ams_id": 32, "slot_id": 255},
+                {"ams_id": 32, "slot_id": 252},
+                {"ams_id": 33, "slot_id": 253},
+                {"ams_id": 0, "slot_id": 255},
+            ])
+        );
+    }
+
+    #[test]
+    fn test_multi_slot_load_sends_plain_slots_and_optional_temper_check() {
+        let req = MultiSlotAmsChangeFilamentRequest::load(&[(32, 4), (0, 1)], 40013);
+        let json = serde_json::to_value(&req).unwrap();
+        assert_eq!(json["print"]["is_load"], true);
+        assert_eq!(
+            json["print"]["request_array"],
+            serde_json::json!([
+                {"ams_id": 32, "slot_id": 4},
+                {"ams_id": 0, "slot_id": 1},
+            ])
+        );
+        assert!(json["print"].get("temper_check").is_none());
+        let json = serde_json::to_value(req.without_temper_check()).unwrap();
+        assert_eq!(json["print"]["temper_check"], false);
     }
 
     #[test]
@@ -1034,6 +1081,16 @@ mod tests {
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""command":"ams_control"#));
         assert!(json.contains(r#""param":"resume""#));
+        assert!(!json.contains("mc_remind_disable"));
+    }
+
+    #[test]
+    fn test_ams_control_resume_dont_remind_json() {
+        let req = AmsControlRequest::resume_dont_remind(10016);
+        let json = serde_json::to_string(&req).unwrap();
+        assert!(json.contains(r#""command":"ams_control""#));
+        assert!(json.contains(r#""param":"resume""#));
+        assert!(json.contains(r#""mc_remind_disable":true"#));
     }
 
     #[test]

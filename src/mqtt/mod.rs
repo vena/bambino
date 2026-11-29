@@ -28,8 +28,8 @@ pub use commands::{
     AmsFilamentDryingRequest, AmsFilamentSettingRequest, AmsGetRfidRequest, AmsMappingTable,
     AmsSource, BuzzerRequest, CalibrationMode, CalibrationRequest, ClampedTaskId,
     CleanPrintErrorRequest, DryingParams, GCodeRequest, GetAccessCodeRequest, GetVersionRequest,
-    HmsActionRequest, IdleIgnoreRequest, JobFileLocation, LedCtrlRequest, NozzleRack,
-    PrintJobConfig, PrintSpeedRequest, ProjectFileRequest, PromptSoundRequest, PushAllRequest,
-    SkipObjectsRequest, SlicedFor, StandardControlRequest, UiopRequest,
-    resolve_rack_nozzle_mapping,
+    HmsActionRequest, IdleIgnoreRequest, JobFileLocation, LedCtrlRequest,
+    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, NozzleRack, PrintJobConfig,
+    PrintSpeedRequest, ProjectFileRequest, PromptSoundRequest, PushAllRequest, SkipObjectsRequest,
+    SlicedFor, StandardControlRequest, UiopRequest, resolve_rack_nozzle_mapping,
 };

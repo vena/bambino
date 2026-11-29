@@ -4,6 +4,8 @@
 use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
 
 use serde::Serialize;
 
@@ -292,6 +294,13 @@ pub struct AmsControlPayload {
     pub param: &'static str,
     /// Request sequence ID, serialized as a string on the wire.
     pub sequence_id: ClampedTaskId,
+    /// Whether the printer should stop reminding about the fault this resume answers; `None`
+    /// (omitted from the wire) except on [`AmsControlRequest::resume_dont_remind`].
+    ///
+    /// BambuStudio's `MachineObject::command_ams_control` (`DeviceManager.cpp`) writes
+    /// `mc_remind_disable` only when `AmsControlOptions` (`DeviceManager.hpp`) sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mc_remind_disable: Option<bool>,
 }
 
 /// Sends a resume, pause, or reset command to the AMS feed mechanism.
@@ -308,8 +317,21 @@ impl AmsControlRequest {
                 command: Self::COMMAND,
                 param: operation.as_wire(),
                 sequence_id: sequence_id.into(),
+                mc_remind_disable: None,
             },
         }
+    }
+
+    /// Builds a `resume` that also asks the printer not to remind about this fault again.
+    ///
+    /// This is the AMS error dialog's "Ignore. Don't Remind Next Time" button (BambuStudio
+    /// `DeviceErrorDialog.cpp` `on_button_click`, `AMS_RESUME_REMIND`): `param: "resume"` with
+    /// `mc_remind_disable: true`. Unlike `command_dont_remind_next_time`, it needs no entry from
+    /// Bambu's cloud HMS dictionary, so it is the LAN-reachable way to silence an AMS error.
+    pub fn resume_dont_remind(sequence_id: impl Into<ClampedTaskId>) -> Self {
+        let mut request = Self::new(AmsControlOp::Resume, sequence_id);
+        request.print.mc_remind_disable = Some(true);
+        request
     }
 }
 
@@ -377,6 +399,16 @@ pub struct AmsChangeFilamentPayload {
     /// and unload simply doing nothing.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub extruder_id: Option<u8>,
+    /// `Some(false)` to skip the printer's chamber-temperature check on a load; `None` (omitted
+    /// from the wire) otherwise. Set by [`AmsChangeFilamentRequest::without_temper_check`].
+    ///
+    /// BambuStudio runs `check_chamber_soft_temp` before a load, comparing the chamber
+    /// temperature with the filament's softening temperature minus 5 °C (43 °C for an unknown
+    /// filament). After the user confirms the warning it re-sends with `temper_check: false`.
+    /// Studio only ever writes `false`, never `true`. What the firmware does with the field is
+    /// described only by Studio's own comments.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temper_check: Option<bool>,
 }
 
 /// Loads or unloads filament from an AMS slot or external spool to the toolhead.
@@ -455,6 +487,16 @@ impl AmsChangeFilamentRequest {
         )
     }
 
+    /// Sets `temper_check: false`, so the printer skips its chamber-temperature check.
+    ///
+    /// See [`AmsChangeFilamentPayload::temper_check`] for what BambuStudio's check compares and
+    /// when it sends this. Wire framing is unverified on hardware.
+    #[must_use]
+    pub fn without_temper_check(mut self) -> Self {
+        self.print.temper_check = Some(false);
+        self
+    }
+
     fn build(
         ams_id: u8,
         slot_id: u8,
@@ -473,6 +515,110 @@ impl AmsChangeFilamentRequest {
                 tar_temp: temps.target,
                 sequence_id: sequence_id.into(),
                 extruder_id,
+                temper_check: None,
+            },
+        }
+    }
+}
+
+/// One slot of a [`MultiSlotAmsChangeFilamentRequest`]'s `request_array`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct MultiSlotChangeEntry {
+    /// Wire AMS unit id.
+    pub ams_id: i32,
+    /// Slot as encoded for the direction: the plain slot on a load; on an unload `255 - slot` for a
+    /// rack unit and the `255` sentinel for any other.
+    pub slot_id: i32,
+}
+
+/// Loads or unloads several AMS slots in one `multi_slot_ams_change_filament` command.
+#[derive(Debug, Clone, Serialize)]
+pub struct MultiSlotAmsChangeFilamentPayload {
+    /// Wire command name, always `"multi_slot_ams_change_filament"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// `true` to load the listed slots, `false` to unload them.
+    pub is_load: bool,
+    /// `Some(false)` to skip the chamber-temperature check; `None` (omitted) otherwise. See
+    /// [`AmsChangeFilamentPayload::temper_check`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temper_check: Option<bool>,
+    /// The slots to act on.
+    pub request_array: Vec<MultiSlotChangeEntry>,
+}
+
+/// Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
+pub type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilamentPayload>;
+
+impl MultiSlotAmsChangeFilamentRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "multi_slot_ams_change_filament";
+
+    /// Builds a request loading each `(wire ams_id, local slot)` in `slots`, sent as the plain slot.
+    ///
+    /// Mirrors BambuStudio's `MachineObject::command_multi_slot_ams_change_filament`
+    /// (`DeviceManager.cpp`), which falls back to `ams_change_filament` for a single slot; this
+    /// builder does not, so a caller with one slot should use [`AmsChangeFilamentRequest`].
+    ///
+    /// **Wire framing is unverified on hardware.** See [`unload`](Self::unload) for the two
+    /// shapes seen upstream.
+    pub fn load(slots: &[(u8, u8)], sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(true, slots, sequence_id)
+    }
+
+    /// Builds a request unloading each `(wire ams_id, local slot)` in `slots`.
+    ///
+    /// Each `slot_id` is `255 - slot` for a rack unit
+    /// (`is_rack_unit_id` in `src/ams/ids.rs`: `32` and `33`) and the plain `255`
+    /// sentinel for any other unit, as BambuStudio's `command_multi_slot_ams_change_filament`
+    /// encodes it.
+    ///
+    /// The shape is BambuStudio's: `command`, `sequence_id`, `is_load` and `request_array`, plus
+    /// `temper_check` only when [`without_temper_check`](Self::without_temper_check) is called.
+    /// The H3C's own touchscreen "Unload All", captured by bambuddy (`CAPTURED_UNLOAD_ALL` in
+    /// `test_h3c_ams3h.py`), also adds `soft_temp: 0` to every entry and at the top level, and an
+    /// explicit `temper_check: true`. This builder sends Studio's shape, not the touchscreen's.
+    ///
+    /// **Wire framing is unverified on hardware.**
+    pub fn unload(slots: &[(u8, u8)], sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(false, slots, sequence_id)
+    }
+
+    /// Sets `temper_check: false`, so the printer skips its chamber-temperature check.
+    ///
+    /// See [`AmsChangeFilamentPayload::temper_check`].
+    #[must_use]
+    pub fn without_temper_check(mut self) -> Self {
+        self.print.temper_check = Some(false);
+        self
+    }
+
+    fn build(is_load: bool, slots: &[(u8, u8)], sequence_id: impl Into<ClampedTaskId>) -> Self {
+        let unload = crate::ams::ids::SLOT_UNLOAD;
+        let request_array = slots
+            .iter()
+            .map(|&(ams_id, slot)| {
+                let slot_id = if is_load {
+                    slot
+                } else if crate::ams::ids::is_rack_unit_id(ams_id) {
+                    unload - slot
+                } else {
+                    unload
+                };
+                MultiSlotChangeEntry {
+                    ams_id: i32::from(ams_id),
+                    slot_id: i32::from(slot_id),
+                }
+            })
+            .collect();
+        Self {
+            print: MultiSlotAmsChangeFilamentPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                is_load,
+                temper_check: None,
+                request_array,
             },
         }
     }

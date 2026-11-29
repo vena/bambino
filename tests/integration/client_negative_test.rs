@@ -1079,6 +1079,137 @@ async fn test_unload_ams_3h_slot_sends_complemented_slot_id() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// A synthetic AMS 3H report whose trays are the given `(slot, state)` pairs, in the given order.
+fn ams_3h_trays_snapshot(trays: &[(u8, u32)]) -> Vec<u8> {
+    let trays = trays
+        .iter()
+        .map(|(slot, state)| format!(r#"{{"id":"{slot}","state":{state}}}"#))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        r#"{{"print":{{"ams":{{"ams":[{{"id":"32","temp":"25","humidity":"4","info":"6","tray":[{trays}]}}]}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// With nothing in the hotend, an unobserved unit and a unit without in-hotend trays both refuse.
+#[tokio::test]
+async fn test_unload_all_ams_3h_slots_refuses_without_in_hotend_slots() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // State 26 is held at the inlet, 11 is a loaded spool: neither is in the hotend.
+            reports
+                .publish(
+                    &mut server_stream,
+                    &ams_3h_trays_snapshot(&[(0, 26), (1, 11)]),
+                )
+                .await;
+            server_stream
+        })
+        .await;
+
+    // No AMS snapshot yet.
+    let err = client
+        .unload_all_ams_3h_slots()
+        .await
+        .expect_err("no snapshot means no slot in the hotend");
+    assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
+
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    let err = client
+        .unload_all_ams_3h_slots()
+        .await
+        .expect_err("no tray in state 27");
+    assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
+
+    // Refused before any publish: the broker saw only the handshake and the report.
+    drop(client);
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// One in-hotend slot is sent as a plain `ams_change_filament` with `slot_id` `255 - slot`.
+#[tokio::test]
+async fn test_unload_all_ams_3h_slots_with_one_slot_falls_back_to_change_filament() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    &ams_3h_trays_snapshot(&[(1, 26), (3, 27)]),
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_change_filament");
+            assert_eq!(json["print"]["ams_id"], 32);
+            assert_eq!(json["print"]["slot_id"], 252);
+            assert_eq!(json["print"]["target"], 255);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    client
+        .unload_all_ams_3h_slots()
+        .await
+        .expect("one slot in the hotend must unload");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Two or more are one `multi_slot_ams_change_filament`, ascending, masking the high state bits.
+#[tokio::test]
+async fn test_unload_all_ams_3h_slots_sends_one_multi_slot_command() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // Slot 5 (27) listed before slot 0 (283 = 0x100 | 27); slot 2 (26) is at the inlet.
+            reports
+                .publish(
+                    &mut server_stream,
+                    &ams_3h_trays_snapshot(&[(5, 27), (2, 26), (0, 283), (4, 11)]),
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "multi_slot_ams_change_filament");
+            assert_eq!(json["print"]["is_load"], false);
+            assert!(json["print"].get("temper_check").is_none());
+            assert_eq!(
+                json["print"]["request_array"],
+                serde_json::json!([
+                    {"ams_id": 32, "slot_id": 255},
+                    {"ams_id": 32, "slot_id": 250},
+                ])
+            );
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    let handle = client
+        .unload_all_ams_3h_slots()
+        .await
+        .expect("two slots in the hotend must unload");
+    // Not ack-correlated, so it settles on publish.
+    assert_eq!(
+        handle.ack(),
+        bambino::client::AckExpectation::SettlesOnPublish
+    );
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// The H3C's per-dock external inputs are addressable; a model without them refuses the same id.
 #[tokio::test]
 async fn test_h3c_external_input_ids_are_per_model() {

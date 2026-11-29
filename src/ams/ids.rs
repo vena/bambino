@@ -82,6 +82,12 @@ pub(crate) const AMS_LITE_ON_A2L_NORMALIZED_ID: u8 = 6;
 /// the P3C's manually fed rack unit ("AMS-3P" in BambuStudio), not an H3C unit, and the unit id it
 /// reports is not recorded; inventing one would route a real unit's id onto the wrong tray block.
 pub(crate) const AMS_3H_UNIT_ID: u8 = 32;
+/// The second unit id BambuStudio's multi-slot unload encodes as a rack unit (`0x21`, 33).
+///
+/// A rack unit in BambuStudio's unload encoding (`MachineObject::command_multi_slot_ams_change_filament`,
+/// `DeviceManager.cpp`), not otherwise modelled here: no unit reports this id in any capture
+/// bambino has, so it is in no id block above and `is_valid_ams_id` rejects it.
+pub(crate) const AMS_RACK_UNIT_ID_0X21: u8 = 33;
 /// Slots of the AMS 3H, local `0..=8`.
 pub(crate) const AMS_3H_SLOTS: u8 = 9;
 /// Global tray id and `tray_exist_bits` bit of the AMS 3H's slot 0 (`28 + slot`), BambuStudio's
@@ -147,6 +153,17 @@ pub(crate) const fn is_ams_lite_on_a2l_id(ams_id: u8) -> bool {
 #[must_use]
 pub(crate) const fn is_ams_3h_id(ams_id: u8) -> bool {
     ams_id == AMS_3H_UNIT_ID
+}
+
+/// Returns true for the unit ids BambuStudio's multi-slot unload encodes as a rack unit: the AMS 3H
+/// (`32`) and [`AMS_RACK_UNIT_ID_0X21`] (`33`).
+///
+/// On unload such a unit's slot is sent as `255 - slot` rather than the plain `255`
+/// (`MachineObject::command_multi_slot_ams_change_filament`, `DeviceManager.cpp`). Only the AMS
+/// 3H is modelled here; `33` is a rack unit in that encoding and nothing more.
+#[must_use]
+pub(crate) const fn is_rack_unit_id(ams_id: u8) -> bool {
+    ams_id == AMS_3H_UNIT_ID || ams_id == AMS_RACK_UNIT_ID_0X21
 }
 
 /// Returns true for an external spool holder id: `254` (deputy) or `255` (main).
@@ -248,6 +265,12 @@ mod tests {
         assert_eq!(wire_ams_id(AMS_3H_UNIT_ID), AMS_3H_UNIT_ID);
         assert!(is_bus_unit_id(AMS_3H_UNIT_ID) && is_valid_ams_id(AMS_3H_UNIT_ID));
         assert_eq!(normalize_ams_unit_id(AMS_3H_UNIT_ID), AMS_3H_UNIT_ID);
+    }
+
+    #[test]
+    fn test_is_rack_unit_id() {
+        let racks: Vec<u8> = (0..=u8::MAX).filter(|&id| is_rack_unit_id(id)).collect();
+        assert_eq!(racks, [32, 33]);
     }
 
     #[test]
