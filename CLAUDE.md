@@ -41,19 +41,22 @@ Run shell commands through `ctx_shell`, not `Bash`, when lean-ctx is connected: 
 
 **bambino** is a multi-platform async Rust crate for controlling Bambu Lab 3D printers over LAN. It compiles to three targets from one codebase: host (tokio/rustls), ESP-IDF (std), and bare-metal (embassy/no_std).
 
-**Scope: printer control, not slicing.** bambino may read what the slicer wrote and do what BambuStudio's print dialog does (`slic3r/GUI/DeviceCore/`, `SelectMachine.cpp`). It must not compute what the slicer would have computed (`libslic3r`, apart from its `.3mf` format readers).
+**Scope: printer control, not slicing.** bambino should be able to do anything the printer's own screen does, and anything BambuStudio's device side does (the device tab and the send dialog: `slic3r/GUI/DeviceCore/`, `SelectMachine.cpp`). It works from three sources: telemetry, the printer's own data, and what the sliced file records. It must not change or regenerate what the slice contains.
 
 - **In scope:**
-  - reading `.3mf` metadata such as `slice_info.config` and `filament_sequence.json`
-  - mapping sliced filaments to loaded trays (`derive_ams_mapping`)
-  - asking the firmware for decisions (`get_auto_nozzle_mapping`)
-  - building and sending commands
+  - Printer-screen operations: starting a file from storage, loading and unloading filament, setting a tray's material, colour and K-profile, calibrations, motion, temperatures, drying.
+  - The printer's own filament catalogue. Filament definitions the printer itself uses are printer-side data, not slicer presets.
+  - Reading what the `.3mf` records (`slice_info.config`, `filament_sequence.json`), and arithmetic on it.
+  - Dispatch-time decisions:
+    - mapping sliced filaments to loaded trays (`derive_ams_mapping`)
+    - mapping the slice's logical nozzle groups to physical hotends, whether the caller chooses (`with_nozzle_rack`, `with_nozzle_mapping`) or the firmware does (`get_auto_nozzle_mapping`)
 - **Out of scope:**
-  - anything that needs toolpaths, the flush matrix or slicer presets: flush volumes or waste estimates, assigning filaments to nozzle groups, choosing nozzles at slice time
-  - editing the `.3mf` or its G-code
-  - filling gaps in the file from presets. When the file doesn't record a value, return `None` rather than reconstruct the slicer's state, as `PlateFilament::nozzle_diameter` does.
+  - Changing or regenerating the slice: G-code, toolpaths, the logical assignment of filaments to extruders or nozzle groups (`filament_maps`, the `<nozzle>` groups), and temperatures or flushes baked into the G-code. Editing the `.3mf` falls here too.
+  - Synthesising slice data the file doesn't record from slicer presets. When the file has no value, return `None`, as `PlateFilament::nozzle_diameter` does, rather than reconstruct the slicer's state.
 
-A dispatch policy that BambuStudio pre-fills for the user to confirm, such as auto-mapping, stays an explicit, inspectable call the caller chooses to apply. It is never applied implicitly inside `start_print`.
+**Grey area.** A flush-waste estimate, like BambuStudio's dialog shows, is arithmetic on the flush matrix the file records. That is in scope, but low value.
+
+**A dispatch policy that BambuStudio pre-fills for the user to confirm stays an explicit, inspectable call** that the caller chooses to apply, such as auto-mapping. It is never applied implicitly inside `start_print`.
 
 ### Key Invariants
 
