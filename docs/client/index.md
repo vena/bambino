@@ -2601,6 +2601,47 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`read_running_job_images`](#printerclient) does. **This tunnel read is not
   verified on hardware (#637).**
 
+- <span id="superprinterclient-get-auto-nozzle-mapping"></span>`async fn get_auto_nozzle_mapping(&mut self, job: &PrintJobConfig, plate: &PlateFilaments, filament_sequence: &[u32], ams: &AmsMappingResult) -> Result<Option<Vec<i32>>, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult), [`Error`](../error/index.md#error)
+
+  Asks the printer's firmware which nozzle each filament of `plate` should use, as BambuStudio does before it sends a job to a printer with a nozzle rack.
+
+  Returns the reply's `mapping`, one nozzle position per filament index, for
+  [`PrintJobConfig::with_nozzle_mapping`](../mqtt/commands/print_job/index.md#printjobconfig). The call sequence for a rack printer:
+
+  1. [`derive_ams_mapping`](#printerclient), for `ams`.
+  2. `get_auto_nozzle_mapping`.
+  3. [`PrintJobConfig::with_nozzle_mapping`](../mqtt/commands/print_job/index.md#printjobconfig) with the result.
+  4. [`start_print`](#printerclient).
+
+  **Single-source (BambuStudio's `DevNozzleMappingCtrl`) and unverified on hardware**: no
+  reply was ever captured. BambuStudio keeps Send disabled until this reply comes back, and
+  a `fail` reply blocks Send too. bambino doesn't enforce that: a job started without the
+  mapping leaves the choice to the firmware. The cached AMS, external spool and
+  `device.nozzle` telemetry are what the request reads, so poll telemetry first.
+
+  Which request goes out follows `plate`: version 1 (the plate's nozzle groups) when
+  [`dynamic_nozzle_map`](../ftps/project/slice_info/index.md#platefilaments) is set, else version 0 (the
+  filament sequence, the AMS mapping and the hotends). `filament_sequence` is
+  [`read_filament_sequence`](../ftps/project/index.md)'s result for the
+  plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`](../mqtt/commands/print_job/index.md#autonozzlemappingrequest) and
+  [`AutoNozzleMappingRequest::v1`](../mqtt/commands/print_job/index.md#autonozzlemappingrequest) for what each sends.
+
+  `Ok(None)` means the printer wasn't asked, or didn't answer with a mapping, and the job
+  should go without one:
+
+  - version 1 with no `<nozzle>` element on the plate;
+  - version 0 with no nozzle on the right extruder, or an empty `ams` mapping;
+  - a reply with no `mapping`, or an empty one (logged at `warn`).
+
+  # Errors
+
+  - [`Error::InvalidArgument`](../error/index.md#error) when this printer has no nozzle rack. Nothing is sent.
+  - [`Error::ProtocolViolation`](../error/index.md#error) when the printer answers `result` `"fail"` or `"failed"`,
+    carrying its `reason` and `errno`. The crate has no variant for a refused command that
+    carries them, and the printer's reply is what broke the exchange.
+  - [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply with this request's `sequence_id` arrives within
+    [`set_command_timeout`](#printerclient).
+
 - <span id="superprinterclient-set-prompt-sound"></span>`async fn set_prompt_sound(&mut self, enable: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Turns prompt notification sounds on or off.

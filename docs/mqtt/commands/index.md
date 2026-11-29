@@ -400,6 +400,427 @@ Flash cycle timing for [`LedCtrlRequest::new_flashing`](hardware/index.md#ledctr
 
 - <span id="flashtiming-partialeq-eq"></span>`fn eq(&self, other: &FlashTiming) -> bool` — [`FlashTiming`](hardware/index.md#flashtiming)
 
+### `AutoNozzleMappingPayload`
+
+```rust
+struct AutoNozzleMappingPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub version: Option<u32>,
+    pub group_info: Option<Vec<NozzleGroupInfo>>,
+    pub calibration: Option<i32>,
+    pub extrude_cali_manual_mode: Option<i32>,
+    pub filament_seq: Option<Vec<i32>>,
+    pub ams_mapping: Option<Vec<i32>>,
+    pub fila_info: Option<Vec<FilamentNozzleInfo>>,
+    pub nozzle_info: Option<Vec<HotendInfo>>,
+}
+```
+
+Payload of the `get_auto_nozzle_mapping` request, in either of its two versions.
+
+Version 1 sends `version` and `group_info`; version 0 sends the rest and no `version`. Build
+it with [`AutoNozzleMappingRequest::v1`](print_job/index.md#autonozzlemappingrequest) or [`AutoNozzleMappingRequest::v0`](print_job/index.md#autonozzlemappingrequest). Single-source
+(BambuStudio's `DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`) and unverified on
+hardware.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"get_auto_nozzle_mapping"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`version`**: `Option<u32>`
+
+  `1` for a version 1 request, absent for version 0.
+
+- **`group_info`**: `Option<Vec<NozzleGroupInfo>>`
+
+  Version 1: one entry per distinct nozzle group of the slice.
+
+- **`calibration`**: `Option<i32>`
+
+  Version 0: the job's flow calibration, `0` off, `1` on, `2` auto.
+
+- **`extrude_cali_manual_mode`**: `Option<i32>`
+
+  Version 0: the job's `extrude_cali_manual_mode`, or BambuStudio's default `0` (profiles shared by type) when the job sets none.
+
+- **`filament_seq`**: `Option<Vec<i32>>`
+
+  Version 0: the position in the change sequence each filament first appears at, indexed by
+  1-based filament id, `-1` for one that doesn't; `[-1]` for no sequence.
+
+- **`ams_mapping`**: `Option<Vec<i32>>`
+
+  Version 0: 33 entries indexed by 1-based filament id, `(ams_id << 8) | slot_id` for a matched filament, `-1` for an unmatched one and `65535` for an index no filament uses.
+
+- **`fila_info`**: `Option<Vec<FilamentNozzleInfo>>`
+
+  Version 0: one entry per filament and nozzle group it prints with.
+
+- **`nozzle_info`**: `Option<Vec<HotendInfo>>`
+
+  Version 0: the printer's hotends that report normal, carriage first, then rack.
+
+#### Trait Implementations
+
+##### `impl Clone for AutoNozzleMappingPayload`
+
+- <span id="autonozzlemappingpayload-clone"></span>`fn clone(&self) -> AutoNozzleMappingPayload` — [`AutoNozzleMappingPayload`](print_job/index.md#autonozzlemappingpayload)
+
+##### `impl Debug for AutoNozzleMappingPayload`
+
+- <span id="autonozzlemappingpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for AutoNozzleMappingPayload`
+
+- <span id="autonozzlemappingpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `AutoNozzleMappingReply`
+
+```rust
+struct AutoNozzleMappingReply {
+    pub command: String,
+    pub sequence_id: String,
+    pub result: Option<String>,
+    pub reason: Option<String>,
+    pub errno: Option<i32>,
+    pub kind: Option<String>,
+    pub version: Option<i32>,
+    pub mapping: Option<Vec<i32>>,
+}
+```
+
+The `print` object of a `get_auto_nozzle_mapping` reply.
+
+BambuStudio's `ParseAutoNozzleMapping` also reads `detail`, which is left out here.
+
+#### Fields
+
+- **`command`**: `String`
+
+  Wire command name, `"get_auto_nozzle_mapping"`.
+
+- **`sequence_id`**: `String`
+
+  The request's `sequence_id`, which pairs the reply with it.
+
+- **`result`**: `Option<String>`
+
+  The verdict; `"fail"` and `"failed"` are refusals, which BambuStudio also treats as blocking.
+
+- **`reason`**: `Option<String>`
+
+  The printer's free-text reason for a refusal.
+
+- **`errno`**: `Option<i32>`
+
+  The printer's per-command error code.
+
+- **`kind`**: `Option<String>`
+
+  The reply's `type`.
+
+- **`version`**: `Option<i32>`
+
+  The version the reply answers.
+
+- **`mapping`**: `Option<Vec<i32>>`
+
+  The nozzle position of each filament index; absent on a refusal.
+
+#### Implementations
+
+- <span id="autonozzlemappingreply-is-failure"></span>`fn is_failure(&self) -> bool`
+
+  Whether `result` is one of the refusals BambuStudio blocks Send on, `"fail"` or `"failed"`.
+
+#### Trait Implementations
+
+##### `impl Clone for AutoNozzleMappingReply`
+
+- <span id="autonozzlemappingreply-clone"></span>`fn clone(&self) -> AutoNozzleMappingReply` — [`AutoNozzleMappingReply`](print_job/index.md#autonozzlemappingreply)
+
+##### `impl Debug for AutoNozzleMappingReply`
+
+- <span id="autonozzlemappingreply-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for AutoNozzleMappingReply`
+
+- <span id="autonozzlemappingreply-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for AutoNozzleMappingReply`
+
+### `AutoNozzleMappingResponse`
+
+```rust
+struct AutoNozzleMappingResponse {
+    pub print: AutoNozzleMappingReply,
+}
+```
+
+A `get_auto_nozzle_mapping` reply, the whole `print` message.
+
+#### Fields
+
+- **`print`**: `AutoNozzleMappingReply`
+
+  The reply's `print` object.
+
+#### Trait Implementations
+
+##### `impl Clone for AutoNozzleMappingResponse`
+
+- <span id="autonozzlemappingresponse-clone"></span>`fn clone(&self) -> AutoNozzleMappingResponse` — [`AutoNozzleMappingResponse`](print_job/index.md#autonozzlemappingresponse)
+
+##### `impl Debug for AutoNozzleMappingResponse`
+
+- <span id="autonozzlemappingresponse-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for AutoNozzleMappingResponse`
+
+- <span id="autonozzlemappingresponse-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for AutoNozzleMappingResponse`
+
+### `AutoNozzleMappingV0Input<'a>`
+
+```rust
+struct AutoNozzleMappingV0Input<'a> {
+    pub job: &'a PrintJobConfig,
+    pub plate: &'a crate::ftps::project::PlateFilaments,
+    pub filament_sequence: &'a [u32],
+    pub ams: &'a crate::ams::AmsMappingResult,
+    pub ams_report: Option<&'a crate::types::telemetry::AmsStatusReport>,
+    pub external_spools: &'a [crate::types::telemetry::VirtualTray],
+    pub nozzles: Option<&'a crate::types::telemetry::NozzleCollection>,
+}
+```
+
+What a version 0 `get_auto_nozzle_mapping` request is built from.
+
+Every field is data the caller already holds, so [`AutoNozzleMappingRequest::v0`](print_job/index.md#autonozzlemappingrequest) does no I/O.
+
+#### Fields
+
+- **`job`**: `&'a PrintJobConfig`
+
+  The job the mapping is for, which supplies the flow calibration and PA switch.
+
+- **`plate`**: `&'a crate::ftps::project::PlateFilaments`
+
+  The plate's filaments and `<nozzle>` elements.
+
+- **`filament_sequence`**: `&'a [u32]`
+
+  The plate's filament change order, 1-based, from
+  [`read_filament_sequence`](../../ftps/project/index.md).
+
+- **`ams`**: `&'a crate::ams::AmsMappingResult`
+
+  The AMS mapping [`derive_ams_mapping`](../../client/index.md#printerclient) found.
+
+- **`ams_report`**: `Option<&'a crate::types::telemetry::AmsStatusReport>`
+
+  The cached AMS telemetry, which supplies the matched trays' preset and colour.
+
+- **`external_spools`**: `&'a [crate::types::telemetry::VirtualTray]`
+
+  The cached external spools (`vir_slot`).
+
+- **`nozzles`**: `Option<&'a crate::types::telemetry::NozzleCollection>`
+
+  The cached `device.nozzle` telemetry, which supplies `nozzle_info`.
+
+#### Trait Implementations
+
+##### `impl Clone for AutoNozzleMappingV0Input<'a>`
+
+- <span id="autonozzlemappingv0input-clone"></span>`fn clone(&self) -> AutoNozzleMappingV0Input<'a>` — [`AutoNozzleMappingV0Input`](print_job/index.md#autonozzlemappingv0input)
+
+##### `impl Copy for AutoNozzleMappingV0Input<'a>`
+
+##### `impl Debug for AutoNozzleMappingV0Input<'a>`
+
+- <span id="autonozzlemappingv0input-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+### `FilamentNozzleInfo`
+
+```rust
+struct FilamentNozzleInfo {
+    pub id: u32,
+    pub direction: u8,
+    pub group: u32,
+    pub nozzle_d: String,
+    pub nozzle_v: String,
+    pub cate: String,
+    pub color: String,
+}
+```
+
+One `fila_info` entry of a version 0 request: a filament and one nozzle group it prints with.
+
+#### Fields
+
+- **`id`**: `u32`
+
+  The project filament id, 1-based.
+
+- **`direction`**: `u8`
+
+  `1` for a nozzle on the left extruder, `2` otherwise.
+
+- **`group`**: `u32`
+
+  The nozzle's group id.
+
+- **`nozzle_d`**: `String`
+
+  The nozzle diameter with two decimals, such as `"0.40"`.
+
+- **`nozzle_v`**: `String`
+
+  The nozzle's flow, `"Standard"`, `"High Flow"`, `"TPU High Flow"`, `"TPU285"` or `"E3D High Flow"`; empty for a mixed one.
+
+- **`cate`**: `String`
+
+  The `tray_info_idx` of the tray the filament matched, else the filament's own.
+
+- **`color`**: `String`
+
+  The matched tray's `tray_color`; empty when the filament matched none.
+
+#### Trait Implementations
+
+##### `impl Clone for FilamentNozzleInfo`
+
+- <span id="filamentnozzleinfo-clone"></span>`fn clone(&self) -> FilamentNozzleInfo` — [`FilamentNozzleInfo`](print_job/index.md#filamentnozzleinfo)
+
+##### `impl Debug for FilamentNozzleInfo`
+
+- <span id="filamentnozzleinfo-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl PartialEq for FilamentNozzleInfo`
+
+- <span id="filamentnozzleinfo-partialeq-eq"></span>`fn eq(&self, other: &FilamentNozzleInfo) -> bool` — [`FilamentNozzleInfo`](print_job/index.md#filamentnozzleinfo)
+
+##### `impl Serialize for FilamentNozzleInfo`
+
+- <span id="filamentnozzleinfo-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `HotendInfo`
+
+```rust
+struct HotendInfo {
+    pub pos: i32,
+    pub nozzle_d: String,
+    pub nozzle_v: String,
+    pub wear: f32,
+    pub cate: String,
+    pub color: String,
+}
+```
+
+One `nozzle_info` entry of a version 0 request: a hotend the printer reports as normal.
+
+#### Fields
+
+- **`pos`**: `i32`
+
+  The hotend's position: its carriage index, or `0x10` above its rack dock.
+
+- **`nozzle_d`**: `String`
+
+  The diameter with two decimals.
+
+- **`nozzle_v`**: `String`
+
+  The flow, as in [`FilamentNozzleInfo::nozzle_v`](print_job/index.md#filamentnozzleinfo); empty when the hotend reports none.
+
+- **`wear`**: `f32`
+
+  The wear value.
+
+- **`cate`**: `String`
+
+  The `fila_id` of the filament in the hotend.
+
+- **`color`**: `String`
+
+  The `color_m` of the filament in the hotend.
+
+#### Trait Implementations
+
+##### `impl Clone for HotendInfo`
+
+- <span id="hotendinfo-clone"></span>`fn clone(&self) -> HotendInfo` — [`HotendInfo`](print_job/index.md#hotendinfo)
+
+##### `impl Debug for HotendInfo`
+
+- <span id="hotendinfo-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl PartialEq for HotendInfo`
+
+- <span id="hotendinfo-partialeq-eq"></span>`fn eq(&self, other: &HotendInfo) -> bool` — [`HotendInfo`](print_job/index.md#hotendinfo)
+
+##### `impl Serialize for HotendInfo`
+
+- <span id="hotendinfo-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `NozzleGroupInfo`
+
+```rust
+struct NozzleGroupInfo {
+    pub id: u32,
+    pub ext: u32,
+    pub dia: f64,
+    pub vol: &'static str,
+}
+```
+
+One `group_info` entry of a version 1 request: a logical nozzle group the slice used.
+
+#### Fields
+
+- **`id`**: `u32`
+
+  The group id, a `<nozzle>`'s `id`.
+
+- **`ext`**: `u32`
+
+  The extruder, the file's 1-based `extruder_id`.
+
+- **`dia`**: `f64`
+
+  The nozzle diameter in mm.
+
+- **`vol`**: `&'static str`
+
+  The flow: `"Standard"`, `"High Flow"`, `"TPU Flow"` (BambuStudio's spelling) or `"E3D High Flow"`.
+
+#### Trait Implementations
+
+##### `impl Clone for NozzleGroupInfo`
+
+- <span id="nozzlegroupinfo-clone"></span>`fn clone(&self) -> NozzleGroupInfo` — [`NozzleGroupInfo`](print_job/index.md#nozzlegroupinfo)
+
+##### `impl Debug for NozzleGroupInfo`
+
+- <span id="nozzlegroupinfo-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl PartialEq for NozzleGroupInfo`
+
+- <span id="nozzlegroupinfo-partialeq-eq"></span>`fn eq(&self, other: &NozzleGroupInfo) -> bool` — [`NozzleGroupInfo`](print_job/index.md#nozzlegroupinfo)
+
+##### `impl Serialize for NozzleGroupInfo`
+
+- <span id="nozzlegroupinfo-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `NozzleRack`
 
 ```rust
@@ -457,7 +878,7 @@ struct PrintJobConfig {
     pub layer_inspect: bool,
     pub nozzle_offset_cali: Option<CalibrationMode>,
     pub ams: Option<AmsSource>,
-    pub nozzle_rack: Option<NozzleRack>,
+    pub nozzle_routing: Option<NozzleRouting>,
     pub pa_profile_shared_by_type: Option<bool>,
     pub file_location: JobFileLocation,
     pub sliced_for: SlicedFor,
@@ -526,9 +947,9 @@ defaults for calibration flags.
 
   AMS routing; `None` prints from the external spool (`use_ams: false`).
 
-- **`nozzle_rack`**: `Option<NozzleRack>`
+- **`nozzle_routing`**: `Option<NozzleRouting>`
 
-  Tool-changer rack routing, set via [`PrintJobConfig::with_nozzle_rack`](print_job/index.md#printjobconfig).
+  Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`](print_job/index.md#printjobconfig) or [`PrintJobConfig::with_nozzle_mapping`](print_job/index.md#printjobconfig).
   
   Only consulted on a model whose quirks report `has_nozzle_rack`.
 
@@ -679,7 +1100,25 @@ defaults for calibration flags.
     dock ids, rather than silently sending no mapping.
   - [`Error::InvalidArgument`](../../error/index.md#error) on a rack with no fixed hotend (H3C, P3C), where each hotend
     feeds its own slots and one rack nozzle can't route the job: see
-    [`resolve_rack_nozzle_mapping`](print_job/index.md#resolve-rack-nozzle-mapping).
+    [`resolve_rack_nozzle_mapping`](print_job/index.md#resolve-rack-nozzle-mapping). Ask the printer instead with
+    [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+    and pass the reply to [`with_nozzle_mapping`](print_job/index.md#printjobconfig).
+
+  Replaces any mapping set by [`with_nozzle_mapping`](print_job/index.md#printjobconfig).
+
+- <span id="printjobconfig-with-nozzle-mapping"></span>`fn with_nozzle_mapping(self, mapping: Vec<i32>) -> Self`
+
+  Supplies the `nozzle_mapping` the printer's firmware chose, from [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient).
+
+  `mapping` is the reply's `mapping`, one nozzle position per filament index, and is sent
+  as it is. Only the first 32 entries are kept, BambuStudio's `MAX_PHYSICAL_FILAMENT_COUNT`
+  cap in `SelectMachineDialog::on_send_print`. It is sent only to a model with a nozzle rack
+  ([`has_nozzle_rack`](../../quirks/index.md#modelquirks)), and an empty one sends
+  none, which leaves the choice to the firmware.
+
+  Single-source (BambuStudio) and unverified on hardware.
+
+  Replaces any routing set by [`with_nozzle_rack`](print_job/index.md#printjobconfig).
 
 - <span id="printjobconfig-pa-profile-sharing"></span>`fn pa_profile_sharing(self, shared_by_type: bool) -> Self`
 
@@ -1278,6 +1717,25 @@ The `print` namespace envelope a command payload is published in.
   serializing this field as an integer (e.g., `1` / `0`) causes the printer's JSON engine
   to treat the value as the physical carriage index (Target nozzle 1) instead of material
   routing parameters.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-v1"></span>`fn v1(plate: &PlateFilaments, sequence_id: impl Into<ClampedTaskId>) -> Option<Self>` — [`PlateFilaments`](../../ftps/project/index.md#platefilaments), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a version 1 request from the plate's `<nozzle>` elements, `None` when it has none.
+
+  BambuStudio's `CtrlGetAutoNozzleMappingV1`: one `group_info` entry per distinct group id,
+  in order. An entry with an empty diameter is skipped, and so is one whose volume type
+  BambuStudio can't name here (`TPU285`, `Hybrid`). The first nozzle of a group decides
+  whether the group is skipped.
+
+- <span id="print-v0"></span>`fn v0(input: &AutoNozzleMappingV0Input<'_>, sequence_id: impl Into<ClampedTaskId>) -> Option<Self>` — [`AutoNozzleMappingV0Input`](print_job/index.md#autonozzlemappingv0input), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a version 0 request, `None` where BambuStudio sends nothing.
+
+  BambuStudio's `CtrlGetAutoNozzleMappingV0`. Nothing is sent when no `<nozzle>` is on the
+  right extruder (`extruder_id` 2), or when the AMS mapping is empty. A filament id outside
+  `1..=32` is left out of `ams_mapping` and `fila_info`, and out of `filament_seq`.
 
 #### Trait Implementations
 
@@ -1932,6 +2390,49 @@ Where the printer finds a job's `.3mf`, which decides the start command's `url` 
 
 - <span id="jobfilelocation-partialeq-eq"></span>`fn eq(&self, other: &JobFileLocation) -> bool` — [`JobFileLocation`](print_job/index.md#jobfilelocation)
 
+### `NozzleRouting`
+
+```rust
+enum NozzleRouting {
+    Rack(NozzleRack),
+    Firmware(Vec<i32>),
+}
+```
+
+How a print job's `nozzle_mapping` is chosen: the H2C's rack routing, or what the printer's firmware returned.
+
+Set by [`PrintJobConfig::with_nozzle_rack`](print_job/index.md#printjobconfig) or [`PrintJobConfig::with_nozzle_mapping`](print_job/index.md#printjobconfig); the
+last of the two called wins.
+
+#### Variants
+
+- **`Rack`**
+
+  The H2C's rack routing, resolved by [`resolve_rack_nozzle_mapping`](print_job/index.md#resolve-rack-nozzle-mapping).
+
+- **`Firmware`**
+
+  A `mapping` the firmware returned for `get_auto_nozzle_mapping`, sent as `nozzle_mapping`
+  as it is, on a model with a nozzle rack.
+  
+  From [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient).
+
+#### Trait Implementations
+
+##### `impl Clone for NozzleRouting`
+
+- <span id="nozzlerouting-clone"></span>`fn clone(&self) -> NozzleRouting` — [`NozzleRouting`](print_job/index.md#nozzlerouting)
+
+##### `impl Debug for NozzleRouting`
+
+- <span id="nozzlerouting-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for NozzleRouting`
+
+##### `impl PartialEq for NozzleRouting`
+
+- <span id="nozzlerouting-partialeq-eq"></span>`fn eq(&self, other: &NozzleRouting) -> bool` — [`NozzleRouting`](print_job/index.md#nozzlerouting)
+
 ### `SlicedFor`
 
 ```rust
@@ -2284,6 +2785,18 @@ type XcamControlRequest = super::Xcam<XcamControlPayload>;
 
 Turns a camera detector on or off (BambuStudio `DevPrintOptions::command_xcam_control`).
 
+### `AutoNozzleMappingRequest`
+
+```rust
+type AutoNozzleMappingRequest = super::Print<AutoNozzleMappingPayload>;
+```
+
+Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE].
+
+Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. Not in
+`ACK_CORRELATED_COMMANDS`: its reply is the answer, matched by `sequence_id` in
+[`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient).
+
 ### `ProjectFileRequest`
 
 ```rust
@@ -2359,7 +2872,9 @@ declines rather than guesses when any of the following holds:
   slots, so one caller-given rack nozzle can't route its filaments. BambuStudio sends those
   printers only the mapping their firmware returns for `get_auto_nozzle_mapping`
   (`DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`), and no mapping when it has none
-  (`SelectMachineDialog::on_send_print`);
+  (`SelectMachineDialog::on_send_print`). bambino's equivalent is
+  [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+  with [`PrintJobConfig::with_nozzle_mapping`](print_job/index.md#printjobconfig);
 - no slot actually needs the rack — BambuStudio omits `nozzle_mapping` for a fixed-hotend-only
   plate, so this matches rather than naming a nozzle it need not name;
 - a slot names a carriage an H2C does not have, meaning the file was mapped for another

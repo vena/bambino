@@ -444,7 +444,7 @@ struct PrintJobConfig {
     pub layer_inspect: bool,
     pub nozzle_offset_cali: Option<CalibrationMode>,
     pub ams: Option<AmsSource>,
-    pub nozzle_rack: Option<NozzleRack>,
+    pub nozzle_routing: Option<NozzleRouting>,
     pub pa_profile_shared_by_type: Option<bool>,
     pub file_location: JobFileLocation,
     pub sliced_for: SlicedFor,
@@ -513,9 +513,9 @@ defaults for calibration flags.
 
   AMS routing; `None` prints from the external spool (`use_ams: false`).
 
-- **`nozzle_rack`**: `Option<NozzleRack>`
+- **`nozzle_routing`**: `Option<NozzleRouting>`
 
-  Tool-changer rack routing, set via [`PrintJobConfig::with_nozzle_rack`](commands/print_job/index.md#printjobconfig).
+  Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`](commands/print_job/index.md#printjobconfig) or [`PrintJobConfig::with_nozzle_mapping`](commands/print_job/index.md#printjobconfig).
   
   Only consulted on a model whose quirks report `has_nozzle_rack`.
 
@@ -666,7 +666,25 @@ defaults for calibration flags.
     dock ids, rather than silently sending no mapping.
   - [`Error::InvalidArgument`](../error/index.md#error) on a rack with no fixed hotend (H3C, P3C), where each hotend
     feeds its own slots and one rack nozzle can't route the job: see
-    [`resolve_rack_nozzle_mapping`](commands/print_job/index.md#resolve-rack-nozzle-mapping).
+    [`resolve_rack_nozzle_mapping`](commands/print_job/index.md#resolve-rack-nozzle-mapping). Ask the printer instead with
+    [`PrinterClient::get_auto_nozzle_mapping`](../client/index.md#printerclient)
+    and pass the reply to [`with_nozzle_mapping`](commands/print_job/index.md#printjobconfig).
+
+  Replaces any mapping set by [`with_nozzle_mapping`](commands/print_job/index.md#printjobconfig).
+
+- <span id="printjobconfig-with-nozzle-mapping"></span>`fn with_nozzle_mapping(self, mapping: Vec<i32>) -> Self`
+
+  Supplies the `nozzle_mapping` the printer's firmware chose, from [`PrinterClient::get_auto_nozzle_mapping`](../client/index.md#printerclient).
+
+  `mapping` is the reply's `mapping`, one nozzle position per filament index, and is sent
+  as it is. Only the first 32 entries are kept, BambuStudio's `MAX_PHYSICAL_FILAMENT_COUNT`
+  cap in `SelectMachineDialog::on_send_print`. It is sent only to a model with a nozzle rack
+  ([`has_nozzle_rack`](../quirks/index.md#modelquirks)), and an empty one sends
+  none, which leaves the choice to the firmware.
+
+  Single-source (BambuStudio) and unverified on hardware.
+
+  Replaces any routing set by [`with_nozzle_rack`](commands/print_job/index.md#printjobconfig).
 
 - <span id="printjobconfig-pa-profile-sharing"></span>`fn pa_profile_sharing(self, shared_by_type: bool) -> Self`
 
@@ -1342,7 +1360,9 @@ declines rather than guesses when any of the following holds:
   slots, so one caller-given rack nozzle can't route its filaments. BambuStudio sends those
   printers only the mapping their firmware returns for `get_auto_nozzle_mapping`
   (`DevNozzleMappingCtrl`, `DeviceCore/DevMappingNozzle.cpp`), and no mapping when it has none
-  (`SelectMachineDialog::on_send_print`);
+  (`SelectMachineDialog::on_send_print`). bambino's equivalent is
+  [`PrinterClient::get_auto_nozzle_mapping`](../client/index.md#printerclient)
+  with [`PrintJobConfig::with_nozzle_mapping`](commands/print_job/index.md#printjobconfig);
 - no slot actually needs the rack — BambuStudio omits `nozzle_mapping` for a fixed-hotend-only
   plate, so this matches rather than naming a nozzle it need not name;
 - a slot names a carriage an H2C does not have, meaning the file was mapped for another

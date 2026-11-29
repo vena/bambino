@@ -49,6 +49,7 @@ struct PlateFilament {
     pub tray_info_idx: String,
     pub nozzle_diameter: Option<f32>,
     pub nozzle_volume_type: Option<String>,
+    pub nozzle_groups: Vec<u32>,
 }
 ```
 
@@ -102,6 +103,14 @@ One filament a plate uses, as `slice_info.config` lists it.
   `volume_type` reads as `"Standard"`, as in BambuStudio's `_handle_start_config_nozzle`; the
   filament's own attribute is kept as written.
 
+- **`nozzle_groups`**: `Vec<u32>`
+
+  The `group_id` list of this filament's `<filament>` element, the ids of the plate's
+  [`<nozzle>`](SlicedNozzle) elements it prints with, in the order the file lists them.
+  
+  Empty when the attribute is absent or empty. A value that isn't an unsigned integer is
+  dropped, as BambuStudio's `parse_int_list` (`bbs_3mf.cpp`) drops what it can't read.
+
 #### Trait Implementations
 
 ##### `impl Clone for PlateFilament`
@@ -124,6 +133,8 @@ struct PlateFilaments {
     pub filaments: Vec<PlateFilament>,
     pub filament_maps: Option<Vec<u8>>,
     pub printer_model_id: Option<String>,
+    pub dynamic_nozzle_map: bool,
+    pub nozzles: Vec<SlicedNozzle>,
 }
 ```
 
@@ -156,6 +167,19 @@ The filaments one plate uses, and the extruder each project filament was assigne
   Whether a printer accepts it is
   [`ModelQuirks::accepts_sliced_for`](../../quirks/index.md#modelquirks).
 
+- **`dynamic_nozzle_map`**: `bool`
+
+  Whether the slicer assigned filaments to nozzles dynamically.
+  
+  The plate's `<metadata key="enable_filament_dynamic_map" value="true"/>`
+  (`ENABLE_FILAMENT_DYNAMIC_MAP_ATTR`, `bbs_3mf.cpp`); absent or any other value is `false`.
+  It selects version 1 of the `get_auto_nozzle_mapping` request
+  ([`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)).
+
+- **`nozzles`**: `Vec<SlicedNozzle>`
+
+  The plate's `<nozzle>` elements, in file order. A malformed one is skipped.
+
 #### Implementations
 
 - <span id="platefilaments-extruder-of"></span>`fn extruder_of(&self, id: u32) -> Option<u8>`
@@ -179,6 +203,60 @@ The filaments one plate uses, and the extruder each project filament was assigne
 ##### `impl PartialEq for PlateFilaments`
 
 - <span id="platefilaments-partialeq-eq"></span>`fn eq(&self, other: &PlateFilaments) -> bool` — [`PlateFilaments`](#platefilaments)
+
+### `SlicedNozzle`
+
+```rust
+struct SlicedNozzle {
+    pub group_id: u32,
+    pub extruder_id: u32,
+    pub diameter: String,
+    pub volume_type: String,
+}
+```
+
+One `<nozzle>` element of a plate in `slice_info.config`: a logical nozzle the slice used.
+
+BambuStudio's `_handle_start_config_nozzle` (`bbs_3mf.cpp`) reads `id`, `extruder_id`,
+`nozzle_diameter` and `volume_type` from it. The text fields are as the file wrote them.
+
+#### Fields
+
+- **`group_id`**: `u32`
+
+  The `id`, which a filament's [`nozzle_groups`](slice_info/index.md#platefilament) names; `0`
+  when it doesn't parse, as BambuStudio's `atoi` gives.
+
+- **`extruder_id`**: `u32`
+
+  The `extruder_id` as the file writes it, **1-based**: `1` is the left (deputy) extruder
+  and `2` the right (main) one. `0` when it doesn't parse.
+
+- **`diameter`**: `String`
+
+  The `nozzle_diameter` text, such as `"0.4"`; empty when absent.
+
+- **`volume_type`**: `String`
+
+  The `volume_type` text, such as `"Standard"` or `"High Flow"`; empty when absent.
+  
+  BambuStudio reads an unknown one as `Standard`.
+
+#### Trait Implementations
+
+##### `impl Clone for SlicedNozzle`
+
+- <span id="slicednozzle-clone"></span>`fn clone(&self) -> SlicedNozzle` — [`SlicedNozzle`](#slicednozzle)
+
+##### `impl Debug for SlicedNozzle`
+
+- <span id="slicednozzle-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for SlicedNozzle`
+
+##### `impl PartialEq for SlicedNozzle`
+
+- <span id="slicednozzle-partialeq-eq"></span>`fn eq(&self, other: &SlicedNozzle) -> bool` — [`SlicedNozzle`](#slicednozzle)
 
 ### `JobPrefix<'a>`
 
@@ -211,6 +289,26 @@ The start of a job's `.3mf` and the plates it holds G-code for, from [`FtpsClien
 ---
 
 ## Functions
+
+### `parse_filament_sequence`
+
+```rust
+fn parse_filament_sequence(text: &str, plate: u32) -> Result<Vec<u32>, crate::error::Error>
+```
+
+**Types:** [`Error`](../../error/index.md#error)
+
+Parses plate `plate`'s filament change order out of an already inflated `filament_sequence.json`.
+
+The file is `{"plate_N": {"filament_sequence": [1, 2, ...]}}`, and BambuStudio falls back to
+the key `"sequence"` when a plate has no `"filament_sequence"` (`_BBS_3MF_Importer`,
+`bbs_3mf.cpp`). The ids are returned as written, 1-based. A missing plate, or a plate with
+neither key, gives an empty list.
+
+# Errors
+
+[`Error::ProtocolViolation`](../../error/index.md#error) when the text isn't JSON, or a sequence holds anything but an
+unsigned integer.
 
 ### `parse_slice_info`
 
@@ -252,6 +350,29 @@ plates carry no id or an empty one.
 - [`Error::InvalidArgument`](../../error/index.md#error) when the file lists no sliced plate: an unsliced project.
 - [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids (or one has none), or for
   markup [`parse_slice_info`](#parse-slice-info) can't scan.
+
+### `read_filament_sequence`
+
+```rust
+async fn read_filament_sequence(source: impl UploadSource, plate: u32) -> Result<Vec<u32>, crate::error::Error>
+```
+
+**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`Error`](../../error/index.md#error)
+
+Reads plate `plate`'s filament change order from the `.3mf` in `source`, found as [`read_plate_filaments`](#read-plate-filaments) finds `slice_info.config`.
+
+The member is `Metadata/filament_sequence.json`. Returns the filament ids in the order the
+slice changes to them, **1-based as the file writes them**, which is what
+[`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+takes. A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
+sends the printer an empty filament sequence.
+
+# Errors
+
+- [`Error::ProtocolViolation`](../../error/index.md#error) when the member isn't JSON this reader follows, or for the
+  unreadable archives [`read_plate_filaments`](#read-plate-filaments) refuses.
+
+Whatever `source`'s own read fails with.
 
 ### `read_plate_filaments`
 
