@@ -45,6 +45,10 @@
 //! exact tie the order of preference is: a slot that needs no manual step, then a class match
 //! on the filament, then a slot outside a sub-AMS, then less filament left.
 //!
+//! The class and remain tie-breaks use the same class test as the other paths, where an empty
+//! id matches nothing; BambuStudio compares `filament_id` with plain equality there, so an empty
+//! id matches an empty one. This is the same divergence the module doc of `auto_map` notes.
+//!
 //! Three BambuStudio behaviours are ported literally: the hotend check gates only the first
 //! step of the bound slot, the first hotend to reach a slot fixes its feed block, and the first
 //! step matches an external tray by its id whatever its slot.

@@ -843,6 +843,14 @@ const NOZZLE_TYPE_CUTTER: u8 = b'C';
 const NOZZLE_TYPE_LASER: u8 = b'L';
 /// The tool letter of a fan code.
 const NOZZLE_TYPE_FAN: u8 = b'F';
+/// The flow letters (a hotend code's second character) BambuStudio's `_str2_nozzle_flow_type` reads as high flow.
+const NOZZLE_FLOW_HIGH: [u8; 2] = [b'H', b'E'];
+/// The flow letter of a TPU high-flow hotend.
+const NOZZLE_FLOW_TPU_HIGH: u8 = b'U';
+/// The flow letter of a TPU285 hotend.
+const NOZZLE_FLOW_TPU_285: u8 = b'T';
+/// The flow letter of an E3D high-flow hotend.
+const NOZZLE_FLOW_E3D_HIGH: u8 = b'B';
 /// Separates a hotend code from its diameter suffix (`"HS01-0.6"`).
 const NOZZLE_DIAMETER_SEPARATOR: char = '-';
 /// Scale of the diameter rounding, one decimal place.
@@ -877,10 +885,10 @@ fn parse_nozzle_type(nozzle_type: Option<&str>) -> (Option<NozzleTool>, Option<N
     match bytes[0] {
         NOZZLE_TYPE_HOTEND => {
             let flow = match bytes[1] {
-                b'H' | b'E' => NozzleFlow::HighFlow,
-                b'U' => NozzleFlow::TpuHighFlow,
-                b'T' => NozzleFlow::Tpu285,
-                b'B' => NozzleFlow::E3dHighFlow,
+                letter if NOZZLE_FLOW_HIGH.contains(&letter) => NozzleFlow::HighFlow,
+                NOZZLE_FLOW_TPU_HIGH => NozzleFlow::TpuHighFlow,
+                NOZZLE_FLOW_TPU_285 => NozzleFlow::Tpu285,
+                NOZZLE_FLOW_E3D_HIGH => NozzleFlow::E3dHighFlow,
                 // `S`, `A`, `X` and every unknown letter keep the standard default.
                 _ => NozzleFlow::Standard,
             };

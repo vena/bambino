@@ -313,7 +313,12 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                 nozzles.clear();
             }
             "nozzle" if in_plate => {
-                let attrs = Attributes::new(attrs)?;
+                // Optional detail: a malformed `<nozzle>` is skipped, not fatal, as BambuStudio's
+                // importer never rejects a plate over one.
+                let Ok(attrs) = Attributes::new(attrs) else {
+                    log::debug!("slice_info.config: unreadable <nozzle> attributes, skipped");
+                    continue;
+                };
                 nozzles.push(SlicedNozzle {
                     group_id: attrs
                         .get("id")
@@ -366,7 +371,8 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                     groups: attrs
                         .get("group_id")
                         .map(|v| {
-                            v.split(FILAMENT_GROUP_SEPARATOR)
+                            v.split(FILAMENT_GROUP_SEPARATORS)
+                                .filter(|g| !g.is_empty())
                                 .filter_map(|g| g.trim().parse().ok())
                                 .collect()
                         })
@@ -401,8 +407,8 @@ struct SlicedNozzle {
     volume_type: &'static str,
 }
 
-/// Separates the ids in a `<filament>`'s `group_id` (`"0,1"`).
-const FILAMENT_GROUP_SEPARATOR: char = ',';
+/// Separate the ids in a `<filament>`'s `group_id` (`"0,1"`), as BambuStudio's `parse_int_list` (`bbs_3mf.cpp`) splits them.
+const FILAMENT_GROUP_SEPARATORS: [char; 2] = [',', ' '];
 
 /// The `volume_type` spelling BambuStudio knows that `value` is, `None` when it is unknown.
 fn known_volume_type(value: &str) -> Option<&'static str> {

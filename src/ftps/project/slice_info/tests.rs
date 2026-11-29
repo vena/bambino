@@ -478,3 +478,21 @@ fn test_nozzle_elements_may_precede_the_filaments() {
         Some("Standard")
     );
 }
+
+#[test]
+fn test_group_id_splits_on_spaces_and_a_malformed_nozzle_is_skipped() {
+    // `parse_int_list` (`bbs_3mf.cpp`) splits on spaces as well as commas, and an unreadable
+    // `<nozzle>` costs only that nozzle, not the plate.
+    let xml = r##"<config><plate><metadata key="index" value="1"/>
+      <nozzle id=0 nozzle_diameter=0.2/>
+      <nozzle id="0" nozzle_diameter="0.6" volume_type="Standard"/>
+      <nozzle id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+      <filament id="1" type="PLA" color="#FFFFFF" group_id="0 1"/>
+    </plate></config>"##;
+    let plate = parse_slice_info(xml, 1).expect("plate 1");
+    assert_eq!(plate.filaments[0].nozzle_diameter, Some(0.4));
+    assert_eq!(
+        plate.filaments[0].nozzle_volume_type.as_deref(),
+        Some("Standard")
+    );
+}
