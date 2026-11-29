@@ -11,6 +11,7 @@
 - **A "tested on hardware" claim covers only what it says was exercised.**
   - An upstream commit or test that says it ran on a real printer is hardware evidence for the paths it names, or that its tests drive. It is not evidence for every line in the commit.
   - Its comments about what BambuStudio does are claims to check against BambuStudio's source, not evidence. bambuddy's H3C commit `9ae30fb35` was hardware-tested, and its rack-input dispatch comment "as Studio sends it" was still wrong (#698).
+- **Where the vendor's code is closed, a real-printer capture confirms what it captured.** Some wire layers sit in BambuStudio's closed-source network plugin, such as the port-6000 file tunnel's framing. There, BambuStudio's open source has nothing to say and bambuddy may not implement the layer. An upstream's capture from a real printer (open-bamboo-networking's `research/`) then confirms exactly the frames and replies it shows, no more. Behaviour the capture doesn't show stays unknown.
 - **Hardware of our own is not expected for most models.** For a model nobody here owns, the two upstreams are the evidence. Resolve a finding from them rather than leaving it `needs-verification` in the hope of a capture.
 - **Don't soften a cleared claim to sound careful.** Hedging something already settled costs the next reader a full re-derivation.
 
