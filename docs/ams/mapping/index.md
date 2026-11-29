@@ -63,7 +63,7 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 - **`ams_id`**: `u8`
 
   AMS unit index (0-3 for standard, 16 for an A2L-attached AMS Lite, 32 for the AMS 3H,
-  128-135 for AMS-HT, 254/255 for external/unmapped).
+  33 for the AMS 3P, 128-135 for AMS-HT, 254/255 for external/unmapped).
   
   Id 16 is a real physical unit, not a sentinel — omitting it here is the exact footgun
   [`AmsEntryKind`](#amsentrykind) warns about, since a caller reading this field in isolation could add
@@ -72,8 +72,8 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 
 - **`slot_id`**: `u8`
 
-  Tray slot index within the unit (0-3 for standard AMS, 0-8 for the AMS 3H, 0 for
-  single-slot units).
+  Tray slot index within the unit (0-3 for standard AMS, 0-8 for the AMS 3H, 0-6 for
+  the AMS 3P, 0 for single-slot units).
 
 #### Implementations
 
@@ -113,6 +113,7 @@ enum AmsEntryKind {
     Ht,
     AmsLite,
     Ams3H,
+    Ams3P,
     External,
     Invalid,
 }
@@ -144,6 +145,10 @@ cannot omit a unit type by hand.
 - **`Ams3H`**
 
   The H3C's nine-slot AMS 3H, carried on the wire as unit id 32 with a local slot `0..=8`.
+
+- **`Ams3P`**
+
+  The P3C's seven-slot AMS 3P, carried on the wire as unit id 33 with a local slot `0..=6`.
 
 - **`External`**
 
@@ -304,6 +309,9 @@ enum MaterialSource {
     Ams3H {
         slot_id: u8,
     },
+    Ams3P {
+        slot_id: u8,
+    },
     ExternalSpool,
     ExternalSpoolLeft,
     ExternalSpoolRight,
@@ -343,6 +351,15 @@ Enumeration of possible physical feed locations for loaded spools.
   Kept separate from [`MaterialSource::StandardAms`](#materialsource) because its flat `ams_mapping` channel
   is the global tray id `28 + slot`, not `ams_id * 4 + slot`, and `ams_mapping2` carries
   `{ams_id: 32, slot_id: k}` with the local slot (bambuddy, tested).
+
+- **`Ams3P`**
+
+  Spool loaded inside the P3C's seven-slot AMS 3P (unit id 33).
+  
+  Kept separate from [`MaterialSource::StandardAms`](#materialsource) because its flat `ams_mapping` channel
+  is the global tray id `37 + slot`, not `ams_id * 4 + slot`, and `ams_mapping2` carries
+  `{ams_id: 33, slot_id: k}` with the local slot (BambuStudio `_parse_tray_info`,
+  `DeviceCore/DevMapping.cpp`).
 
 - **`ExternalSpool`**
 

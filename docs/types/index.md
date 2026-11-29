@@ -621,6 +621,12 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   remaining low-bit values is unrecorded. The loaded-spool rule compares the raw value
   against 0 / 9 / 10 only, so any other value falls through to the filament-metadata rule,
   as in bambuddy's `on_ams_change`.
+  
+  **Not a loaded signal on the P3C's AMS 3P (unit `33`).** It reports low bits `27` on every
+  slot, loaded or not, so its loaded state comes from the nozzle `snow`
+  ([`NozzleInfo::snow`](telemetry/device/index.md#nozzleinfo)). bambuddy's capture
+  `backend/tests/unit/test_p3c_ams3p.py` `FRAME` has loaded slots at `283` and empty ones at
+  `27`.
 
 - **`tray_type`**: `Option<String>`
 
@@ -905,7 +911,7 @@ Modular standard expansion unit managing up to 4 physical spool slots.
 
 - **`zone_info`**: `Option<Vec<AmsZone>>`
 
-  Per-zone climate and drying state of an AMS 3H or AMS-B, whose slots are split into
+  Per-zone climate and drying state of an AMS 3H or AMS 3P, whose slots are split into
   independent drying zones. Absent on every other unit type.
   
   `None` means the key was absent from this push, so cached zones stay as they were; a
@@ -982,7 +988,7 @@ Modular standard expansion unit managing up to 4 physical spool slots.
   Whether this unit can dry: `None` when its type is unknown (no `info`, or a type newer
   than this crate), which is not the same as "can't dry".
 
-  For an [`Ams3H`](telemetry/ams/index.md#amsunitmodel) or [`AmsB`](telemetry/ams/index.md#amsunitmodel) this is true when
+  For an [`Ams3H`](telemetry/ams/index.md#amsunitmodel) or [`Ams3P`](telemetry/ams/index.md#amsunitmodel) this is true when
   any reported [`zone`](telemetry/ams/index.md#amsunit) can dry, BambuStudio's `DevAms::SupportDrying`;
   before any zone has been reported it is `false`.
 
@@ -1102,7 +1108,7 @@ struct AmsZone {
 }
 ```
 
-One drying zone of an AMS 3H or AMS-B (`zone_info[]` on the wire).
+One drying zone of an AMS 3H or AMS 3P (`zone_info[]` on the wire).
 
 Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parsed in
 `ParseAmsInfo`. Field shapes are from ha-bambulab's `MOCK-H3C.json`: `zone_id` and
@@ -1132,7 +1138,7 @@ Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parse
 - **`humidity_raw`**: `Option<String>`
 
   Relative humidity percentage, as a string (e.g. `"27"`). The AMS 3H reports a real
-  percentage (BambuStudio `SupportHumidityPercent` includes `ZMULTI_A`); the AMS-B is not
+  percentage (BambuStudio `SupportHumidityPercent` includes `ZMULTI_A`); the AMS 3P is not
   in that list, so read this only for a unit whose type is [`AmsUnitModel::Ams3H`](telemetry/ams/index.md#amsunitmodel).
 
 - **`dry_time`**: `Option<u32>`
@@ -2155,6 +2161,9 @@ struct NozzleInfo {
     pub fila_id: Option<String>,
     pub stat: Option<u32>,
     pub p_t: Option<u64>,
+    pub snow: Option<u32>,
+    pub addr_id: Option<u32>,
+    pub bind_ams: Option<Vec<u32>>,
 }
 ```
 
@@ -2258,7 +2267,42 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   (`wgtDeviceNozzleRackUpdate.cpp`). ha-bambulab agrees independently, dividing by
   3600 for an hours sensor (`definitions.py`).
 
+- **`snow`**: `Option<u32>`
+
+  Packed AMS routing for this nozzle: low byte = slot, next byte = `ams_id`, low byte `0xFF`
+  = no slot. Read it through [`current_ams_slot`](telemetry/device/index.md#nozzleinfo).
+  
+  Sent on every `nozzle.info[]` entry of an H3C (ha-bambulab's `MOCK-H3C.json`, e.g.
+  `{"id":16,"addr_id":0,"bind_ams":[],"snow":8192}`, which is unit 32 slot 0). BambuStudio
+  reads it in `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`). It is the only
+  signal that an AMS 3P slot's filament is in a hotend: bambuddy's `rack_slot_in_hotend`
+  (`utils/tray_ids.py`, P3C issue #3737, tested on a P3C) compares it with
+  `(33 << 8) | slot`, because the AMS 3P's tray `state` does not change with loading.
+
+- **`addr_id`**: `Option<u32>`
+
+  Address id of this nozzle entry (raw; `0`, `1`, `2` on the H3C's `MOCK-H3C.json`).
+  
+  BambuStudio reads it as an integer (`DevNozzleSystemParser::ParseV2_0`,
+  `DevNozzleSystem.cpp`). Its meaning is not established here.
+
+- **`bind_ams`**: `Option<Vec<u32>>`
+
+  AMS ids bound to this nozzle (raw list).
+  
+  `null` on some entries and `[]` on others in `MOCK-H3C.json`; BambuStudio reads an int
+  list (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). Issue #681 waits on a
+  capture with a non-empty one, so nothing decodes it.
+
 #### Implementations
+
+- <span id="nozzleinfo-current-ams-slot"></span>`fn current_ams_slot(&self) -> Option<(u8, u8)>`
+
+  Currently routed `(ams_id, slot_id)`, decoded from [`snow`](telemetry/device/index.md#nozzleinfo).
+
+  Same layout and `0xFF` rule as [`ExtruderInfo::current_ams_slot`](telemetry/device/index.md#extruderinfo); BambuStudio's
+  `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`) documents the nozzle field the
+  same way (low byte slot, `0xff` = none, next byte `ams_id`).
 
 - <span id="nozzleinfo-max-temp-c"></span>`fn max_temp_c(&self) -> Option<u32>`
 
@@ -4630,7 +4674,7 @@ enum AmsUnitModel {
     AmsHt,
     AmsLiteMixed,
     Ams3H,
-    AmsB,
+    Ams3P,
 }
 ```
 
@@ -4684,14 +4728,15 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
   reported as a percentage, and drying **per zone** rather than per unit: see
   [`AmsUnit::zone_info`](telemetry/ams/index.md#amsunit) and [`AmsUnit::supports_drying`](telemetry/ams/index.md#amsunit).
 
-- **`AmsB`**
+- **`Ams3P`**
 
-  The P3C's rack unit, which BambuStudio labels "AMS-3P". Wire value `7` (BambuStudio
-  `ZMULTI_B`). Dries per zone like the [`Ams3H`](telemetry/ams/index.md#amsunitmodel), but has no feeder motor:
-  BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for it, so its filament reaches the
-  hotend only when fed by hand. BambuStudio's `DevDryer.cpp` `s_module_profiles` gives it 7
-  host slots. The unit id it reports is not recorded, so the crate's id helpers don't
-  address it.
+  The P3C's AMS 3P, unit id `33` with seven slots. Wire value `7`. BambuStudio's type for
+  it is `ZMULTI_B` and its display name is "AMS-3P".
+  
+  It has no feeder motor: BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for it, so its
+  filament reaches the hotend only when fed by hand. It cannot dry by itself: its one
+  reported zone holds all seven slots, and a zone dries only with exactly two (BambuStudio
+  `DevAmsZone::SupportDrying`). The P3C's separate `ht` module dries.
 
 #### Implementations
 
@@ -4710,7 +4755,7 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
 
   True for [`Ams2Pro`](telemetry/ams/index.md#amsunitmodel) and [`AmsHt`](telemetry/ams/index.md#amsunitmodel) only. The original AMS and
   both AMS Lite variants have no heater, so a drying command addressed to one cannot do
-  anything. **False for [`Ams3H`](telemetry/ams/index.md#amsunitmodel) and [`AmsB`](telemetry/ams/index.md#amsunitmodel) because the type
+  anything. **False for [`Ams3H`](telemetry/ams/index.md#amsunitmodel) and [`Ams3P`](telemetry/ams/index.md#amsunitmodel) because the type
   alone doesn't settle it**: they dry only in a zone with exactly two slots, which
   [`AmsUnit::supports_drying`](telemetry/ams/index.md#amsunit) reads from the reported zones. Confirmed by BambuStudio (`Widgets/AMSItem.hpp`,
   `support_drying() { return ams_type == N3S || ams_type == N3F; }`) and independently by
@@ -4731,13 +4776,14 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
   Spool slots this unit type has, or `None` where the type alone doesn't determine it.
 
   `1` for the AMS-HT, `4` for the original AMS, AMS Lite and AMS 2 Pro, `9` for the
-  [`Ams3H`](telemetry/ams/index.md#amsunitmodel) (nine trays in the H3C capture; bambuddy's `tray_ids.py` agrees).
-  `None` for [`ExternalSpool`](telemetry/ams/index.md#amsunitmodel), [`AmsLiteMixed`](telemetry/ams/index.md#amsunitmodel)
-  and [`AmsB`](telemetry/ams/index.md#amsunitmodel): upstream has no static answer for those and falls back to the
-  observed tray count (BambuStudio `DevAms::GetSlotCount`), so count [`AmsUnit::tray`](telemetry/ams/index.md#amsunit)
-  rather than trusting a number invented here. BambuStudio has no static answer for the
-  AMS 3H either; the 9 is this crate's, from the capture. For the AMS-B, `DevDryer.cpp`
-  gives 7 host slots, but only as a drying-panel layout fallback with no capture behind it.
+  [`Ams3H`](telemetry/ams/index.md#amsunitmodel) (nine trays in the H3C capture; bambuddy's `tray_ids.py` agrees),
+  `7` for the [`Ams3P`](telemetry/ams/index.md#amsunitmodel) (seven trays in bambuddy's P3C capture, firmware
+  01.01.00.00; BambuStudio's `DevDryer.cpp` `s_module_profiles` also gives 7 host slots).
+  `None` for [`ExternalSpool`](telemetry/ams/index.md#amsunitmodel) and
+  [`AmsLiteMixed`](telemetry/ams/index.md#amsunitmodel): upstream has no static answer for those and falls
+  back to the observed tray count (BambuStudio `DevAms::GetSlotCount`), so count
+  [`AmsUnit::tray`](telemetry/ams/index.md#amsunit) rather than trusting a number invented here. BambuStudio has no static
+  answer for the AMS 3H or AMS 3P either; the 9 and 7 are this crate's, from the captures.
 
 #### Trait Implementations
 

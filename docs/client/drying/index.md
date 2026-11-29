@@ -120,7 +120,7 @@ client
   Names the drying zone to start, for a unit that has several (the AMS 3H). Defaults to `0`.
 
   `0` is what BambuStudio sends for a unit without zones (`m_dry_zone_id.value_or(0)` in
-  `AMSDryControl.cpp`). On an AMS 3H or AMS-B, [`send()`](#dryingcycle) checks the zone against
+  `AMSDryControl.cpp`). On an AMS 3H or AMS 3P, [`send()`](#dryingcycle) checks the zone against
   the unit's reported `zone_info` and refuses one that does not exist or cannot dry (a zone
   dries only with exactly two slots). On any other unit the value is sent as set.
 
@@ -162,9 +162,9 @@ client
 
   [`Error::InvalidArgument`](../../error/index.md#error) for an `ams_id` outside the documented address space.
 
-  On an AMS 3H or AMS-B, whose type alone does not settle drying, the cached unit decides:
+  On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
   [`Error::ModelMismatch`](../../error/index.md#error) when its `zone_info` has not been reported yet (this includes an
-  unobserved unit `32`), or when the [`with_zone()`](#dryingcycle) zone cannot dry;
+  unobserved unit `32` or `33`), or when the [`with_zone()`](#dryingcycle) zone cannot dry;
   [`Error::InvalidArgument`](../../error/index.md#error) when no reported zone has that id. No temperature range is
   enforced for these units, because none is recorded.
 

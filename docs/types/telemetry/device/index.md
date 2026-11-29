@@ -920,6 +920,9 @@ struct NozzleInfo {
     pub fila_id: Option<String>,
     pub stat: Option<u32>,
     pub p_t: Option<u64>,
+    pub snow: Option<u32>,
+    pub addr_id: Option<u32>,
+    pub bind_ams: Option<Vec<u32>>,
 }
 ```
 
@@ -1023,7 +1026,42 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   (`wgtDeviceNozzleRackUpdate.cpp`). ha-bambulab agrees independently, dividing by
   3600 for an hours sensor (`definitions.py`).
 
+- **`snow`**: `Option<u32>`
+
+  Packed AMS routing for this nozzle: low byte = slot, next byte = `ams_id`, low byte `0xFF`
+  = no slot. Read it through [`current_ams_slot`](#nozzleinfo).
+  
+  Sent on every `nozzle.info[]` entry of an H3C (ha-bambulab's `MOCK-H3C.json`, e.g.
+  `{"id":16,"addr_id":0,"bind_ams":[],"snow":8192}`, which is unit 32 slot 0). BambuStudio
+  reads it in `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`). It is the only
+  signal that an AMS 3P slot's filament is in a hotend: bambuddy's `rack_slot_in_hotend`
+  (`utils/tray_ids.py`, P3C issue #3737, tested on a P3C) compares it with
+  `(33 << 8) | slot`, because the AMS 3P's tray `state` does not change with loading.
+
+- **`addr_id`**: `Option<u32>`
+
+  Address id of this nozzle entry (raw; `0`, `1`, `2` on the H3C's `MOCK-H3C.json`).
+  
+  BambuStudio reads it as an integer (`DevNozzleSystemParser::ParseV2_0`,
+  `DevNozzleSystem.cpp`). Its meaning is not established here.
+
+- **`bind_ams`**: `Option<Vec<u32>>`
+
+  AMS ids bound to this nozzle (raw list).
+  
+  `null` on some entries and `[]` on others in `MOCK-H3C.json`; BambuStudio reads an int
+  list (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). Issue #681 waits on a
+  capture with a non-empty one, so nothing decodes it.
+
 #### Implementations
+
+- <span id="nozzleinfo-current-ams-slot"></span>`fn current_ams_slot(&self) -> Option<(u8, u8)>`
+
+  Currently routed `(ams_id, slot_id)`, decoded from [`snow`](#nozzleinfo).
+
+  Same layout and `0xFF` rule as [`ExtruderInfo::current_ams_slot`](#extruderinfo); BambuStudio's
+  `DevNozzleSystemParser::ParseV2_0` (`DevNozzleSystem.cpp`) documents the nozzle field the
+  same way (low byte slot, `0xff` = none, next byte `ams_id`).
 
 - <span id="nozzleinfo-max-temp-c"></span>`fn max_temp_c(&self) -> Option<u32>`
 

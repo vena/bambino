@@ -102,8 +102,9 @@ fn resolve_global_tray_id(ams_id: u8, tray_id: u8) -> Option<u8>
 Computes the unique global channel identifier for a given expansion unit and local tray.
 
 Returns `None` if `ams_id` falls outside all valid ranges (standard 0–3, the
-A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, AMS-HT 128–135, external 254–255) or
-if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9` on the AMS 3H).
+A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, the AMS 3P's 33, AMS-HT 128–135,
+external 254–255) or if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9`
+on the AMS 3H, `>= 7` on the AMS 3P).
 
 The physical mapping aligns as:
 * **Standard AMS Slots**: Sized in blocks of 4 per expansion unit: `(ams_id * 4) + tray_id`.
@@ -111,8 +112,9 @@ The physical mapping aligns as:
   24–27. Its raw wire id 16 is rejected here — run it through [`normalize_ams_unit_id`](../index.md#normalize-ams-unit-id)
   first (`.claude/rules/ams-lite-on-a2l-unit-id.md`).
 * **AMS 3H** (unit 32): nine slots, global ids `28 + tray_id`, i.e. 28–36. BambuStudio keys
-  this on the unit type; this keys on the id, and leaves out the AMS-B (`37 + slot`) because
-  its unit id is unrecorded.
+  this on the unit type; this keys on the id.
+* **AMS 3P** (unit 33): seven slots, global ids `37 + tray_id`, i.e. 37–43 (BambuStudio's
+  `ZMULTI_B` branch of `DevAms::GetTrayId`).
 * **AMS-HT Units**: Single-slot systems where the channel ID equals the bus `ams_id` directly.
 * **Virtual Spools**: Channels mapped to the external spool holder (ID 254 or 255).
 
@@ -176,7 +178,7 @@ applied to the global tray id [`resolve_global_tray_id`](#resolve-global-tray-id
 - a standard unit's slot is the unit's letter (`A` for id 0) and the 1-based slot, `A1`…`D4`
 - an A2L's AMS Lite is `Q1`…`Q4`; `ams_id` may be its physical 16 or its normalized 6
 - an AMS-HT is `HT-A`…`HT-H`, lettered from id 128
-- an AMS 3H slot has no label here: `None`
+- an AMS 3H or AMS 3P slot has no label here: `None`
 - an external spool is `Ext`, or `Ext-R` (255) and `Ext-L` (254) when `extruder_count` is 2
 
 These are the labels BambuStudio's print, mapping and sync dialogs show, which pass this same

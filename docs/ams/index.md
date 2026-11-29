@@ -145,7 +145,7 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 - **`ams_id`**: `u8`
 
   AMS unit index (0-3 for standard, 16 for an A2L-attached AMS Lite, 32 for the AMS 3H,
-  128-135 for AMS-HT, 254/255 for external/unmapped).
+  33 for the AMS 3P, 128-135 for AMS-HT, 254/255 for external/unmapped).
   
   Id 16 is a real physical unit, not a sentinel — omitting it here is the exact footgun
   [`AmsEntryKind`](mapping/index.md#amsentrykind) warns about, since a caller reading this field in isolation could add
@@ -154,8 +154,8 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 
 - **`slot_id`**: `u8`
 
-  Tray slot index within the unit (0-3 for standard AMS, 0-8 for the AMS 3H, 0 for
-  single-slot units).
+  Tray slot index within the unit (0-3 for standard AMS, 0-8 for the AMS 3H, 0-6 for
+  the AMS 3P, 0 for single-slot units).
 
 #### Implementations
 
@@ -195,6 +195,7 @@ enum AmsEntryKind {
     Ht,
     AmsLite,
     Ams3H,
+    Ams3P,
     External,
     Invalid,
 }
@@ -226,6 +227,10 @@ cannot omit a unit type by hand.
 - **`Ams3H`**
 
   The H3C's nine-slot AMS 3H, carried on the wire as unit id 32 with a local slot `0..=8`.
+
+- **`Ams3P`**
+
+  The P3C's seven-slot AMS 3P, carried on the wire as unit id 33 with a local slot `0..=6`.
 
 - **`External`**
 
@@ -386,6 +391,9 @@ enum MaterialSource {
     Ams3H {
         slot_id: u8,
     },
+    Ams3P {
+        slot_id: u8,
+    },
     ExternalSpool,
     ExternalSpoolLeft,
     ExternalSpoolRight,
@@ -425,6 +433,15 @@ Enumeration of possible physical feed locations for loaded spools.
   Kept separate from [`MaterialSource::StandardAms`](mapping/index.md#materialsource) because its flat `ams_mapping` channel
   is the global tray id `28 + slot`, not `ams_id * 4 + slot`, and `ams_mapping2` carries
   `{ams_id: 32, slot_id: k}` with the local slot (bambuddy, tested).
+
+- **`Ams3P`**
+
+  Spool loaded inside the P3C's seven-slot AMS 3P (unit id 33).
+  
+  Kept separate from [`MaterialSource::StandardAms`](mapping/index.md#materialsource) because its flat `ams_mapping` channel
+  is the global tray id `37 + slot`, not `ams_id * 4 + slot`, and `ams_mapping2` carries
+  `{ams_id: 33, slot_id: k}` with the local slot (BambuStudio `_parse_tray_info`,
+  `DeviceCore/DevMapping.cpp`).
 
 - **`ExternalSpool`**
 
@@ -726,8 +743,9 @@ fn resolve_global_tray_id(ams_id: u8, tray_id: u8) -> Option<u8>
 Computes the unique global channel identifier for a given expansion unit and local tray.
 
 Returns `None` if `ams_id` falls outside all valid ranges (standard 0–3, the
-A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, AMS-HT 128–135, external 254–255) or
-if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9` on the AMS 3H).
+A2L-attached AMS Lite's normalized 6, the AMS 3H's 32, the AMS 3P's 33, AMS-HT 128–135,
+external 254–255) or if `tray_id` is past the unit's slots (`>= 4` on a four-slot path, `>= 9`
+on the AMS 3H, `>= 7` on the AMS 3P).
 
 The physical mapping aligns as:
 * **Standard AMS Slots**: Sized in blocks of 4 per expansion unit: `(ams_id * 4) + tray_id`.
@@ -735,8 +753,9 @@ The physical mapping aligns as:
   24–27. Its raw wire id 16 is rejected here — run it through [`normalize_ams_unit_id`](#normalize-ams-unit-id)
   first (`.claude/rules/ams-lite-on-a2l-unit-id.md`).
 * **AMS 3H** (unit 32): nine slots, global ids `28 + tray_id`, i.e. 28–36. BambuStudio keys
-  this on the unit type; this keys on the id, and leaves out the AMS-B (`37 + slot`) because
-  its unit id is unrecorded.
+  this on the unit type; this keys on the id.
+* **AMS 3P** (unit 33): seven slots, global ids `37 + tray_id`, i.e. 37–43 (BambuStudio's
+  `ZMULTI_B` branch of `DevAms::GetTrayId`).
 * **AMS-HT Units**: Single-slot systems where the channel ID equals the bus `ams_id` directly.
 * **Virtual Spools**: Channels mapped to the external spool holder (ID 254 or 255).
 
@@ -800,7 +819,7 @@ applied to the global tray id [`resolve_global_tray_id`](parser/index.md#resolve
 - a standard unit's slot is the unit's letter (`A` for id 0) and the 1-based slot, `A1`…`D4`
 - an A2L's AMS Lite is `Q1`…`Q4`; `ams_id` may be its physical 16 or its normalized 6
 - an AMS-HT is `HT-A`…`HT-H`, lettered from id 128
-- an AMS 3H slot has no label here: `None`
+- an AMS 3H or AMS 3P slot has no label here: `None`
 - an external spool is `Ext`, or `Ext-R` (255) and `Ext-L` (254) when `extruder_count` is 2
 
 These are the labels BambuStudio's print, mapping and sync dialogs show, which pass this same

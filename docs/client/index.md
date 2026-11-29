@@ -776,7 +776,7 @@ client
   Names the drying zone to start, for a unit that has several (the AMS 3H). Defaults to `0`.
 
   `0` is what BambuStudio sends for a unit without zones (`m_dry_zone_id.value_or(0)` in
-  `AMSDryControl.cpp`). On an AMS 3H or AMS-B, [`send()`](drying/index.md#dryingcycle) checks the zone against
+  `AMSDryControl.cpp`). On an AMS 3H or AMS 3P, [`send()`](drying/index.md#dryingcycle) checks the zone against
   the unit's reported `zone_info` and refuses one that does not exist or cannot dry (a zone
   dries only with exactly two slots). On any other unit the value is sent as set.
 
@@ -818,9 +818,9 @@ client
 
   [`Error::InvalidArgument`](../error/index.md#error) for an `ams_id` outside the documented address space.
 
-  On an AMS 3H or AMS-B, whose type alone does not settle drying, the cached unit decides:
+  On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
   [`Error::ModelMismatch`](../error/index.md#error) when its `zone_info` has not been reported yet (this includes an
-  unobserved unit `32`), or when the [`with_zone()`](drying/index.md#dryingcycle) zone cannot dry;
+  unobserved unit `32` or `33`), or when the [`with_zone()`](drying/index.md#dryingcycle) zone cannot dry;
   [`Error::InvalidArgument`](../error/index.md#error) when no reported zone has that id. No temperature range is
   enforced for these units, because none is recorded.
 
@@ -1269,12 +1269,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
     external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C also takes
     its per-dock external inputs `247..=253`
     ([`ModelQuirks::external_spool_ids`](../quirks/index.md#modelquirks)),
-    and its AMS 3H is unit `32`.
-  * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H), `254` for a
+    and its AMS 3H is unit `32`. The P3C's AMS 3P is unit `33`.
+  * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P), `254` for a
     single-nozzle external-spool load, or `255` to unload/retract (see `ams_change_filament`
     examples in `reference/05_materials_ams.md` §5.3 [REF-AMS-MAP]). A `255` unload on the
-    AMS 3H is the plain sentinel and does not name a slot; use
-    [`unload_ams_3h_slot`](#printerclient).
+    rack AMS (unit `32` or `33`) is the plain sentinel and does not name a slot; use
+    [`unload_rack_ams_slot`](#printerclient).
   * `curr_temp` / `tar_temp`: Nozzle temperatures (`-1` = let firmware decide).
 
   The wire's `target` field is derived, not caller-supplied — see
@@ -1284,6 +1284,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to.
 
+  **A load on the AMS 3P (unit `33`) is accepted, but the printer then asks for the filament
+  to be fed in by hand.** BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for `ZMULTI_B`,
+  while bambuddy's `ams_load_filament` sends the load anyway (tested on a P3C). Either rack
+  unit's unload ends with a hand pull; see
+  [`unload_rack_ams_slot`](#printerclient).
+
   `extruder_id` names the hotend to feed — `Some(0)` for right/main, `Some(1)` for
   left/deputy. Pass `None` on any printer without a Filament Track Switch, where the
   firmware derives the hotend from the AMS's own extruder binding and the payload is
@@ -1292,20 +1298,22 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   through the switch, so a `None` here means the firmware has nothing to derive from and
   **discards the command in silence** — load and unload simply do nothing.
 
-- <span id="superprinterclient-unload-ams-3h-slot"></span>`async fn unload_ams_3h_slot(&mut self, slot_id: u8, curr_temp: i32, tar_temp: i32, extruder_id: Option<u8>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-unload-rack-ams-slot"></span>`async fn unload_rack_ams_slot(&mut self, ams_id: u8, slot_id: u8, curr_temp: i32, tar_temp: i32, extruder_id: Option<u8>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
-  Retracts one slot of the H3C's AMS 3H (unit `32`), sending `slot_id` as `255 - slot_id`.
+  Retracts one slot of a rack AMS: the H3C's AMS 3H (unit `32`) or the P3C's AMS 3P (unit `33`).
 
-  [`change_filament`](#printerclient) with `slot_id` `255` sends the plain unload
-  sentinel, which the firmware reads as "unload whatever is loaded"; a rack AMS slot needs
-  the `255 - slot` encoding so that slot's own feeder retracts. BambuStudio's web device
-  page does this for every AMS slot and keeps `255` only for an external spool
-  (`PageFilament.cpp` `s_command_unload_filament`, `ViewModelActions.cpp`
-  `command_unload_slot`); bambuddy sends it for the AMS 3H and tested it on an H3C
-  (`bambu_mqtt.py` `_rack_change_filament`). **Which other models need this encoding is
-  unrecorded**, so no other unit has a method for it.
+  Sends `slot_id` as `255 - slot_id`. [`change_filament`](#printerclient) with
+  `slot_id` `255` sends the plain unload sentinel, which the firmware reads as "unload
+  whatever is loaded"; a rack AMS slot needs the `255 - slot` encoding so that slot's own
+  feeder retracts. BambuStudio's web device page does this for every AMS slot and keeps
+  `255` only for an external spool (`PageFilament.cpp` `s_command_unload_filament`,
+  `ViewModelActions.cpp` `command_unload_slot`), and its multi-slot unload encodes units
+  `32` and `33` alike (`MachineObject::command_multi_slot_ams_change_filament`,
+  `DeviceManager.cpp`). bambuddy sends it for the AMS 3H (tested on an H3C) and the AMS 3P
+  (tested on a P3C) (`bambu_mqtt.py` `_rack_change_filament`). **Which other models need
+  this encoding is unrecorded**, so no other unit has a method for it.
 
-  **The AMS 3H cannot rewind the filament**, so the unload ends with pulling it out by hand
+  **Neither unit can rewind the filament**, so the unload ends with pulling it out by hand
   (bambuddy's note on the same code). `extruder_id`, `curr_temp` and `tar_temp` are as for
   [`change_filament`](#printerclient).
 
@@ -1313,30 +1321,39 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   # Errors
 
-  [`Error::InvalidArgument`](../error/index.md#error) when `slot_id` is not one of the unit's nine slots (`0..=8`).
+  [`Error::InvalidArgument`](../error/index.md#error) when `ams_id` is not a rack unit (`32` or `33`) or `slot_id` is
+  not one of that unit's slots (`0..=8` on the AMS 3H, `0..=6` on the AMS 3P).
 
-- <span id="superprinterclient-unload-all-ams-3h-slots"></span>`async fn unload_all_ams_3h_slots(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-unload-all-rack-ams-slots"></span>`async fn unload_all_rack_ams_slots(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
-  Unloads every AMS 3H slot whose cached tray `state` reports filament in the hotend.
+  Unloads every rack AMS slot (AMS 3H unit `32`, AMS 3P unit `33`) whose filament is in a hotend.
 
-  Reads the cached AMS telemetry for unit `32`, so poll telemetry first. A tray counts when
-  its `state & 0x1F` is `27` (in the hotend); `26`, a spool held at the AMS inlet, does not.
-  The low-five-bit mask is inferred, not verified (see `TRAY_STATE_LOW_BITS_MASK`): the H3C
-  capture in ha-bambulab's `MOCK-H3C.json` reports `283`, and bambuddy compares `== 27`
-  exactly.
+  Reads cached telemetry, so poll it first. How a slot is found differs by unit:
 
-  One slot is sent as a plain `ams_change_filament` ([`unload_ams_3h_slot`](#printerclient)'s
+  * **AMS 3H:** the cached tray `state & 0x1F` is `27` (in the hotend); `26`, a spool held at
+    the AMS inlet, does not count. The low-five-bit mask is inferred, not verified (see
+    `TRAY_STATE_LOW_BITS_MASK`): the H3C capture in ha-bambulab's `MOCK-H3C.json` reports
+    `283`, and bambuddy compares `== 27` exactly.
+  * **AMS 3P:** the tray `state` is never read, because the AMS 3P reports low bits `27` on
+    every slot, loaded or not (bambuddy's `test_p3c_ams3p.py` `FRAME`: `283` loaded, `27`
+    empty, so the mask cannot tell them apart either). A slot counts when a cached
+    `device.nozzle.info[]` entry's [`snow`](../types/telemetry/index.md) names it
+    ([`current_ams_slot`](../types/telemetry/index.md)), as
+    bambuddy's `rack_slot_in_hotend` does (tested on a P3C).
+
+  One slot is sent as a plain `ams_change_filament` ([`unload_rack_ams_slot`](#printerclient)'s
   request, `-1` temperatures, no `extruder_id`), as BambuStudio falls back to for a single
-  slot. Two or more are sent as one `multi_slot_ams_change_filament` with the slots in
-  ascending order.
+  slot. Two or more are sent as one `multi_slot_ams_change_filament` with the entries in
+  ascending (unit, slot) order.
 
-  **The AMS 3H cannot rewind the filament**, so the printer asks for the end of each to be
+  **Neither unit can rewind the filament**, so the printer asks for the end of each to be
   pulled out by hand (bambuddy). **Wire framing is unverified on hardware.**
 
   # Errors
 
-  [`Error::InvalidState`](../error/index.md#error) when no AMS 3H slot reports filament in the hotend, including when no
-  AMS snapshot or no unit `32` has been observed; nothing is published.
+  [`Error::InvalidState`](../error/index.md#error) when no rack AMS slot reports filament in a hotend, including when
+  no AMS snapshot, no rack unit, or (for the AMS 3P) no `device.nozzle` has been observed;
+  nothing is published.
 
 - <span id="superprinterclient-supports-ams-remote-drying"></span>`fn supports_ams_remote_drying(&self) -> bool`
 
