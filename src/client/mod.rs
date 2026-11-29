@@ -29,13 +29,16 @@ mod job;
 mod motion;
 mod print;
 mod print_options;
+mod rack;
 mod storage;
 mod telemetry;
 mod thermal;
 pub mod types;
 
 pub use crate::file_tunnel::FileKind;
-pub use crate::mqtt::commands::{AirductMode, IdleIgnoreScope};
+pub use crate::mqtt::commands::{
+    AbRackPosition, AirductMode, DirectRackPosition, IdleIgnoreScope, RackPosition,
+};
 pub use crate::quirks::Axis;
 #[doc(inline)]
 pub use crate::types::control::{

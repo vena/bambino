@@ -18,6 +18,7 @@ pub mod control;
 pub mod gcode;
 pub mod hardware;
 pub mod print_job;
+pub mod rack;
 pub mod status;
 
 pub use ams::{
@@ -44,6 +45,10 @@ pub use print_job::{
     AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, CalibrationMode,
     FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack, NozzleRouting,
     PrintJobConfig, ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
+};
+pub use rack::{
+    AbRackPosition, DirectRackPosition, HolderNozzleRefreshRequest, NozzleExchangeRequest,
+    NozzleHolderCtrlRequest, NozzleInfoConfirmRequest, RackPosition,
 };
 pub use status::{GetAccessCodeRequest, GetVersionRequest, PushAllRequest};
 

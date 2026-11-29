@@ -155,6 +155,36 @@ A directly connected rack (`IsDirectConnectedRack`) is any type above AB.
 
 **Extruder, `device.extruder.info[].info` bits 11–12** (`decode_extrusion_direction`): `0` idle, `1` extruding, `2` retracting, `3` unknown.
 
+#### Rack Control Commands (H2C, H3C, P3C)
+**Single-source and unverified.** Every command below is read out of BambuStudio (`DeviceCore/DevNozzleRackCtrl.cpp`: `DevNozzleRack::CtrlNozzleExchange`, `CtrlRackPosMove`, `CtrlRackPosGoHome`, `CtrlRackConfirmNozzle`, `CtrlRackConfirmAll`, `CrtlRackReadNozzle`, `CtrlRackReadAll`). No capture of any of them, or of the printer's answer, exists, so bambino sends each fire-and-forget (not in `ACK_CORRELATED_COMMANDS`) and the printer's ack is unverified. Each is a `print` command with a fresh `sequence_id`.
+
+| Command | Fields |
+|---|---|
+| `nozzle_exchange` | `from`, `to`: `0` is the toolhead, `0x10 + n` is rack dock `n` (from 0). `temper_check: false` only when the printer's chamber-temperature check is skipped; absent otherwise. |
+| `nozzle_holder_ctrl` | `action`, whose meaning depends on the rack kind (below). |
+| `nozzle_info_confirm` | `id`: `0x10 + n` for dock `n`, or `255` for every hotend. (BambuStudio's source comment says "from 0x16" but adds decimal 16.) |
+| `holder_nozzle_refresh` | `id`: `0x10 + n`, or `255` with `mode: 1` for every hotend. |
+
+`nozzle_holder_ctrl` `action` by rack kind (`HolderTelemetry::is_direct_connected`):
+
+| `action` | Directly connected rack (H3C, P3C): `DirectRackPos` | H2C AB rack: `RackABPos` / `CtrlRackPosGoHome` |
+|---|---|---|
+| `0` | centre | home |
+| `1` | up | row A on top |
+| `2` | down | row B on top |
+
+**What BambuStudio guards** (the client methods in `src/client/rack.rs` refuse in the same states):
+
+* Every command but `nozzle_info_confirm` first shows "The toolhead and hotend rack may move" (`CheckRackMoveWarningDlg`). bambino leaves the warning to the caller.
+* `nozzle_exchange` taking a rack hotend with filament at its inlet on a directly connected rack: `MachineObject::check_chamber_soft_temp` asks the user to confirm when the chamber is within 5 °C of the filament's softening temperature (`43` for an unknown filament), then resends with `temper_check: false`. The softening temperature comes from slicer presets, which bambino does not have, so the check is not reproduced; the default method leaves `temper_check` out and the printer checks. `temper_check: false` skips the printer's chamber-temperature check and is sent only by the explicitly named method.
+* Motion commands (`move_row`, the rack move widgets): refused while the rack is reading (`nozzle.state` reading count above 0) or its status is neither idle nor unknown (`wgtHotendRackControl`, `HotendRack/ViewModelActions`). The H2C controls require the AB rack type (`require_ab_rack`).
+* `holder_nozzle_refresh` for all (`DevNozzleRack::CtrlCanReadAll`): not printing (`is_in_printing`), not upgrading (`is_in_upgrading`), a hotend on the rack or toolhead, no filament change (`ams_status` main state `1`) or extruder busy loading (`device.extruder.state` bit 19, `DevExtderSystem::IsBusyLoading`), reading count `0`, rack status exactly idle.
+* Single `holder_nozzle_refresh` (`CrtlRackReadNozzle`): the hotend exists (`addr_id` match) and is a hotend tool.
+
+**bambino is stricter than BambuStudio on the motion commands.** BambuStudio sends on an unknown rack status and on an unobserved print state. The client methods refuse unless a print state has been observed and is not busy, and the rack has reported `device.holder.stat` idle. ha-bambulab's H3C, P3C and H2C captures all carry `device.holder` (the H2C's with `info` and no `info2`, so it reads as rack type AB); until it has been reported, the methods refuse. `nozzle_info_confirm` is gated only on rack presence and dock range.
+
+bambino does not model the upgrade state or cache `ams_status`, so those two conditions of `CtrlCanReadAll` are not applied.
+
 #### Fan Speed Telemetry Step-to-Percentage Conversions [REF-CLIM-FANS]
 The speed values for the cooling fans (excluding the X2D secondary auxiliary fan) are reported on the MQTTS status channel as discrete step integers on a scale of `0` to `15` (mapped in `[REF-CLIM-FANS]`). Receiving applications must map these steps (`S`) to standard percentage values:
 

@@ -426,7 +426,7 @@ pub enum RackType {
 
 /// Hotend rack state from `device.holder`, per BambuStudio's `DevNozzleRack::ParseRackInfoV1_0`.
 ///
-/// Present on the H3C and P3C. Decode the packed fields through the accessors.
+/// Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fields through the accessors.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HolderTelemetry {
     /// Rack status code (`stat`): `-1` unknown, else `0..=12`; read it through [`status`](Self::status).
