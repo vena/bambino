@@ -722,7 +722,51 @@ impl AirductCollection {
         }
         Some((state & 0xFF).clamp(0, 100) as u8)
     }
+
+    /// Who controls the fan reported as part `id` in the current `modeCur`.
+    ///
+    /// Follows BambuStudio's `FanControlNew::update_mode` (`Widgets/FanControl.cpp`): a fan in
+    /// the current mode's `off` list is [`Off`](AirductFanControl::Off), one absent from its
+    /// `ctrl` list is [`Auto`](AirductFanControl::Auto), any other is
+    /// [`Controllable`](AirductFanControl::Controllable), and a negative `modeCur` leaves every
+    /// fan controllable. An absent list counts as empty, as in Studio. Ids are compared by fan
+    /// port (`id >> 4`), the shift `DevFan::ParseV3_0` applies to both `parts[].id` and the lists.
+    ///
+    /// `None` when `modeCur` is unknown or no `modeList` entry matches it: this crate does not
+    /// guess there, where Studio would default the fan to Auto.
+    ///
+    /// `PrinterClient::set_fan_speed` does not check this; an `M106` to an `Off` or `Auto` fan
+    /// is ignored by the firmware.
+    #[must_use]
+    pub fn fan_control(&self, id: u32) -> Option<AirductFanControl> {
+        let mode_cur = self.mode_cur?;
+        if mode_cur < 0 {
+            return Some(AirductFanControl::Controllable);
+        }
+        let mode = self
+            .mode_list
+            .as_deref()?
+            .iter()
+            .find(|m| m.mode_id == mode_cur)?;
+        let port = id >> AIRDUCT_PART_PORT_SHIFT;
+        let lists = |list: &Option<Vec<u32>>| {
+            list.as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|&p| p >> AIRDUCT_PART_PORT_SHIFT == port)
+        };
+        Some(if lists(&mode.off) {
+            AirductFanControl::Off
+        } else if !lists(&mode.ctrl) {
+            AirductFanControl::Auto
+        } else {
+            AirductFanControl::Controllable
+        })
+    }
 }
+
+/// Right shift from an airduct part id to its fan port (BambuStudio `DevFan::ParseV3_0`).
+const AIRDUCT_PART_PORT_SHIFT: u32 = 4;
 
 impl Mergeable for AirductCollection {
     /// Merges a freshly-parsed `AirductCollection` into `self` field-by-field.
@@ -765,11 +809,33 @@ impl Mergeable for AirductCollection {
 }
 
 /// Entry in the airduct mode availability list reported by the printer.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AirductModeListEntry {
-    /// Mode identifier (0=cooling, 1=heating, 2=laser).
+    /// Mode identifier (0 cooling, 1 heating, 2 exhaust, 3 full cooling; see `AirductMode`).
     #[serde(rename = "modeId")]
     pub mode_id: i32,
+
+    /// Raw part ids (as in [`AirductPart::id`]) whose fan the user controls in this mode.
+    ///
+    /// A fan in neither this list nor [`off`](Self::off) runs under firmware control. Read
+    /// through [`AirductCollection::fan_control`].
+    #[serde(default)]
+    pub ctrl: Option<Vec<u32>>,
+
+    /// Raw part ids whose fan this mode holds off. Read through [`AirductCollection::fan_control`].
+    #[serde(default)]
+    pub off: Option<Vec<u32>>,
+}
+
+/// Who controls an airduct fan in the current mode, from [`AirductCollection::fan_control`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AirductFanControl {
+    /// The mode holds the fan off; an `M106` to it is ignored.
+    Off,
+    /// The firmware drives the fan in this mode; an `M106` to it is ignored.
+    Auto,
+    /// The user sets the fan's speed.
+    Controllable,
 }
 
 /// Represents an individual auxiliary routing component.

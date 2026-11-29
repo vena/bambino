@@ -39,8 +39,8 @@ pub use ams::{
 };
 pub use bits::{FUN2_REMOTE_DRY_BIT, hex_bit};
 pub use device::{
-    AirPurifierTelemetry, AirductCollection, AirductModeListEntry, AirductPart, BedInfo,
-    BedTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
+    AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
+    BedInfo, BedTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
     NozzleCollection, NozzleInfo,
 };
 pub use diagnostics::{CtcInfo, CtcTelemetry, HmsEntry, IpcamTelemetry};

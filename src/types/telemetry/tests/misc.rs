@@ -672,6 +672,58 @@ fn test_airduct_mode_telemetry_with_exhaust() {
 }
 
 #[test]
+fn test_airduct_fan_control_follows_current_mode_lists() {
+    // ha-bambulab tests/pybambu/X2D.json's airduct, plus an `off` entry in mode 1.
+    let json_data = r#"{
+            "device": {
+                "airduct": {
+                    "parts": [{ "id": 16, "state": 0 }, { "id": 32, "state": 40 },
+                              { "id": 160, "state": 40 }, { "id": 48, "state": 70 }],
+                    "modeCur": 0,
+                    "modeList": [
+                        { "ctrl": [16, 32, 160, 48], "modeId": 0, "off": [] },
+                        { "ctrl": [16, 48], "modeId": 1, "off": [160] }
+                    ]
+                }
+            }
+        }"#;
+    let report = parse_report(json_data);
+    let mut airduct = report.device.unwrap().airduct.unwrap();
+    assert_eq!(
+        airduct.mode_list.as_ref().unwrap()[0].ctrl.as_deref(),
+        Some(&[16, 32, 160, 48][..])
+    );
+    assert_eq!(
+        airduct.fan_control(32),
+        Some(AirductFanControl::Controllable)
+    );
+
+    airduct.mode_cur = Some(1);
+    assert_eq!(airduct.fan_control(32), Some(AirductFanControl::Auto));
+    assert_eq!(airduct.fan_control(160), Some(AirductFanControl::Off));
+    assert_eq!(
+        airduct.fan_control(48),
+        Some(AirductFanControl::Controllable)
+    );
+    // Compared by port (`id >> 4`), as BambuStudio does.
+    assert_eq!(airduct.fan_control(161), Some(AirductFanControl::Off));
+
+    airduct.mode_cur = Some(5);
+    assert_eq!(
+        airduct.fan_control(32),
+        None,
+        "no entry for the current mode"
+    );
+    airduct.mode_cur = None;
+    assert_eq!(airduct.fan_control(32), None);
+    airduct.mode_cur = Some(-1);
+    assert_eq!(
+        airduct.fan_control(160),
+        Some(AirductFanControl::Controllable)
+    );
+}
+
+#[test]
 fn test_airduct_mode_absent() {
     let json_data = r#"{
             "device": {

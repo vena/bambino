@@ -630,7 +630,10 @@ fn test_airduct_collection_merge_from_preserves_fields_independently() {
             state: Some(50),
         }]),
         mode_cur: Some(0),
-        mode_list: Some(vec![AirductModeListEntry { mode_id: 0 }]),
+        mode_list: Some(vec![AirductModeListEntry {
+            mode_id: 0,
+            ..Default::default()
+        }]),
     };
 
     let partial = AirductCollection {
@@ -665,7 +668,10 @@ fn test_airduct_collection_merge_from_clears_parts_and_mode_list_on_present_empt
             state: Some(50),
         }]),
         mode_cur: None,
-        mode_list: Some(vec![AirductModeListEntry { mode_id: 0 }]),
+        mode_list: Some(vec![AirductModeListEntry {
+            mode_id: 0,
+            ..Default::default()
+        }]),
     };
 
     let partial = AirductCollection {

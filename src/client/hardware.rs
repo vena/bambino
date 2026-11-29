@@ -56,6 +56,10 @@ where
     /// Translates the percentage to the 0-255 PWM range of `M106`, on the fan's own port
     /// ([`FanTarget::write_port`]).
     ///
+    /// On a model with airduct modes, the current mode can hold a fan off or under firmware
+    /// control, and the firmware then ignores the `M106`. This method does not check that;
+    /// [`AirductCollection::fan_control`](crate::types::AirductCollection::fan_control) answers it.
+    ///
     /// # Errors
     ///
     /// [`Error::ModelMismatch`] when this model doesn't have the fan.
