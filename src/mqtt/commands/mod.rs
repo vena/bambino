@@ -526,6 +526,40 @@ mod tests {
     }
 
     #[test]
+    fn test_ams_filament_drying_is_ht_only_for_the_module() {
+        let plain: serde_json::Value = serde_json::to_value(AmsFilamentDryingRequest::start(
+            0,
+            DryingParams::default(),
+            40009,
+        ))
+        .unwrap();
+        assert!(plain["print"].get("is_ht").is_none());
+
+        // The module forces zone 0 whatever the params ask for.
+        let zoned = DryingParams {
+            zone_id: 1,
+            temp: 60,
+            duration_hours: 4,
+            ..Default::default()
+        };
+        let start: serde_json::Value = serde_json::to_value(
+            AmsFilamentDryingRequest::start_on_ht_module(0, zoned, 40010),
+        )
+        .unwrap();
+        assert_eq!(start["print"]["is_ht"], 1);
+        assert_eq!(start["print"]["zone_id"], 0);
+        assert_eq!(start["print"]["ams_id"], 0);
+        assert_eq!(start["print"]["mode"], 1);
+        assert_eq!(start["print"]["temp"], 60);
+
+        let stop: serde_json::Value =
+            serde_json::to_value(AmsFilamentDryingRequest::stop_on_ht_module(0, 40011)).unwrap();
+        assert_eq!(stop["print"]["is_ht"], 1);
+        assert_eq!(stop["print"]["mode"], 0);
+        assert!(stop["print"].get("zone_id").is_none());
+    }
+
+    #[test]
     fn test_ams_filament_drying_json() {
         // Field names/shapes rewritten to match the real wire protocol.
         let params = DryingParams {

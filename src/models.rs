@@ -45,6 +45,8 @@ pub enum PrinterModel {
     H2C,
     /// H3C (Tool-changer with a nine-dock hotend rack and no fixed hotend)
     H3C,
+    /// P3C (Tool-changer with a seven-dock hotend rack and no fixed hotend)
+    P3C,
     /// H2S (Single-nozzle platform sharing H2 mechanics)
     H2S,
     /// Fallback variant for newly released or unrecognized printer targets
@@ -85,7 +87,7 @@ struct ModelSpec {
 /// The supported-model table — one row per [`PrinterModel`] variant except
 /// [`PrinterModel::Unknown`], which is the unrecognized-target fallback, not a model.
 const MODELS: &[ModelSpec] = {
-    use crate::quirks::models::{a1, a2, h2, h3, p1, p2, x1, x2};
+    use crate::quirks::models::{a1, a2, h2, h3, p1, p2, p3, x1, x2};
     &[
         ModelSpec {
             model: PrinterModel::X1C,
@@ -177,6 +179,13 @@ const MODELS: &[ModelSpec] = {
             serial_prefix: "32X",
             dev_tokens: &["N10", "H3C"],
             quirks: &h3::H3C,
+        },
+        ModelSpec {
+            model: PrinterModel::P3C,
+            display_name: "P3C",
+            serial_prefix: "331",
+            dev_tokens: &["N11", "P3C"],
+            quirks: &p3::P3C,
         },
         ModelSpec {
             model: PrinterModel::H2S,
@@ -303,6 +312,15 @@ mod tests {
         assert_eq!(resolve_model("23906A521703533", None), PrinterModel::H2DPro);
         assert_eq!(resolve_model("31B06A521703533", None), PrinterModel::H2C);
         assert_eq!(resolve_model("32X000000000000", None), PrinterModel::H3C);
+        assert_eq!(resolve_model("331000000000000", None), PrinterModel::P3C);
+    }
+
+    #[test]
+    fn test_p3c_dev_token_resolution() {
+        assert_eq!(resolve_model("999000000", Some("N11")), PrinterModel::P3C);
+        assert_eq!(resolve_model("999000000", Some("n11")), PrinterModel::P3C);
+        assert_eq!(resolve_model("999000000", Some("P3C")), PrinterModel::P3C);
+        assert_eq!(PrinterModel::P3C.display_name(), "P3C");
     }
 
     #[test]
@@ -470,6 +488,7 @@ mod tests {
                 | PrinterModel::H2DPro
                 | PrinterModel::H2C
                 | PrinterModel::H3C
+                | PrinterModel::P3C
                 | PrinterModel::H2S => true,
                 PrinterModel::Unknown => false,
             }
@@ -490,6 +509,7 @@ mod tests {
             PrinterModel::H2DPro,
             PrinterModel::H2C,
             PrinterModel::H3C,
+            PrinterModel::P3C,
             PrinterModel::H2S,
             PrinterModel::Unknown,
         ];

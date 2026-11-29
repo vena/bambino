@@ -679,6 +679,15 @@ pub struct AmsFilamentDryingPayload {
     /// `DevDryer::CtrlStopDrying` passes none (`DevDryer.cpp`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub zone_id: Option<u8>,
+    /// `1` when the target is the optional `ht` drying module rather than the AMS itself; `None`
+    /// (omitted from the wire) otherwise.
+    ///
+    /// BambuStudio's `DevDryer::FillCommandTarget` adds `"is_ht": 1` when the dryer is the
+    /// `DevHtDryerModule` (`DevDryer.cpp`), for the start and the stop alike, with `ams_id` the
+    /// module's host AMS. **Not verified on hardware:** this changes wire framing, and no capture
+    /// of an `ht`-targeted command exists.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub is_ht: Option<u8>,
     /// Request sequence ID, serialized as a string on the wire.
     pub sequence_id: ClampedTaskId,
 }
@@ -690,6 +699,11 @@ pub type AmsFilamentDryingRequest = super::Print<AmsFilamentDryingPayload>;
 const DRYING_MODE_START: i32 = 1;
 /// `ams_filament_drying` mode that stops a cycle (`DevAms::DryCtrlMode::Off`).
 const DRYING_MODE_STOP: i32 = 0;
+/// `is_ht` value that targets the `ht` drying module (`DevDryer::FillCommandTarget`).
+const IS_HT_MODULE: u8 = 1;
+/// `zone_id` a start carries when the module is the target: BambuStudio sends `0` instead of the
+/// requested zone (`m_module ? 0 : *zone_id`).
+const HT_MODULE_ZONE_ID: u8 = 0;
 
 /// Everything a drying-cycle start carries besides the unit and the mode.
 ///
@@ -723,7 +737,49 @@ impl AmsFilamentDryingRequest {
     /// Builds a request starting a drying cycle on the unit at `ams_id`.
     pub fn start(ams_id: i32, params: DryingParams, sequence_id: impl Into<ClampedTaskId>) -> Self {
         let zone_id = Some(params.zone_id);
-        Self::build(ams_id, DRYING_MODE_START, params, zone_id, sequence_id)
+        Self::build(
+            ams_id,
+            DRYING_MODE_START,
+            params,
+            zone_id,
+            None,
+            sequence_id,
+        )
+    }
+
+    /// Builds a request starting a drying cycle on the `ht` module hosted by the AMS at `ams_id`.
+    ///
+    /// Adds `is_ht: 1` and forces `zone_id` to `0` whatever `params.zone_id` holds, as
+    /// BambuStudio's `DevDryer::FillCommandTarget` does for a module. Wire framing unverified on
+    /// hardware.
+    pub fn start_on_ht_module(
+        ams_id: i32,
+        params: DryingParams,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Self {
+        Self::build(
+            ams_id,
+            DRYING_MODE_START,
+            params,
+            Some(HT_MODULE_ZONE_ID),
+            Some(IS_HT_MODULE),
+            sequence_id,
+        )
+    }
+
+    /// Builds a request stopping the drying cycle on the `ht` module hosted by the AMS at `ams_id`.
+    ///
+    /// A stop carries no `zone_id` but does carry `is_ht: 1` (`DevDryer::CtrlStopDrying` calls
+    /// `FillCommandTarget` with no zone). Wire framing unverified on hardware.
+    pub fn stop_on_ht_module(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self::build(
+            ams_id,
+            DRYING_MODE_STOP,
+            DryingParams::default(),
+            None,
+            Some(IS_HT_MODULE),
+            sequence_id,
+        )
     }
 
     /// Builds a request stopping the drying cycle on the unit at `ams_id`.
@@ -736,6 +792,7 @@ impl AmsFilamentDryingRequest {
             DRYING_MODE_STOP,
             DryingParams::default(),
             None,
+            None,
             sequence_id,
         )
     }
@@ -745,6 +802,7 @@ impl AmsFilamentDryingRequest {
         mode: i32,
         params: DryingParams,
         zone_id: Option<u8>,
+        is_ht: Option<u8>,
         sequence_id: impl Into<ClampedTaskId>,
     ) -> Self {
         Self {
@@ -760,6 +818,7 @@ impl AmsFilamentDryingRequest {
                 cooling_temp: params.cooling_temp,
                 close_power_conflict: params.close_power_conflict,
                 zone_id,
+                is_ht,
                 sequence_id: sequence_id.into(),
             },
         }

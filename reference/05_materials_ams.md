@@ -518,6 +518,27 @@ Supported AMS units (AMS 2 Pro and AMS-HT) feature built-in heaters and air-reci
 
 **`zone_id` is now always sent on a start.** BambuStudio's `DevDryer::CtrlStartDrying` writes `zone_id` on every start, passing `zone_id.value_or(0)` to `DevDryer::FillCommandTarget`; its caller (`AMSDryControl.cpp` `start_sending_drying_command`) passes the unit's drying zone, if any. For an AMS 3H the zone must be one that can dry (see "Zones" in §5.1). Whether AMS 2 Pro or AMS-HT firmware reads `zone_id` at all is not recorded. The stop command carries no `zone_id`. **`cooling_temp` is the filament's softening temperature.** BambuStudio's `start_sending_drying_command` sets it from the tray filament's drying preset, `filament_dev_drying_softening_temperature` for the unit's model, defaulting to `50` when no preset is found, for every unit type. bambuddy does the same for an AMS 3H (`bambu_mqtt.py` `ams3h_drying_cooling_temp`) but still sends `20` for other units, the value in the example above.
 
+#### Optional `ht` Drying Module (P3C)
+
+The P3C (`N11`) can carry an optional drying module that is not part of an AMS. Everything below is from BambuStudio alone (`DeviceCore/DevDryer.cpp` and `DevDryer.h`); neither bambuddy nor ha-bambulab records it, and no capture exists, so none of it is verified on hardware.
+
+*   **Profile.** `s_module_profiles` has one entry, `{DevHtDryerModule::ID, "N11", ZMULTI_B, {1, 3}, 7, ZMULTI_B, 45, 75, HT_MODULE}`: the module dries host slots `1` and `3` of a 7-slot `ZMULTI_B` host (the AMS-B/AMS-3P, §5.1) between 45 and 75 °C. The host's other slots form an ambient zone that does not dry.
+*   **Presence.** The module is online while `print.device.ht` is an object (`DevDryerMgr::ParseV1_0`) and is dropped when the object is absent from a push that carries `device`.
+*   **Telemetry (`print.device.ht`).** `DevHtDryerModule::ParseV1_0` reads each number as a JSON number or a decimal string (`parse_number`):
+
+    | Key | Meaning |
+    | :--- | :--- |
+    | `temp_cur`, `temp_tar` | Current and target temperature, °C |
+    | `humidity_level`, `humidity_raw` | Humidity level, and relative humidity in percent |
+    | `total_time`, `remain_time` | Cycle length and time left, minutes (Studio derives the hours as `(total_time + 30) / 60`) |
+    | `state` | Packed word: bits 0-1 equal to `1` = power adapter connected; bits 2-5 = `dry_status`; bit 6 = damper open; bits 7-8 = `dry_sub_status` |
+    | `forbid_reason` | List of `DevAms::CannotDryReason` codes, as `dry_sf_reason` above |
+    | `filament` | Filament type being dried |
+
+    The `dry_status` and `dry_sub_status` codes are the AMS ones (`AmsDryStatus`, `AmsDrySubStatus`). This crate decodes the object as `HtDryerTelemetry` (`src/types/telemetry/device.rs`, `DeviceTelemetry::ht`).
+*   **Command target.** The module is driven by the same `ams_filament_drying` command. `DevDryer::FillCommandTarget` sets `ams_id` to the module's host AMS (`0` when no host is bound) and, when the dryer is the module, writes `zone_id` as `0` whatever the caller passed (`m_module ? 0 : *zone_id`) and adds `"is_ht": 1`. `CtrlStartDrying` passes a zone, so a start carries `zone_id: 0`; `CtrlStopDrying` passes none, so a stop carries `is_ht: 1` and no `zone_id`. This crate builds them with `AmsFilamentDryingRequest::start_on_ht_module` and `stop_on_ht_module`. The P3C host's AMS unit id is unrecorded, so the caller supplies `ams_id`.
+*   **Firmware version.** The module reports in `get_version` under the module name `ht` (`DevFirmwareVersionInfo::isDryingModule` in `DevFirmware.h` accepts `ht` and `ht/...`; `MachineObject::store_version_info` files it separately).
+
 #### Dryer State Machine & Safety Interlocks
 *   **Heater Enablement**: The heater cannot be activated if any slot in the target unit reports a physical status code of `11` (Loaded). Filament must be fully retracted.
 *   **`dry_sf_reason` Codes**: an array of independent integer reason codes explaining why a drying cycle will not or did not start. **Not a bitmask** — this doc previously described it as one and listed only codes `1` and `8`, whose reading as bit positions was a coincidence. It is an enumerated code list, which is why this crate parses it as `Option<Vec<i32>>` (`src/types/telemetry/ams.rs`, decoded by `AmsUnit::dry_block_reasons`). BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`) is the authoritative enumeration and has ten members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`) agrees on `0`-`8` and omits `10`. `9` is unassigned in both:

@@ -2624,6 +2624,44 @@ mod tests {
     }
 
     #[test]
+    fn test_p3c_quirks() {
+        let q = PrinterModel::P3C.quirks();
+        assert_eq!(q.max_feedrate(Axis::X), 60000);
+        assert_eq!(q.max_feedrate(Axis::Z), 1800);
+        assert_eq!(q.chamber_heater_temp_max(), None);
+        assert!(q.has_chamber_temperature_sensor());
+        assert_eq!(q.physical_nozzle_count(), 7);
+        assert_eq!(
+            q.nozzle_layout(),
+            NozzleLayout::Rack {
+                docks: 7,
+                fixed_hotend: false
+            }
+        );
+        // Derived from the layout, not stated by BambuStudio.
+        assert_eq!(q.rack_nozzle_ids(), Some(16..=22));
+        assert_eq!(q.external_spool_ids(), 249..=255);
+        assert_eq!(q.external_spool_nozzle_id(249), Some(22));
+        assert_eq!(q.external_spool_nozzle_id(255), Some(16));
+        assert!(!q.is_external_spool_id(248));
+        assert!(q.is_valid_nozzle_id(0) && q.is_valid_nozzle_id(22));
+        assert!(!q.is_valid_nozzle_id(23));
+        assert_eq!(q.camera_protocol(), CameraProtocol::Rtsps);
+        let v = q.build_volume();
+        assert_eq!((v.x, v.y, v.z), (256.0, 256.0, 260.0));
+        assert_eq!(q.nozzle_temp_max(), 300);
+        assert_eq!(q.bed_temp_max(None), 110);
+        assert!(q.has_auxiliary_fan());
+        assert!(q.has_auxiliary2_fan());
+        assert!(q.has_chamber_exhaust_fan());
+        assert!(q.supports_airduct_mode());
+        assert_eq!(q.door_sensor(), DoorSensor::Stat);
+        assert!(!q.has_buzzer());
+        assert!(q.accepts_sliced_for("N11"));
+        assert!(!q.accepts_sliced_for("N10"));
+    }
+
+    #[test]
     fn test_is_valid_nozzle_id_per_rack_model() {
         let h2c = PrinterModel::H2C.quirks();
         assert_eq!(h2c.rack_nozzle_ids(), Some(16..=21));

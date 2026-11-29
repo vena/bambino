@@ -917,7 +917,7 @@ pub enum AmsDryStatus {
 }
 
 impl AmsDryStatus {
-    fn from_wire(raw: u8) -> Self {
+    pub(crate) fn from_wire(raw: u8) -> Self {
         match raw {
             0 => Self::Off,
             1 => Self::Checking,
@@ -947,7 +947,7 @@ pub enum AmsDrySubStatus {
 }
 
 impl AmsDrySubStatus {
-    fn from_wire(raw: u8) -> Self {
+    pub(crate) fn from_wire(raw: u8) -> Self {
         match raw {
             0 => Self::Off,
             1 => Self::Heating,

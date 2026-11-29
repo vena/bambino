@@ -427,6 +427,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         fire_ext: None,
         bed_temp: None,
         aps: None,
+        ht: None,
     };
 
     let partial = DeviceTelemetry {
@@ -442,6 +443,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         fire_ext: None,
         bed_temp: None,
         aps: None,
+        ht: None,
     };
 
     cached.merge_from(&partial);
@@ -455,6 +457,90 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         1
     );
     assert_eq!(cached.ctc.unwrap().state, Some(2), "new field applies");
+}
+
+#[test]
+fn test_ht_dryer_telemetry_parses_and_decodes_state() {
+    use crate::types::telemetry::DryBlockReason;
+    use crate::types::{AmsDryStatus, AmsDrySubStatus, HtDryerTelemetry};
+
+    // Hand-written: numbers as JSON numbers and as strings, as BambuStudio's `parse_number` allows.
+    // state = 1 (adapter) | 2 << 2 (Drying) | 1 << 6 (damper open) | 2 << 7 (Dehumidifying).
+    let state = 1 | (2 << 2) | (1 << 6) | (2 << 7);
+    let json = format!(
+        r#"{{ "print": {{ "device": {{ "ht": {{
+            "temp_cur": 52.5, "temp_tar": "60", "humidity_level": 3, "humidity_raw": "41",
+            "total_time": 480, "remain_time": 120, "state": {state},
+            "forbid_reason": [1, 99], "filament": "PA-CF" }} }} }} }}"#
+    );
+    let report = parse_report(&json);
+    let ht = report.device().unwrap().ht.as_deref().unwrap();
+    assert_eq!(ht.temp_cur, Some(52.5));
+    assert_eq!(ht.temp_tar, Some(60.0));
+    assert_eq!(ht.humidity_level, Some(3));
+    assert_eq!(ht.humidity_raw, Some(41));
+    assert_eq!(ht.total_time, Some(480));
+    assert_eq!(ht.remain_time, Some(120));
+    assert_eq!(ht.filament.as_deref(), Some("PA-CF"));
+    assert_eq!(ht.power_adapter_connected(), Some(true));
+    assert_eq!(ht.dry_status(), Some(AmsDryStatus::Drying));
+    assert_eq!(ht.damper_open(), Some(true));
+    assert_eq!(ht.dry_sub_status(), Some(AmsDrySubStatus::Dehumidifying));
+    assert_eq!(
+        ht.forbid_reasons(),
+        Some(vec![
+            DryBlockReason::InsufficientPower,
+            DryBlockReason::Other(99)
+        ])
+    );
+
+    let none = HtDryerTelemetry::default();
+    assert_eq!(none.power_adapter_connected(), None);
+    assert_eq!(none.dry_status(), None);
+    // Adapter field 2 is not "connected"; an all-zero state is idle and closed.
+    let idle = HtDryerTelemetry {
+        state: Some(2),
+        ..Default::default()
+    };
+    assert_eq!(idle.power_adapter_connected(), Some(false));
+    assert_eq!(idle.dry_status(), Some(AmsDryStatus::Off));
+    assert_eq!(idle.damper_open(), Some(false));
+}
+
+#[test]
+fn test_ht_dryer_telemetry_merge_preserves_absent_fields() {
+    use crate::types::HtDryerTelemetry;
+
+    let mut cached = DeviceTelemetry {
+        nozzle: None,
+        extruder: None,
+        airduct: None,
+        ctc: None,
+        bed: None,
+        ext_tool: None,
+        fire_ext: None,
+        bed_temp: None,
+        aps: None,
+        ht: Some(Box::new(HtDryerTelemetry {
+            temp_cur: Some(50.0),
+            filament: Some("PETG".into()),
+            state: Some(8),
+            ..Default::default()
+        })),
+    };
+    let partial: DeviceTelemetry =
+        serde_json::from_str(r#"{ "ht": { "temp_cur": 55, "remain_time": 30 } }"#).unwrap();
+    cached.merge_from(&partial);
+    let ht = cached.ht.as_deref().unwrap();
+    assert_eq!(ht.temp_cur, Some(55.0), "incoming applies");
+    assert_eq!(ht.remain_time, Some(30));
+    assert_eq!(ht.filament.as_deref(), Some("PETG"), "absent keeps cache");
+    assert_eq!(ht.state, Some(8));
+
+    // A push with no `ht` at all leaves it alone.
+    let none: DeviceTelemetry = serde_json::from_str("{}").unwrap();
+    cached.merge_from(&none);
+    assert!(cached.ht.is_some());
 }
 
 #[test]

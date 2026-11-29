@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 use super::merge::{Mergeable, keep_new, merge_opt};
 use serde::{Deserialize, Serialize};
 
+use super::ams::{AmsDryStatus, AmsDrySubStatus, DryBlockReason};
 use super::diagnostics::CtcTelemetry;
 use super::temps::{HeaterTemps, unpack_temperature};
 use crate::mqtt::commands::PurifierGear;
@@ -57,6 +58,172 @@ pub struct DeviceTelemetry {
     /// Whether the accessory is fitted is `print.aux` bit 37, not this object's presence.
     #[serde(default)]
     pub aps: Option<AirPurifierTelemetry>,
+
+    /// Optional `ht` drying module (P3C) state; present only while the module reports.
+    ///
+    /// BambuStudio treats the object's presence as the module being online
+    /// (`DevDryerMgr::ParseV1_0`). Boxed for stack size, see this directory's `CLAUDE.md`.
+    #[serde(default)]
+    pub ht: Option<Box<HtDryerTelemetry>>,
+}
+
+/// Bits 0-1 of `ht.state`: `1` means the power adapter is connected.
+const HT_STATE_POWER_ADAPTER_SHIFT: u32 = 0;
+const HT_STATE_POWER_ADAPTER_MASK: u32 = 0x3;
+/// `ht.state` power-adapter field value for a connected adapter.
+const HT_STATE_POWER_ADAPTER_CONNECTED: u32 = 1;
+/// Bits 2-5 of `ht.state`: the drying status, the same codes as [`AmsDryStatus`].
+const HT_STATE_DRY_STATUS_SHIFT: u32 = 2;
+const HT_STATE_DRY_STATUS_MASK: u32 = 0xF;
+/// Bit 6 of `ht.state`: the damper is open.
+const HT_STATE_DAMPER_SHIFT: u32 = 6;
+const HT_STATE_DAMPER_MASK: u32 = 0x1;
+/// Bits 7-8 of `ht.state`: the drying sub-status, the same codes as [`AmsDrySubStatus`].
+const HT_STATE_DRY_SUB_STATUS_SHIFT: u32 = 7;
+const HT_STATE_DRY_SUB_STATUS_MASK: u32 = 0x3;
+
+/// Optional `ht` drying module state from `device.ht`, per BambuStudio's
+/// `DevHtDryerModule::ParseV1_0` (`DevDryer.cpp`).
+///
+/// BambuStudio reads each number as a JSON number or a decimal string, so every numeric field
+/// here does too. `total_time` and `remain_time` are minutes: Studio derives the drying hours
+/// as `(total_time + 30) / 60`. Only the P3C (`N11`) is known to carry the module.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HtDryerTelemetry {
+    /// Current module temperature in °C (`temp_cur`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_f32"
+    )]
+    pub temp_cur: Option<f32>,
+    /// Target temperature in °C (`temp_tar`); below `1` means no target.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_f32"
+    )]
+    pub temp_tar: Option<f32>,
+    /// Humidity level (`humidity_level`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub humidity_level: Option<i32>,
+    /// Relative humidity in percent (`humidity_raw`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub humidity_raw: Option<i32>,
+    /// Total cycle length in minutes (`total_time`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub total_time: Option<i32>,
+    /// Remaining cycle time in minutes (`remain_time`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub remain_time: Option<i32>,
+    /// Packed state word; decode with the accessors on this type.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub state: Option<u32>,
+    /// Why the module will not dry (`forbid_reason`), as [`DryBlockReason`] codes; see
+    /// [`HtDryerTelemetry::forbid_reasons`].
+    #[serde(default)]
+    pub forbid_reason: Option<Vec<i32>>,
+    /// Filament type being dried (`filament`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_string"
+    )]
+    pub filament: Option<String>,
+}
+
+impl HtDryerTelemetry {
+    fn state_field(&self, shift: u32, mask: u32) -> Option<u32> {
+        Some((self.state? >> shift) & mask)
+    }
+
+    /// Whether the module's power adapter is connected (`state` bits 0-1 equal `1`).
+    #[must_use]
+    pub fn power_adapter_connected(&self) -> Option<bool> {
+        self.state_field(HT_STATE_POWER_ADAPTER_SHIFT, HT_STATE_POWER_ADAPTER_MASK)
+            .map(|v| v == HT_STATE_POWER_ADAPTER_CONNECTED)
+    }
+
+    /// Drying status from `state` bits 2-5.
+    #[must_use]
+    pub fn dry_status(&self) -> Option<AmsDryStatus> {
+        self.state_field(HT_STATE_DRY_STATUS_SHIFT, HT_STATE_DRY_STATUS_MASK)
+            .map(|v| AmsDryStatus::from_wire(v as u8))
+    }
+
+    /// Whether the damper is open (`state` bit 6).
+    #[must_use]
+    pub fn damper_open(&self) -> Option<bool> {
+        self.state_field(HT_STATE_DAMPER_SHIFT, HT_STATE_DAMPER_MASK)
+            .map(|v| v == 1)
+    }
+
+    /// Drying sub-status from `state` bits 7-8.
+    #[must_use]
+    pub fn dry_sub_status(&self) -> Option<AmsDrySubStatus> {
+        self.state_field(HT_STATE_DRY_SUB_STATUS_SHIFT, HT_STATE_DRY_SUB_STATUS_MASK)
+            .map(|v| AmsDrySubStatus::from_wire(v as u8))
+    }
+
+    /// Decodes [`forbid_reason`](Self::forbid_reason) into typed reasons, in reported order.
+    #[must_use]
+    pub fn forbid_reasons(&self) -> Option<Vec<DryBlockReason>> {
+        self.forbid_reason.as_ref().map(|codes| {
+            codes
+                .iter()
+                .copied()
+                .map(DryBlockReason::from_code)
+                .collect()
+        })
+    }
+}
+
+impl Mergeable for HtDryerTelemetry {
+    /// Merges a freshly-parsed `HtDryerTelemetry` into `self`, each field keeping its cached value when absent.
+    ///
+    /// BambuStudio's `ParseV1_0` writes a field only when its key is present, and the generic
+    /// `json_diff::restore_objects` layer carries the rest forward.
+    fn merge_from(&mut self, incoming: &Self) {
+        let Self {
+            temp_cur,
+            temp_tar,
+            humidity_level,
+            humidity_raw,
+            total_time,
+            remain_time,
+            state,
+            forbid_reason,
+            filament,
+        } = incoming;
+        keep_new(&mut self.temp_cur, temp_cur);
+        keep_new(&mut self.temp_tar, temp_tar);
+        keep_new(&mut self.humidity_level, humidity_level);
+        keep_new(&mut self.humidity_raw, humidity_raw);
+        keep_new(&mut self.total_time, total_time);
+        keep_new(&mut self.remain_time, remain_time);
+        keep_new(&mut self.state, state);
+        keep_new(&mut self.forbid_reason, forbid_reason);
+        keep_new(&mut self.filament, filament);
+    }
+}
+
+impl<T: Mergeable> Mergeable for Box<T> {
+    /// Merges through the box, so a boxed sub-object recurses like an inline one.
+    fn merge_from(&mut self, incoming: &Self) {
+        (**self).merge_from(incoming);
+    }
 }
 
 /// Air purifier (APS) state from `device.aps`, per BambuStudio's `DevAirPurifier.cpp`.
@@ -151,6 +318,7 @@ impl Mergeable for DeviceTelemetry {
             fire_ext,
             bed_temp,
             aps,
+            ht,
         } = incoming;
         merge_opt(&mut self.nozzle, nozzle.as_ref());
         merge_opt(&mut self.extruder, extruder.as_ref());
@@ -161,6 +329,7 @@ impl Mergeable for DeviceTelemetry {
         keep_new(&mut self.fire_ext, fire_ext);
         keep_new(&mut self.bed_temp, bed_temp);
         merge_opt(&mut self.aps, aps.as_ref());
+        merge_opt(&mut self.ht, ht.as_ref());
     }
 }
 

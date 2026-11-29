@@ -255,7 +255,7 @@ On-board cooling fan speeds are represented in telemetry via the following JSON 
 *   `big_fan1_speed`: Auxiliary cooling fan speed (the port-2 auxiliary fan, `FAN_REMOTE_COOLING_0_IDX`). Which side of the printer it sits on is model-dependent; see the table below.
 *   `big_fan2_speed`: Chamber exhaust or filtration fan speed.
 *   `heatbreak_fan_speed`: Toolhead heatbreak/hotend fan speed.
-*   `device.airduct.parts`: On models with a second auxiliary fan (`X2D`, `P2S`, `H3C`), its speed is nested inside this array within the object matching `"id": 160`. The `"state"` parameter of this object holds the speed value directly as an integer percentage (`0` to `100`) and does not require the 0–15 step conversion used by the other fan telemetry keys. BambuStudio's `DevFan.h` names this fan (port 10) `FAN_REMOTE_COOLING_1_IDX`, distinct from the port-2 `FAN_REMOTE_COOLING_0_IDX` mirrored into `big_fan1_speed`.
+*   `device.airduct.parts`: On models with a second auxiliary fan (`X2D`, `P2S`, `H3C`, `P3C`), its speed is nested inside this array within the object matching `"id": 160`. The `"state"` parameter of this object holds the speed value directly as an integer percentage (`0` to `100`) and does not require the 0–15 step conversion used by the other fan telemetry keys. BambuStudio's `DevFan.h` names this fan (port 10) `FAN_REMOTE_COOLING_1_IDX`, distinct from the port-2 `FAN_REMOTE_COOLING_0_IDX` mirrored into `big_fan1_speed`.
 
 **The two auxiliary fans sit on different sides on different models.** An earlier version of this section called port 10 "a second left-side auxiliary fan" on X2D and P2S, citing bambuddy test titles; bambuddy has since corrected those titles, and BambuStudio's per-model `resources/printers/<model_id>.json` (`fan` block, cooling mode) gives:
 
@@ -264,8 +264,9 @@ On-board cooling fan speeds are represented in telemetry via the following JSON 
 | X2D (`N6`) | Left (Aux) | Right (Aux; Filter in some modes) |
 | P2S (`N7`) | Right (Aux; Filter in heating mode) | Left (Aux) |
 | H3C (`N10`) | Right (Aux; Heating in heating mode) | Left (Aux) |
+| P3C (`N11`) | Right (Aux) | Left (Aux) |
 
-The H3C file also names port 15 "Chamber". The wire values are the same on every model; only the side differs. *(Verification sources: BambuStudio `resources/printers/N6.json`, `N7.json`, `N10.json`; bambuddy commit `2e1868922`.)*
+The H3C file also names port 15 "Chamber". The P3C file has no port-15 fan but, unlike the H3C's, lists port 3: "Exhaust" in mode 0 and "Filter" in mode 1. The wire values are the same on every model; only the side differs. *(Verification sources: BambuStudio `resources/printers/N6.json`, `N7.json`, `N10.json`, `N11.json`; bambuddy commit `2e1868922`.)*
 
 #### The Settings Bitmask (`cfg`)
 

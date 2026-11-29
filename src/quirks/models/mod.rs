@@ -10,6 +10,7 @@ pub mod h2;
 pub mod h3;
 pub mod p1;
 pub mod p2;
+pub mod p3;
 pub mod unknown;
 pub mod x1;
 pub mod x2;
