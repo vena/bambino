@@ -844,7 +844,7 @@ const NOZZLE_TYPE_LASER: u8 = b'L';
 /// The tool letter of a fan code.
 const NOZZLE_TYPE_FAN: u8 = b'F';
 /// The flow letters (a hotend code's second character) BambuStudio's `_str2_nozzle_flow_type` reads as high flow.
-const NOZZLE_FLOW_HIGH: [u8; 2] = [b'H', b'E'];
+const NOZZLE_FLOW_HIGH: [u8; 2] = *b"HE";
 /// The flow letter of a TPU high-flow hotend.
 const NOZZLE_FLOW_TPU_HIGH: u8 = b'U';
 /// The flow letter of a TPU285 hotend.
