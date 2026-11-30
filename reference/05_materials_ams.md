@@ -67,8 +67,10 @@ The resolution is to normalize `16 -> 6` at the telemetry ingest boundary, so gl
 
 **Not confirmed:** the *global* tray value some commands want (load `target`, `extrusion_cali` `tray_id`). bambuddy extrapolates it as `16*4 + slot` = `64`-`67` and flags it as its single unverified encoding. bambino does not implement that path; a BambuStudio-to-A2L capture of a load or calibration command would settle it.
 
-##### The Printer-Shutdown Telemetry Exception
-During printer shutdown routines, the firmware emits a final status update where `tray_exist_bits` evaluates to `0` and the `power_on_flag` boolean is set to `false`. To prevent telemetry parsers from falsely interpreting this final update as a physical spool-removal event, updates where `tray_exist_bits = 0` must be ignored strictly when `power_on_flag` is `false`. Conversely, if `power_on_flag` is `false` but `tray_exist_bits` is non-zero, this represents a valid idle-printer state and changes must be processed normally.
+##### `tray_exist_bits` Is Applied Unconditionally
+`tray_exist_bits = 0` means every slot is empty, whatever `power_on_flag` says. `power_on_flag` and `insert_flag` are the AMS "read RFID on startup" and "read RFID on insert" options (`DevFilaSystemParser::ParseV1_0`, `DeviceCore/DevFilaSystem.cpp`: `SetDetectOnPowerupEnabled` / `SetDetectOnInsertEnabled`; `print.cfg` bits 1 and 0 carry the same options, `MachineObject::parse_new_info`), not a power state. `evaluate_spool_presence` takes no `power_on_flag`.
+
+bambuddy's #765 heuristic (ignore a zero mask while `power_on_flag` is `false`, to avoid a spurious "spool removed" cascade at shutdown) is deliberately not followed. BambuStudio applies `tray_exist_bits` unconditionally and reads `power_on_flag` only as a user option, and bambuddy's own #1365 note shows `power_on_flag` `false` on a normal idle X1C, so the heuristic would suppress genuine all-empty reports. An earlier version of this section described the heuristic as a firmware shutdown behaviour; that was not verified against BambuStudio.
 
 ##### Filament Backup Groups (`filam_bak`)
 

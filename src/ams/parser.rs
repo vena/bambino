@@ -23,13 +23,10 @@ use alloc::{format, string::String};
 /// Standard AMS units contain up to 4 slots. The physical presence is tracked via
 /// a hexadecimal bitmask string (`tray_exist_bits`).
 ///
-/// **The Printer-Shutdown Telemetry Exception [REF-AMS-DECODE]:**
-/// During printer shutdown sequences, the firmware often emits a final status packet
-/// where `tray_exist_bits` is `0` and `power_on_flag` is `false`. To prevent downstream
-/// observers from falsely reporting a cascade of physical "spool removed" events,
-/// this evaluator returns `None` strictly when both conditions are met. If `power_on_flag`
-/// is `false` but the parsed bitmask is non-zero, this represents a valid offline state
-/// and is processed normally.
+/// **The mask is applied unconditionally [REF-AMS-DECODE]:** a `tray_exist_bits` of `0`
+/// means every slot is empty, whatever `power_on_flag` says. BambuStudio does the same and
+/// reads `power_on_flag` only as the user's "read RFID on startup" option, so a shutdown
+/// packet with a zero mask is not special-cased here.
 ///
 /// **AMS-HT units (IDs 128-135) do participate in `tray_exist_bits`, at a fixed offset**
 /// — BambuStudio's `DevAms::GetTrayId` (`DevFilaSystem.cpp`, `GetTrayId`'s N3S
@@ -38,19 +35,9 @@ use alloc::{format, string::String};
 /// doesn't participate" conclusion, which was based on an incomplete read of BambuStudio's
 /// source.
 #[must_use]
-pub fn evaluate_spool_presence(
-    tray_exist_bits: &str,
-    ams_id: u8,
-    tray_id: u8,
-    power_on_flag: bool,
-) -> Option<bool> {
+pub fn evaluate_spool_presence(tray_exist_bits: &str, ams_id: u8, tray_id: u8) -> Option<bool> {
     // 64 bits, not 32: the AMS 3H's slots 4..=8 are bits 32..=36.
     let parsed_mask = crate::types::telemetry::bits::hex_u64(tray_exist_bits)?;
-
-    // Evaluate the shutdown exception boundary
-    if parsed_mask == 0 && !power_on_flag {
-        return None;
-    }
 
     let bit = tray_exist_bit_index(ams_id, tray_id)?;
     Some(((parsed_mask >> bit) & 1) == 1)
@@ -314,16 +301,13 @@ mod tests {
             assert_eq!(resolve_global_tray_id(32, slot), Some(28 + slot));
             // Bits 28..=36: the top five are above bit 31, so the mask is read as 64 bits.
             let mask = format!("{:x}", 1u64 << (28 + u32::from(slot)));
-            assert_eq!(evaluate_spool_presence(&mask, 32, slot, true), Some(true));
-            assert_eq!(evaluate_spool_presence("1", 32, slot, true), Some(false));
+            assert_eq!(evaluate_spool_presence(&mask, 32, slot), Some(true));
+            assert_eq!(evaluate_spool_presence("1", 32, slot), Some(false));
         }
         assert_eq!(resolve_global_tray_id(32, 9), None);
-        assert_eq!(evaluate_spool_presence("ffffffffff", 32, 9, true), None);
+        assert_eq!(evaluate_spool_presence("ffffffffff", 32, 9), None);
         // 28 + 8 = bit 36 only.
-        assert_eq!(
-            evaluate_spool_presence("1000000000", 32, 8, true),
-            Some(true)
-        );
+        assert_eq!(evaluate_spool_presence("1000000000", 32, 8), Some(true));
         // Unit 31/34 are neither rack unit.
         assert_eq!(resolve_global_tray_id(31, 0), None);
         assert_eq!(resolve_global_tray_id(34, 0), None);
@@ -339,24 +323,24 @@ mod tests {
         for slot in 0..7u8 {
             assert_eq!(resolve_global_tray_id(33, slot), Some(37 + slot));
             let mask = format!("{:x}", 1u64 << (37 + u32::from(slot)));
-            assert_eq!(evaluate_spool_presence(&mask, 33, slot, true), Some(true));
-            assert_eq!(evaluate_spool_presence("1", 33, slot, true), Some(false));
+            assert_eq!(evaluate_spool_presence(&mask, 33, slot), Some(true));
+            assert_eq!(evaluate_spool_presence("1", 33, slot), Some(false));
             assert_eq!(slot_label(33, slot, 2), None);
         }
         assert_eq!(resolve_global_tray_id(33, 7), None);
-        assert_eq!(evaluate_spool_presence("ffffffffffff", 33, 7, true), None);
+        assert_eq!(evaluate_spool_presence("ffffffffffff", 33, 7), None);
         assert_eq!(resolve_printing_global_id(4, Some(0), &[33]), Some(41));
     }
 
     #[test]
     fn test_evaluate_spool_presence_standard() {
         // Hex "f" is binary 1111 -> slots 0, 1, 2, 3 all present on AMS 0
-        assert_eq!(evaluate_spool_presence("0xf", 0, 0, true), Some(true));
-        assert_eq!(evaluate_spool_presence("f", 0, 3, true), Some(true));
+        assert_eq!(evaluate_spool_presence("0xf", 0, 0), Some(true));
+        assert_eq!(evaluate_spool_presence("f", 0, 3), Some(true));
 
         // Hex "2" is binary 0010 -> slot 1 present, slot 0 absent on AMS 0
-        assert_eq!(evaluate_spool_presence("0x2", 0, 0, true), Some(false));
-        assert_eq!(evaluate_spool_presence("0x2", 0, 1, true), Some(true));
+        assert_eq!(evaluate_spool_presence("0x2", 0, 0), Some(false));
+        assert_eq!(evaluate_spool_presence("0x2", 0, 1), Some(true));
     }
 
     #[test]
@@ -365,29 +349,36 @@ mod tests {
         // tray_exist_bits, at bit index 16 + (ams_id - 128) + slot_id, per BambuStudio's
         // DevAms::GetTrayId N3S branch.
         // bit 16 set (0x10000) -> ams_id 128 (offset 0) present
-        assert_eq!(evaluate_spool_presence("10000", 128, 0, true), Some(true));
+        assert_eq!(evaluate_spool_presence("10000", 128, 0), Some(true));
         // bit 16 clear, other bits set -> ams_id 128 absent
-        assert_eq!(evaluate_spool_presence("f", 128, 0, true), Some(false));
+        assert_eq!(evaluate_spool_presence("f", 128, 0), Some(false));
         // bit 23 set (16 + (135-128)) -> ams_id 135 (offset 7) present
-        assert_eq!(evaluate_spool_presence("800000", 135, 0, true), Some(true));
+        assert_eq!(evaluate_spool_presence("800000", 135, 0), Some(true));
         // bit 18 set (16 + (130-128)) -> ams_id 130 present
-        assert_eq!(evaluate_spool_presence("40000", 130, 0, true), Some(true));
-        assert_eq!(evaluate_spool_presence("0", 130, 0, true), Some(false));
+        assert_eq!(evaluate_spool_presence("40000", 130, 0), Some(true));
+        assert_eq!(evaluate_spool_presence("0", 130, 0), Some(false));
         // AMS-HT is single-slot: a non-zero slot would alias a neighbouring unit's bit.
-        assert_eq!(evaluate_spool_presence("f", 135, 9, true), None);
-        assert_eq!(evaluate_spool_presence("20000", 128, 1, true), None);
+        assert_eq!(evaluate_spool_presence("f", 135, 9), None);
+        assert_eq!(evaluate_spool_presence("20000", 128, 1), None);
     }
 
     #[test]
-    fn test_shutdown_telemetry_exception() {
-        // Under normal running, zero mask evaluates to absent
-        assert_eq!(evaluate_spool_presence("0", 0, 0, true), Some(false));
-
-        // If shutdown occurs (power_on_flag = false, mask = 0), ignore the update (None)
-        assert_eq!(evaluate_spool_presence("0", 0, 0, false), None);
-
-        // If mask is non-zero during offline power down, process changes normally
-        assert_eq!(evaluate_spool_presence("2", 0, 1, false), Some(true));
+    fn test_zero_mask_means_every_slot_empty() {
+        for ams_id in [0, 1, 3, 6, 32, 33, 128, 135] {
+            let slots = if ams_id == 32 {
+                9
+            } else if ams_id == 33 {
+                7
+            } else if ams_id >= 128 {
+                1
+            } else {
+                4
+            };
+            for slot in 0..slots {
+                assert_eq!(evaluate_spool_presence("0", ams_id, slot), Some(false));
+            }
+        }
+        assert_eq!(evaluate_spool_presence("2", 0, 1), Some(true));
     }
 
     #[test]
@@ -505,7 +496,7 @@ mod tests {
         assert_eq!(resolve_global_tray_id(128, 1), None);
         assert_eq!(resolve_global_tray_id(135, 3), None);
         assert_eq!(resolve_global_tray_id(130, 255), None);
-        assert_eq!(evaluate_spool_presence("0xffffffff", 128, 1, true), None);
+        assert_eq!(evaluate_spool_presence("0xffffffff", 128, 1), None);
     }
 
     #[test]
@@ -612,17 +603,17 @@ mod tests {
         // Bit 25 set (slot 1 occupied), nothing else.
         let mask = format!("{:x}", 1u32 << 25);
         assert_eq!(
-            evaluate_spool_presence(&mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 1, true),
+            evaluate_spool_presence(&mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 1),
             Some(true)
         );
         assert_eq!(
-            evaluate_spool_presence(&mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 0, true),
+            evaluate_spool_presence(&mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 0),
             Some(false)
         );
         // A bit in the AMS-HT range must not read as an AMS Lite slot.
         let ht_mask = format!("{:x}", 1u32 << 16);
         assert_eq!(
-            evaluate_spool_presence(&ht_mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 0, true),
+            evaluate_spool_presence(&ht_mask, AMS_LITE_ON_A2L_NORMALIZED_ID, 0),
             Some(false)
         );
     }
@@ -669,10 +660,10 @@ mod tests {
     fn test_evaluate_spool_presence_ams_id_out_of_range() {
         // ams_id outside both the standard (0-3) and AMS-HT (128-135) ranges must not
         // panic or wrap into a bogus shift amount — it should cleanly report None.
-        assert_eq!(evaluate_spool_presence("f", 200, 0, true), None);
-        assert_eq!(evaluate_spool_presence("f", 8, 0, true), None);
-        assert_eq!(evaluate_spool_presence("f", 127, 0, true), None);
-        assert_eq!(evaluate_spool_presence("f", 255, 0, true), None);
+        assert_eq!(evaluate_spool_presence("f", 200, 0), None);
+        assert_eq!(evaluate_spool_presence("f", 8, 0), None);
+        assert_eq!(evaluate_spool_presence("f", 127, 0), None);
+        assert_eq!(evaluate_spool_presence("f", 255, 0), None);
     }
 
     #[test]
@@ -680,9 +671,9 @@ mod tests {
         // A valid ams_id (0-3) with tray_id >= 4 must not reach the bit-shift —
         // tray_id comes straight off the wire, so a malformed packet must not panic
         // (debug) or silently wrap into a bogus shift amount (release).
-        assert_eq!(evaluate_spool_presence("f", 0, 4, true), None);
-        assert_eq!(evaluate_spool_presence("f", 3, 32, true), None);
-        assert_eq!(evaluate_spool_presence("f", 0, 255, true), None);
+        assert_eq!(evaluate_spool_presence("f", 0, 4), None);
+        assert_eq!(evaluate_spool_presence("f", 3, 32), None);
+        assert_eq!(evaluate_spool_presence("f", 0, 255), None);
     }
 
     #[test]
@@ -692,11 +683,11 @@ mod tests {
         // AMS 1 slots: bits 4-7 = 0001 (slot 0 present)
         // AMS 2 slots: bits 8-11 = 1111 (all present)
         // AMS 3 slots: bits 12-15 = 1111 (all present)
-        assert_eq!(evaluate_spool_presence("ff10", 0, 0, true), Some(false));
-        assert_eq!(evaluate_spool_presence("ff10", 1, 0, true), Some(true));
-        assert_eq!(evaluate_spool_presence("ff10", 1, 1, true), Some(false));
-        assert_eq!(evaluate_spool_presence("ff10", 2, 0, true), Some(true));
-        assert_eq!(evaluate_spool_presence("ff10", 2, 3, true), Some(true));
+        assert_eq!(evaluate_spool_presence("ff10", 0, 0), Some(false));
+        assert_eq!(evaluate_spool_presence("ff10", 1, 0), Some(true));
+        assert_eq!(evaluate_spool_presence("ff10", 1, 1), Some(false));
+        assert_eq!(evaluate_spool_presence("ff10", 2, 0), Some(true));
+        assert_eq!(evaluate_spool_presence("ff10", 2, 3), Some(true));
     }
 
     #[test]

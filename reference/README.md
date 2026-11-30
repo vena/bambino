@@ -115,7 +115,7 @@ To maintain spec-to-wire alignment across generations, any parsing library, inte
 
 ### [Chapter 5: Physical Material Expansion (AMS, AMS-HT & Spools)](05_materials_ams.md)
 *   **[REF-AMS-DECODE] Section 5.1: Bus Telemetry & Bitmask Parsing**
-    *   Tray presence masks, printer-shutdown telemetry exception, and ams_status combined state bitmask
+    *   Tray presence masks (applied unconditionally), and ams_status combined state bitmask
     *   Incremental telemetry update slot cleansing rules
     *   Symmetrical absent-key empty slot signalling (P1S & A1 Mini)
     *   Multi-AMS local index resolution (`tray_now`)

@@ -319,10 +319,21 @@ pub struct AmsStatusReport {
     /// ([REF-AMS-DECODE]).
     pub tray_reading_bits: Option<String>,
 
-    /// AMS insertion event flag.
+    /// Whether the AMS "read RFID on insert" option is enabled.
+    ///
+    /// BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+    /// to `SetDetectOnInsertEnabled`. `print.cfg` bit 0 carries the same option
+    /// (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not an
+    /// insertion event ([REF-AMS-DECODE]).
     pub insert_flag: Option<bool>,
 
-    /// AMS unit external power state (distinct from printer power; AMS Pro needs external power for drying).
+    /// Whether the AMS "read RFID on startup" option is enabled.
+    ///
+    /// BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+    /// to `SetDetectOnPowerupEnabled`. `print.cfg` bit 1 carries the same option
+    /// (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not a power
+    /// state, and is `false` on a normal idle printer; it does not qualify `tray_exist_bits`
+    /// ([REF-AMS-DECODE]).
     pub power_on_flag: Option<bool>,
 
     /// Calibration tracking ID.

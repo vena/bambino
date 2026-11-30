@@ -477,10 +477,10 @@ fn test_ams_3h_tray_exist_bits_decode_against_28_plus_slot() {
     // "30000000" is bits 28 and 29: slots 0 and 1 are present, slot 2 is not. (Both are loaded
     // in the capture's tray list as well.)
     assert_eq!(ams.ams_exist_bits.as_deref(), Some("2000")); // bit 13
-    assert_eq!(evaluate_spool_presence(bits, 32, 0, true), Some(true));
-    assert_eq!(evaluate_spool_presence(bits, 32, 1, true), Some(true));
-    assert_eq!(evaluate_spool_presence(bits, 32, 2, true), Some(false));
-    assert_eq!(evaluate_spool_presence(bits, 32, 9, true), None);
+    assert_eq!(evaluate_spool_presence(bits, 32, 0), Some(true));
+    assert_eq!(evaluate_spool_presence(bits, 32, 1), Some(true));
+    assert_eq!(evaluate_spool_presence(bits, 32, 2), Some(false));
+    assert_eq!(evaluate_spool_presence(bits, 32, 9), None);
 }
 
 #[test]
