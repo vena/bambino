@@ -281,6 +281,7 @@ struct PrinterTelemetry {
     pub ams_mapping: Vec<i32>,
     pub vt_tray: Option<Box<super::ams::VirtualTray>>,
     pub vir_slot: Option<Vec<super::ams::VirtualTray>>,
+    pub refill_info: Option<Box<super::refill::RefillInfo>>,
     pub device: Option<Box<super::device::DeviceTelemetry>>,
     pub fun: Option<String>,
     pub fun2: Option<String>,
@@ -305,6 +306,8 @@ struct PrinterTelemetry {
     pub gcode_start_time: Option<String>,
     pub cali_version: Option<i32>,
     pub support_flow_calibration: Option<bool>,
+    pub support_filament_remain_edit: Option<bool>,
+    pub support_filament_remain_edit_rfid: Option<bool>,
     pub err: Option<String>,
     pub fail_reason: Option<String>,
     pub canvas_id: Option<String>,
@@ -546,6 +549,13 @@ raw field and re-implementing the decode:
 
   IDEX external spool holder array. Each entry uses the same schema as `VirtualTray`.
 
+- **`refill_info`**: `Option<Box<super::refill::RefillInfo>>`
+
+  The AMS refill groups (`print.RefillInfo`), on firmware whose `fun2` bit 25 is set.
+  
+  A push carrying the key replaces the whole list. Single-source (BambuStudio); the only
+  capture is an empty array from an H3C and a P3C. Prefer [`crate::client::PrinterClient::refill_info`](../../../client/index.md#printerclient), which caches it.
+
 - **`device`**: `Option<Box<super::device::DeviceTelemetry>>`
 
   Device sub-object nested inside pushall `print` envelope on H2/P2/X2 models.
@@ -718,6 +728,26 @@ raw field and re-implementing the decode:
   the `fun` and `home_flag` bits set (`DeviceManager.cpp`) — see
   [`ModelQuirks::pa_calibration_support`](../../../quirks/index.md#modelquirks).
   No capture in this repo carries it.
+
+- **`support_filament_remain_edit`**: `Option<bool>`
+
+  Whether the printer lets a tray's spool weight be edited (`set_filament_weight`).
+  
+  BambuStudio reads it from any `print` message into `m_support_filament_remain_edit`
+  (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
+  fields only when it is set; a Bambu RFID spool also needs
+  [`support_filament_remain_edit_rfid`](#printertelemetry). Read it
+  with [`PrinterClient::filament_weight_edit_support`](../../../client/index.md#printerclient).
+  BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
+  string, like every other boolean here. No capture in this repo carries it.
+
+- **`support_filament_remain_edit_rfid`**: `Option<bool>`
+
+  Whether the printer also lets the weight of a Bambu RFID spool be edited.
+  
+  BambuStudio's `m_support_filament_remain_edit_rfid`, default `false`, read next to
+  [`support_filament_remain_edit`](#printertelemetry); it is the extra
+  capability an RFID spool needs on top of that one (`can_edit_filament_weight`).
 
 - **`err`**: `Option<String>`
 

@@ -449,6 +449,24 @@ Created by [`PrinterClient::capabilities()`](#printerclient). See the
 
   Stored PA (K-value) profile selection for a loaded filament — see [`ModelQuirks::k_profile_selection_support`](../quirks/index.md#modelquirks).
 
+- <span id="capabilities-refill-info-support"></span>`fn refill_info_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the printer reports its AMS refill groups as `print.RefillInfo`, with its provenance.
+
+  Reported by `fun2` bit 25 only, BambuStudio's switch to `RefillVersion::RefillInfo`
+  (`DeviceManager.cpp`, `parse_new_info`). No model rule exists, so nothing reported means
+  `Assumed(false)`, always the case on P1 and A1, which send no `fun2`. Single-source.
+
+- <span id="capabilities-refill-manual-edit-support"></span>`fn refill_manual_edit_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the refill groups may be read through the `refill` command and edited, with its provenance.
+
+  Reported by `fun2` bits 25 and 26 together: BambuStudio's `IsSupportManualEdit` is
+  `RefillInfo` version (bit 25) and the manual-edit bit (26), and every `refill` command it
+  sends, queries included, sits behind it. Nothing reported means `Assumed(false)`.
+  This is what gates [`PrinterClient::refill_query`](#printerclient)
+  and the other `refill_*` methods.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../types/control/index.md#xcammodule), [`Support`](../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../quirks/index.md#modelquirks).
@@ -1431,6 +1449,75 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `255` (unloaded), matching bambuddy (`bambu_mqtt.py`). BambuStudio refuses the
   same case with a dialog (`StatusPanel.cpp`). An unobserved `tray_now` passes.
 
+- <span id="superprinterclient-read-ams-rfid-tags"></span>`async fn read_ams_rfid_tags(&mut self, ams_id: u8) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Asks an AMS 3P to read the RFID tag of every slot now (`ams_get_slots_rfid`, `mode: 1`).
+
+  Only the AMS 3P (unit `33`) is accepted: BambuStudio sends this command only to a
+  `ZMULTI_B` unit, the AMS 3P's type. Other units are read one slot at a time with
+  [`scan_rfid`](#printerclient). On a P3C the AMS 3P reads tags only on request, so this
+  is how a loaded spool's tag is refreshed. The tags arrive in the next AMS push.
+
+  Single-source (BambuStudio's `command_ams_read_all`); no ack evidence, so the command is
+  not ack-correlated and the handle settles on publish. Wire framing is unverified on
+  hardware.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) for any `ams_id` but `33`; nothing is published.
+
+- <span id="superprinterclient-set-ams-user-option"></span>`async fn set_ams_user_option(&mut self, option: AmsUserOption, enabled: bool) -> Result<CommandHandle, Error>` — [`AmsUserOption`](../mqtt/commands/ams/index.md#amsuseroption), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Changes one of the AMS-wide options `ams_user_setting` carries, keeping the other two at their reported values.
+
+  The command always sends all three, so the other two are read from telemetry: the
+  `print.cfg` bit when the printer has sent `cfg` (bit 1 startup, bit 0 insert, bit 17
+  remaining capacity), else the `ams` object's `power_on_flag`, `insert_flag` or
+  `calibrate_remain_flag`. These are BambuStudio's two sources for the same values
+  (`MachineObject::parse_new_info`, `DevFilaSystemParser::ParseV1_0`). The `ams` flags are
+  named for other things elsewhere in this crate; BambuStudio reads them as these options.
+
+  Applies to every AMS (`ams_id: -1`). `filament_tab_auto_read_rfid` is not sent. Single-source
+  (BambuStudio's `command_ams_user_settings`), no ack evidence, wire framing unverified on
+  hardware. Read the result back from telemetry.
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when either of the other two options has not been reported yet:
+  sending a default for it would silently change the user's setting. Poll telemetry first.
+
+- <span id="superprinterclient-filament-tab-auto-read-rfid"></span>`fn filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
+
+  `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
+  option's state, not whether a unit supports it; see
+  [`ams_supports_filament_tab_auto_read_rfid`](#printerclient).
+
+- <span id="superprinterclient-ams-supports-filament-tab-auto-read-rfid"></span>`fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  Whether any reported AMS unit supports the filament-tab auto-read RFID option.
+
+  `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
+  `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
+  (`DevFilaAmsSetting.cpp`) is the same any-unit test.
+
+- <span id="superprinterclient-set-filament-tab-auto-read-rfid"></span>`async fn set_filament_tab_auto_read_rfid(&mut self, enabled: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sets the AMS "filament tab auto read RFID" option, keeping the other three options as reported.
+
+  Sends `ams_user_setting` with the three base options at their reported values (the same
+  sources as [`set_ams_user_option`](#printerclient)) and
+  `filament_tab_auto_read_rfid`, as BambuStudio's `AMSSetting::on_filament_tab_auto_read_rfid`
+  does. Single-source, no ack evidence, wire framing unverified on hardware. Read the result
+  back with [`filament_tab_auto_read_rfid`](#printerclient).
+
+  # Errors
+
+  * [`Error::InvalidState`](../error/index.md#error) when no AMS unit has been reported, or the other three options
+    have not been reported. Poll telemetry first.
+  * [`Error::ModelMismatch`](../error/index.md#error) when units were reported but none has `info` bit 32.
+
 - <span id="superprinterclient-set-tray-filament"></span>`async fn set_tray_filament(&mut self, ams_id: u8, slot_id: u8, filament: FilamentSpec<'_>, details: TrayFilamentDetails<'_>) -> Result<CommandHandle, Error>` — [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec), [`TrayFilamentDetails`](../mqtt/commands/ams/index.md#trayfilamentdetails), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Sets the filament type, colour and nozzle temperature window of an AMS slot or external spool [REF-AMS-MAP].
@@ -1471,6 +1558,54 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or for an invalid
   `details.color`; nothing is published in either case.
+
+- <span id="superprinterclient-set-filament-weight"></span>`async fn set_filament_weight(&mut self, ams_id: u8, slot_id: u8, total: i32, remain: i32) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sets a tray's spool weight and the weight left on it, as BambuStudio's AMS material dialog does.
+
+  Takes the unit and its **local** slot, addressed as [`set_tray_filament`](#printerclient)
+  does.
+
+  * `total`: the full spool weight in grams.
+  * `remain`: the weight left in grams.
+
+  The pair must satisfy BambuStudio's `DevFilamentWeight::Validate`: `remain <= total`, and
+  both `1..=10000`, so a `remain` of `0` is refused. BambuStudio's dialog also caps `remain`
+  at `1000` g on a Bambu RFID spool; that is an input limit, not a rule of the command, and
+  is not enforced here.
+
+  **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
+  [`filament_weight_edit_support`](#printerclient). The printer must
+  report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
+  `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
+  printer that has not reported them is refused too: poll telemetry first. Whether the tray
+  holds a Bambu spool comes from its cached `tag_uid`; an uncached tray counts as not Bambu.
+  Read the result back from the tray's `remain_g` and `tray_weight` in the next AMS push;
+  the ack is not tracked.
+
+  Single-source (BambuStudio's `DevFilaSystem::CtrlSetFilamentWeight`), no ack evidence, wire
+  framing unverified on hardware. For an external spool BambuStudio's choice of `slot_id` is
+  not verified; `0` is sent as for `ams_filament_setting`.
+
+  # Errors
+
+  * [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or a weight pair that
+    breaks a rule above.
+  * [`Error::ModelMismatch`](../error/index.md#error) when the printer reports the needed flag `false`, or has not
+    reported it.
+
+  Nothing is published in any of these cases.
+
+- <span id="superprinterclient-filament-weight-edit-support"></span>`fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
+
+  BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
+  `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
+  non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
+  flag as `false`; that case is [`Support::Assumed`](../quirks/index.md#support)`(false)`, a reported `false` is
+  [`Support::Reported`](../quirks/index.md#support). Reads cached telemetry, so poll it first. This is the check
+  [`set_filament_weight`](#printerclient) applies.
 
 - <span id="superprinterclient-select-k-profile"></span>`async fn select_k_profile(&mut self, ams_id: u8, slot_id: u8, cali_idx: i32, filament_id: &str, nozzle_diameter: &str) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -1579,6 +1714,39 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Idempotent, and reconnectable like [`disconnect_ftps()`](#printerclient):
   `ensure_camera()` never consumes `camera_config` (nothing is moved out of it), so the
   next camera call redials.
+
+- <span id="superprinterclient-set-liveview-camera"></span>`async fn set_liveview_camera(&mut self, camera_id: i32) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Selects which camera the live view shows.
+
+  Read the selection back from `IpcamTelemetry::current_liveview`.
+  **Unverified on hardware.**
+
+  # Errors
+
+  - [`Error::InvalidState`](../error/index.md#error) when the printer has not reported `support_liveview_cams`.
+  - [`Error::InvalidArgument`](../error/index.md#error) when `camera_id` is not in that list.
+
+- <span id="superprinterclient-set-camera-recording"></span>`async fn set_camera_recording(&mut self, camera_id: i32, enabled: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Turns recording on or off for one camera.
+
+  Read the state back from
+  `IpcamTelemetry::enable_record_cams`.
+  **Unverified on hardware.**
+
+  # Errors
+
+  - [`Error::InvalidState`](../error/index.md#error) when the printer has not reported `support_record_cams`.
+  - [`Error::InvalidArgument`](../error/index.md#error) when `camera_id` is not in that list.
+
+- <span id="superprinterclient-set-camera-recording-all"></span>`async fn set_camera_recording_all(&mut self, enabled: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Turns whole-printer camera recording on or off.
+
+  Pairs with `IpcamTelemetry::recording`, which
+  reads `print.ipcam.ipcam_record`. BambuStudio's `command_ipcam_record` sends it with no
+  guard, and so does this. **Unverified on hardware**, and the printer's ack is unverified.
 
 - <span id="superprinterclient-connect-mqtt"></span>`async fn connect_mqtt(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
@@ -2931,6 +3099,193 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Whether sent files are kept on external storage, as last reported (`print.cfg` bit 19).
 
+- <span id="superprinterclient-exchange-hotend"></span>`async fn exchange_hotend(&mut self, from: RackPosition, to: RackPosition) -> Result<CommandHandle, Error>` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Moves a hotend between the toolhead and a rack dock.
+
+  Leaves the printer's own chamber-temperature check on: when the chamber is too hot to take
+  a hotend that still has filament at its inlet, the printer can refuse. Use
+  [`exchange_hotend_skipping_temper_check`](#printerclient) to
+  skip it. BambuStudio's own check before sending (`MachineObject::check_chamber_soft_temp`
+  compares the chamber with the filament's softening temperature from its slicer presets)
+  is not reproduced.
+
+  **Unverified on hardware**, and the printer's ack is unverified.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
+
+  [`Error::InvalidArgument`](../error/index.md#error) when a [`RackPosition::Dock`](../mqtt/commands/rack/index.md#rackposition) is not a dock of this model's rack.
+
+  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy (preparing, slicing, running
+  or paused), when no print state has been observed, or unless the rack has reported status
+  idle. Stricter than BambuStudio, which sends on an unknown rack status: a rack that never
+  reports `device.holder` can't be moved here. Whether the printer is upgrading is not
+  modelled, so that guard of BambuStudio's is not applied.
+
+- <span id="superprinterclient-exchange-hotend-skipping-temper-check"></span>`async fn exchange_hotend_skipping_temper_check(&mut self, from: RackPosition, to: RackPosition) -> Result<CommandHandle, Error>` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Moves a hotend like [`exchange_hotend`](#printerclient) but sends `temper_check: false`.
+
+  **This skips the printer's chamber-temperature check.** That check keeps the printer from
+  taking a hotend with filament at its inlet while the chamber is hot enough to soften the
+  filament. Call this only after the caller has seen the chamber temperature and accepted
+  the risk; BambuStudio sends it only after the user confirms a warning. Same guards and
+  errors as `exchange_hotend`.
+
+- <span id="superprinterclient-move-direct-rack"></span>`async fn move_direct_rack(&mut self, position: DirectRackPosition) -> Result<CommandHandle, Error>` — [`DirectRackPosition`](../mqtt/commands/rack/index.md#directrackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Moves a directly connected hotend rack (H3C, P3C) up, down or to the centre.
+
+  `Centre` is this rack's home. **Unverified on hardware**, and the printer's ack is
+  unverified.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack, or the rack's reported type is
+  not a directly connected one (the H2C's AB rack takes
+  [`move_ab_rack`](#printerclient)).
+
+  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, when the rack
+  type has not been reported (so the meaning of the move is unknown), unless the rack has
+  reported status idle (stricter than BambuStudio, which sends on unknown), or while it is
+  reading hotends.
+
+- <span id="superprinterclient-move-ab-rack"></span>`async fn move_ab_rack(&mut self, position: AbRackPosition) -> Result<CommandHandle, Error>` — [`AbRackPosition`](../mqtt/commands/rack/index.md#abrackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Moves the H2C's AB hotend rack to row A or row B on top, or home.
+
+  **Unverified on hardware**, and the printer's ack is unverified.
+
+  # Errors
+
+  As [`move_direct_rack`](#printerclient), but [`Error::ModelMismatch`](../error/index.md#error) when the
+  reported rack is directly connected.
+
+- <span id="superprinterclient-confirm-rack-hotend"></span>`async fn confirm_rack_hotend(&mut self, dock: u8) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Confirms the information the printer holds for the hotend in rack dock `dock` (counted from 0).
+
+  Unlike the motion commands this is not gated on print or rack state; BambuStudio does not
+  gate it. **Unverified on hardware**, and the printer's ack is unverified.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
+
+  [`Error::InvalidArgument`](../error/index.md#error) when `dock` is not a dock of this model's rack.
+
+- <span id="superprinterclient-confirm-all-rack-hotends"></span>`async fn confirm_all_rack_hotends(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Confirms the information the printer holds for every rack hotend.
+
+  Same errors and caveats as [`confirm_rack_hotend`](#printerclient).
+
+- <span id="superprinterclient-refresh-rack-hotend"></span>`async fn refresh_rack_hotend(&mut self, dock: u8) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Makes the rack re-read the hotend in dock `dock` (counted from 0).
+
+  **Unverified on hardware**, and the printer's ack is unverified.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
+
+  [`Error::InvalidArgument`](../error/index.md#error) when `dock` is not a dock of this model's rack.
+
+  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack
+  has reported status idle (stricter than BambuStudio, which sends on unknown), or when no hotend is reported for that dock, or
+  the reported one is absent or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
+
+- <span id="superprinterclient-refresh-all-rack-hotends"></span>`async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Makes the rack re-read every hotend.
+
+  Applies BambuStudio's `CtrlCanReadAll`. **Unverified on hardware**, and the printer's ack
+  is unverified.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
+
+  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack reports
+  status idle (an absent or unknown status is refused here, as BambuStudio does), unless a
+  hotend is reported on the rack or toolhead, while the extruder is busy loading
+  (`device.extruder.state` bit 19), or while the rack is already reading
+  (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
+  passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
+  modelled, and nor is BambuStudio's `ams_status` main state of filament change, which the
+  client does not cache.
+
+- <span id="superprinterclient-refill-query"></span>`async fn refill_query(&mut self) -> Result<RefillQueryResult, Error>` — [`RefillQueryResult`](../mqtt/commands/ams/index.md#refillqueryresult), [`Error`](../error/index.md#error)
+
+  Asks which slots may start a refill group.
+
+  Only slots the printer reports as blocked are listed in the result; see
+  [`RefillQueryResult`](../mqtt/commands/ams/index.md#refillqueryresult).
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26; [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply
+  arrives; [`Error::ProtocolViolation`](../error/index.md#error) for a refusal or a reply that isn't a query result.
+
+- <span id="superprinterclient-refill-query-next"></span>`async fn refill_query_next(&mut self, to: RefillSlot) -> Result<RefillQueryResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillQueryResult`](../mqtt/commands/ams/index.md#refillqueryresult), [`Error`](../error/index.md#error)
+
+  Asks which slots may still join a refill group once `to` has been picked.
+
+  # Errors
+
+  As [`refill_query`](#printerclient), plus [`Error::InvalidArgument`](../error/index.md#error) for a slot that
+  isn't an AMS slot or external spool; nothing is published then.
+
+- <span id="superprinterclient-refill-edit"></span>`async fn refill_edit(&mut self, slot: RefillSlot, to_slot: RefillSlot, as_head: bool) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
+
+  Links `slot` to `to_slot`, making `slot` the chain's head when `as_head`.
+
+  BambuStudio's conventions: `slot == to_slot` with `as_head` opens a new chain on that slot
+  (see [`refill_create_group`](#printerclient)), `slot == to_slot` without it
+  unlinks the slot ([`refill_remove`](#printerclient)), and two slots with `as_head`
+  false append `to_slot` after `slot`.
+
+  Returns [`RefillResult::Success`](../mqtt/commands/ams/index.md#refillresult) or [`RefillResult::SuccessWithWarning`](../mqtt/commands/ams/index.md#refillresult).
+
+  # Errors
+
+  As [`refill_query_next`](#printerclient).
+
+- <span id="superprinterclient-refill-create-group"></span>`async fn refill_create_group(&mut self, head: RefillSlot, members: &[RefillSlot]) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
+
+  Creates a refill group headed by `head`, with `members` after it.
+
+  With no members this is the single-slot edit BambuStudio's `CtrlCreateGroup` sends; with
+  members, the version 1 edit that creates the whole group in one shot.
+
+  # Errors
+
+  As [`refill_edit`](#printerclient).
+
+- <span id="superprinterclient-refill-remove"></span>`async fn refill_remove(&mut self, slot: RefillSlot) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
+
+  Unlinks `slot` from its refill group.
+
+  # Errors
+
+  As [`refill_edit`](#printerclient).
+
+- <span id="superprinterclient-refill-reset"></span>`async fn refill_reset(&mut self, group_tag: &str) -> Result<RefillResult, Error>` — [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
+
+  Resets the group whose `RefillInfo` `tag` is `group_tag`.
+
+  BambuStudio's comment says a reset drops the manually added members only. Find the tag in
+  [`refill_info()`](#printerclient) via
+  `RefillGroup::tag`.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) for an empty `group_tag` (BambuStudio refuses it too); otherwise as
+  [`refill_query`](#printerclient).
+
 - <span id="superprinterclient-attach-ftps"></span>`async fn attach_ftps(&mut self, ftps_client: FtpsClient<FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer>)` — [`FtpsClient`](../ftps/client/index.md#ftpsclient)
 
   Injects a pre-connected [`FtpsClient`](../ftps/client/index.md#ftpsclient) directly.
@@ -3212,6 +3567,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
   `None` means no telemetry carrying `print.ipcam` has been observed yet.
+
+- <span id="superprinterclient-refill-info"></span>`fn refill_info(&self) -> Option<&RefillInfo>` — [`RefillInfo`](../types/telemetry/refill/index.md#refillinfo)
+
+  Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  `None` means no telemetry carrying `print.RefillInfo` has been observed yet: printers
+  without `fun2` bit 25 never send it, so it is not evidence of there being no groups. See
+  [`Capabilities::refill_info_support`](capabilities/index.md#capabilities). Single-source
+  (BambuStudio); the only capture is an empty array from an H3C and a P3C.
 
 - <span id="superprinterclient-xcam"></span>`fn xcam(&self) -> Option<&XcamTelemetry>` — [`XcamTelemetry`](../types/telemetry/xcam/index.md#xcamtelemetry)
 
@@ -3569,6 +3933,57 @@ Re-exported as `bambino::client::FileKind`.
 
 - <span id="filekind-partialeq-eq"></span>`fn eq(&self, other: &FileKind) -> bool` — [`FileKind`](../file_tunnel/index.md#filekind)
 
+### `AbRackPosition`
+
+```rust
+enum AbRackPosition {
+    Home,
+    ATop,
+    BTop,
+}
+```
+
+A move of the H2C's AB rack, the `action` of `nozzle_holder_ctrl`.
+
+BambuStudio's `DevNozzleRack::RackABPos` plus `CtrlRackPosGoHome`. A directly connected rack
+reads the same `action` numbers differently: see [`DirectRackPosition`](../mqtt/commands/rack/index.md#directrackposition).
+
+#### Variants
+
+- **`Home`**
+
+  Home (`0`).
+
+- **`ATop`**
+
+  Row A on top (`1`).
+
+- **`BTop`**
+
+  Row B on top (`2`).
+
+#### Trait Implementations
+
+##### `impl Clone for AbRackPosition`
+
+- <span id="abrackposition-clone"></span>`fn clone(&self) -> AbRackPosition` — [`AbRackPosition`](../mqtt/commands/rack/index.md#abrackposition)
+
+##### `impl Copy for AbRackPosition`
+
+##### `impl Debug for AbRackPosition`
+
+- <span id="abrackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AbRackPosition`
+
+##### `impl Hash for AbRackPosition`
+
+- <span id="abrackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AbRackPosition`
+
+- <span id="abrackposition-partialeq-eq"></span>`fn eq(&self, other: &AbRackPosition) -> bool` — [`AbRackPosition`](../mqtt/commands/rack/index.md#abrackposition)
+
 ### `AirductMode`
 
 ```rust
@@ -3626,6 +4041,57 @@ offers in `device.airduct.modeList`.
 
 - <span id="airductmode-partialeq-eq"></span>`fn eq(&self, other: &AirductMode) -> bool` — [`AirductMode`](../mqtt/commands/hardware/index.md#airductmode)
 
+### `DirectRackPosition`
+
+```rust
+enum DirectRackPosition {
+    Centre,
+    Up,
+    Down,
+}
+```
+
+A move of a directly connected rack (H3C, P3C), the `action` of `nozzle_holder_ctrl`.
+
+BambuStudio's `DevNozzleRack::DirectRackPos`. The H2C's rack reads the same `action` numbers
+differently: see [`AbRackPosition`](../mqtt/commands/rack/index.md#abrackposition).
+
+#### Variants
+
+- **`Centre`**
+
+  Centre (`0`), which is also this rack's home.
+
+- **`Up`**
+
+  Up (`1`).
+
+- **`Down`**
+
+  Down (`2`).
+
+#### Trait Implementations
+
+##### `impl Clone for DirectRackPosition`
+
+- <span id="directrackposition-clone"></span>`fn clone(&self) -> DirectRackPosition` — [`DirectRackPosition`](../mqtt/commands/rack/index.md#directrackposition)
+
+##### `impl Copy for DirectRackPosition`
+
+##### `impl Debug for DirectRackPosition`
+
+- <span id="directrackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for DirectRackPosition`
+
+##### `impl Hash for DirectRackPosition`
+
+- <span id="directrackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for DirectRackPosition`
+
+- <span id="directrackposition-partialeq-eq"></span>`fn eq(&self, other: &DirectRackPosition) -> bool` — [`DirectRackPosition`](../mqtt/commands/rack/index.md#directrackposition)
+
 ### `IdleIgnoreScope`
 
 ```rust
@@ -3668,6 +4134,58 @@ How long an `idle_ignore` dismissal lasts.
 ##### `impl PartialEq for IdleIgnoreScope`
 
 - <span id="idleignorescope-partialeq-eq"></span>`fn eq(&self, other: &IdleIgnoreScope) -> bool` — [`IdleIgnoreScope`](../mqtt/commands/control/index.md#idleignorescope)
+
+### `RackPosition`
+
+```rust
+enum RackPosition {
+    Toolhead,
+    Dock(u8),
+}
+```
+
+Where a hotend sits for [`NozzleExchangeRequest`](../mqtt/commands/rack/index.md#nozzleexchangerequest): on the toolhead or in a rack dock.
+
+#### Variants
+
+- **`Toolhead`**
+
+  The toolhead, wire value `0`.
+
+- **`Dock`**
+
+  Rack dock `n`, counted from `0`; its wire value is `0x10 + n`.
+
+#### Implementations
+
+- <span id="rackposition-wire"></span>`const fn wire(self) -> u8`
+
+  Returns the wire value: `0` for the toolhead, `0x10 + n` for dock `n`.
+
+  Saturates for a dock number past what a `u8` position holds. The client refuses those
+  before it builds a request.
+
+#### Trait Implementations
+
+##### `impl Clone for RackPosition`
+
+- <span id="rackposition-clone"></span>`fn clone(&self) -> RackPosition` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition)
+
+##### `impl Copy for RackPosition`
+
+##### `impl Debug for RackPosition`
+
+- <span id="rackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackPosition`
+
+##### `impl Hash for RackPosition`
+
+- <span id="rackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RackPosition`
+
+- <span id="rackposition-partialeq-eq"></span>`fn eq(&self, other: &RackPosition) -> bool` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition)
 
 ### `Axis`
 

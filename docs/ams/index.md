@@ -809,7 +809,7 @@ also carries no filament metadata. Some firmware reports a fully populated tray 
 ### `evaluate_spool_presence`
 
 ```rust
-fn evaluate_spool_presence(tray_exist_bits: &str, ams_id: u8, tray_id: u8, power_on_flag: bool) -> Option<bool>
+fn evaluate_spool_presence(tray_exist_bits: &str, ams_id: u8, tray_id: u8) -> Option<bool>
 ```
 
 Evaluates if a physical spool is present in a specific standard AMS slot.
@@ -817,13 +817,10 @@ Evaluates if a physical spool is present in a specific standard AMS slot.
 Standard AMS units contain up to 4 slots. The physical presence is tracked via
 a hexadecimal bitmask string (`tray_exist_bits`).
 
-**The Printer-Shutdown Telemetry Exception [REF-AMS-DECODE]:**
-During printer shutdown sequences, the firmware often emits a final status packet
-where `tray_exist_bits` is `0` and `power_on_flag` is `false`. To prevent downstream
-observers from falsely reporting a cascade of physical "spool removed" events,
-this evaluator returns `None` strictly when both conditions are met. If `power_on_flag`
-is `false` but the parsed bitmask is non-zero, this represents a valid offline state
-and is processed normally.
+**The mask is applied unconditionally [REF-AMS-DECODE]:** a `tray_exist_bits` of `0`
+means every slot is empty, whatever `power_on_flag` says. BambuStudio does the same and
+reads `power_on_flag` only as the user's "read RFID on startup" option, so a shutdown
+packet with a zero mask is not special-cased here.
 
 **AMS-HT units (IDs 128-135) do participate in `tray_exist_bits`, at a fixed offset**
 — BambuStudio's `DevAms::GetTrayId` (`DevFilaSystem.cpp`, `GetTrayId`'s N3S

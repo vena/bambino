@@ -18,6 +18,8 @@ AMS telemetry types (tray slots, units, dry settings, virtual trays).
   - [`AmsDryStatus`](#amsdrystatus)
   - [`AmsDrySubStatus`](#amsdrysubstatus)
   - [`AmsFilamentStep`](#amsfilamentstep)
+  - [`AmsTaskRunStatus`](#amstaskrunstatus)
+  - [`AmsTrayPrintStatus`](#amstrayprintstatus)
   - [`AmsUnitModel`](#amsunitmodel)
   - [`DryBlockReason`](#dryblockreason)
   - [`FilamentSwitchInlet`](#filamentswitchinlet)
@@ -36,6 +38,8 @@ AMS telemetry types (tray slots, units, dry settings, virtual trays).
 | [`AmsDryStatus`](#amsdrystatus) | enum | Drying-cycle state from `info` bits 4–7, BambuStudio's `DevAms::DryStatus` (`DevFilaSystem.h`). |
 | [`AmsDrySubStatus`](#amsdrysubstatus) | enum | Drying sub-state from `info` bits 22–23, BambuStudio's `DevAms::DrySubStatus` (`DevFilaSystem.h`). |
 | [`AmsFilamentStep`](#amsfilamentstep) | enum | Per-slot filament-change step code. |
+| [`AmsTaskRunStatus`](#amstaskrunstatus) | enum | The AMS task run status in bits 0-3 of `ams.stat`. |
+| [`AmsTrayPrintStatus`](#amstrayprintstatus) | enum | What the AMS is doing with a tray, from the tray's `print_status`. |
 | [`AmsUnitModel`](#amsunitmodel) | enum | Which physical AMS accessory is attached, decoded from `info` bits 0–3. |
 | [`DryBlockReason`](#dryblockreason) | enum | Why the firmware will not, or did not, start a drying cycle — one entry of `dry_sf_reason`. |
 | [`FilamentSwitchInlet`](#filamentswitchinlet) | enum | Which Filament Track Switch inlet an AMS unit feeds through. |
@@ -119,6 +123,10 @@ struct AmsStatusReport {
     pub cali_stat: Option<i32>,
     pub calibrate_remain_flag: Option<bool>,
     pub cfs: Option<Vec<AmsFilamentStep>>,
+    pub stat: Option<i32>,
+    pub cfs_m: Option<Vec<Vec<AmsFilamentStep>>>,
+    pub csl: Option<Vec<i32>>,
+    pub cs: Option<Vec<i32>>,
 }
 ```
 
@@ -176,11 +184,22 @@ the intermediate `print.ams` object.
 
 - **`insert_flag`**: `Option<bool>`
 
-  AMS insertion event flag.
+  Whether the AMS "read RFID on insert" option is enabled.
+  
+  BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+  to `SetDetectOnInsertEnabled`. `print.cfg` bit 0 carries the same option
+  (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not an
+  insertion event ([REF-AMS-DECODE]).
 
 - **`power_on_flag`**: `Option<bool>`
 
-  AMS unit external power state (distinct from printer power; AMS Pro needs external power for drying).
+  Whether the AMS "read RFID on startup" option is enabled.
+  
+  BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+  to `SetDetectOnPowerupEnabled`. `print.cfg` bit 1 carries the same option
+  (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not a power
+  state, and is `false` on a normal idle printer; it does not qualify `tray_exist_bits`
+  ([REF-AMS-DECODE]).
 
 - **`cali_id`**: `Option<i32>`
 
@@ -202,7 +221,67 @@ the intermediate `print.ams` object.
   `DevFilaSystem.cpp` (`GetVal<std::vector<DevFilamentStep>>(jj["ams"], "cfs")`);
   consistent with pybambu's `MOCK-X2D.json:184-189` fixture (`"cfs": [2, 9, 5, 7]`).
 
+- **`stat`**: `Option<i32>`
+
+  The AMS-wide status word, read with [`task_run_status`](#amsstatusreport).
+  
+  BambuStudio reads it as an integer (`m_ams_stat`, `DevFilaSystemParser::ParseV1_0`) and
+  decodes only bits 0-3. Not the same field as `print.ams_status` or a nozzle's `stat`.
+
+- **`cfs_m`**: `Option<Vec<Vec<AmsFilamentStep>>>`
+
+  Filament-change steps per changing slot, one row each: the multi-slot counterpart of
+  [`cfs`](#amsstatusreport), with the same step codes. Read it with
+  [`filament_change_steps`](#amsstatusreport).
+  
+  Single-source (BambuStudio's `m_filament_change_steps_multi`, `ParseV1_0`); the only
+  captures (ha-bambulab `MOCK-H3C.json`, `MOCK-P3C.json`) carry `"cfs_m": []`, so no row has
+  been seen on the wire.
+
+- **`csl`**: `Option<Vec<i32>>`
+
+  The slots currently changing filament, as the firmware encodes them; read with
+  [`changing_slots`](#amsstatusreport). Newer firmware's spelling of
+  [`cs`](#amsstatusreport), and BambuStudio prefers it when both are present.
+  
+  Each entry is `ams_id << 8 | slot`. The captures carry `[8192]` (`0x2000`, unit `32` slot
+  `0`) on the H3C and P3C while idle, so that value is observed; BambuStudio's decoding
+  (`DevFilaSystem::DecodeFilamentChangingSlot`) is the rest of the evidence.
+
+- **`cs`**: `Option<Vec<i32>>`
+
+  The older spelling of [`csl`](#amsstatusreport), used when the push has no `csl` key.
+
 #### Implementations
+
+- <span id="amsstatusreport-task-run-status"></span>`fn task_run_status(&self) -> Option<AmsTaskRunStatus>` — [`AmsTaskRunStatus`](#amstaskrunstatus)
+
+  The AMS task run status from bits 0-3 of [`stat`](#amsstatusreport), or `None` before it is reported.
+
+- <span id="amsstatusreport-changing-slot-codes"></span>`fn changing_slot_codes(&self) -> &[i32]`
+
+  The raw `ams_id << 8 | slot` entries of the slots changing filament: [`csl`](#amsstatusreport) when
+  the push carried it, else [`cs`](#amsstatusreport), else none (BambuStudio's `csl`-then-`cs` rule).
+
+- <span id="amsstatusreport-changing-slots"></span>`fn changing_slots(&self) -> Vec<(u8, u8)>`
+
+  The `(ams_id, slot)` of each slot changing filament, in the order the firmware lists them.
+
+  Decodes each entry as BambuStudio's `DecodeFilamentChangingSlot` does: the high byte is the
+  unit and the low byte the slot, and an entry that names no reported tray that way is tried
+  with the bytes swapped. An external spool (`254`/`255`) in the high byte decodes to slot `0`.
+  An entry that matches no reported tray, or is negative, is left out, so the list can be
+  shorter than [`changing_slot_codes`](#amsstatusreport). The unit id is normalized
+  (an A2L-attached AMS Lite is `6`).
+
+- <span id="amsstatusreport-filament-change-steps"></span>`fn filament_change_steps(&self, sub_step: usize) -> &[AmsFilamentStep]` — [`AmsFilamentStep`](#amsfilamentstep)
+
+  The filament-change steps of the change in progress.
+
+  With more than one slot changing and a [`cfs_m`](#amsstatusreport) row for `sub_step` (the
+  printer's current sub-step), that row; otherwise [`cfs`](#amsstatusreport). This is BambuStudio's
+  `DevFilaSystem::GetCurrentFilamentChangeSteps`; it takes the sub-step from the print task,
+  so the caller supplies it.
 
 - <span id="amsstatusreport-units"></span>`fn units(&self) -> &[AmsUnit]` — [`AmsUnit`](#amsunit)
 
@@ -273,6 +352,7 @@ struct AmsTray {
     pub total_len: Option<u32>,
     pub remain_g: Option<i32>,
     pub filament_setting_id: Option<String>,
+    pub print_status: Option<AmsTrayPrintStatus>,
 }
 ```
 
@@ -433,6 +513,15 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   BambuStudio's `DevFilaSystem.cpp` (`filament_setting_id`) and `DevMapping.cpp`
   (commit `d1f121d26`, 2026-06-09), which prefers this field over the coarser
   `filament_id` when auto-matching a spool to a slicer preset.
+
+- **`print_status`**: `Option<AmsTrayPrintStatus>`
+
+  What the AMS is doing with this tray, on firmware that reports it; `None` on older firmware.
+  
+  BambuStudio resets it on every tray push that omits it and never holds it back with the
+  tray's edit hold-off (`ParseAmsTrayInfo`). This crate keeps the last reported value across a
+  push that omits it, like every other tray field, because minimal `{"id":"N"}` pushes are
+  routine.
 
 #### Implementations
 
@@ -622,6 +711,21 @@ Modular standard expansion unit managing up to 4 physical spool slots.
 - <span id="amsunit-parse-info"></span>`fn parse_info(&self) -> Option<u64>`
 
   Parses the hex-encoded `info` bitmask string into an integer.
+
+- <span id="amsunit-supports-filament-tab-auto-read-rfid"></span>`fn supports_filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  Whether the unit supports the filament-tab auto-read RFID option, from `info` bit 32.
+
+  BambuStudio's `DevAms::SupportsFilamentTabAutoReadRfid` (`DevFilaSystem.cpp`, read as
+  `get_flag_bits(info, 32)`). Single-source. `None` when `info` is absent, which means
+  "don't assume support".
+
+- <span id="amsunit-supports-external-rfid-read"></span>`fn supports_external_rfid_read(&self) -> Option<bool>`
+
+  Whether the unit can read an external spool's RFID, from `info` bit 33.
+
+  BambuStudio's `support_read_ext_rfid` (`DevFilaSystem.cpp`, `get_flag_bits(info, 33)`).
+  Single-source. `None` when `info` is absent.
 
 - <span id="amsunit-ams-type"></span>`fn ams_type(&self) -> Option<u8>`
 
@@ -1203,6 +1307,127 @@ the source enum). `Unknown` preserves any other raw value rather than failing to
 ##### `impl Serialize for AmsFilamentStep`
 
 - <span id="amsfilamentstep-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `AmsTaskRunStatus`
+
+```rust
+enum AmsTaskRunStatus {
+    Normal,
+    Abnormal,
+    Unknown(u8),
+}
+```
+
+The AMS task run status in bits 0-3 of `ams.stat`.
+
+Mirrors BambuStudio's `DevAmsTaskRunStatus` (`DeviceCore/DevDefs.h`), which only names `0` and
+`1`; BambuStudio uses `Abnormal` to offer a filament-change retry.
+
+#### Variants
+
+- **`Normal`**
+
+  No fault (value `0`).
+
+- **`Abnormal`**
+
+  The running AMS task faulted (value `1`).
+
+- **`Unknown`**
+
+  Any other value of the four bits, preserved verbatim.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-clone"></span>`fn clone(&self) -> AmsTaskRunStatus` — [`AmsTaskRunStatus`](#amstaskrunstatus)
+
+##### `impl Copy for AmsTaskRunStatus`
+
+##### `impl Debug for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AmsTaskRunStatus`
+
+##### `impl Hash for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-partialeq-eq"></span>`fn eq(&self, other: &AmsTaskRunStatus) -> bool` — [`AmsTaskRunStatus`](#amstaskrunstatus)
+
+### `AmsTrayPrintStatus`
+
+```rust
+enum AmsTrayPrintStatus {
+    Idle,
+    Using,
+    RefillBackup,
+    Unknown(i64),
+}
+```
+
+What the AMS is doing with a tray, from the tray's `print_status`.
+
+Mirrors BambuStudio's `DevAmsTray::PrintStatus` (`DeviceCore/DevFilaSystem.h`), which
+reads the value as an integer and treats a tray that doesn't report it (older firmware) as
+not known, not as `Idle`; that is `None` on [`AmsTray::print_status`](#amstray). BambuStudio's dryer
+logic reads anything but `Idle` as the tray being in use for a print (`DevDryer::IsInPrintUse`).
+Single-source: ha-bambulab's `MOCK-H3C.json` and `MOCK-P3C.json` carry `"print_status": 0`
+on their trays, which fits `Idle` but shows no other value.
+
+#### Variants
+
+- **`Idle`**
+
+  Not in use (wire `0`).
+
+- **`Using`**
+
+  Feeding the print (wire `1`).
+
+- **`RefillBackup`**
+
+  Waiting as a refill backup for another tray (wire `2`).
+
+- **`Unknown`**
+
+  Any other wire value, preserved verbatim.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-clone"></span>`fn clone(&self) -> AmsTrayPrintStatus` — [`AmsTrayPrintStatus`](#amstrayprintstatus)
+
+##### `impl Copy for AmsTrayPrintStatus`
+
+##### `impl Debug for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for AmsTrayPrintStatus`
+
+##### `impl Eq for AmsTrayPrintStatus`
+
+##### `impl Hash for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-partialeq-eq"></span>`fn eq(&self, other: &AmsTrayPrintStatus) -> bool` — [`AmsTrayPrintStatus`](#amstrayprintstatus)
+
+##### `impl Serialize for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
 ### `AmsUnitModel`
 

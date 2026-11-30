@@ -438,6 +438,10 @@ struct AmsStatusReport {
     pub cali_stat: Option<i32>,
     pub calibrate_remain_flag: Option<bool>,
     pub cfs: Option<Vec<AmsFilamentStep>>,
+    pub stat: Option<i32>,
+    pub cfs_m: Option<Vec<Vec<AmsFilamentStep>>>,
+    pub csl: Option<Vec<i32>>,
+    pub cs: Option<Vec<i32>>,
 }
 ```
 
@@ -495,11 +499,22 @@ the intermediate `print.ams` object.
 
 - **`insert_flag`**: `Option<bool>`
 
-  AMS insertion event flag.
+  Whether the AMS "read RFID on insert" option is enabled.
+  
+  BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+  to `SetDetectOnInsertEnabled`. `print.cfg` bit 0 carries the same option
+  (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not an
+  insertion event ([REF-AMS-DECODE]).
 
 - **`power_on_flag`**: `Option<bool>`
 
-  AMS unit external power state (distinct from printer power; AMS Pro needs external power for drying).
+  Whether the AMS "read RFID on startup" option is enabled.
+  
+  BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DeviceCore/DevFilaSystem.cpp`) feeds it
+  to `SetDetectOnPowerupEnabled`. `print.cfg` bit 1 carries the same option
+  (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not a power
+  state, and is `false` on a normal idle printer; it does not qualify `tray_exist_bits`
+  ([REF-AMS-DECODE]).
 
 - **`cali_id`**: `Option<i32>`
 
@@ -521,7 +536,67 @@ the intermediate `print.ams` object.
   `DevFilaSystem.cpp` (`GetVal<std::vector<DevFilamentStep>>(jj["ams"], "cfs")`);
   consistent with pybambu's `MOCK-X2D.json:184-189` fixture (`"cfs": [2, 9, 5, 7]`).
 
+- **`stat`**: `Option<i32>`
+
+  The AMS-wide status word, read with [`task_run_status`](telemetry/ams/index.md#amsstatusreport).
+  
+  BambuStudio reads it as an integer (`m_ams_stat`, `DevFilaSystemParser::ParseV1_0`) and
+  decodes only bits 0-3. Not the same field as `print.ams_status` or a nozzle's `stat`.
+
+- **`cfs_m`**: `Option<Vec<Vec<AmsFilamentStep>>>`
+
+  Filament-change steps per changing slot, one row each: the multi-slot counterpart of
+  [`cfs`](telemetry/ams/index.md#amsstatusreport), with the same step codes. Read it with
+  [`filament_change_steps`](telemetry/ams/index.md#amsstatusreport).
+  
+  Single-source (BambuStudio's `m_filament_change_steps_multi`, `ParseV1_0`); the only
+  captures (ha-bambulab `MOCK-H3C.json`, `MOCK-P3C.json`) carry `"cfs_m": []`, so no row has
+  been seen on the wire.
+
+- **`csl`**: `Option<Vec<i32>>`
+
+  The slots currently changing filament, as the firmware encodes them; read with
+  [`changing_slots`](telemetry/ams/index.md#amsstatusreport). Newer firmware's spelling of
+  [`cs`](telemetry/ams/index.md#amsstatusreport), and BambuStudio prefers it when both are present.
+  
+  Each entry is `ams_id << 8 | slot`. The captures carry `[8192]` (`0x2000`, unit `32` slot
+  `0`) on the H3C and P3C while idle, so that value is observed; BambuStudio's decoding
+  (`DevFilaSystem::DecodeFilamentChangingSlot`) is the rest of the evidence.
+
+- **`cs`**: `Option<Vec<i32>>`
+
+  The older spelling of [`csl`](telemetry/ams/index.md#amsstatusreport), used when the push has no `csl` key.
+
 #### Implementations
+
+- <span id="amsstatusreport-task-run-status"></span>`fn task_run_status(&self) -> Option<AmsTaskRunStatus>` — [`AmsTaskRunStatus`](telemetry/ams/index.md#amstaskrunstatus)
+
+  The AMS task run status from bits 0-3 of [`stat`](telemetry/ams/index.md#amsstatusreport), or `None` before it is reported.
+
+- <span id="amsstatusreport-changing-slot-codes"></span>`fn changing_slot_codes(&self) -> &[i32]`
+
+  The raw `ams_id << 8 | slot` entries of the slots changing filament: [`csl`](telemetry/ams/index.md#amsstatusreport) when
+  the push carried it, else [`cs`](telemetry/ams/index.md#amsstatusreport), else none (BambuStudio's `csl`-then-`cs` rule).
+
+- <span id="amsstatusreport-changing-slots"></span>`fn changing_slots(&self) -> Vec<(u8, u8)>`
+
+  The `(ams_id, slot)` of each slot changing filament, in the order the firmware lists them.
+
+  Decodes each entry as BambuStudio's `DecodeFilamentChangingSlot` does: the high byte is the
+  unit and the low byte the slot, and an entry that names no reported tray that way is tried
+  with the bytes swapped. An external spool (`254`/`255`) in the high byte decodes to slot `0`.
+  An entry that matches no reported tray, or is negative, is left out, so the list can be
+  shorter than [`changing_slot_codes`](telemetry/ams/index.md#amsstatusreport). The unit id is normalized
+  (an A2L-attached AMS Lite is `6`).
+
+- <span id="amsstatusreport-filament-change-steps"></span>`fn filament_change_steps(&self, sub_step: usize) -> &[AmsFilamentStep]` — [`AmsFilamentStep`](telemetry/ams/index.md#amsfilamentstep)
+
+  The filament-change steps of the change in progress.
+
+  With more than one slot changing and a [`cfs_m`](telemetry/ams/index.md#amsstatusreport) row for `sub_step` (the
+  printer's current sub-step), that row; otherwise [`cfs`](telemetry/ams/index.md#amsstatusreport). This is BambuStudio's
+  `DevFilaSystem::GetCurrentFilamentChangeSteps`; it takes the sub-step from the print task,
+  so the caller supplies it.
 
 - <span id="amsstatusreport-units"></span>`fn units(&self) -> &[AmsUnit]` — [`AmsUnit`](telemetry/ams/index.md#amsunit)
 
@@ -592,6 +667,7 @@ struct AmsTray {
     pub total_len: Option<u32>,
     pub remain_g: Option<i32>,
     pub filament_setting_id: Option<String>,
+    pub print_status: Option<AmsTrayPrintStatus>,
 }
 ```
 
@@ -752,6 +828,15 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   BambuStudio's `DevFilaSystem.cpp` (`filament_setting_id`) and `DevMapping.cpp`
   (commit `d1f121d26`, 2026-06-09), which prefers this field over the coarser
   `filament_id` when auto-matching a spool to a slicer preset.
+
+- **`print_status`**: `Option<AmsTrayPrintStatus>`
+
+  What the AMS is doing with this tray, on firmware that reports it; `None` on older firmware.
+  
+  BambuStudio resets it on every tray push that omits it and never holds it back with the
+  tray's edit hold-off (`ParseAmsTrayInfo`). This crate keeps the last reported value across a
+  push that omits it, like every other tray field, because minimal `{"id":"N"}` pushes are
+  routine.
 
 #### Implementations
 
@@ -941,6 +1026,21 @@ Modular standard expansion unit managing up to 4 physical spool slots.
 - <span id="amsunit-parse-info"></span>`fn parse_info(&self) -> Option<u64>`
 
   Parses the hex-encoded `info` bitmask string into an integer.
+
+- <span id="amsunit-supports-filament-tab-auto-read-rfid"></span>`fn supports_filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  Whether the unit supports the filament-tab auto-read RFID option, from `info` bit 32.
+
+  BambuStudio's `DevAms::SupportsFilamentTabAutoReadRfid` (`DevFilaSystem.cpp`, read as
+  `get_flag_bits(info, 32)`). Single-source. `None` when `info` is absent, which means
+  "don't assume support".
+
+- <span id="amsunit-supports-external-rfid-read"></span>`fn supports_external_rfid_read(&self) -> Option<bool>`
+
+  Whether the unit can read an external spool's RFID, from `info` bit 33.
+
+  BambuStudio's `support_read_ext_rfid` (`DevFilaSystem.cpp`, `get_flag_bits(info, 33)`).
+  Single-source. `None` when `info` is absent.
 
 - <span id="amsunit-ams-type"></span>`fn ams_type(&self) -> Option<u8>`
 
@@ -1397,6 +1497,7 @@ struct DeviceTelemetry {
     pub bed_temp: Option<u32>,
     pub aps: Option<AirPurifierTelemetry>,
     pub ht: Option<Box<HtDryerTelemetry>>,
+    pub holder: Option<Box<HolderTelemetry>>,
 }
 ```
 
@@ -1457,6 +1558,12 @@ Appears at two locations on the wire:
   
   BambuStudio treats the object's presence as the module being online
   (`DevDryerMgr::ParseV1_0`). Boxed for stack size, see this directory's `CLAUDE.md`.
+
+- **`holder`**: `Option<Box<HolderTelemetry>>`
+
+  Hotend rack status (H3C, P3C); absent on printers without a rack.
+  
+  Boxed for stack size, see this directory's `CLAUDE.md`.
 
 #### Trait Implementations
 
@@ -1687,6 +1794,12 @@ values > 500 encode `(target << 16) | actual`, values <= 500 are direct actual t
 
 #### Implementations
 
+- <span id="extruderinfo-extrusion-direction"></span>`fn extrusion_direction(&self) -> Option<ExtrusionDirection>` — [`ExtrusionDirection`](telemetry/device/index.md#extrusiondirection)
+
+  Which way the extruder is feeding, from `info` bits 11-12; `None` when `info` is absent.
+
+  BambuStudio's `decode_extrusion_direction` (`DeviceCore/DevExtruderSystem.cpp`).
+
 - <span id="extruderinfo-temperatures"></span>`fn temperatures(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](../client/index.md#heatertemps)
 
   Unpacks the composite `temp`; `None` when it is absent.
@@ -1785,6 +1898,106 @@ Each entry represents an active hardware fault or status indication. Use
 ##### `impl Serialize for HmsEntry`
 
 - <span id="hmsentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `HolderTelemetry`
+
+```rust
+struct HolderTelemetry {
+    pub stat: Option<i32>,
+    pub info: Option<i32>,
+    pub info2: Option<u32>,
+    pub job: Option<i32>,
+    pub step: Option<Vec<i32>>,
+    pub pos: Option<i32>,
+}
+```
+
+Hotend rack state from `device.holder`, per BambuStudio's `DevNozzleRack::ParseRackInfoV1_0`.
+
+Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fields through the accessors.
+
+#### Fields
+
+- **`stat`**: `Option<i32>`
+
+  Rack status code (`stat`): `-1` unknown, else `0..=12`; read it through [`status`](telemetry/device/index.md#holdertelemetry).
+
+- **`info`**: `Option<i32>`
+
+  Calibration status (`info`): `-1` unknown, `0` not calibrated, `1` calibrated.
+  
+  Its presence alone marks the rack as type AB when `info2` is absent.
+
+- **`info2`**: `Option<u32>`
+
+  Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
+
+- **`job`**: `Option<i32>`
+
+  Current rack job code (`job`); `0` means none. Meanings are unrecorded here.
+
+- **`step`**: `Option<Vec<i32>>`
+
+  Job step codes (`step`); BambuStudio keeps only the integer entries.
+
+- **`pos`**: `Option<i32>`
+
+  Rack position (`pos`), which BambuStudio reads only when the rack is not directly connected.
+
+#### Implementations
+
+- <span id="holdertelemetry-status"></span>`fn status(&self) -> RackStatus` — [`RackStatus`](telemetry/device/index.md#rackstatus)
+
+  The rack's operation; [`RackStatus::Unknown`](telemetry/device/index.md#rackstatus) when `stat` is absent or out of range.
+
+- <span id="holdertelemetry-rack-type"></span>`fn rack_type(&self) -> Option<RackType>` — [`RackType`](telemetry/device/index.md#racktype)
+
+  The rack type: `info2` bits 1-4 when `info2` is present, else AB when `info` is.
+
+  `None` when neither is present, or when `info2` carries a type BambuStudio does not define.
+
+- <span id="holdertelemetry-is-calibrated"></span>`fn is_calibrated(&self) -> Option<bool>`
+
+  Whether the rack's hotend docking is calibrated: `info2` bit 0 when present, else `info`.
+
+  `None` when unknown (`info` of `-1`, or neither field present).
+
+- <span id="holdertelemetry-is-direct-connected"></span>`fn is_direct_connected(&self) -> bool`
+
+  Whether the rack is directly connected (type A, B or C), as BambuStudio's `IsDirectConnectedRack`.
+
+  Only a directly connected rack reports hotend temperature state and engagement, and only
+  a rack that is not reports `pos`.
+
+#### Trait Implementations
+
+##### `impl Clone for HolderTelemetry`
+
+- <span id="holdertelemetry-clone"></span>`fn clone(&self) -> HolderTelemetry` — [`HolderTelemetry`](telemetry/device/index.md#holdertelemetry)
+
+##### `impl Debug for HolderTelemetry`
+
+- <span id="holdertelemetry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for HolderTelemetry`
+
+- <span id="holdertelemetry-default"></span>`fn default() -> HolderTelemetry` — [`HolderTelemetry`](telemetry/device/index.md#holdertelemetry)
+
+##### `impl Deserialize<'de> for HolderTelemetry`
+
+- <span id="holdertelemetry-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for HolderTelemetry`
+
+##### `impl Eq for HolderTelemetry`
+
+##### `impl PartialEq for HolderTelemetry`
+
+- <span id="holdertelemetry-partialeq-eq"></span>`fn eq(&self, other: &HolderTelemetry) -> bool` — [`HolderTelemetry`](telemetry/device/index.md#holdertelemetry)
+
+##### `impl Serialize for HolderTelemetry`
+
+- <span id="holdertelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
 ### `HtDryerTelemetry`
 
@@ -1909,6 +2122,11 @@ struct IpcamTelemetry {
     pub resolution: Option<String>,
     pub tutk_server: Option<String>,
     pub rtsp_url: Option<String>,
+    pub current_liveview: Option<i32>,
+    pub support_liveview_cams: Option<Vec<i32>>,
+    pub support_record_cams: Option<Vec<i32>>,
+    pub enable_record_cams: Option<Vec<i32>>,
+    pub cam_present: Option<Vec<i32>>,
 }
 ```
 
@@ -1949,6 +2167,32 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
 - **`rtsp_url`**: `Option<String>`
 
   RTSP streaming URL (e.g. `"rtsps://192.168.1.64/streaming/live/1"`).
+
+- **`current_liveview`**: `Option<i32>`
+
+  The camera the live view currently shows, an integer id (4 and 5 on printers with a
+  birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
+  
+  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+
+- **`support_liveview_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras the live view can show (`support_liveview_cams`).
+
+- **`support_record_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras that can record (`support_record_cams`).
+
+- **`enable_record_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras currently recording (`enable_record_cams`).
+
+- **`cam_present`**: `Option<Vec<i32>>`
+
+  Ids of the cameras the printer reports as fitted (`cam_present`), kept as the raw list.
+  
+  ha-bambulab's H3C capture shows an id list (`[1, 4]`), not a bitmask or a count.
+  BambuStudio never reads this field, so its meaning is unverified.
 
 #### Implementations
 
@@ -2085,6 +2329,7 @@ struct NozzleCollection {
     pub state: Option<u32>,
     pub src_id: Option<u32>,
     pub tar_id: Option<u32>,
+    pub hc: Option<u32>,
 }
 ```
 
@@ -2122,6 +2367,62 @@ Wrap block holding nozzle characteristics.
 - **`tar_id`**: `Option<u32>`
 
   Tool-change target nozzle ID.
+
+- **`hc`**: `Option<u32>`
+
+  Bitmask of hotends whose tool is connected, indexed by [`NozzleInfo::addr_id`](telemetry/device/index.md#nozzleinfo) (`hc`).
+  
+  BambuStudio reads it into `DevNozzle::m_hc_state` (`DevNozzleSystemParser::ParseV2_0`).
+  Read it through [`is_tool_lost_in_holder`](telemetry/device/index.md#nozzlecollection).
+
+#### Implementations
+
+- <span id="nozzlecollection-is-present"></span>`fn is_present(&self, nozzle: &NozzleInfo) -> Option<bool>` — [`NozzleInfo`](telemetry/device/index.md#nozzleinfo)
+
+  Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`](telemetry/device/index.md#nozzleinfo).
+
+  `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+  default of present; this accessor leaves that choice to the caller.
+
+- <span id="nozzlecollection-is-tool-lost-in-holder"></span>`fn is_tool_lost_in_holder(&self, nozzle: &NozzleInfo) -> bool` — [`NozzleInfo`](telemetry/device/index.md#nozzleinfo)
+
+  Whether `nozzle`'s tool is connected but its hotend is gone (`hc` bit set, `exist` bit clear).
+
+  BambuStudio's `DevNozzle::IsToolLostInHolder` is `m_hc_state && !m_is_exist`, and both
+  default to `true` when the push omits `hc`, `addr_id` or `exist`. This returns `false` in
+  those cases instead, so a push that never carried the rack fields cannot report a lost tool.
+
+- <span id="nozzlecollection-filament-engagement-of"></span>`fn filament_engagement_of(&self, nozzle: &NozzleInfo) -> FilamentEngagement` — [`NozzleInfo`](telemetry/device/index.md#nozzleinfo), [`FilamentEngagement`](telemetry/device/index.md#filamentengagement)
+
+  `nozzle`'s filament engagement, `None` for a hotend that is not present.
+
+  Applies BambuStudio's `DevNozzle::GetFilamentEngagementStatus` rule that an empty
+  position reads [`FilamentEngagement::None`](telemetry/device/index.md#filamentengagement). With `exist` absent the hotend counts as
+  present, as in BambuStudio.
+
+- <span id="nozzlecollection-rack-reading-count"></span>`fn rack_reading_count(&self) -> Option<u8>`
+
+  Number of hotends the rack is reading, `state` bits 4-7; `0` when idle.
+
+  BambuStudio's `DevNozzleSystem::m_reading_count`. Non-zero means a read is in progress.
+
+- <span id="nozzlecollection-reading-index"></span>`fn reading_index(&self) -> Option<u8>`
+
+  Index of the hotend being read, `state` bits 8-11 (`m_reading_idx`).
+
+- <span id="nozzlecollection-reading-nozzle-flag"></span>`fn reading_nozzle_flag(&self) -> Option<u8>`
+
+  Raw reading-target byte, `state` bits 13-20 (`m_reading_nozzle_id_flag`).
+
+  `0` means no read, `0xFF` means every hotend, and any other value is the
+  position id (`0x10 + addr_id`) of the one hotend being read. It is a position id, not a
+  bitmask. See [`is_being_read`](telemetry/device/index.md#nozzlecollection).
+
+- <span id="nozzlecollection-is-being-read"></span>`fn is_being_read(&self, nozzle: &NozzleInfo) -> bool` — [`NozzleInfo`](telemetry/device/index.md#nozzleinfo)
+
+  Whether `nozzle` is being read: the target byte is `0xFF` or its position id.
+
+  BambuStudio's `DevicePageHotendSlotStateResolver::ResolveOpState`.
 
 #### Trait Implementations
 
@@ -2164,6 +2465,8 @@ struct NozzleInfo {
     pub snow: Option<u32>,
     pub addr_id: Option<u32>,
     pub bind_ams: Option<Vec<u32>>,
+    pub temp: Option<u32>,
+    pub c_t: Option<u32>,
 }
 ```
 
@@ -2301,7 +2604,45 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   (`_collect_mapping_hotend_item_candidates`, `DevMapping.cpp`); no capture with a non-empty
   one exists, so that part of the port is untested against hardware.
 
+- **`temp`**: `Option<u32>`
+
+  Packed hotend temperature: bits 0-15 current, bits 16-31 target, in °C.
+  
+  Rack hotends send it always packed, never as a plain actual. Read it through
+  [`temperatures`](telemetry/device/index.md#nozzleinfo).
+
+- **`c_t`**: `Option<u32>`
+
+  Hotend switch count (`c_t`): how many times this hotend has been swapped in.
+
 #### Implementations
+
+- <span id="nozzleinfo-temperatures"></span>`fn temperatures(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](../client/index.md#heatertemps)
+
+  The hotend's current and target temperature, unpacked from [`temp`](telemetry/device/index.md#nozzleinfo).
+
+  BambuStudio's `DevNozzleSystemParser::ParseV2_0` splits it into 16-bit halves with no
+  threshold, unlike [`unpack_temperature`](telemetry/index.md#unpack-temperature), which treats a value up to 500 as an actual
+  reading only. The two agree for any real reading, since a non-zero target puts the raw
+  value above 65535.
+
+- <span id="nozzleinfo-switch-count"></span>`fn switch_count(&self) -> Option<u32>`
+
+  How many times this hotend has been swapped in, from [`c_t`](telemetry/device/index.md#nozzleinfo).
+
+- <span id="nozzleinfo-rack-temperature-state"></span>`fn rack_temperature_state(&self) -> Option<RackHotendTempState>` — [`RackHotendTempState`](telemetry/device/index.md#rackhotendtempstate)
+
+  The rack hotend's temperature state, `stat` bits 3-4; `None` when `stat` is absent.
+
+  BambuStudio reads it only when the rack is directly connected
+  ([`HolderTelemetry::is_direct_connected`](telemetry/device/index.md#holdertelemetry)) and ignores it otherwise, so gate on that.
+
+- <span id="nozzleinfo-filament-engagement"></span>`fn filament_engagement(&self) -> FilamentEngagement` — [`FilamentEngagement`](telemetry/device/index.md#filamentengagement)
+
+  Filament engagement at the inlet, `stat` bits 6-8; [`FilamentEngagement::None`](telemetry/device/index.md#filamentengagement) when `stat` is absent.
+
+  BambuStudio's `DevNozzle::GetFilamentEngagementStatus` also reports none for a hotend that
+  is not present; use [`NozzleCollection::filament_engagement_of`](telemetry/device/index.md#nozzlecollection) for that.
 
 - <span id="nozzleinfo-current-ams-slot"></span>`fn current_ams_slot(&self) -> Option<(u8, u8)>`
 
@@ -2460,6 +2801,7 @@ struct PrinterTelemetry {
     pub ams_mapping: Vec<i32>,
     pub vt_tray: Option<Box<super::ams::VirtualTray>>,
     pub vir_slot: Option<Vec<super::ams::VirtualTray>>,
+    pub refill_info: Option<Box<super::refill::RefillInfo>>,
     pub device: Option<Box<super::device::DeviceTelemetry>>,
     pub fun: Option<String>,
     pub fun2: Option<String>,
@@ -2484,6 +2826,8 @@ struct PrinterTelemetry {
     pub gcode_start_time: Option<String>,
     pub cali_version: Option<i32>,
     pub support_flow_calibration: Option<bool>,
+    pub support_filament_remain_edit: Option<bool>,
+    pub support_filament_remain_edit_rfid: Option<bool>,
     pub err: Option<String>,
     pub fail_reason: Option<String>,
     pub canvas_id: Option<String>,
@@ -2725,6 +3069,13 @@ raw field and re-implementing the decode:
 
   IDEX external spool holder array. Each entry uses the same schema as `VirtualTray`.
 
+- **`refill_info`**: `Option<Box<super::refill::RefillInfo>>`
+
+  The AMS refill groups (`print.RefillInfo`), on firmware whose `fun2` bit 25 is set.
+  
+  A push carrying the key replaces the whole list. Single-source (BambuStudio); the only
+  capture is an empty array from an H3C and a P3C. Prefer [`crate::client::PrinterClient::refill_info`](../client/index.md#printerclient), which caches it.
+
 - **`device`**: `Option<Box<super::device::DeviceTelemetry>>`
 
   Device sub-object nested inside pushall `print` envelope on H2/P2/X2 models.
@@ -2897,6 +3248,26 @@ raw field and re-implementing the decode:
   the `fun` and `home_flag` bits set (`DeviceManager.cpp`) — see
   [`ModelQuirks::pa_calibration_support`](../quirks/index.md#modelquirks).
   No capture in this repo carries it.
+
+- **`support_filament_remain_edit`**: `Option<bool>`
+
+  Whether the printer lets a tray's spool weight be edited (`set_filament_weight`).
+  
+  BambuStudio reads it from any `print` message into `m_support_filament_remain_edit`
+  (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
+  fields only when it is set; a Bambu RFID spool also needs
+  [`support_filament_remain_edit_rfid`](telemetry/report/index.md#printertelemetry). Read it
+  with [`PrinterClient::filament_weight_edit_support`](../client/index.md#printerclient).
+  BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
+  string, like every other boolean here. No capture in this repo carries it.
+
+- **`support_filament_remain_edit_rfid`**: `Option<bool>`
+
+  Whether the printer also lets the weight of a Bambu RFID spool be edited.
+  
+  BambuStudio's `m_support_filament_remain_edit_rfid`, default `false`, read next to
+  [`support_filament_remain_edit`](telemetry/report/index.md#printertelemetry); it is the extra
+  capability an RFID spool needs on top of that one (`can_edit_filament_weight`).
 
 - **`err`**: `Option<String>`
 
@@ -3110,6 +3481,396 @@ raw field and re-implementing the decode:
 ##### `impl Serialize for PrinterTelemetry`
 
 - <span id="printertelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillColor`
+
+```rust
+struct RefillColor {
+    pub col: Vec<String>,
+    pub ctype: Option<i32>,
+}
+```
+
+The colour a group's filament is reported in (`RefillInfo[].color`).
+
+#### Fields
+
+- **`col`**: `Vec<String>`
+
+  Colour strings, as the printer sends them (BambuStudio keeps every string entry).
+
+- **`ctype`**: `Option<i32>`
+
+  The colour type, as the printer sends it; BambuStudio ignores one outside its own `DevFilaColorType` range.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillColor`
+
+- <span id="refillcolor-clone"></span>`fn clone(&self) -> RefillColor` — [`RefillColor`](telemetry/refill/index.md#refillcolor)
+
+##### `impl Debug for RefillColor`
+
+- <span id="refillcolor-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for RefillColor`
+
+- <span id="refillcolor-default"></span>`fn default() -> RefillColor` — [`RefillColor`](telemetry/refill/index.md#refillcolor)
+
+##### `impl Deserialize<'de> for RefillColor`
+
+- <span id="refillcolor-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillColor`
+
+##### `impl Eq for RefillColor`
+
+##### `impl PartialEq for RefillColor`
+
+- <span id="refillcolor-partialeq-eq"></span>`fn eq(&self, other: &RefillColor) -> bool` — [`RefillColor`](telemetry/refill/index.md#refillcolor)
+
+##### `impl Serialize for RefillColor`
+
+- <span id="refillcolor-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillGroup`
+
+```rust
+struct RefillGroup {
+    pub chain_fila: Option<String>,
+    pub tag: Option<String>,
+    pub color: Option<RefillColor>,
+    pub nozzle: Option<RefillNozzle>,
+    pub spool: Vec<RefillSpool>,
+}
+```
+
+One refill group, an element of `print.RefillInfo`.
+
+Every field degrades to absent when it has the wrong type, as BambuStudio's parser does.
+
+#### Fields
+
+- **`chain_fila`**: `Option<String>`
+
+  The filament id the chain is for (`chain_fila`, e.g. `"GFA00"`).
+
+- **`tag`**: `Option<String>`
+
+  The printer's identity for the chain, the `group_tag` a reset names (e.g. `"GFA00_2_1_C12E1FFF_H_0.4"` in BambuStudio's header comment).
+
+- **`color`**: `Option<RefillColor>`
+
+  The filament colour.
+
+- **`nozzle`**: `Option<RefillNozzle>`
+
+  The nozzle the chain is tied to, reported on printers with a nozzle rack.
+
+- **`spool`**: `Vec<RefillSpool>`
+
+  The slots in the chain, in the order the printer lists them.
+
+#### Implementations
+
+- <span id="refillgroup-slots"></span>`fn slots(&self) -> impl Iterator<Item = RefillSlot> + '_` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+  The chain's slots in the printer's order, skipping any entry without a `pos`.
+
+- <span id="refillgroup-head"></span>`fn head(&self) -> Option<RefillSlot>` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+  The slot the printer feeds from first: the first one listed.
+
+  **Inferred.** `RefillInfo` marks no head; BambuStudio creates a group with its first slot
+  as `to_pos` and lists the rest after it (`CtrlCreateGroup`), and its group builder
+  iterates `spool` in order, but no parser or capture states that the first entry is the head.
+
+- <span id="refillgroup-members"></span>`fn members(&self) -> impl Iterator<Item = RefillSlot> + '_` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+  Every slot after the [`head`](telemetry/refill/index.md#refillgroup), in the printer's order.
+
+- <span id="refillgroup-contains"></span>`fn contains(&self, slot: RefillSlot) -> bool` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+  Whether `slot` is in the chain.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillGroup`
+
+- <span id="refillgroup-clone"></span>`fn clone(&self) -> RefillGroup` — [`RefillGroup`](telemetry/refill/index.md#refillgroup)
+
+##### `impl Debug for RefillGroup`
+
+- <span id="refillgroup-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for RefillGroup`
+
+- <span id="refillgroup-default"></span>`fn default() -> RefillGroup` — [`RefillGroup`](telemetry/refill/index.md#refillgroup)
+
+##### `impl Deserialize<'de> for RefillGroup`
+
+- <span id="refillgroup-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillGroup`
+
+##### `impl PartialEq for RefillGroup`
+
+- <span id="refillgroup-partialeq-eq"></span>`fn eq(&self, other: &RefillGroup) -> bool` — [`RefillGroup`](telemetry/refill/index.md#refillgroup)
+
+##### `impl Serialize for RefillGroup`
+
+- <span id="refillgroup-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillInfo`
+
+```rust
+struct RefillInfo {
+    pub groups: Vec<RefillGroup>,
+}
+```
+
+The printer's refill groups, `print.RefillInfo`.
+
+A push carrying the key **replaces** the whole list, as BambuStudio's `ParseRefillInfo` does
+(an empty or non-array value clears it); a push without the key leaves it alone. The wire
+value is a bare array, so this serializes as one.
+
+#### Fields
+
+- **`groups`**: `Vec<RefillGroup>`
+
+  The groups, in the printer's order. An element that is not an object is dropped.
+
+#### Implementations
+
+- <span id="refillinfo-group-of"></span>`fn group_of(&self, slot: RefillSlot) -> Option<&RefillGroup>` — [`RefillSlot`](telemetry/refill/index.md#refillslot), [`RefillGroup`](telemetry/refill/index.md#refillgroup)
+
+  The group `slot` belongs to, if any.
+
+- <span id="refillinfo-group-by-tag"></span>`fn group_by_tag(&self, tag: &str) -> Option<&RefillGroup>` — [`RefillGroup`](telemetry/refill/index.md#refillgroup)
+
+  The group whose `tag` is `tag`, the value a reset takes as its `group_tag`.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillInfo`
+
+- <span id="refillinfo-clone"></span>`fn clone(&self) -> RefillInfo` — [`RefillInfo`](telemetry/refill/index.md#refillinfo)
+
+##### `impl Debug for RefillInfo`
+
+- <span id="refillinfo-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for RefillInfo`
+
+- <span id="refillinfo-default"></span>`fn default() -> RefillInfo` — [`RefillInfo`](telemetry/refill/index.md#refillinfo)
+
+##### `impl Deserialize<'de> for RefillInfo`
+
+- <span id="refillinfo-deserialize"></span>`fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, <D as >::Error>`
+
+##### `impl DeserializeOwned for RefillInfo`
+
+##### `impl PartialEq for RefillInfo`
+
+- <span id="refillinfo-partialeq-eq"></span>`fn eq(&self, other: &RefillInfo) -> bool` — [`RefillInfo`](telemetry/refill/index.md#refillinfo)
+
+##### `impl Serialize for RefillInfo`
+
+- <span id="refillinfo-serialize"></span>`fn serialize<S: Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
+
+### `RefillNozzle`
+
+```rust
+struct RefillNozzle {
+    pub dia: Option<f64>,
+    pub vol: Option<String>,
+}
+```
+
+The nozzle a group is tied to (`RefillInfo[].nozzle`).
+
+#### Fields
+
+- **`dia`**: `Option<f64>`
+
+  The nozzle diameter in hundredths of a millimetre; read it with [`diameter_mm`](telemetry/refill/index.md#refillnozzle).
+
+- **`vol`**: `Option<String>`
+
+  The flow type letter: `S`, `H`, `U`, `T` or `E` (BambuStudio's `parse_refill_nozzle_flow_type`); anything else it reads as absent.
+
+#### Implementations
+
+- <span id="refillnozzle-diameter-mm"></span>`fn diameter_mm(&self) -> Option<f64>`
+
+  The nozzle diameter in millimetres.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillNozzle`
+
+- <span id="refillnozzle-clone"></span>`fn clone(&self) -> RefillNozzle` — [`RefillNozzle`](telemetry/refill/index.md#refillnozzle)
+
+##### `impl Debug for RefillNozzle`
+
+- <span id="refillnozzle-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for RefillNozzle`
+
+- <span id="refillnozzle-default"></span>`fn default() -> RefillNozzle` — [`RefillNozzle`](telemetry/refill/index.md#refillnozzle)
+
+##### `impl Deserialize<'de> for RefillNozzle`
+
+- <span id="refillnozzle-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillNozzle`
+
+##### `impl PartialEq for RefillNozzle`
+
+- <span id="refillnozzle-partialeq-eq"></span>`fn eq(&self, other: &RefillNozzle) -> bool` — [`RefillNozzle`](telemetry/refill/index.md#refillnozzle)
+
+##### `impl Serialize for RefillNozzle`
+
+- <span id="refillnozzle-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillSlot`
+
+```rust
+struct RefillSlot {
+    pub ams_id: u8,
+    pub slot_id: u8,
+}
+```
+
+One AMS slot as the refill protocol addresses it: `pos = (ams_id << 8) | slot_id`.
+
+Both the `refill` command and `RefillInfo.spool[].pos` use this packing (BambuStudio
+`encode_slot_pos`, `DevFilaAutoRefillMgrCtrl.cpp`, and `parse_refill_slot`,
+`DevFilaAutoRefillMgr.cpp`). An external spool holder is `(ams_id, 0)`: BambuStudio's
+`sGetRefillIndexMap` builds `{virtual_tray_id, 0}` for it.
+
+#### Fields
+
+- **`ams_id`**: `u8`
+
+  The AMS unit id, or an external spool holder id.
+
+- **`slot_id`**: `u8`
+
+  The slot within the unit; `0` for an external spool holder.
+
+#### Implementations
+
+- <span id="refillslot-new"></span>`const fn new(ams_id: u8, slot_id: u8) -> Self`
+
+  Builds a slot from its unit id and slot index.
+
+- <span id="refillslot-pos"></span>`const fn pos(self) -> u16`
+
+  The packed `pos` the wire carries, `(ams_id << 8) | slot_id`.
+
+  Packs the ids as given. The A2L-attached AMS Lite's physical `16` is the caller's to
+  supply; [`PrinterClient`](../client/index.md#printerclient) methods translate it.
+
+- <span id="refillslot-from-pos"></span>`const fn from_pos(pos: u32) -> Self`
+
+  Unpacks a wire `pos`, keeping only its low two bytes as BambuStudio does.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillSlot`
+
+- <span id="refillslot-clone"></span>`fn clone(&self) -> RefillSlot` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+##### `impl Copy for RefillSlot`
+
+##### `impl Debug for RefillSlot`
+
+- <span id="refillslot-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillSlot`
+
+- <span id="refillslot-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillSlot`
+
+##### `impl Eq for RefillSlot`
+
+##### `impl Hash for RefillSlot`
+
+- <span id="refillslot-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RefillSlot`
+
+- <span id="refillslot-partialeq-eq"></span>`fn eq(&self, other: &RefillSlot) -> bool` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+##### `impl Serialize for RefillSlot`
+
+- <span id="refillslot-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillSpool`
+
+```rust
+struct RefillSpool {
+    pub pos: Option<u32>,
+    pub ext: Option<i32>,
+}
+```
+
+One member of a refill group, as `RefillInfo[].spool[]` carries it.
+
+#### Fields
+
+- **`pos`**: `Option<u32>`
+
+  The packed slot, `(ams_id << 8) | slot_id`; decode it with [`slot`](telemetry/refill/index.md#refillspool).
+
+- **`ext`**: `Option<i32>`
+
+  `0` for a link the printer made, `1` for one a user added; decode it with [`origin`](telemetry/refill/index.md#refillspool).
+
+#### Implementations
+
+- <span id="refillspool-slot"></span>`fn slot(&self) -> Option<RefillSlot>` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
+
+  The slot, with the A2L-attached AMS Lite's physical `16` normalized to the crate's `6`.
+
+  `None` when the entry has no `pos`, which BambuStudio skips.
+
+- <span id="refillspool-origin"></span>`fn origin(&self) -> Option<RefillOrigin>` — [`RefillOrigin`](telemetry/refill/index.md#refillorigin)
+
+  Who made the link, `None` for an absent `ext` or one that is neither `0` nor `1`.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillSpool`
+
+- <span id="refillspool-clone"></span>`fn clone(&self) -> RefillSpool` — [`RefillSpool`](telemetry/refill/index.md#refillspool)
+
+##### `impl Debug for RefillSpool`
+
+- <span id="refillspool-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for RefillSpool`
+
+- <span id="refillspool-default"></span>`fn default() -> RefillSpool` — [`RefillSpool`](telemetry/refill/index.md#refillspool)
+
+##### `impl Deserialize<'de> for RefillSpool`
+
+- <span id="refillspool-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillSpool`
+
+##### `impl Eq for RefillSpool`
+
+##### `impl PartialEq for RefillSpool`
+
+- <span id="refillspool-partialeq-eq"></span>`fn eq(&self, other: &RefillSpool) -> bool` — [`RefillSpool`](telemetry/refill/index.md#refillspool)
+
+##### `impl Serialize for RefillSpool`
+
+- <span id="refillspool-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
 ### `TelemetryReport`
 
@@ -4702,6 +5463,127 @@ the source enum). `Unknown` preserves any other raw value rather than failing to
 
 - <span id="amsfilamentstep-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `AmsTaskRunStatus`
+
+```rust
+enum AmsTaskRunStatus {
+    Normal,
+    Abnormal,
+    Unknown(u8),
+}
+```
+
+The AMS task run status in bits 0-3 of `ams.stat`.
+
+Mirrors BambuStudio's `DevAmsTaskRunStatus` (`DeviceCore/DevDefs.h`), which only names `0` and
+`1`; BambuStudio uses `Abnormal` to offer a filament-change retry.
+
+#### Variants
+
+- **`Normal`**
+
+  No fault (value `0`).
+
+- **`Abnormal`**
+
+  The running AMS task faulted (value `1`).
+
+- **`Unknown`**
+
+  Any other value of the four bits, preserved verbatim.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-clone"></span>`fn clone(&self) -> AmsTaskRunStatus` — [`AmsTaskRunStatus`](telemetry/ams/index.md#amstaskrunstatus)
+
+##### `impl Copy for AmsTaskRunStatus`
+
+##### `impl Debug for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AmsTaskRunStatus`
+
+##### `impl Hash for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsTaskRunStatus`
+
+- <span id="amstaskrunstatus-partialeq-eq"></span>`fn eq(&self, other: &AmsTaskRunStatus) -> bool` — [`AmsTaskRunStatus`](telemetry/ams/index.md#amstaskrunstatus)
+
+### `AmsTrayPrintStatus`
+
+```rust
+enum AmsTrayPrintStatus {
+    Idle,
+    Using,
+    RefillBackup,
+    Unknown(i64),
+}
+```
+
+What the AMS is doing with a tray, from the tray's `print_status`.
+
+Mirrors BambuStudio's `DevAmsTray::PrintStatus` (`DeviceCore/DevFilaSystem.h`), which
+reads the value as an integer and treats a tray that doesn't report it (older firmware) as
+not known, not as `Idle`; that is `None` on [`AmsTray::print_status`](telemetry/ams/index.md#amstray). BambuStudio's dryer
+logic reads anything but `Idle` as the tray being in use for a print (`DevDryer::IsInPrintUse`).
+Single-source: ha-bambulab's `MOCK-H3C.json` and `MOCK-P3C.json` carry `"print_status": 0`
+on their trays, which fits `Idle` but shows no other value.
+
+#### Variants
+
+- **`Idle`**
+
+  Not in use (wire `0`).
+
+- **`Using`**
+
+  Feeding the print (wire `1`).
+
+- **`RefillBackup`**
+
+  Waiting as a refill backup for another tray (wire `2`).
+
+- **`Unknown`**
+
+  Any other wire value, preserved verbatim.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-clone"></span>`fn clone(&self) -> AmsTrayPrintStatus` — [`AmsTrayPrintStatus`](telemetry/ams/index.md#amstrayprintstatus)
+
+##### `impl Copy for AmsTrayPrintStatus`
+
+##### `impl Debug for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for AmsTrayPrintStatus`
+
+##### `impl Eq for AmsTrayPrintStatus`
+
+##### `impl Hash for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-partialeq-eq"></span>`fn eq(&self, other: &AmsTrayPrintStatus) -> bool` — [`AmsTrayPrintStatus`](telemetry/ams/index.md#amstrayprintstatus)
+
+##### `impl Serialize for AmsTrayPrintStatus`
+
+- <span id="amstrayprintstatus-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `AmsUnitModel`
 
 ```rust
@@ -4842,6 +5724,99 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
 
 - <span id="amsunitmodel-partialeq-eq"></span>`fn eq(&self, other: &AmsUnitModel) -> bool` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
 
+### `ExtrusionDirection`
+
+```rust
+enum ExtrusionDirection {
+    Idle,
+    Extruding,
+    Retracting,
+    Unknown,
+}
+```
+
+An extruder's feed direction, from `device.extruder.info[].info` bits 11-12.
+
+#### Variants
+
+- **`Idle`**
+
+  Not feeding (`0`).
+
+- **`Extruding`**
+
+  Feeding forward (`1`).
+
+- **`Retracting`**
+
+  Feeding backward (`2`).
+
+- **`Unknown`**
+
+  Any other value (`3`).
+
+#### Trait Implementations
+
+##### `impl Clone for ExtrusionDirection`
+
+- <span id="extrusiondirection-clone"></span>`fn clone(&self) -> ExtrusionDirection` — [`ExtrusionDirection`](telemetry/device/index.md#extrusiondirection)
+
+##### `impl Copy for ExtrusionDirection`
+
+##### `impl Debug for ExtrusionDirection`
+
+- <span id="extrusiondirection-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for ExtrusionDirection`
+
+##### `impl PartialEq for ExtrusionDirection`
+
+- <span id="extrusiondirection-partialeq-eq"></span>`fn eq(&self, other: &ExtrusionDirection) -> bool` — [`ExtrusionDirection`](telemetry/device/index.md#extrusiondirection)
+
+### `FilamentEngagement`
+
+```rust
+enum FilamentEngagement {
+    None,
+    Suspect,
+    Engaged,
+}
+```
+
+Whether filament is engaged at a hotend's inlet, from `device.nozzle.info[].stat` bits 6-8.
+
+#### Variants
+
+- **`None`**
+
+  No filament, or a value BambuStudio does not name.
+
+- **`Suspect`**
+
+  Filament may be engaged (`1`).
+
+- **`Engaged`**
+
+  Filament is engaged (`2`).
+
+#### Trait Implementations
+
+##### `impl Clone for FilamentEngagement`
+
+- <span id="filamentengagement-clone"></span>`fn clone(&self) -> FilamentEngagement` — [`FilamentEngagement`](telemetry/device/index.md#filamentengagement)
+
+##### `impl Copy for FilamentEngagement`
+
+##### `impl Debug for FilamentEngagement`
+
+- <span id="filamentengagement-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for FilamentEngagement`
+
+##### `impl PartialEq for FilamentEngagement`
+
+- <span id="filamentengagement-partialeq-eq"></span>`fn eq(&self, other: &FilamentEngagement) -> bool` — [`FilamentEngagement`](telemetry/device/index.md#filamentengagement)
+
 ### `NozzleFlow`
 
 ```rust
@@ -4959,6 +5934,253 @@ What a `device.nozzle.info[]` entry is, from its `type`.
 ##### `impl PartialEq for NozzleTool`
 
 - <span id="nozzletool-partialeq-eq"></span>`fn eq(&self, other: &NozzleTool) -> bool` — [`NozzleTool`](telemetry/device/index.md#nozzletool)
+
+### `RackHotendTempState`
+
+```rust
+enum RackHotendTempState {
+    Idle,
+    Heating,
+    Keeping,
+    Cooling,
+}
+```
+
+A rack hotend's temperature state, from `device.nozzle.info[].stat` bits 3-4.
+
+#### Variants
+
+- **`Idle`**
+
+  Not heating (`0`).
+
+- **`Heating`**
+
+  Heating up (`1`).
+
+- **`Keeping`**
+
+  Holding its target (`2`).
+
+- **`Cooling`**
+
+  Cooling down (`3`).
+
+#### Trait Implementations
+
+##### `impl Clone for RackHotendTempState`
+
+- <span id="rackhotendtempstate-clone"></span>`fn clone(&self) -> RackHotendTempState` — [`RackHotendTempState`](telemetry/device/index.md#rackhotendtempstate)
+
+##### `impl Copy for RackHotendTempState`
+
+##### `impl Debug for RackHotendTempState`
+
+- <span id="rackhotendtempstate-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackHotendTempState`
+
+##### `impl PartialEq for RackHotendTempState`
+
+- <span id="rackhotendtempstate-partialeq-eq"></span>`fn eq(&self, other: &RackHotendTempState) -> bool` — [`RackHotendTempState`](telemetry/device/index.md#rackhotendtempstate)
+
+### `RackStatus`
+
+```rust
+enum RackStatus {
+    Unknown,
+    Idle,
+    HotendCentre,
+    ToolheadCentre,
+    CalibrateHotendRack,
+    WaitHotendHeating,
+    CutMaterial,
+    UnlockHotend,
+    LiftHotendRack,
+    PlaceHotend,
+    PickHotend,
+    LockHotend,
+    Move,
+    HotendInfoRefresh,
+}
+```
+
+A hotend rack's operation, from `device.holder.stat`.
+
+BambuStudio's `DevNozzleRack::RackStatus` (`RACK_STATUS_*`, `DevNozzleRack.h`).
+
+#### Variants
+
+- **`Unknown`**
+
+  Absent, `-1`, or out of range.
+
+- **`Idle`**
+
+  Idle (`0`).
+
+- **`HotendCentre`**
+
+  Hotend rack moving to centre (`1`).
+
+- **`ToolheadCentre`**
+
+  Toolhead moving to centre (`2`).
+
+- **`CalibrateHotendRack`**
+
+  Calibrating the hotend rack (`3`).
+
+- **`WaitHotendHeating`**
+
+  Waiting for a hotend to heat (`4`).
+
+- **`CutMaterial`**
+
+  Cutting material (`5`).
+
+- **`UnlockHotend`**
+
+  Unlocking a hotend (`6`).
+
+- **`LiftHotendRack`**
+
+  Lifting the hotend rack (`7`).
+
+- **`PlaceHotend`**
+
+  Placing a hotend (`8`).
+
+- **`PickHotend`**
+
+  Picking a hotend (`9`).
+
+- **`LockHotend`**
+
+  Locking a hotend (`10`).
+
+- **`Move`**
+
+  Moving (`11`).
+
+- **`HotendInfoRefresh`**
+
+  Refreshing hotend information (`12`).
+
+#### Implementations
+
+- <span id="rackstatus-from-wire"></span>`const fn from_wire(code: i32) -> Self`
+
+  Decodes `holder.stat`; `-1` and every value outside `0..=12` are [`RackStatus::Unknown`](telemetry/device/index.md#rackstatus).
+
+#### Trait Implementations
+
+##### `impl Clone for RackStatus`
+
+- <span id="rackstatus-clone"></span>`fn clone(&self) -> RackStatus` — [`RackStatus`](telemetry/device/index.md#rackstatus)
+
+##### `impl Copy for RackStatus`
+
+##### `impl Debug for RackStatus`
+
+- <span id="rackstatus-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackStatus`
+
+##### `impl PartialEq for RackStatus`
+
+- <span id="rackstatus-partialeq-eq"></span>`fn eq(&self, other: &RackStatus) -> bool` — [`RackStatus`](telemetry/device/index.md#rackstatus)
+
+### `RackType`
+
+```rust
+enum RackType {
+    Ab,
+    A,
+    B,
+    C,
+}
+```
+
+A hotend rack's type, from `device.holder`.
+
+BambuStudio's `DevNozzleRack::RackType`. `A` and `B` are the racks that are directly
+connected, paired with the `ZMULTI_A` (AMS 3H) and `ZMULTI_B` AMS types.
+
+#### Variants
+
+- **`Ab`**
+
+  The AB rack (`0`), which also reads as this when only `info` is present.
+
+- **`A`**
+
+  Rack type A (`1`).
+
+- **`B`**
+
+  Rack type B (`2`).
+
+- **`C`**
+
+  Rack type C (`3`).
+
+#### Trait Implementations
+
+##### `impl Clone for RackType`
+
+- <span id="racktype-clone"></span>`fn clone(&self) -> RackType` — [`RackType`](telemetry/device/index.md#racktype)
+
+##### `impl Copy for RackType`
+
+##### `impl Debug for RackType`
+
+- <span id="racktype-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackType`
+
+##### `impl PartialEq for RackType`
+
+- <span id="racktype-partialeq-eq"></span>`fn eq(&self, other: &RackType) -> bool` — [`RackType`](telemetry/device/index.md#racktype)
+
+### `RefillOrigin`
+
+```rust
+enum RefillOrigin {
+    Auto,
+    Manual,
+}
+```
+
+Whether a refill link was made by the printer or by hand.
+
+#### Variants
+
+- **`Auto`**
+
+  The printer linked the slot itself (`ext` `0`).
+
+- **`Manual`**
+
+  A user added the slot (`ext` `1`).
+
+#### Trait Implementations
+
+##### `impl Clone for RefillOrigin`
+
+- <span id="refillorigin-clone"></span>`fn clone(&self) -> RefillOrigin` — [`RefillOrigin`](telemetry/refill/index.md#refillorigin)
+
+##### `impl Copy for RefillOrigin`
+
+##### `impl Debug for RefillOrigin`
+
+- <span id="refillorigin-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillOrigin`
+
+##### `impl PartialEq for RefillOrigin`
+
+- <span id="refillorigin-partialeq-eq"></span>`fn eq(&self, other: &RefillOrigin) -> bool` — [`RefillOrigin`](telemetry/refill/index.md#refillorigin)
 
 ### `SdcardState`
 

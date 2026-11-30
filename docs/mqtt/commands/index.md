@@ -23,12 +23,15 @@ Handles complex polymorphic rules such as the string-vs-array mapping schemas fo
 
 - [Modules](#modules)
   - [`ams`](ams/index.md)
+  - [`camera`](#camera)
   - [`control`](control/index.md)
   - [`gcode`](gcode/index.md)
   - [`hardware`](hardware/index.md)
   - [`print_job`](print_job/index.md)
+  - [`rack`](rack/index.md)
   - [`status`](status/index.md)
 - [Types](#types)
+  - [`Camera`](#camera)
   - [`ClampedTaskId`](#clampedtaskid)
   - [`Info`](#info)
   - [`Print`](#print)
@@ -36,17 +39,21 @@ Handles complex polymorphic rules such as the string-vs-array mapping schemas fo
   - [`System`](#system)
   - [`Xcam`](#xcam)
 - [Functions](#functions)
+- [Constants](#constants)
 
 ## Quick Reference
 
 | Item | Kind | Description |
 |------|------|-------------|
 | [`ams`](ams/index.md) | mod | AMS-related MQTT command payloads (filament change, drying, RFID scan, settings). |
+| [`camera`](#camera) | mod | Multi-camera commands, published under the `camera` envelope rather than `print`. |
 | [`control`](control/index.md) | mod | Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration). |
 | [`gcode`](gcode/index.md) | mod | G-code dispatch command payload. |
 | [`hardware`](hardware/index.md) | mod | Hardware control commands (LEDs, fans, airduct mode, buzzer, `print_option` settings). |
 | [`print_job`](print_job/index.md) | mod | Print job dispatch (file selection, AMS material mapping, plate/timelapse config). |
+| [`rack`](rack/index.md) | mod | Hotend rack control commands (`nozzle_exchange`, `nozzle_holder_ctrl`, `nozzle_info_confirm`, `holder_nozzle_refresh`). |
 | [`status`](status/index.md) | mod | Status query commands (pushall, get_version, get_access_code). |
+| [`Camera`](#camera) | struct | The `camera` namespace envelope a command payload is published in. |
 | [`ClampedTaskId`](#clampedtaskid) | struct | A task or sequence id already reduced into the range firmware accepts (below `i32::MAX`). |
 | [`Info`](#info) | struct | The `info` namespace envelope a command payload is published in. |
 | [`Print`](#print) | struct | The `print` namespace envelope a command payload is published in. |
@@ -57,10 +64,12 @@ Handles complex polymorphic rules such as the string-vs-array mapping schemas fo
 ## Modules
 
 - [`ams`](ams/index.md) — AMS-related MQTT command payloads (filament change, drying, RFID scan, settings).
+- [`camera`](camera/index.md) — Multi-camera commands, published under the `camera` envelope rather than `print`.
 - [`control`](control/index.md) — Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration).
 - [`gcode`](gcode/index.md) — G-code dispatch command payload.
 - [`hardware`](hardware/index.md) — Hardware control commands (LEDs, fans, airduct mode, buzzer, `print_option` settings).
 - [`print_job`](print_job/index.md) — Print job dispatch (file selection, AMS material mapping, plate/timelapse config).
+- [`rack`](rack/index.md) — Hotend rack control commands (`nozzle_exchange`, `nozzle_holder_ctrl`, `nozzle_info_confirm`,
 - [`status`](status/index.md) — Status query commands (pushall, get_version, get_access_code).
 
 
@@ -286,6 +295,306 @@ One slot of a [`MultiSlotAmsChangeFilamentRequest`](ams/index.md#multislotamscha
 ##### `impl Serialize for MultiSlotChangeEntry`
 
 - <span id="multislotchangeentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillBlocked`
+
+```rust
+struct RefillBlocked {
+    pub pos: i64,
+    pub block: i64,
+}
+```
+
+One entry of a query reply's `blocked` array.
+
+#### Fields
+
+- **`pos`**: `i64`
+
+  The packed slot, `(ams_id << 8) | slot_id`.
+
+- **`block`**: `i64`
+
+  The block code; `0` means available.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlocked`
+
+- <span id="refillblocked-clone"></span>`fn clone(&self) -> RefillBlocked` — [`RefillBlocked`](ams/index.md#refillblocked)
+
+##### `impl Copy for RefillBlocked`
+
+##### `impl Debug for RefillBlocked`
+
+- <span id="refillblocked-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillBlocked`
+
+- <span id="refillblocked-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillBlocked`
+
+##### `impl Eq for RefillBlocked`
+
+##### `impl PartialEq for RefillBlocked`
+
+- <span id="refillblocked-partialeq-eq"></span>`fn eq(&self, other: &RefillBlocked) -> bool` — [`RefillBlocked`](ams/index.md#refillblocked)
+
+### `RefillPayload`
+
+```rust
+struct RefillPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub version: i32,
+    pub refill_command: i32,
+    pub group_tag: Option<String>,
+    pub pos: Option<RefillPos>,
+    pub to_pos: Option<u16>,
+    pub as_head: Option<bool>,
+}
+```
+
+Reads or edits the AMS refill groups, whichever the `refill_command` selects.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"refill"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire, which pairs the reply with it.
+
+- **`version`**: `i32`
+
+  `0`, or `1` for the one-shot group edit.
+
+- **`refill_command`**: `i32`
+
+  `1` reset, `3` edit, `5` query, `6` query next.
+
+- **`group_tag`**: `Option<String>`
+
+  The group to reset (reset only).
+
+- **`pos`**: `Option<RefillPos>`
+
+  The slot to move (edit), or the group's other members (version 1 edit).
+
+- **`to_pos`**: `Option<u16>`
+
+  The slot to link `pos` to (edit), the group's head (version 1 edit), or the slot picked so far (query next).
+
+- **`as_head`**: `Option<bool>`
+
+  Whether `pos` becomes the chain's head (edit only).
+
+#### Trait Implementations
+
+##### `impl Clone for RefillPayload`
+
+- <span id="refillpayload-clone"></span>`fn clone(&self) -> RefillPayload` — [`RefillPayload`](ams/index.md#refillpayload)
+
+##### `impl Debug for RefillPayload`
+
+- <span id="refillpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for RefillPayload`
+
+- <span id="refillpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillQueryResult`
+
+```rust
+struct RefillQueryResult {
+    pub result: RefillResult,
+    pub blocked: Vec<RefillQuerySlot>,
+}
+```
+
+What a query or query-next reply says, decoded.
+
+Only slots the printer reported as blocked are listed; every other slot is available.
+BambuStudio seeds its own result with every slot of the AMS units it knows and drops a
+`blocked` entry for a slot outside them; this type has no such list, so it keeps every entry.
+
+#### Fields
+
+- **`result`**: `RefillResult`
+
+  The reply's verdict, [`RefillResult::Success`](ams/index.md#refillresult) or [`RefillResult::SuccessWithWarning`](ams/index.md#refillresult).
+
+- **`blocked`**: `Vec<RefillQuerySlot>`
+
+  The blocked slots.
+
+#### Implementations
+
+- <span id="refillqueryresult-blocks-of"></span>`fn blocks_of(&self, slot: RefillSlot) -> &[RefillBlockCode]` — [`RefillSlot`](../../types/telemetry/refill/index.md#refillslot), [`RefillBlockCode`](ams/index.md#refillblockcode)
+
+  The reasons `slot` is blocked, empty when it is available.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillQueryResult`
+
+- <span id="refillqueryresult-clone"></span>`fn clone(&self) -> RefillQueryResult` — [`RefillQueryResult`](ams/index.md#refillqueryresult)
+
+##### `impl Debug for RefillQueryResult`
+
+- <span id="refillqueryresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillQueryResult`
+
+##### `impl PartialEq for RefillQueryResult`
+
+- <span id="refillqueryresult-partialeq-eq"></span>`fn eq(&self, other: &RefillQueryResult) -> bool` — [`RefillQueryResult`](ams/index.md#refillqueryresult)
+
+### `RefillQuerySlot`
+
+```rust
+struct RefillQuerySlot {
+    pub slot: crate::types::telemetry::RefillSlot,
+    pub blocks: Vec<RefillBlockCode>,
+}
+```
+
+A slot a query reported as blocked, with every distinct reason the printer gave.
+
+#### Fields
+
+- **`slot`**: `crate::types::telemetry::RefillSlot`
+
+  The slot, the A2L-attached AMS Lite normalized to id `6`.
+
+- **`blocks`**: `Vec<RefillBlockCode>`
+
+  The reasons, in the order reported.
+
+#### Implementations
+
+- <span id="refillqueryslot-level"></span>`fn level(&self) -> RefillBlockLevel` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+  The most severe level among the reasons.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillQuerySlot`
+
+- <span id="refillqueryslot-clone"></span>`fn clone(&self) -> RefillQuerySlot` — [`RefillQuerySlot`](ams/index.md#refillqueryslot)
+
+##### `impl Debug for RefillQuerySlot`
+
+- <span id="refillqueryslot-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillQuerySlot`
+
+##### `impl PartialEq for RefillQuerySlot`
+
+- <span id="refillqueryslot-partialeq-eq"></span>`fn eq(&self, other: &RefillQuerySlot) -> bool` — [`RefillQuerySlot`](ams/index.md#refillqueryslot)
+
+### `RefillReply`
+
+```rust
+struct RefillReply {
+    pub command: String,
+    pub sequence_id: String,
+    pub refill_command: Option<i32>,
+    pub result: Option<i32>,
+    pub blocked: Vec<RefillBlocked>,
+}
+```
+
+The `print` object of a `refill` reply.
+
+#### Fields
+
+- **`command`**: `String`
+
+  Wire command name, `"refill"`.
+
+- **`sequence_id`**: `String`
+
+  The request's `sequence_id`, which pairs the reply with it.
+
+- **`refill_command`**: `Option<i32>`
+
+  The `refill_command` the reply answers; BambuStudio requires `5` or `6` before reading a query's `blocked`.
+
+- **`result`**: `Option<i32>`
+
+  The integer verdict; decode it with [`result_code`](ams/index.md#refillreply).
+  
+  Read through the crate's permissive integer reader, which also takes a decimal string;
+  BambuStudio accepts only a JSON integer.
+
+- **`blocked`**: `Vec<RefillBlocked>`
+
+  A query's blocked slots; an entry that isn't an object with integer `pos` and `block` is dropped, as BambuStudio does.
+
+#### Implementations
+
+- <span id="refillreply-result-code"></span>`fn result_code(&self) -> Option<RefillResult>` — [`RefillResult`](ams/index.md#refillresult)
+
+  The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
+
+- <span id="refillreply-query-result"></span>`fn query_result(&self) -> Option<RefillQueryResult>` — [`RefillQueryResult`](ams/index.md#refillqueryresult)
+
+  Decodes a query or query-next reply's `blocked` array, as BambuStudio's `ParseQueryResult` does.
+
+  `None` unless `refill_command` is `5` or `6` and `result` is a success. An entry with a
+  `pos` outside `0..=65535` or a `block` of `0` or outside `i32` is dropped.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillReply`
+
+- <span id="refillreply-clone"></span>`fn clone(&self) -> RefillReply` — [`RefillReply`](ams/index.md#refillreply)
+
+##### `impl Debug for RefillReply`
+
+- <span id="refillreply-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillReply`
+
+- <span id="refillreply-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillReply`
+
+### `RefillResponse`
+
+```rust
+struct RefillResponse {
+    pub print: RefillReply,
+}
+```
+
+A `refill` reply, the whole `print` message.
+
+#### Fields
+
+- **`print`**: `RefillReply`
+
+  The reply's `print` object.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillResponse`
+
+- <span id="refillresponse-clone"></span>`fn clone(&self) -> RefillResponse` — [`RefillResponse`](ams/index.md#refillresponse)
+
+##### `impl Debug for RefillResponse`
+
+- <span id="refillresponse-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillResponse`
+
+- <span id="refillresponse-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillResponse`
 
 ### `TrayFilamentDetails<'a>`
 
@@ -1164,6 +1473,54 @@ defaults for calibration flags.
 
 - <span id="printjobconfig-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
+### `Camera<P>`
+
+```rust
+struct Camera<P> {
+    pub camera: P,
+}
+```
+
+The `camera` namespace envelope a command payload is published in.
+
+#### Fields
+
+- **`camera`**: `P`
+
+  The payload, serialized under `camera`.
+
+#### Implementations
+
+- <span id="camera-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="camera-new"></span>`fn new(camera_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a `change_liveview_cam_idx` request.
+
+- <span id="camera-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="camera-per-camera"></span>`fn per_camera(camera_id: i32, enable: bool, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a per-camera `ipcam_record_set` request.
+
+- <span id="camera-whole-printer"></span>`fn whole_printer(enable: bool, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a whole-printer `ipcam_record_set` request, without `camera_id`.
+
+#### Trait Implementations
+
+##### `impl<P: clone::Clone> Clone for Camera<P>`
+
+- <span id="camera-clone"></span>`fn clone(&self) -> Camera<P>` — [`Camera`](#camera)
+
+##### `impl<P: fmt::Debug> Debug for Camera<P>`
+
+- <span id="camera-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl<P> Serialize for Camera<P>`
+
+- <span id="camera-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `ClampedTaskId`
 
 ```rust
@@ -1448,6 +1805,56 @@ The `print` namespace envelope a command payload is published in.
 
 - <span id="print-const-command"></span>`const COMMAND: &'static str`
 
+- <span id="print-new"></span>`fn new(ams_id: i32, slot_id: i32, total: i32, remain: i32, sequence_id: impl Into<ClampedTaskId>) -> Result<Self, Error>` — [`ClampedTaskId`](#clampedtaskid), [`Error`](../../error/index.md#error)
+
+  Builds a `set_filament_weight` request after BambuStudio's `DevFilamentWeight::Validate`.
+
+  The rules, in BambuStudio's order: `remain` must not exceed `total`; `remain` and `total`
+  must each be `1..=10000` ([`FILAMENT_WEIGHT_MIN_GRAMS`](ams/index.md#filament-weight-min-grams)..=[`FILAMENT_WEIGHT_MAX_GRAMS`](ams/index.md#filament-weight-max-grams)).
+  BambuStudio drops an invalid pair without sending, and so does this.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) for a pair that breaks a rule above.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-read-all"></span>`fn read_all(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request reading every slot of the unit at `ams_id` now (`mode: 1`).
+
+  This is `command_ams_read_all(ams_id, 1)`, which BambuStudio's device page and its
+  "Sync machine info" refresh send to each AMS 3P unit.
+
+- <span id="print-auto-refresh"></span>`fn auto_refresh(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds the automatic refresh request, `mode: 0`, as `DevAmsRfidRefreshCtrl::PublishAutoRefresh` sends.
+
+  BambuStudio sends it only to an AMS 3P whose `info` bit 32 is set, when its
+  "filament tab auto read RFID" option is on and the printer is idle.
+
+- <span id="print-probe"></span>`fn probe(ams_id: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds the probe, `mode: 0` with `try: true`, as `DevAmsRfidRefreshCtrl::PublishProbe` sends.
+
+  BambuStudio reads the reply's `result` (`"success"` means a refresh is needed, `"fail"`
+  that none is) and ignores anything else.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-new"></span>`fn new(startup_read_option: bool, tray_read_option: bool, calibrate_remain_flag: bool, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request setting the three base options, leaving `filament_tab_auto_read_rfid` off the wire.
+
+- <span id="print-with-filament-tab-auto-read-rfid"></span>`fn with_filament_tab_auto_read_rfid(self, enabled: bool) -> Self`
+
+  Adds `filament_tab_auto_read_rfid`, which BambuStudio sends only for that checkbox.
+
+  Which units honour it is `info` bit 32 of the AMS unit (`DevAms::SupportsFilamentTabAutoReadRfid`);
+  the printer-wide `print.cfg` bit 54 reports its current value, not support.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
 - <span id="print-load"></span>`fn load(ams_id: u8, slot_id: u8, temps: ChangeTemps, extruder_id: Option<u8>, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ChangeTemps`](ams/index.md#changetemps), [`ClampedTaskId`](#clampedtaskid)
 
   Builds a request loading slot `slot_id` of the unit at wire address `ams_id`.
@@ -1553,6 +1960,37 @@ The `print` namespace envelope a command payload is published in.
 
   Mirrors BambuStudio's `DevDryer::CtrlStopDrying` (`DevDryer.cpp`): every field
   but the unit and mode zeroed.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-reset"></span>`fn reset(group_tag: &str, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a reset of the group named `group_tag` (`RefillInfo[].tag`).
+
+  BambuStudio's comment says it drops the manually added members only, keeping the ones
+  the printer linked itself.
+
+- <span id="print-edit"></span>`fn edit(pos: RefillSlot, to_pos: RefillSlot, as_head: bool, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`RefillSlot`](../../types/telemetry/refill/index.md#refillslot), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds an edit linking `pos` to `to_pos`, making `pos` the chain's head when `as_head`.
+
+  BambuStudio's conventions (`DevFilaAutoRefillMgr`): `pos == to_pos` with `as_head` opens a
+  new chain on that slot, `pos == to_pos` without it unlinks the slot, and `as_head` false
+  with two slots appends `to_pos` after `pos`.
+
+- <span id="print-edit-by-queue"></span>`fn edit_by_queue(head: RefillSlot, members: &[RefillSlot], sequence_id: impl Into<ClampedTaskId>) -> Self` — [`RefillSlot`](../../types/telemetry/refill/index.md#refillslot), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds the version 1 edit that creates a group in one shot: `head` in `to_pos`, `members` in a `pos` array.
+
+  BambuStudio's `CtrlEditByQuene` (its spelling), used for a group of more than one slot.
+
+- <span id="print-query"></span>`fn query(sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds the query for the slots that may start a group.
+
+- <span id="print-query-next"></span>`fn query_next(to: RefillSlot, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`RefillSlot`](../../types/telemetry/refill/index.md#refillslot), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds the query for the slots that may join a group once `to` has been picked.
 
 - <span id="print-new"></span>`fn new(command: StandardCommand, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`StandardCommand`](control/index.md#standardcommand), [`ClampedTaskId`](#clampedtaskid)
 
@@ -1740,6 +2178,50 @@ The `print` namespace envelope a command payload is published in.
   BambuStudio's `CtrlGetAutoNozzleMappingV0`. Nothing is sent when no `<nozzle>` is on the
   right extruder (`extruder_id` 2), or when the AMS mapping is empty. A filament id outside
   `1..=32` is left out of `ams_mapping` and `fila_info`, and out of `filament_seq`.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-new"></span>`fn new(from: RackPosition, to: RackPosition, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`RackPosition`](rack/index.md#rackposition), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a `nozzle_exchange` request that leaves the printer's chamber-temperature check on.
+
+- <span id="print-new-skipping-temper-check"></span>`fn new_skipping_temper_check(from: RackPosition, to: RackPosition, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`RackPosition`](rack/index.md#rackposition), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a `nozzle_exchange` request carrying `temper_check: false`.
+
+  That skips the printer's own check that the chamber is cool enough to take a hotend that
+  still has filament at its inlet. BambuStudio sends it only after the user has confirmed
+  past its own warning.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-direct"></span>`fn direct(position: DirectRackPosition, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`DirectRackPosition`](rack/index.md#directrackposition), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request to move a directly connected rack (H3C, P3C).
+
+- <span id="print-ab"></span>`fn ab(position: AbRackPosition, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`AbRackPosition`](rack/index.md#abrackposition), [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request to move the H2C's AB rack.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-dock"></span>`fn dock(dock: u8, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request for rack dock `dock`, counted from `0`.
+
+- <span id="print-all"></span>`fn all(sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request for every hotend.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
+- <span id="print-dock"></span>`fn dock(dock: u8, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request for rack dock `dock`, counted from `0`.
+
+- <span id="print-all"></span>`fn all(sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a request for every hotend, with `mode: 1`.
 
 #### Trait Implementations
 
@@ -1965,6 +2447,407 @@ An `ams_control` operation on the AMS feed mechanism.
 ##### `impl PartialEq for AmsControlOp`
 
 - <span id="amscontrolop-partialeq-eq"></span>`fn eq(&self, other: &AmsControlOp) -> bool` — [`AmsControlOp`](ams/index.md#amscontrolop)
+
+### `AmsUserOption`
+
+```rust
+enum AmsUserOption {
+    ReadOnStartup,
+    ReadOnInsert,
+    UpdateRemaining,
+}
+```
+
+One of the AMS options `ams_user_setting` carries.
+
+#### Variants
+
+- **`ReadOnStartup`**
+
+  Read RFID tags when the printer starts (`startup_read_option`).
+
+- **`ReadOnInsert`**
+
+  Read the RFID tag when a spool is inserted (`tray_read_option`).
+
+- **`UpdateRemaining`**
+
+  Update the remaining filament capacity (`calibrate_remain_flag`).
+
+#### Trait Implementations
+
+##### `impl Clone for AmsUserOption`
+
+- <span id="amsuseroption-clone"></span>`fn clone(&self) -> AmsUserOption` — [`AmsUserOption`](ams/index.md#amsuseroption)
+
+##### `impl Copy for AmsUserOption`
+
+##### `impl Debug for AmsUserOption`
+
+- <span id="amsuseroption-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AmsUserOption`
+
+##### `impl Hash for AmsUserOption`
+
+- <span id="amsuseroption-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsUserOption`
+
+- <span id="amsuseroption-partialeq-eq"></span>`fn eq(&self, other: &AmsUserOption) -> bool` — [`AmsUserOption`](ams/index.md#amsuseroption)
+
+### `RefillBlockCode`
+
+```rust
+enum RefillBlockCode {
+    EmptySlot,
+    InvalidFeedChannel,
+    ToolheadDisconnected,
+    ToolheadIsNotNozzle,
+    ToolRackSlotNotCalibrated,
+    FilamentNotLoadedToExtruder,
+    HiddenByNozzleExclusion,
+    FilamentIdentityUnavailable,
+    AlreadyInAnotherChain,
+    AutoAssignedToAnotherChain,
+    SourceFilamentTagUnknown,
+    DuplicateTargetPosition,
+    NozzleDiameterMismatch,
+    NozzleFlowMismatch,
+    CustomFilamentNotFound,
+    FilamentCategoryMismatch,
+    SupportPropertyMismatch,
+    NozzleNotCalibrated,
+    FilamentSubtypeMismatch,
+    VisibleLayerLines,
+    NozzleInfoUnknown,
+    Unknown(i32),
+}
+```
+
+Why a query reported a slot as blocked (BambuStudio `DevFilaRefillBlockCode`).
+
+#### Variants
+
+- **`EmptySlot`**
+
+  `1`: the slot is empty.
+
+- **`InvalidFeedChannel`**
+
+  `2`: the feed channel is invalid.
+
+- **`ToolheadDisconnected`**
+
+  `3`: the toolhead is disconnected.
+
+- **`ToolheadIsNotNozzle`**
+
+  `4`: the toolhead is not a nozzle.
+
+- **`ToolRackSlotNotCalibrated`**
+
+  `5`: the tool-rack slot is not calibrated.
+
+- **`FilamentNotLoadedToExtruder`**
+
+  `6`: the filament is not loaded to the extruder.
+
+- **`HiddenByNozzleExclusion`**
+
+  `7`: hidden by a nozzle exclusion.
+
+- **`FilamentIdentityUnavailable`**
+
+  `8`: the filament identity is unavailable.
+
+- **`AlreadyInAnotherChain`**
+
+  `9`: the slot is already in another chain.
+
+- **`AutoAssignedToAnotherChain`**
+
+  `10`: the printer assigned the slot to another chain itself.
+
+- **`SourceFilamentTagUnknown`**
+
+  `20`: the source filament's tag is unknown.
+
+- **`DuplicateTargetPosition`**
+
+  `21`: the target position is duplicated.
+
+- **`NozzleDiameterMismatch`**
+
+  `22`: the nozzle diameter differs.
+
+- **`NozzleFlowMismatch`**
+
+  `23`: the nozzle flow differs.
+
+- **`CustomFilamentNotFound`**
+
+  `24`: the custom filament was not found.
+
+- **`FilamentCategoryMismatch`**
+
+  `25`: the filament category differs.
+
+- **`SupportPropertyMismatch`**
+
+  `26`: the support property differs.
+
+- **`NozzleNotCalibrated`**
+
+  `27`: the nozzle is not calibrated (a warning).
+
+- **`FilamentSubtypeMismatch`**
+
+  `28`: the filament subtype differs (a warning).
+
+- **`VisibleLayerLines`**
+
+  `29`: layer lines would be visible (a warning).
+
+- **`NozzleInfoUnknown`**
+
+  `30`: the nozzle information is unknown.
+
+- **`Unknown`**
+
+  A code BambuStudio has no name for; it classifies it as disabling.
+
+#### Implementations
+
+- <span id="refillblockcode-from-code"></span>`const fn from_code(code: i32) -> Self`
+
+  Maps a wire `block` other than `0` (which means available and is never reported as blocked).
+
+- <span id="refillblockcode-code"></span>`const fn code(self) -> i32`
+
+  The wire `block`.
+
+- <span id="refillblockcode-level"></span>`const fn level(self) -> RefillBlockLevel` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+  How BambuStudio classifies the code: `27..=29` warn, every other reported code disables.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlockCode`
+
+- <span id="refillblockcode-clone"></span>`fn clone(&self) -> RefillBlockCode` — [`RefillBlockCode`](ams/index.md#refillblockcode)
+
+##### `impl Copy for RefillBlockCode`
+
+##### `impl Debug for RefillBlockCode`
+
+- <span id="refillblockcode-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillBlockCode`
+
+##### `impl Hash for RefillBlockCode`
+
+- <span id="refillblockcode-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RefillBlockCode`
+
+- <span id="refillblockcode-partialeq-eq"></span>`fn eq(&self, other: &RefillBlockCode) -> bool` — [`RefillBlockCode`](ams/index.md#refillblockcode)
+
+### `RefillBlockLevel`
+
+```rust
+enum RefillBlockLevel {
+    Available,
+    Warning,
+    Disabled,
+}
+```
+
+How a blocked slot may still be used when building a group (BambuStudio `DevFilaRefillBlockLevel`).
+
+#### Variants
+
+- **`Available`**
+
+  Nothing blocks the slot.
+
+- **`Warning`**
+
+  The slot may be used after a warning.
+
+- **`Disabled`**
+
+  The slot may not be used.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlockLevel`
+
+- <span id="refillblocklevel-clone"></span>`fn clone(&self) -> RefillBlockLevel` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+##### `impl Copy for RefillBlockLevel`
+
+##### `impl Debug for RefillBlockLevel`
+
+- <span id="refillblocklevel-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillBlockLevel`
+
+##### `impl Hash for RefillBlockLevel`
+
+- <span id="refillblocklevel-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl Ord for RefillBlockLevel`
+
+- <span id="refillblocklevel-ord-cmp"></span>`fn cmp(&self, other: &RefillBlockLevel) -> cmp::Ordering` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+##### `impl PartialEq for RefillBlockLevel`
+
+- <span id="refillblocklevel-partialeq-eq"></span>`fn eq(&self, other: &RefillBlockLevel) -> bool` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+##### `impl PartialOrd for RefillBlockLevel`
+
+- <span id="refillblocklevel-partialord-partial-cmp"></span>`fn partial_cmp(&self, other: &RefillBlockLevel) -> option::Option<cmp::Ordering>` — [`RefillBlockLevel`](ams/index.md#refillblocklevel)
+
+### `RefillPos`
+
+```rust
+enum RefillPos {
+    One(u16),
+    Many(Vec<u16>),
+}
+```
+
+A `refill` command's `pos`: one packed slot, or the members of a group created in one shot.
+
+#### Variants
+
+- **`One`**
+
+  One packed slot, `(ams_id << 8) | slot_id`.
+
+- **`Many`**
+
+  The packed slots that follow the head of a group created by version 1.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillPos`
+
+- <span id="refillpos-clone"></span>`fn clone(&self) -> RefillPos` — [`RefillPos`](ams/index.md#refillpos)
+
+##### `impl Debug for RefillPos`
+
+- <span id="refillpos-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillPos`
+
+##### `impl PartialEq for RefillPos`
+
+- <span id="refillpos-partialeq-eq"></span>`fn eq(&self, other: &RefillPos) -> bool` — [`RefillPos`](ams/index.md#refillpos)
+
+##### `impl Serialize for RefillPos`
+
+- <span id="refillpos-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillResult`
+
+```rust
+enum RefillResult {
+    Success,
+    SuccessWithWarning,
+    RequestParseFailed,
+    AutoRefillDisabled,
+    InvalidArgument,
+    SlotNotOperable,
+    EmptySlot,
+    HeadConfigureFailed,
+}
+```
+
+The integer `result` a `refill` reply carries (BambuStudio `DevFilaRefillAckResult`).
+
+#### Variants
+
+- **`Success`**
+
+  `0`: done.
+
+- **`SuccessWithWarning`**
+
+  `1`: done, with a warning.
+
+- **`RequestParseFailed`**
+
+  `-1`: the printer could not parse the request.
+
+- **`AutoRefillDisabled`**
+
+  `-2`: the auto-refill switch is off.
+
+- **`InvalidArgument`**
+
+  `-3`: `pos`, `to_pos` or `group_tag` is invalid.
+
+- **`SlotNotOperable`**
+
+  `-4`: the slot cannot be operated.
+
+- **`EmptySlot`**
+
+  `-5`: the slot is empty.
+
+- **`HeadConfigureFailed`**
+
+  `-6`: the group head or target chain could not be configured.
+
+#### Implementations
+
+- <span id="refillresult-from-code"></span>`const fn from_code(code: i32) -> Option<Self>`
+
+  Maps a wire `result`, or `None` for a code BambuStudio doesn't know.
+
+- <span id="refillresult-code"></span>`const fn code(self) -> i32`
+
+  The wire `result`.
+
+- <span id="refillresult-is-success"></span>`const fn is_success(self) -> bool`
+
+  Whether the printer accepted the command: `0` and `1`.
+
+- <span id="refillresult-message"></span>`const fn message(self) -> &'static str`
+
+  BambuStudio's own wording for the code.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillResult`
+
+- <span id="refillresult-clone"></span>`fn clone(&self) -> RefillResult` — [`RefillResult`](ams/index.md#refillresult)
+
+##### `impl Copy for RefillResult`
+
+##### `impl Debug for RefillResult`
+
+- <span id="refillresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for RefillResult`
+
+- <span id="refillresult-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for RefillResult`
+
+##### `impl Hash for RefillResult`
+
+- <span id="refillresult-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RefillResult`
+
+- <span id="refillresult-partialeq-eq"></span>`fn eq(&self, other: &RefillResult) -> bool` — [`RefillResult`](ams/index.md#refillresult)
+
+##### `impl ToString for RefillResult`
+
+- <span id="refillresult-tostring-to-string"></span>`fn to_string(&self) -> String`
 
 ### `IdleIgnoreScope`
 
@@ -2514,6 +3397,160 @@ Read the id with [`read_sliced_for`](../../ftps/project/index.md), or take
 
 - <span id="slicedfor-partialeq-eq"></span>`fn eq(&self, other: &SlicedFor) -> bool` — [`SlicedFor`](print_job/index.md#slicedfor)
 
+### `AbRackPosition`
+
+```rust
+enum AbRackPosition {
+    Home,
+    ATop,
+    BTop,
+}
+```
+
+A move of the H2C's AB rack, the `action` of `nozzle_holder_ctrl`.
+
+BambuStudio's `DevNozzleRack::RackABPos` plus `CtrlRackPosGoHome`. A directly connected rack
+reads the same `action` numbers differently: see [`DirectRackPosition`](rack/index.md#directrackposition).
+
+#### Variants
+
+- **`Home`**
+
+  Home (`0`).
+
+- **`ATop`**
+
+  Row A on top (`1`).
+
+- **`BTop`**
+
+  Row B on top (`2`).
+
+#### Trait Implementations
+
+##### `impl Clone for AbRackPosition`
+
+- <span id="abrackposition-clone"></span>`fn clone(&self) -> AbRackPosition` — [`AbRackPosition`](rack/index.md#abrackposition)
+
+##### `impl Copy for AbRackPosition`
+
+##### `impl Debug for AbRackPosition`
+
+- <span id="abrackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AbRackPosition`
+
+##### `impl Hash for AbRackPosition`
+
+- <span id="abrackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AbRackPosition`
+
+- <span id="abrackposition-partialeq-eq"></span>`fn eq(&self, other: &AbRackPosition) -> bool` — [`AbRackPosition`](rack/index.md#abrackposition)
+
+### `DirectRackPosition`
+
+```rust
+enum DirectRackPosition {
+    Centre,
+    Up,
+    Down,
+}
+```
+
+A move of a directly connected rack (H3C, P3C), the `action` of `nozzle_holder_ctrl`.
+
+BambuStudio's `DevNozzleRack::DirectRackPos`. The H2C's rack reads the same `action` numbers
+differently: see [`AbRackPosition`](rack/index.md#abrackposition).
+
+#### Variants
+
+- **`Centre`**
+
+  Centre (`0`), which is also this rack's home.
+
+- **`Up`**
+
+  Up (`1`).
+
+- **`Down`**
+
+  Down (`2`).
+
+#### Trait Implementations
+
+##### `impl Clone for DirectRackPosition`
+
+- <span id="directrackposition-clone"></span>`fn clone(&self) -> DirectRackPosition` — [`DirectRackPosition`](rack/index.md#directrackposition)
+
+##### `impl Copy for DirectRackPosition`
+
+##### `impl Debug for DirectRackPosition`
+
+- <span id="directrackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for DirectRackPosition`
+
+##### `impl Hash for DirectRackPosition`
+
+- <span id="directrackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for DirectRackPosition`
+
+- <span id="directrackposition-partialeq-eq"></span>`fn eq(&self, other: &DirectRackPosition) -> bool` — [`DirectRackPosition`](rack/index.md#directrackposition)
+
+### `RackPosition`
+
+```rust
+enum RackPosition {
+    Toolhead,
+    Dock(u8),
+}
+```
+
+Where a hotend sits for [`NozzleExchangeRequest`](rack/index.md#nozzleexchangerequest): on the toolhead or in a rack dock.
+
+#### Variants
+
+- **`Toolhead`**
+
+  The toolhead, wire value `0`.
+
+- **`Dock`**
+
+  Rack dock `n`, counted from `0`; its wire value is `0x10 + n`.
+
+#### Implementations
+
+- <span id="rackposition-wire"></span>`const fn wire(self) -> u8`
+
+  Returns the wire value: `0` for the toolhead, `0x10 + n` for dock `n`.
+
+  Saturates for a dock number past what a `u8` position holds. The client refuses those
+  before it builds a request.
+
+#### Trait Implementations
+
+##### `impl Clone for RackPosition`
+
+- <span id="rackposition-clone"></span>`fn clone(&self) -> RackPosition` — [`RackPosition`](rack/index.md#rackposition)
+
+##### `impl Copy for RackPosition`
+
+##### `impl Debug for RackPosition`
+
+- <span id="rackposition-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackPosition`
+
+##### `impl Hash for RackPosition`
+
+- <span id="rackposition-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RackPosition`
+
+- <span id="rackposition-partialeq-eq"></span>`fn eq(&self, other: &RackPosition) -> bool` — [`RackPosition`](rack/index.md#rackposition)
+
 ### `AmsChangeFilamentRequest`
 
 ```rust
@@ -2554,6 +3591,32 @@ type AmsGetRfidRequest = super::Print<AmsGetRfidPayload>;
 
 Requests an RFID tag scan on a specific AMS slot.
 
+### `AmsGetSlotsRfidRequest`
+
+```rust
+type AmsGetSlotsRfidRequest = super::Print<AmsGetSlotsRfidPayload>;
+```
+
+Requests an RFID read of every slot of one AMS unit, as BambuStudio does for an AMS 3P.
+
+Single-source (BambuStudio `MachineObject::command_ams_read_all` and
+`DevAmsRfidRefreshCtrl::PublishAutoRefresh`/`PublishProbe`); neither bambuddy nor ha-bambulab
+sends it. No ack evidence, so it is not in `ACK_CORRELATED_COMMANDS`. Wire framing is
+unverified on hardware.
+
+### `AmsUserSettingRequest`
+
+```rust
+type AmsUserSettingRequest = super::Print<AmsUserSettingPayload>;
+```
+
+Sets all of the AMS's user options in one command.
+
+The command always carries the three base options together, so changing one means sending
+the other two as well. Single-source (BambuStudio `MachineObject::command_ams_user_settings`);
+neither bambuddy nor ha-bambulab sends it. No ack evidence, so it is not in
+`ACK_CORRELATED_COMMANDS`. Wire framing is unverified on hardware.
+
 ### `MultiSlotAmsChangeFilamentRequest`
 
 ```rust
@@ -2561,6 +3624,52 @@ type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilament
 ```
 
 Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
+
+### `RefillRequest`
+
+```rust
+type RefillRequest = super::Print<RefillPayload>;
+```
+
+Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
+
+Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
+sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
+reply carries an integer `result`, not `"success"`, and is the answer, matched by
+`sequence_id` in [`PrinterClient::refill_query`](../../client/index.md#printerclient).
+Wire framing is unverified on hardware.
+
+### `SetFilamentWeightRequest`
+
+```rust
+type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
+```
+
+Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
+
+Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
+neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
+`ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
+hardware.
+
+### `CameraRecordRequest`
+
+```rust
+type CameraRecordRequest = super::Camera<CameraRecordPayload>;
+```
+
+Turns recording on or off, for one camera or for the whole printer.
+
+The per-camera form is BambuStudio's `MachineObject::command_ipcam_record_cam`; the
+whole-printer form (`command_ipcam_record`) is the same command without `camera_id`.
+
+### `SwitchLiveviewCameraRequest`
+
+```rust
+type SwitchLiveviewCameraRequest = super::Camera<SwitchLiveviewCameraPayload>;
+```
+
+Selects which camera the live view shows (BambuStudio `MachineObject::command_switch_camera`).
 
 ### `CalibrationRequest`
 
@@ -2809,6 +3918,38 @@ type ProjectFileRequest = super::Print<ProjectFilePayload>;
 
 Submits a `.3mf` print job from the SD card for execution.
 
+### `HolderNozzleRefreshRequest`
+
+```rust
+type HolderNozzleRefreshRequest = super::Print<HolderNozzleRefreshPayload>;
+```
+
+Re-reads the information of one rack hotend or all of them.
+
+### `NozzleExchangeRequest`
+
+```rust
+type NozzleExchangeRequest = super::Print<NozzleExchangePayload>;
+```
+
+Moves a hotend between the toolhead and a rack dock.
+
+### `NozzleHolderCtrlRequest`
+
+```rust
+type NozzleHolderCtrlRequest = super::Print<NozzleHolderCtrlPayload>;
+```
+
+Moves the hotend rack holder.
+
+### `NozzleInfoConfirmRequest`
+
+```rust
+type NozzleInfoConfirmRequest = super::Print<NozzleInfoConfirmPayload>;
+```
+
+Confirms the recorded information of one rack hotend or all of them.
+
 ### `GetAccessCodeRequest`
 
 ```rust
@@ -2897,4 +4038,30 @@ this function exists to prevent.
 **Unverified on hardware here** — no H2C is available. Every value above is taken from
 bambuddy's hardware-measured constants; see `reference/03_mqtt_telemetry.md` for the
 measurements and the two corrections upstream made to them.
+
+
+---
+
+## Constants
+
+### `FILAMENT_WEIGHT_MAX_GRAMS`
+```rust
+const FILAMENT_WEIGHT_MAX_GRAMS: i32 = 10_000i32;
+```
+
+Largest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+
+BambuStudio's `DevFilamentWeight::MAX_TOTAL_GRAMS`. Its dialog additionally caps `remain` at
+`1000` g for a Bambu RFID spool (`MAX_RFID_REMAIN_GRAMS`), which is an input limit in the UI,
+not part of `DevFilamentWeight::Validate`, so it is not enforced here.
+
+### `FILAMENT_WEIGHT_MIN_GRAMS`
+```rust
+const FILAMENT_WEIGHT_MIN_GRAMS: i32 = 1i32;
+```
+
+Smallest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+
+BambuStudio's `DevFilamentWeight::MIN_TOTAL_GRAMS` (`DeviceCore/DevFilamentWeight.h`), which it
+applies to `remain` as well, so `0` is refused for both.
 

@@ -14,19 +14,40 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
   - [`AmsFilamentDryingPayload`](#amsfilamentdryingpayload)
   - [`AmsFilamentSettingPayload`](#amsfilamentsettingpayload)
   - [`AmsGetRfidPayload`](#amsgetrfidpayload)
+  - [`AmsGetSlotsRfidPayload`](#amsgetslotsrfidpayload)
+  - [`AmsUserSettingPayload`](#amsusersettingpayload)
   - [`ChangeTemps`](#changetemps)
   - [`DryingParams`](#dryingparams)
   - [`FilamentSpec`](#filamentspec)
   - [`MultiSlotAmsChangeFilamentPayload`](#multislotamschangefilamentpayload)
   - [`MultiSlotChangeEntry`](#multislotchangeentry)
+  - [`RefillBlocked`](#refillblocked)
+  - [`RefillPayload`](#refillpayload)
+  - [`RefillQueryResult`](#refillqueryresult)
+  - [`RefillQuerySlot`](#refillqueryslot)
+  - [`RefillReply`](#refillreply)
+  - [`RefillResponse`](#refillresponse)
+  - [`SetFilamentWeightPayload`](#setfilamentweightpayload)
   - [`TrayFilamentDetails`](#trayfilamentdetails)
   - [`AmsControlOp`](#amscontrolop)
+  - [`AmsUserOption`](#amsuseroption)
+  - [`RefillBlockCode`](#refillblockcode)
+  - [`RefillBlockLevel`](#refillblocklevel)
+  - [`RefillPos`](#refillpos)
+  - [`RefillResult`](#refillresult)
   - [`AmsChangeFilamentRequest`](#amschangefilamentrequest)
   - [`AmsControlRequest`](#amscontrolrequest)
   - [`AmsFilamentDryingRequest`](#amsfilamentdryingrequest)
   - [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest)
   - [`AmsGetRfidRequest`](#amsgetrfidrequest)
+  - [`AmsGetSlotsRfidRequest`](#amsgetslotsrfidrequest)
+  - [`AmsUserSettingRequest`](#amsusersettingrequest)
   - [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest)
+  - [`RefillRequest`](#refillrequest)
+  - [`SetFilamentWeightRequest`](#setfilamentweightrequest)
+- [Constants](#constants)
+  - [`FILAMENT_WEIGHT_MAX_GRAMS`](#filament-weight-max-grams)
+  - [`FILAMENT_WEIGHT_MIN_GRAMS`](#filament-weight-min-grams)
 
 ## Quick Reference
 
@@ -37,19 +58,39 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
 | [`AmsFilamentDryingPayload`](#amsfilamentdryingpayload) | struct | Initiates or terminates dry-chamber heating cycles on AMS 2 Pro and AMS-HT units [REF-AMS-DRYER]. |
 | [`AmsFilamentSettingPayload`](#amsfilamentsettingpayload) | struct | Overwrites physical attributes or custom slicer presets assigned to a specific tray. |
 | [`AmsGetRfidPayload`](#amsgetrfidpayload) | struct | Triggers physical filament feeder movement to scan proprietary RFID tag properties. |
+| [`AmsGetSlotsRfidPayload`](#amsgetslotsrfidpayload) | struct | Asks an AMS unit to read the RFID tags of all its slots, or to say whether a read is needed. |
+| [`AmsUserSettingPayload`](#amsusersettingpayload) | struct | Sets the AMS-wide RFID-read and remaining-capacity options. |
 | [`ChangeTemps`](#changetemps) | struct | The nozzle temperatures an `ams_change_filament` carries, °C; `-1` lets the firmware decide. |
 | [`DryingParams`](#dryingparams) | struct | Everything a drying-cycle start carries besides the unit and the mode. |
 | [`FilamentSpec`](#filamentspec) | struct | The description an `ams_filament_setting` can't do without. |
 | [`MultiSlotAmsChangeFilamentPayload`](#multislotamschangefilamentpayload) | struct | Loads or unloads several AMS slots in one `multi_slot_ams_change_filament` command. |
 | [`MultiSlotChangeEntry`](#multislotchangeentry) | struct | One slot of a [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest)'s `request_array`. |
+| [`RefillBlocked`](#refillblocked) | struct | One entry of a query reply's `blocked` array. |
+| [`RefillPayload`](#refillpayload) | struct | Reads or edits the AMS refill groups, whichever the `refill_command` selects. |
+| [`RefillQueryResult`](#refillqueryresult) | struct | What a query or query-next reply says, decoded. |
+| [`RefillQuerySlot`](#refillqueryslot) | struct | A slot a query reported as blocked, with every distinct reason the printer gave. |
+| [`RefillReply`](#refillreply) | struct | The `print` object of a `refill` reply. |
+| [`RefillResponse`](#refillresponse) | struct | A `refill` reply, the whole `print` message. |
+| [`SetFilamentWeightPayload`](#setfilamentweightpayload) | struct | Payload of `set_filament_weight`: a tray's spool weight and the weight left on it. |
 | [`TrayFilamentDetails`](#trayfilamentdetails) | struct | The optional parts of an `ams_filament_setting`, each applied only when `Some`. |
 | [`AmsControlOp`](#amscontrolop) | enum | An `ams_control` operation on the AMS feed mechanism. |
+| [`AmsUserOption`](#amsuseroption) | enum | One of the AMS options `ams_user_setting` carries. |
+| [`RefillBlockCode`](#refillblockcode) | enum | Why a query reported a slot as blocked (BambuStudio `DevFilaRefillBlockCode`). |
+| [`RefillBlockLevel`](#refillblocklevel) | enum | How a blocked slot may still be used when building a group (BambuStudio `DevFilaRefillBlockLevel`). |
+| [`RefillPos`](#refillpos) | enum | A `refill` command's `pos`: one packed slot, or the members of a group created in one shot. |
+| [`RefillResult`](#refillresult) | enum | The integer `result` a `refill` reply carries (BambuStudio `DevFilaRefillAckResult`). |
+| [`FILAMENT_WEIGHT_MAX_GRAMS`](#filament-weight-max-grams) | const | Largest weight in grams `set_filament_weight` accepts, for `total` and for `remain`. |
+| [`FILAMENT_WEIGHT_MIN_GRAMS`](#filament-weight-min-grams) | const | Smallest weight in grams `set_filament_weight` accepts, for `total` and for `remain`. |
 | [`AmsChangeFilamentRequest`](#amschangefilamentrequest) | type | Loads or unloads filament from an AMS slot or external spool to the toolhead. |
 | [`AmsControlRequest`](#amscontrolrequest) | type | Sends a resume, pause, or reset command to the AMS feed mechanism. |
 | [`AmsFilamentDryingRequest`](#amsfilamentdryingrequest) | type | Starts or stops a filament drying cycle on an AMS unit with a built-in heater. |
 | [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest) | type | Sets filament properties (type, color, temperature range) on an AMS tray or external spool. |
 | [`AmsGetRfidRequest`](#amsgetrfidrequest) | type | Requests an RFID tag scan on a specific AMS slot. |
+| [`AmsGetSlotsRfidRequest`](#amsgetslotsrfidrequest) | type | Requests an RFID read of every slot of one AMS unit, as BambuStudio does for an AMS 3P. |
+| [`AmsUserSettingRequest`](#amsusersettingrequest) | type | Sets all of the AMS's user options in one command. |
 | [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentrequest) | type | Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does. |
+| [`RefillRequest`](#refillrequest) | type | Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends. |
+| [`SetFilamentWeightRequest`](#setfilamentweightrequest) | type | Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does. |
 
 ## Types
 
@@ -461,6 +502,118 @@ Triggers physical filament feeder movement to scan proprietary RFID tag properti
 
 - <span id="amsgetrfidpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `AmsGetSlotsRfidPayload`
+
+```rust
+struct AmsGetSlotsRfidPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub ams_id: i32,
+    pub mode: i32,
+    pub probe: Option<bool>,
+}
+```
+
+Asks an AMS unit to read the RFID tags of all its slots, or to say whether a read is needed.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"ams_get_slots_rfid"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`ams_id`**: `i32`
+
+  Target AMS unit.
+
+- **`mode`**: `i32`
+
+  `1` reads every slot now; `0` is BambuStudio's automatic-refresh and probe mode.
+
+- **`probe`**: `Option<bool>`
+
+  `true` on a probe, whose reply says whether a refresh is needed instead of reading; `None`
+  (omitted from the wire) otherwise.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsGetSlotsRfidPayload`
+
+- <span id="amsgetslotsrfidpayload-clone"></span>`fn clone(&self) -> AmsGetSlotsRfidPayload` — [`AmsGetSlotsRfidPayload`](#amsgetslotsrfidpayload)
+
+##### `impl Debug for AmsGetSlotsRfidPayload`
+
+- <span id="amsgetslotsrfidpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for AmsGetSlotsRfidPayload`
+
+- <span id="amsgetslotsrfidpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `AmsUserSettingPayload`
+
+```rust
+struct AmsUserSettingPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub ams_id: i32,
+    pub startup_read_option: bool,
+    pub tray_read_option: bool,
+    pub calibrate_remain_flag: bool,
+    pub filament_tab_auto_read_rfid: Option<bool>,
+}
+```
+
+Sets the AMS-wide RFID-read and remaining-capacity options.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"ams_user_setting"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`ams_id`**: `i32`
+
+  Always `-1`, meaning every AMS, as BambuStudio sends.
+
+- **`startup_read_option`**: `bool`
+
+  Read RFID tags on startup.
+
+- **`tray_read_option`**: `bool`
+
+  Read the RFID tag when a spool is inserted.
+
+- **`calibrate_remain_flag`**: `bool`
+
+  Update the remaining filament capacity.
+
+- **`filament_tab_auto_read_rfid`**: `Option<bool>`
+
+  Read RFID when the filament tab is opened; `None` (omitted from the wire) unless
+  [`AmsUserSettingRequest::with_filament_tab_auto_read_rfid`](#amsusersettingrequest) is called.
+
+#### Trait Implementations
+
+##### `impl Clone for AmsUserSettingPayload`
+
+- <span id="amsusersettingpayload-clone"></span>`fn clone(&self) -> AmsUserSettingPayload` — [`AmsUserSettingPayload`](#amsusersettingpayload)
+
+##### `impl Debug for AmsUserSettingPayload`
+
+- <span id="amsusersettingpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for AmsUserSettingPayload`
+
+- <span id="amsusersettingpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `ChangeTemps`
 
 ```rust
@@ -731,6 +884,366 @@ One slot of a [`MultiSlotAmsChangeFilamentRequest`](#multislotamschangefilamentr
 
 - <span id="multislotchangeentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `RefillBlocked`
+
+```rust
+struct RefillBlocked {
+    pub pos: i64,
+    pub block: i64,
+}
+```
+
+One entry of a query reply's `blocked` array.
+
+#### Fields
+
+- **`pos`**: `i64`
+
+  The packed slot, `(ams_id << 8) | slot_id`.
+
+- **`block`**: `i64`
+
+  The block code; `0` means available.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlocked`
+
+- <span id="refillblocked-clone"></span>`fn clone(&self) -> RefillBlocked` — [`RefillBlocked`](#refillblocked)
+
+##### `impl Copy for RefillBlocked`
+
+##### `impl Debug for RefillBlocked`
+
+- <span id="refillblocked-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillBlocked`
+
+- <span id="refillblocked-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillBlocked`
+
+##### `impl Eq for RefillBlocked`
+
+##### `impl PartialEq for RefillBlocked`
+
+- <span id="refillblocked-partialeq-eq"></span>`fn eq(&self, other: &RefillBlocked) -> bool` — [`RefillBlocked`](#refillblocked)
+
+### `RefillPayload`
+
+```rust
+struct RefillPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub version: i32,
+    pub refill_command: i32,
+    pub group_tag: Option<String>,
+    pub pos: Option<RefillPos>,
+    pub to_pos: Option<u16>,
+    pub as_head: Option<bool>,
+}
+```
+
+Reads or edits the AMS refill groups, whichever the `refill_command` selects.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"refill"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire, which pairs the reply with it.
+
+- **`version`**: `i32`
+
+  `0`, or `1` for the one-shot group edit.
+
+- **`refill_command`**: `i32`
+
+  `1` reset, `3` edit, `5` query, `6` query next.
+
+- **`group_tag`**: `Option<String>`
+
+  The group to reset (reset only).
+
+- **`pos`**: `Option<RefillPos>`
+
+  The slot to move (edit), or the group's other members (version 1 edit).
+
+- **`to_pos`**: `Option<u16>`
+
+  The slot to link `pos` to (edit), the group's head (version 1 edit), or the slot picked so far (query next).
+
+- **`as_head`**: `Option<bool>`
+
+  Whether `pos` becomes the chain's head (edit only).
+
+#### Trait Implementations
+
+##### `impl Clone for RefillPayload`
+
+- <span id="refillpayload-clone"></span>`fn clone(&self) -> RefillPayload` — [`RefillPayload`](#refillpayload)
+
+##### `impl Debug for RefillPayload`
+
+- <span id="refillpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for RefillPayload`
+
+- <span id="refillpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillQueryResult`
+
+```rust
+struct RefillQueryResult {
+    pub result: RefillResult,
+    pub blocked: Vec<RefillQuerySlot>,
+}
+```
+
+What a query or query-next reply says, decoded.
+
+Only slots the printer reported as blocked are listed; every other slot is available.
+BambuStudio seeds its own result with every slot of the AMS units it knows and drops a
+`blocked` entry for a slot outside them; this type has no such list, so it keeps every entry.
+
+#### Fields
+
+- **`result`**: `RefillResult`
+
+  The reply's verdict, [`RefillResult::Success`](#refillresult) or [`RefillResult::SuccessWithWarning`](#refillresult).
+
+- **`blocked`**: `Vec<RefillQuerySlot>`
+
+  The blocked slots.
+
+#### Implementations
+
+- <span id="refillqueryresult-blocks-of"></span>`fn blocks_of(&self, slot: RefillSlot) -> &[RefillBlockCode]` — [`RefillSlot`](../../../types/telemetry/refill/index.md#refillslot), [`RefillBlockCode`](#refillblockcode)
+
+  The reasons `slot` is blocked, empty when it is available.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillQueryResult`
+
+- <span id="refillqueryresult-clone"></span>`fn clone(&self) -> RefillQueryResult` — [`RefillQueryResult`](#refillqueryresult)
+
+##### `impl Debug for RefillQueryResult`
+
+- <span id="refillqueryresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillQueryResult`
+
+##### `impl PartialEq for RefillQueryResult`
+
+- <span id="refillqueryresult-partialeq-eq"></span>`fn eq(&self, other: &RefillQueryResult) -> bool` — [`RefillQueryResult`](#refillqueryresult)
+
+### `RefillQuerySlot`
+
+```rust
+struct RefillQuerySlot {
+    pub slot: crate::types::telemetry::RefillSlot,
+    pub blocks: Vec<RefillBlockCode>,
+}
+```
+
+A slot a query reported as blocked, with every distinct reason the printer gave.
+
+#### Fields
+
+- **`slot`**: `crate::types::telemetry::RefillSlot`
+
+  The slot, the A2L-attached AMS Lite normalized to id `6`.
+
+- **`blocks`**: `Vec<RefillBlockCode>`
+
+  The reasons, in the order reported.
+
+#### Implementations
+
+- <span id="refillqueryslot-level"></span>`fn level(&self) -> RefillBlockLevel` — [`RefillBlockLevel`](#refillblocklevel)
+
+  The most severe level among the reasons.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillQuerySlot`
+
+- <span id="refillqueryslot-clone"></span>`fn clone(&self) -> RefillQuerySlot` — [`RefillQuerySlot`](#refillqueryslot)
+
+##### `impl Debug for RefillQuerySlot`
+
+- <span id="refillqueryslot-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillQuerySlot`
+
+##### `impl PartialEq for RefillQuerySlot`
+
+- <span id="refillqueryslot-partialeq-eq"></span>`fn eq(&self, other: &RefillQuerySlot) -> bool` — [`RefillQuerySlot`](#refillqueryslot)
+
+### `RefillReply`
+
+```rust
+struct RefillReply {
+    pub command: String,
+    pub sequence_id: String,
+    pub refill_command: Option<i32>,
+    pub result: Option<i32>,
+    pub blocked: Vec<RefillBlocked>,
+}
+```
+
+The `print` object of a `refill` reply.
+
+#### Fields
+
+- **`command`**: `String`
+
+  Wire command name, `"refill"`.
+
+- **`sequence_id`**: `String`
+
+  The request's `sequence_id`, which pairs the reply with it.
+
+- **`refill_command`**: `Option<i32>`
+
+  The `refill_command` the reply answers; BambuStudio requires `5` or `6` before reading a query's `blocked`.
+
+- **`result`**: `Option<i32>`
+
+  The integer verdict; decode it with [`result_code`](#refillreply).
+  
+  Read through the crate's permissive integer reader, which also takes a decimal string;
+  BambuStudio accepts only a JSON integer.
+
+- **`blocked`**: `Vec<RefillBlocked>`
+
+  A query's blocked slots; an entry that isn't an object with integer `pos` and `block` is dropped, as BambuStudio does.
+
+#### Implementations
+
+- <span id="refillreply-result-code"></span>`fn result_code(&self) -> Option<RefillResult>` — [`RefillResult`](#refillresult)
+
+  The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
+
+- <span id="refillreply-query-result"></span>`fn query_result(&self) -> Option<RefillQueryResult>` — [`RefillQueryResult`](#refillqueryresult)
+
+  Decodes a query or query-next reply's `blocked` array, as BambuStudio's `ParseQueryResult` does.
+
+  `None` unless `refill_command` is `5` or `6` and `result` is a success. An entry with a
+  `pos` outside `0..=65535` or a `block` of `0` or outside `i32` is dropped.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillReply`
+
+- <span id="refillreply-clone"></span>`fn clone(&self) -> RefillReply` — [`RefillReply`](#refillreply)
+
+##### `impl Debug for RefillReply`
+
+- <span id="refillreply-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillReply`
+
+- <span id="refillreply-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillReply`
+
+### `RefillResponse`
+
+```rust
+struct RefillResponse {
+    pub print: RefillReply,
+}
+```
+
+A `refill` reply, the whole `print` message.
+
+#### Fields
+
+- **`print`**: `RefillReply`
+
+  The reply's `print` object.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillResponse`
+
+- <span id="refillresponse-clone"></span>`fn clone(&self) -> RefillResponse` — [`RefillResponse`](#refillresponse)
+
+##### `impl Debug for RefillResponse`
+
+- <span id="refillresponse-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Deserialize<'de> for RefillResponse`
+
+- <span id="refillresponse-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for RefillResponse`
+
+### `SetFilamentWeightPayload`
+
+```rust
+struct SetFilamentWeightPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub ams_id: i32,
+    pub slot_id: i32,
+    pub total: i32,
+    pub remain: i32,
+    pub src_id: i32,
+}
+```
+
+Payload of `set_filament_weight`: a tray's spool weight and the weight left on it.
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"set_filament_weight"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`ams_id`**: `i32`
+
+  Target AMS unit or external-spool address.
+
+- **`slot_id`**: `i32`
+
+  Target slot within the unit.
+
+- **`total`**: `i32`
+
+  The full spool weight in grams.
+
+- **`remain`**: `i32`
+
+  The weight left on the spool in grams.
+
+- **`src_id`**: `i32`
+
+  Always `1`, as BambuStudio sends it.
+
+#### Trait Implementations
+
+##### `impl Clone for SetFilamentWeightPayload`
+
+- <span id="setfilamentweightpayload-clone"></span>`fn clone(&self) -> SetFilamentWeightPayload` — [`SetFilamentWeightPayload`](#setfilamentweightpayload)
+
+##### `impl Debug for SetFilamentWeightPayload`
+
+- <span id="setfilamentweightpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for SetFilamentWeightPayload`
+
+- <span id="setfilamentweightpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `TrayFilamentDetails<'a>`
 
 ```rust
@@ -841,6 +1354,407 @@ An `ams_control` operation on the AMS feed mechanism.
 
 - <span id="amscontrolop-partialeq-eq"></span>`fn eq(&self, other: &AmsControlOp) -> bool` — [`AmsControlOp`](#amscontrolop)
 
+### `AmsUserOption`
+
+```rust
+enum AmsUserOption {
+    ReadOnStartup,
+    ReadOnInsert,
+    UpdateRemaining,
+}
+```
+
+One of the AMS options `ams_user_setting` carries.
+
+#### Variants
+
+- **`ReadOnStartup`**
+
+  Read RFID tags when the printer starts (`startup_read_option`).
+
+- **`ReadOnInsert`**
+
+  Read the RFID tag when a spool is inserted (`tray_read_option`).
+
+- **`UpdateRemaining`**
+
+  Update the remaining filament capacity (`calibrate_remain_flag`).
+
+#### Trait Implementations
+
+##### `impl Clone for AmsUserOption`
+
+- <span id="amsuseroption-clone"></span>`fn clone(&self) -> AmsUserOption` — [`AmsUserOption`](#amsuseroption)
+
+##### `impl Copy for AmsUserOption`
+
+##### `impl Debug for AmsUserOption`
+
+- <span id="amsuseroption-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for AmsUserOption`
+
+##### `impl Hash for AmsUserOption`
+
+- <span id="amsuseroption-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for AmsUserOption`
+
+- <span id="amsuseroption-partialeq-eq"></span>`fn eq(&self, other: &AmsUserOption) -> bool` — [`AmsUserOption`](#amsuseroption)
+
+### `RefillBlockCode`
+
+```rust
+enum RefillBlockCode {
+    EmptySlot,
+    InvalidFeedChannel,
+    ToolheadDisconnected,
+    ToolheadIsNotNozzle,
+    ToolRackSlotNotCalibrated,
+    FilamentNotLoadedToExtruder,
+    HiddenByNozzleExclusion,
+    FilamentIdentityUnavailable,
+    AlreadyInAnotherChain,
+    AutoAssignedToAnotherChain,
+    SourceFilamentTagUnknown,
+    DuplicateTargetPosition,
+    NozzleDiameterMismatch,
+    NozzleFlowMismatch,
+    CustomFilamentNotFound,
+    FilamentCategoryMismatch,
+    SupportPropertyMismatch,
+    NozzleNotCalibrated,
+    FilamentSubtypeMismatch,
+    VisibleLayerLines,
+    NozzleInfoUnknown,
+    Unknown(i32),
+}
+```
+
+Why a query reported a slot as blocked (BambuStudio `DevFilaRefillBlockCode`).
+
+#### Variants
+
+- **`EmptySlot`**
+
+  `1`: the slot is empty.
+
+- **`InvalidFeedChannel`**
+
+  `2`: the feed channel is invalid.
+
+- **`ToolheadDisconnected`**
+
+  `3`: the toolhead is disconnected.
+
+- **`ToolheadIsNotNozzle`**
+
+  `4`: the toolhead is not a nozzle.
+
+- **`ToolRackSlotNotCalibrated`**
+
+  `5`: the tool-rack slot is not calibrated.
+
+- **`FilamentNotLoadedToExtruder`**
+
+  `6`: the filament is not loaded to the extruder.
+
+- **`HiddenByNozzleExclusion`**
+
+  `7`: hidden by a nozzle exclusion.
+
+- **`FilamentIdentityUnavailable`**
+
+  `8`: the filament identity is unavailable.
+
+- **`AlreadyInAnotherChain`**
+
+  `9`: the slot is already in another chain.
+
+- **`AutoAssignedToAnotherChain`**
+
+  `10`: the printer assigned the slot to another chain itself.
+
+- **`SourceFilamentTagUnknown`**
+
+  `20`: the source filament's tag is unknown.
+
+- **`DuplicateTargetPosition`**
+
+  `21`: the target position is duplicated.
+
+- **`NozzleDiameterMismatch`**
+
+  `22`: the nozzle diameter differs.
+
+- **`NozzleFlowMismatch`**
+
+  `23`: the nozzle flow differs.
+
+- **`CustomFilamentNotFound`**
+
+  `24`: the custom filament was not found.
+
+- **`FilamentCategoryMismatch`**
+
+  `25`: the filament category differs.
+
+- **`SupportPropertyMismatch`**
+
+  `26`: the support property differs.
+
+- **`NozzleNotCalibrated`**
+
+  `27`: the nozzle is not calibrated (a warning).
+
+- **`FilamentSubtypeMismatch`**
+
+  `28`: the filament subtype differs (a warning).
+
+- **`VisibleLayerLines`**
+
+  `29`: layer lines would be visible (a warning).
+
+- **`NozzleInfoUnknown`**
+
+  `30`: the nozzle information is unknown.
+
+- **`Unknown`**
+
+  A code BambuStudio has no name for; it classifies it as disabling.
+
+#### Implementations
+
+- <span id="refillblockcode-from-code"></span>`const fn from_code(code: i32) -> Self`
+
+  Maps a wire `block` other than `0` (which means available and is never reported as blocked).
+
+- <span id="refillblockcode-code"></span>`const fn code(self) -> i32`
+
+  The wire `block`.
+
+- <span id="refillblockcode-level"></span>`const fn level(self) -> RefillBlockLevel` — [`RefillBlockLevel`](#refillblocklevel)
+
+  How BambuStudio classifies the code: `27..=29` warn, every other reported code disables.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlockCode`
+
+- <span id="refillblockcode-clone"></span>`fn clone(&self) -> RefillBlockCode` — [`RefillBlockCode`](#refillblockcode)
+
+##### `impl Copy for RefillBlockCode`
+
+##### `impl Debug for RefillBlockCode`
+
+- <span id="refillblockcode-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillBlockCode`
+
+##### `impl Hash for RefillBlockCode`
+
+- <span id="refillblockcode-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RefillBlockCode`
+
+- <span id="refillblockcode-partialeq-eq"></span>`fn eq(&self, other: &RefillBlockCode) -> bool` — [`RefillBlockCode`](#refillblockcode)
+
+### `RefillBlockLevel`
+
+```rust
+enum RefillBlockLevel {
+    Available,
+    Warning,
+    Disabled,
+}
+```
+
+How a blocked slot may still be used when building a group (BambuStudio `DevFilaRefillBlockLevel`).
+
+#### Variants
+
+- **`Available`**
+
+  Nothing blocks the slot.
+
+- **`Warning`**
+
+  The slot may be used after a warning.
+
+- **`Disabled`**
+
+  The slot may not be used.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillBlockLevel`
+
+- <span id="refillblocklevel-clone"></span>`fn clone(&self) -> RefillBlockLevel` — [`RefillBlockLevel`](#refillblocklevel)
+
+##### `impl Copy for RefillBlockLevel`
+
+##### `impl Debug for RefillBlockLevel`
+
+- <span id="refillblocklevel-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillBlockLevel`
+
+##### `impl Hash for RefillBlockLevel`
+
+- <span id="refillblocklevel-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl Ord for RefillBlockLevel`
+
+- <span id="refillblocklevel-ord-cmp"></span>`fn cmp(&self, other: &RefillBlockLevel) -> cmp::Ordering` — [`RefillBlockLevel`](#refillblocklevel)
+
+##### `impl PartialEq for RefillBlockLevel`
+
+- <span id="refillblocklevel-partialeq-eq"></span>`fn eq(&self, other: &RefillBlockLevel) -> bool` — [`RefillBlockLevel`](#refillblocklevel)
+
+##### `impl PartialOrd for RefillBlockLevel`
+
+- <span id="refillblocklevel-partialord-partial-cmp"></span>`fn partial_cmp(&self, other: &RefillBlockLevel) -> option::Option<cmp::Ordering>` — [`RefillBlockLevel`](#refillblocklevel)
+
+### `RefillPos`
+
+```rust
+enum RefillPos {
+    One(u16),
+    Many(Vec<u16>),
+}
+```
+
+A `refill` command's `pos`: one packed slot, or the members of a group created in one shot.
+
+#### Variants
+
+- **`One`**
+
+  One packed slot, `(ams_id << 8) | slot_id`.
+
+- **`Many`**
+
+  The packed slots that follow the head of a group created by version 1.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillPos`
+
+- <span id="refillpos-clone"></span>`fn clone(&self) -> RefillPos` — [`RefillPos`](#refillpos)
+
+##### `impl Debug for RefillPos`
+
+- <span id="refillpos-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RefillPos`
+
+##### `impl PartialEq for RefillPos`
+
+- <span id="refillpos-partialeq-eq"></span>`fn eq(&self, other: &RefillPos) -> bool` — [`RefillPos`](#refillpos)
+
+##### `impl Serialize for RefillPos`
+
+- <span id="refillpos-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `RefillResult`
+
+```rust
+enum RefillResult {
+    Success,
+    SuccessWithWarning,
+    RequestParseFailed,
+    AutoRefillDisabled,
+    InvalidArgument,
+    SlotNotOperable,
+    EmptySlot,
+    HeadConfigureFailed,
+}
+```
+
+The integer `result` a `refill` reply carries (BambuStudio `DevFilaRefillAckResult`).
+
+#### Variants
+
+- **`Success`**
+
+  `0`: done.
+
+- **`SuccessWithWarning`**
+
+  `1`: done, with a warning.
+
+- **`RequestParseFailed`**
+
+  `-1`: the printer could not parse the request.
+
+- **`AutoRefillDisabled`**
+
+  `-2`: the auto-refill switch is off.
+
+- **`InvalidArgument`**
+
+  `-3`: `pos`, `to_pos` or `group_tag` is invalid.
+
+- **`SlotNotOperable`**
+
+  `-4`: the slot cannot be operated.
+
+- **`EmptySlot`**
+
+  `-5`: the slot is empty.
+
+- **`HeadConfigureFailed`**
+
+  `-6`: the group head or target chain could not be configured.
+
+#### Implementations
+
+- <span id="refillresult-from-code"></span>`const fn from_code(code: i32) -> Option<Self>`
+
+  Maps a wire `result`, or `None` for a code BambuStudio doesn't know.
+
+- <span id="refillresult-code"></span>`const fn code(self) -> i32`
+
+  The wire `result`.
+
+- <span id="refillresult-is-success"></span>`const fn is_success(self) -> bool`
+
+  Whether the printer accepted the command: `0` and `1`.
+
+- <span id="refillresult-message"></span>`const fn message(self) -> &'static str`
+
+  BambuStudio's own wording for the code.
+
+#### Trait Implementations
+
+##### `impl Clone for RefillResult`
+
+- <span id="refillresult-clone"></span>`fn clone(&self) -> RefillResult` — [`RefillResult`](#refillresult)
+
+##### `impl Copy for RefillResult`
+
+##### `impl Debug for RefillResult`
+
+- <span id="refillresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for RefillResult`
+
+- <span id="refillresult-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for RefillResult`
+
+##### `impl Hash for RefillResult`
+
+- <span id="refillresult-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RefillResult`
+
+- <span id="refillresult-partialeq-eq"></span>`fn eq(&self, other: &RefillResult) -> bool` — [`RefillResult`](#refillresult)
+
+##### `impl ToString for RefillResult`
+
+- <span id="refillresult-tostring-to-string"></span>`fn to_string(&self) -> String`
+
 ### `AmsChangeFilamentRequest`
 
 ```rust
@@ -881,6 +1795,32 @@ type AmsGetRfidRequest = super::Print<AmsGetRfidPayload>;
 
 Requests an RFID tag scan on a specific AMS slot.
 
+### `AmsGetSlotsRfidRequest`
+
+```rust
+type AmsGetSlotsRfidRequest = super::Print<AmsGetSlotsRfidPayload>;
+```
+
+Requests an RFID read of every slot of one AMS unit, as BambuStudio does for an AMS 3P.
+
+Single-source (BambuStudio `MachineObject::command_ams_read_all` and
+`DevAmsRfidRefreshCtrl::PublishAutoRefresh`/`PublishProbe`); neither bambuddy nor ha-bambulab
+sends it. No ack evidence, so it is not in `ACK_CORRELATED_COMMANDS`. Wire framing is
+unverified on hardware.
+
+### `AmsUserSettingRequest`
+
+```rust
+type AmsUserSettingRequest = super::Print<AmsUserSettingPayload>;
+```
+
+Sets all of the AMS's user options in one command.
+
+The command always carries the three base options together, so changing one means sending
+the other two as well. Single-source (BambuStudio `MachineObject::command_ams_user_settings`);
+neither bambuddy nor ha-bambulab sends it. No ack evidence, so it is not in
+`ACK_CORRELATED_COMMANDS`. Wire framing is unverified on hardware.
+
 ### `MultiSlotAmsChangeFilamentRequest`
 
 ```rust
@@ -888,4 +1828,57 @@ type MultiSlotAmsChangeFilamentRequest = super::Print<MultiSlotAmsChangeFilament
 ```
 
 Loads or unloads several AMS slots at once, as BambuStudio's rack "Unload All" does.
+
+### `RefillRequest`
+
+```rust
+type RefillRequest = super::Print<RefillPayload>;
+```
+
+Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
+
+Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
+sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
+reply carries an integer `result`, not `"success"`, and is the answer, matched by
+`sequence_id` in [`PrinterClient::refill_query`](../../../client/index.md#printerclient).
+Wire framing is unverified on hardware.
+
+### `SetFilamentWeightRequest`
+
+```rust
+type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
+```
+
+Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
+
+Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
+neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
+`ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
+hardware.
+
+
+---
+
+## Constants
+
+### `FILAMENT_WEIGHT_MAX_GRAMS`
+```rust
+const FILAMENT_WEIGHT_MAX_GRAMS: i32 = 10_000i32;
+```
+
+Largest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+
+BambuStudio's `DevFilamentWeight::MAX_TOTAL_GRAMS`. Its dialog additionally caps `remain` at
+`1000` g for a Bambu RFID spool (`MAX_RFID_REMAIN_GRAMS`), which is an input limit in the UI,
+not part of `DevFilamentWeight::Validate`, so it is not enforced here.
+
+### `FILAMENT_WEIGHT_MIN_GRAMS`
+```rust
+const FILAMENT_WEIGHT_MIN_GRAMS: i32 = 1i32;
+```
+
+Smallest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+
+BambuStudio's `DevFilamentWeight::MIN_TOTAL_GRAMS` (`DeviceCore/DevFilamentWeight.h`), which it
+applies to `remain` as well, so `0` is refused for both.
 

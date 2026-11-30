@@ -194,6 +194,24 @@ Created by [`PrinterClient::capabilities()`](../index.md#printerclient). See the
 
   Stored PA (K-value) profile selection for a loaded filament — see [`ModelQuirks::k_profile_selection_support`](../../quirks/index.md#modelquirks).
 
+- <span id="capabilities-refill-info-support"></span>`fn refill_info_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Whether the printer reports its AMS refill groups as `print.RefillInfo`, with its provenance.
+
+  Reported by `fun2` bit 25 only, BambuStudio's switch to `RefillVersion::RefillInfo`
+  (`DeviceManager.cpp`, `parse_new_info`). No model rule exists, so nothing reported means
+  `Assumed(false)`, always the case on P1 and A1, which send no `fun2`. Single-source.
+
+- <span id="capabilities-refill-manual-edit-support"></span>`fn refill_manual_edit_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Whether the refill groups may be read through the `refill` command and edited, with its provenance.
+
+  Reported by `fun2` bits 25 and 26 together: BambuStudio's `IsSupportManualEdit` is
+  `RefillInfo` version (bit 25) and the manual-edit bit (26), and every `refill` command it
+  sends, queries included, sits behind it. Nothing reported means `Assumed(false)`.
+  This is what gates [`PrinterClient::refill_query`](../index.md#printerclient)
+  and the other `refill_*` methods.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../../types/control/index.md#xcammodule), [`Support`](../../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../../quirks/index.md#modelquirks).

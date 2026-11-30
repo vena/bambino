@@ -179,6 +179,11 @@ struct IpcamTelemetry {
     pub resolution: Option<String>,
     pub tutk_server: Option<String>,
     pub rtsp_url: Option<String>,
+    pub current_liveview: Option<i32>,
+    pub support_liveview_cams: Option<Vec<i32>>,
+    pub support_record_cams: Option<Vec<i32>>,
+    pub enable_record_cams: Option<Vec<i32>>,
+    pub cam_present: Option<Vec<i32>>,
 }
 ```
 
@@ -219,6 +224,32 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
 - **`rtsp_url`**: `Option<String>`
 
   RTSP streaming URL (e.g. `"rtsps://192.168.1.64/streaming/live/1"`).
+
+- **`current_liveview`**: `Option<i32>`
+
+  The camera the live view currently shows, an integer id (4 and 5 on printers with a
+  birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
+  
+  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+
+- **`support_liveview_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras the live view can show (`support_liveview_cams`).
+
+- **`support_record_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras that can record (`support_record_cams`).
+
+- **`enable_record_cams`**: `Option<Vec<i32>>`
+
+  Ids of the cameras currently recording (`enable_record_cams`).
+
+- **`cam_present`**: `Option<Vec<i32>>`
+
+  Ids of the cameras the printer reports as fitted (`cam_present`), kept as the raw list.
+  
+  ha-bambulab's H3C capture shows an id list (`[1, 4]`), not a bitmask or a count.
+  BambuStudio never reads this field, so its meaning is unverified.
 
 #### Implementations
 

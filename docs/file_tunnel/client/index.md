@@ -83,7 +83,9 @@ transport failure or a frame that can't be parsed can leave frames on the wire t
 request would misread. The client then sets `poisoned`; every public method returns
 [`Error::ProtocolViolation`](../../error/index.md#error) after that, and the only way back is a new connection. A stream
 the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL` instead,
-and poisons the session only if the cancel gets no answer. A failure `result` the printer
+as Studio does: the cancel is sent without waiting for its reply, and the cancelled stream's
+late frames and the cancel's reply are discarded by `sequence` during later reads. Only a
+failure to send the cancel poisons the session. A failure `result` the printer
 sends in full (`FILE_NO_EXIST`) is [`Error::TunnelReply`](../../error/index.md#error) and leaves the session usable.
 
 **Timer.** Every method takes the timer that bounds its reads and writes, as the camera
@@ -144,7 +146,8 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   and the MD5 of the bytes must match the final frame's `file_md5`. A mismatch is reported
   after `sink` has seen every byte, so a caller writing to storage should treat its output as
   provisional until this returns `Ok`. An error from `sink` stops the transfer: the client
-  cancels the rest with `TASK_CANCEL`, and poisons the session only if that fails.
+  cancels the rest with `TASK_CANCEL` without waiting for its reply, and poisons the session
+  only if the cancel can't be sent.
 
 - <span id="filetunnelclient-read-running-job-member"></span>`async fn read_running_job_member<T: TimerProvider>(&mut self, timer: &T, member: &str, max_bytes: usize) -> Result<Vec<u8>, Error>` — [`Error`](../../error/index.md#error)
 
@@ -155,7 +158,8 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   (`PartSkipDialog::DownloadPartsFile`). A member larger than `max_bytes` is refused before
   any of it is buffered. A member the printer doesn't have is refused with
   [`Error::TunnelReply`](../../error/index.md#error); Studio treats every refusal here as "no such file". The client
-  cancels whatever the printer would still send, and poisons the session only if that fails.
+  cancels whatever the printer would still send, without waiting for the reply, and poisons the
+  session only if the cancel can't be sent.
 
 - <span id="filetunnelclient-read-running-job-member-into"></span>`async fn read_running_job_member_into<T: TimerProvider>(&mut self, timer: &T, member: &str, out: &mut [u8]) -> Result<usize, Error>` — [`Error`](../../error/index.md#error)
 
