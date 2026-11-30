@@ -18,10 +18,10 @@ use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publ
 
 const MAGIC_LOGIN: u32 = 0x0101_013F;
 const MAGIC_LOGIN_ACK: u32 = 0x0001_013F;
-const MAGIC_CTRL: u32 = 0x0102_013F;
-const MAGIC_CTRL_REPLY: u32 = 0x0002_013F;
+pub(crate) const MAGIC_CTRL: u32 = 0x0102_013F;
+pub(crate) const MAGIC_CTRL_REPLY: u32 = 0x0002_013F;
 
-async fn read_frame(server: &mut DuplexStream) -> (u32, Vec<u8>) {
+pub(crate) async fn read_frame(server: &mut DuplexStream) -> (u32, Vec<u8>) {
     let mut header = [0u8; 16];
     server.read_exact(&mut header).await.unwrap();
     let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
@@ -31,7 +31,7 @@ async fn read_frame(server: &mut DuplexStream) -> (u32, Vec<u8>) {
     (magic, payload)
 }
 
-async fn write_frame(server: &mut DuplexStream, magic: u32, payload: &[u8]) {
+pub(crate) async fn write_frame(server: &mut DuplexStream, magic: u32, payload: &[u8]) {
     let mut header = [0u8; 16];
     header[0..4].copy_from_slice(&(payload.len() as u32).to_le_bytes());
     header[4..8].copy_from_slice(&magic.to_le_bytes());
@@ -127,7 +127,7 @@ async fn tunnel_connects_lazily_answers_and_closes_on_disconnect() {
 }
 
 /// Accepts the login and setup on a fresh tunnel session.
-async fn accept_session(server: &mut DuplexStream) {
+pub(crate) async fn accept_session(server: &mut DuplexStream) {
     let (magic, _) = read_frame(server).await;
     assert_eq!(magic, MAGIC_LOGIN);
     write_frame(server, MAGIC_LOGIN_ACK, &[0, 0, 0, 0]).await;

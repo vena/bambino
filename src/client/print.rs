@@ -5,6 +5,7 @@ use alloc::string::{String, ToString};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use super::files::INTERNAL_STORAGE_LABEL;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::AmsMappingResult;
 use crate::error::Error;
@@ -21,9 +22,6 @@ use crate::mqtt::commands::{
 use crate::mqtt::{JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
 use crate::quirks::Support;
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
-
-/// The file tunnel's storage label for internal storage, the `emmc` in `brtc://emmc/<name>`.
-const INTERNAL_STORAGE_LABEL: &str = "emmc";
 
 /// Picks the listed file a job's `job_filename` names, matching its final path component.
 ///

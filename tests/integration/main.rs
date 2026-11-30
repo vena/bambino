@@ -32,6 +32,7 @@ mod camera_test;
 mod client_command_outcome_test;
 mod client_core_test;
 mod client_files_test;
+mod client_files_tunnel_test;
 mod client_gcode_test;
 mod client_job_test;
 mod client_multi_camera_test;

@@ -1,0 +1,818 @@
+//! # File operations routed through the port-6000 tunnel
+//!
+//! `list_files`, `download_file`, `delete_file`, `read_thumbnail`, `read_plate_images`,
+//! `read_gcode_plates`, `job_file` and `upload_file(Internal)` against a scripted tunnel server on
+//! an in-memory duplex. **Synthetic frames:** no printer has been run against these routes
+//! (#637), so the tests check bambino's side: the request JSON it sends and what it makes of the
+//! replies. Each test asserts the requests the mock received, not only the results.
+
+use std::time::Duration;
+
+use serde_json::Value;
+use tokio::io::DuplexStream;
+use tokio::task::JoinHandle;
+
+use bambino::client::{
+    DummyFactory, DummyTimer, DummyTls, FileKind, FileTime, ModelCheck, PrinterClient, StorageKind,
+};
+use bambino::error::Error;
+use bambino::models::PrinterModel;
+
+use crate::common::client::{SERIAL, spawn_broker, test_identity};
+use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
+use crate::common::mock_ftps::{self, Step as FtpStep};
+use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
+use crate::file_tunnel_test::{
+    MAGIC_CTRL, MAGIC_CTRL_REPLY, accept_session, read_frame, write_frame,
+};
+
+/// The `result` a file tunnel reply carries for a storage that isn't there.
+const STORAGE_UNAVAILABLE: i64 = 17;
+/// The `TASK_CANCEL` command type.
+const TASK_CANCEL: u64 = 0x1000;
+
+/// What the mock tunnel sends back for one request: zero or more frames.
+struct Step {
+    /// Each frame's JSON, with `@SEQ@` standing for the request's `sequence`, and its binary part.
+    frames: Vec<(String, Option<Vec<u8>>)>,
+}
+
+impl Step {
+    /// One JSON frame.
+    fn json(body: &str) -> Self {
+        Self {
+            frames: vec![(body.to_owned(), None)],
+        }
+    }
+
+    /// No reply: the request is read and recorded only (a `TASK_CANCEL`, or an upload's chunks).
+    fn silent() -> Self {
+        Self { frames: Vec::new() }
+    }
+
+    /// A `LIST_INFO` reply listing `files`, a JSON array.
+    fn listing(files: &str) -> Self {
+        Self::json(&format!(
+            r#"{{"cmdtype":1,"result":0,"sequence":@SEQ@,"reply":{{"file_lists":{files}}}}}"#
+        ))
+    }
+
+    /// A `LIST_INFO` reply of `17`, `STORAGE_UNAVAILABLE`.
+    fn unavailable() -> Self {
+        Self::json(&format!(
+            r#"{{"cmdtype":1,"result":{STORAGE_UNAVAILABLE},"sequence":@SEQ@}}"#
+        ))
+    }
+
+    /// A `SUB_FILE` reply carrying `data`; empty data is the printer's "no such member".
+    fn member(data: &[u8]) -> Self {
+        Self {
+            frames: vec![(
+                format!(
+                    r#"{{"cmdtype":2,"result":0,"sequence":@SEQ@,"reply":{{"size":{}}}}}"#,
+                    data.len()
+                ),
+                Some(data.to_vec()),
+            )],
+        }
+    }
+
+    /// A `FILE_DOWNLOAD` reply of `data` in fragments of `fragment` bytes, the last carrying the MD5.
+    fn download(data: &[u8], fragment: usize) -> Self {
+        let total = data.len();
+        let md5 = format!("{:x}", md5::compute(data));
+        let chunks: Vec<&[u8]> = data.chunks(fragment).collect();
+        let mut frames = Vec::new();
+        let mut offset = 0;
+        for (i, chunk) in chunks.iter().enumerate() {
+            let size = chunk.len();
+            let json = if i + 1 == chunks.len() {
+                format!(
+                    r#"{{"cmdtype":4,"result":0,"sequence":@SEQ@,"reply":{{"offset":{offset},"total":{total},"size":{size},"file_md5":"{md5}"}}}}"#
+                )
+            } else {
+                format!(
+                    r#"{{"cmdtype":4,"result":1,"sequence":@SEQ@,"reply":{{"offset":{offset},"total":{total},"size":{size}}}}}"#
+                )
+            };
+            frames.push((json, Some(chunk.to_vec())));
+            offset += size;
+        }
+        Self { frames }
+    }
+}
+
+/// One `LIST_INFO` entry.
+fn entry(name: &str, path: &str, time: u64, size: u64) -> String {
+    format!(r#"{{"name":"{name}","path":"{path}","time":{time},"size":{size}}}"#)
+}
+
+/// Accepts a session, then answers each request with the next step, and returns the requests' JSON.
+async fn run_steps(mut server: DuplexStream, steps: Vec<Step>) -> Vec<Value> {
+    accept_session(&mut server).await;
+    let mut seen = Vec::new();
+    for step in steps {
+        let (magic, payload) = read_frame(&mut server).await;
+        assert_eq!(magic, MAGIC_CTRL);
+        let json_end = payload
+            .windows(2)
+            .position(|w| w == b"\n\n")
+            .unwrap_or(payload.len());
+        let request: Value = serde_json::from_slice(&payload[..json_end]).unwrap();
+        let sequence = request["sequence"].as_u64().unwrap().to_string();
+        seen.push(request);
+        for (json, data) in step.frames {
+            let mut frame = json.replace("@SEQ@", &sequence).into_bytes();
+            if let Some(data) = data {
+                frame.extend_from_slice(b"\n\n");
+                frame.extend_from_slice(&data);
+            }
+            write_frame(&mut server, MAGIC_CTRL_REPLY, &frame).await;
+        }
+    }
+    seen
+}
+
+/// A tunnel factory whose one session runs `steps`, and the task returning the requests it saw.
+fn serve(steps: Vec<Step>) -> (MockDataStreamFactory, JoinHandle<Vec<Value>>) {
+    let (stream, server) = spawn_broker(move |s| run_steps(s, steps));
+    let (factory, _) = MockDataStreamFactory::with_stream(stream);
+    (factory, server)
+}
+
+/// The requests the mock saw, once the session's script has run out.
+async fn requests(server: JoinHandle<Vec<Value>>) -> Vec<Value> {
+    tokio::time::timeout(Duration::from_secs(5), server)
+        .await
+        .expect("mock tunnel stalled: the client sent fewer requests than the script expects")
+        .expect("mock tunnel panicked")
+}
+
+/// A P2S (which serves the tunnel with no `fun` report) with the tunnel on `$factory` and no FTPS.
+macro_rules! p2s {
+    ($factory:expr) => {
+        PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P2S))
+            .with_file_tunnel(DummyTlsConnector, $factory)
+    };
+}
+
+/// The `storage` of a `LIST_INFO` or `SUB_FILE` request, or `None` when it has no such key.
+fn storage_of(request: &Value) -> Option<&str> {
+    request["req"].get("storage").and_then(Value::as_str)
+}
+
+#[tokio::test]
+async fn test_tunnel_listing_covers_both_storages_and_never_touches_ftps() {
+    let (factory, server) = serve(vec![
+        Step::listing(&format!(
+            "[{}]",
+            entry("a.3mf", "/media/usb0/a.3mf", 1_700_000_000, 10)
+        )),
+        Step::listing(&format!(
+            "[{}]",
+            entry("b.3mf", "/userdata/model/bbl/b.3mf", 0, 20)
+        )),
+    ]);
+    // The probe is on and FTPS is not configured: any FTPS use, the probe's included, would be
+    // `NotConfigured`.
+    let mut printer = p2s!(factory).with_printer_clock_probe(true);
+
+    let listing = printer
+        .list_files(FileKind::Model)
+        .await
+        .expect("tunnel listing");
+
+    assert!(listing.unavailable.is_empty());
+    let [external, internal] = listing.files.as_slice() else {
+        panic!("expected two files, got {:?}", listing.files);
+    };
+    assert_eq!(external.name, "a.3mf");
+    assert_eq!(external.path(), "/media/usb0/a.3mf");
+    assert_eq!(external.storage, StorageKind::External);
+    assert_eq!(external.modified, FileTime::Unix(1_700_000_000));
+    assert_eq!(external.size, 10);
+    assert_eq!(external.kind, FileKind::Model);
+    assert_eq!(internal.path(), "/userdata/model/bbl/b.3mf");
+    assert_eq!(internal.storage, StorageKind::Internal);
+    assert_eq!(internal.modified, FileTime::Unknown, "a time of 0 is none");
+    assert!(!printer.is_ftps_connected());
+    assert!(printer.is_file_tunnel_connected(), "the session stays open");
+
+    let seen = requests(server).await;
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0]["cmdtype"], 1);
+    assert_eq!(seen[0]["req"]["type"], "model");
+    assert_eq!(
+        storage_of(&seen[0]),
+        None,
+        "the card sends no storage label"
+    );
+    assert_eq!(seen[1]["req"]["type"], "model");
+    assert_eq!(storage_of(&seen[1]), Some("emmc"));
+}
+
+#[tokio::test]
+async fn test_tunnel_listing_sends_the_label_for_each_kind() {
+    let mut steps = Vec::new();
+    for _ in 0..4 {
+        steps.push(Step::listing("[]"));
+    }
+    let (factory, server) = serve(steps);
+    let mut printer = p2s!(factory);
+
+    for kind in [FileKind::Timelapse, FileKind::Video] {
+        let listing = printer.list_files(kind).await.expect("tunnel listing");
+        assert!(listing.files.is_empty() && listing.unavailable.is_empty());
+    }
+
+    let seen = requests(server).await;
+    let sent: Vec<_> = seen
+        .iter()
+        .map(|r| (r["req"]["type"].as_str().unwrap(), storage_of(r)))
+        .collect();
+    // Studio's Internal tab sends `internal` for timelapses and videos; `emmc` is for models.
+    assert_eq!(
+        sent,
+        [
+            ("timelapse", None),
+            ("timelapse", Some("internal")),
+            ("video", None),
+            ("video", Some("internal")),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_tunnel_listing_reports_an_unavailable_storage_and_lists_the_other() {
+    let cases: [(Step, Step, &[StorageKind], &[&str]); 3] = [
+        (
+            Step::listing(&format!("[{}]", entry("a.3mf", "/media/usb0/a.3mf", 5, 1))),
+            Step::unavailable(),
+            &[StorageKind::Internal],
+            &["a.3mf"],
+        ),
+        (
+            Step::unavailable(),
+            Step::listing(&format!("[{}]", entry("b.3mf", "/userdata/b.3mf", 5, 1))),
+            &[StorageKind::External],
+            &["b.3mf"],
+        ),
+        (
+            Step::unavailable(),
+            Step::unavailable(),
+            &[StorageKind::External, StorageKind::Internal],
+            &[],
+        ),
+    ];
+    for (external, internal, unavailable, names) in cases {
+        let (factory, server) = serve(vec![external, internal]);
+        let mut printer = p2s!(factory);
+
+        let listing = printer
+            .list_files(FileKind::Model)
+            .await
+            .expect("17 is reported, not an error");
+
+        assert_eq!(listing.unavailable, unavailable);
+        let listed: Vec<_> = listing.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(listed, names);
+        assert_eq!(
+            requests(server).await.len(),
+            2,
+            "the other storage is asked"
+        );
+        assert!(
+            printer.is_file_tunnel_connected(),
+            "17 leaves the session working"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_failed_tunnel_connect_lists_over_ftps() {
+    let ftps_factory = MockDataStreamFactory::empty();
+    let container = ftps_factory.active_stream.clone();
+    let (client_control, server_control) = tokio::io::duplex(8192);
+    *container.lock().await = Some(bambino::io::TokioIo::new(client_control));
+    let ftps = tokio::spawn(mock_ftps::run_script(
+        server_control,
+        container.clone(),
+        vec![
+            FtpStep::List("/cache".into(), Vec::new()),
+            FtpStep::List(
+                "/".into(),
+                b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
+            ),
+        ],
+    ));
+    // An empty factory refuses the dial, as a printer that ignores the tunnel's login does.
+    let tunnel_factory = MockDataStreamFactory::empty();
+    let dialed = tunnel_factory.dialed.clone();
+    // The mock FTPS stream can't report a negotiated TLS version.
+    let mut printer = p2s!(tunnel_factory)
+        .with_ftps(DummyTlsConnector, ftps_factory, DummyTimer)
+        .with_ftps_allow_unverified_tls_1_2(true);
+
+    let listing = printer
+        .list_files(FileKind::Model)
+        .await
+        .expect("FTPS listing");
+
+    let [file] = listing.files.as_slice() else {
+        panic!("expected one file, got {:?}", listing.files);
+    };
+    assert_eq!(file.path(), "/other.3mf");
+    assert_eq!(file.storage, StorageKind::External);
+    assert!(
+        listing.unavailable.is_empty(),
+        "FTPS never reports unavailable"
+    );
+    assert!(!printer.is_file_tunnel_connected());
+    assert_eq!(dialed.lock().await.len(), 1, "the tunnel was dialed once");
+    ftps.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_tunnel_download_and_delete_address_the_listed_path() {
+    let data = b"tunnel file contents".to_vec();
+    let (factory, server) = serve(vec![
+        Step::listing(&format!(
+            "[{}]",
+            entry(
+                "a.3mf",
+                "/media/usb0/a.3mf",
+                1_700_000_000,
+                data.len() as u64
+            )
+        )),
+        Step::unavailable(),
+        Step::download(&data, 8),
+        // The file is already gone: FILE_NO_EXIST counts as deleted.
+        Step::json(r#"{"cmdtype":3,"result":10,"sequence":@SEQ@}"#),
+    ]);
+    let mut printer = p2s!(factory);
+    let listing = printer.list_files(FileKind::Model).await.expect("listing");
+    let [file] = listing.files.as_slice() else {
+        panic!("expected one file, got {:?}", listing.files);
+    };
+
+    let mut got = Vec::new();
+    let size = printer
+        .download_file(file, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .expect("tunnel download");
+    printer
+        .delete_file(file)
+        .await
+        .expect("delete of a gone file");
+
+    assert_eq!(got, data);
+    assert_eq!(size, data.len() as u64);
+    let seen = requests(server).await;
+    assert_eq!(seen[2]["cmdtype"], 4);
+    assert_eq!(seen[2]["req"]["path"], "/media/usb0/a.3mf");
+    assert_eq!(seen[3]["cmdtype"], 3);
+    assert_eq!(seen[3]["req"]["paths"][0], "/media/usb0/a.3mf");
+    assert!(
+        printer.is_file_tunnel_connected(),
+        "10 leaves the session working"
+    );
+}
+
+#[tokio::test]
+async fn test_tunnel_thumbnail_reads_the_thumbnail_member() {
+    let video = entry("v.avi", "/media/usb0/timelapse/v.avi", 5, 1000);
+    let (factory, server) = serve(vec![
+        Step::listing(&format!("[{video}]")),
+        Step::unavailable(),
+        Step::member(b"JPEG"),
+        Step::member(b""),
+    ]);
+    let mut printer = p2s!(factory);
+    let listing = printer
+        .list_files(FileKind::Timelapse)
+        .await
+        .expect("listing");
+    let [file] = listing.files.as_slice() else {
+        panic!("expected one file, got {:?}", listing.files);
+    };
+
+    let mut got = Vec::new();
+    let size = printer
+        .read_thumbnail(file, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .expect("tunnel thumbnail");
+    let mut delivered = false;
+    let missing = printer
+        .read_thumbnail(file, |_| {
+            delivered = true;
+            Ok(())
+        })
+        .await
+        .expect("a missing member is not an error");
+
+    assert_eq!((size, got.as_slice()), (Some(4), &b"JPEG"[..]));
+    assert_eq!(missing, None);
+    assert!(!delivered);
+    let seen = requests(server).await;
+    for request in &seen[2..] {
+        assert_eq!(request["cmdtype"], 2);
+        assert_eq!(
+            request["req"]["paths"][0],
+            "/media/usb0/timelapse/v.avi#thumbnail"
+        );
+        assert_eq!(storage_of(request), None);
+    }
+}
+
+/// Lists one `job.3mf` on the card (internal storage unavailable) and returns the client with it.
+macro_rules! listed_job {
+    ($printer:ident, $file:ident, $server:ident, $steps:expr) => {
+        let mut steps = vec![
+            Step::listing(&format!(
+                "[{}]",
+                entry("job.3mf", "/media/usb0/job.3mf", 5, 1000)
+            )),
+            Step::unavailable(),
+        ];
+        steps.extend($steps);
+        let (factory, $server) = serve(steps);
+        let mut $printer = p2s!(factory);
+        let listing = $printer.list_files(FileKind::Model).await.expect("listing");
+        let $file = listing.files.into_iter().next().expect("one file");
+    };
+}
+
+#[tokio::test]
+async fn test_tunnel_plate_images_are_three_sub_file_requests() {
+    let plate = mock_ftps::test_png(b"plate 2");
+    let pick = mock_ftps::test_png(b"pick 2");
+    listed_job!(
+        printer,
+        file,
+        server,
+        [
+            Step::member(&plate),
+            // A missing member ends only its own request.
+            Step::member(b""),
+            Step::member(&pick),
+        ]
+    );
+
+    let mut buf = vec![0u8; 4096];
+    let images = printer
+        .read_plate_images(&file, Some(2), &mut buf)
+        .await
+        .expect("tunnel plate images");
+
+    assert_eq!(images.plate, Some(2));
+    assert!(!images.from_file);
+    assert_eq!(images.plate_image, Some(plate.as_slice()));
+    assert_eq!(images.small_image, None);
+    assert_eq!(images.pick_image, Some(pick.as_slice()));
+    assert_eq!(images.gcode_plates, None);
+    let seen = requests(server).await;
+    let paths: Vec<_> = seen[2..]
+        .iter()
+        .map(|r| {
+            assert_eq!(r["cmdtype"], 2);
+            r["req"]["paths"].as_array().unwrap().len()
+        })
+        .collect();
+    assert_eq!(paths, [1, 1, 1], "never one request for several members");
+    assert_eq!(
+        seen[2]["req"]["paths"][0],
+        "/media/usb0/job.3mf#Metadata/plate_2.png"
+    );
+    assert_eq!(
+        seen[3]["req"]["paths"][0],
+        "/media/usb0/job.3mf#Metadata/plate_2_small.png"
+    );
+    assert_eq!(
+        seen[4]["req"]["paths"][0],
+        "/media/usb0/job.3mf#Metadata/pick_2.png"
+    );
+}
+
+#[tokio::test]
+async fn test_tunnel_plate_images_too_small_a_buffer_is_an_error() {
+    let plate = mock_ftps::test_png(b"plate 2");
+    listed_job!(printer, file, server, [Step::member(&plate)]);
+
+    let mut buf = vec![0u8; plate.len() - 1];
+    let result = printer
+        .read_plate_images(&file, Some(2), &mut buf)
+        .await
+        .map(|_| ());
+
+    assert!(result.is_err(), "{result:?}");
+    drop(server);
+}
+
+/// A sent file of two plates' images with G-code for plate 2 only, small enough for one duplex.
+fn plate_2_file() -> Vec<u8> {
+    let mut file = Vec::new();
+    mock_ftps::zip_entry(&mut file, "[Content_Types].xml", 8, b"\x8d\x8eK");
+    for plate in [1, 2] {
+        let image = mock_ftps::test_png(format!("plate {plate}").as_bytes());
+        mock_ftps::stored_entry(&mut file, &format!("Metadata/plate_{plate}.png"), &image);
+        let small = mock_ftps::test_png(format!("small {plate}").as_bytes());
+        mock_ftps::stored_entry(
+            &mut file,
+            &format!("Metadata/plate_{plate}_small.png"),
+            &small,
+        );
+    }
+    for plate in [1, 2] {
+        let image = mock_ftps::test_png(format!("pick {plate}").as_bytes());
+        mock_ftps::stored_entry(&mut file, &format!("Metadata/pick_{plate}.png"), &image);
+    }
+    mock_ftps::zip_entry(&mut file, "Metadata/plate_2.gcode.md5", 8, b"md5");
+    mock_ftps::zip_entry(&mut file, "Metadata/plate_2.gcode", 8, &[b';'; 2500]);
+    file
+}
+
+#[tokio::test]
+async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_rest() {
+    let file_bytes = plate_2_file();
+    listed_job!(
+        printer,
+        file,
+        server,
+        [Step::download(&file_bytes, 600), Step::silent()]
+    );
+
+    let mut buf = vec![0u8; 8192];
+    let images = printer
+        .read_plate_images(&file, None, &mut buf)
+        .await
+        .expect("prefix read");
+
+    assert_eq!(images.plate, Some(2));
+    assert!(images.from_file);
+    assert_eq!(images.gcode_plates, Some(vec![2]));
+    let expected = |name: &str| mock_ftps::test_png(name.as_bytes());
+    assert_eq!(images.plate_image, Some(expected("plate 2").as_slice()));
+    assert_eq!(images.small_image, Some(expected("small 2").as_slice()));
+    assert_eq!(images.pick_image, Some(expected("pick 2").as_slice()));
+    assert!(
+        printer.is_file_tunnel_connected(),
+        "a cancelled stream leaves the session working"
+    );
+    let seen = requests(server).await;
+    assert_eq!(seen[2]["cmdtype"], 4);
+    assert_eq!(seen[2]["req"]["path"], "/media/usb0/job.3mf");
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL, "the rest is cancelled");
+}
+
+#[tokio::test]
+async fn test_tunnel_gcode_plates_with_a_full_buffer_is_refused_and_cancelled() {
+    let file_bytes = plate_2_file();
+    listed_job!(
+        printer,
+        file,
+        server,
+        [Step::download(&file_bytes, 600), Step::silent()]
+    );
+
+    // Too small to reach the end of the plate G-code list, as over FTPS.
+    let mut buf = vec![0u8; 300];
+    let result = printer.read_gcode_plates(&file, &mut buf).await;
+
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "{result:?}"
+    );
+    let seen = requests(server).await;
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL);
+}
+
+/// A broker that reports `job.gcode.3mf` running with no plate, as a P1/A1-style push does.
+async fn run_broker_reporting_job(mut server: DuplexStream) -> DuplexStream {
+    handle_mqtt_handshake(&mut server).await;
+    let _pushall = read_publish_payload(&mut server).await;
+    ReportPublisher::new(SERIAL)
+        .publish(
+            &mut server,
+            br#"{"print":{"command":"push_status","gcode_state":"RUNNING","gcode_file":"job.gcode.3mf","sequence_id":"1"}}"#,
+        )
+        .await;
+    server
+}
+
+/// Runs `job_file()` on a P2S whose tunnel lists `external` and `internal`, and returns the file and the requests.
+async fn job_file_over_tunnel(
+    external: &[String],
+    internal: &[String],
+) -> (Option<bambino::client::PrinterFile>, Vec<Value>) {
+    let (mqtt_stream, _broker) = spawn_broker(run_broker_reporting_job);
+    let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
+    let (factory, server) = serve(vec![
+        Step::listing(&format!("[{}]", external.join(","))),
+        Step::listing(&format!("[{}]", internal.join(","))),
+    ]);
+    let mut printer = PrinterClient::new(
+        DummyTlsConnector,
+        mqtt_factory,
+        test_identity(PrinterModel::P2S),
+    )
+    .with_file_tunnel(DummyTlsConnector, factory);
+    printer.poll_telemetry().await.expect("gcode_file report");
+    let file = printer.job_file().await.expect("job_file");
+    (file, requests(server).await)
+}
+
+#[tokio::test]
+async fn test_job_file_over_the_tunnel_is_the_one_listed_match() {
+    let (file, seen) = job_file_over_tunnel(
+        &[entry("other.3mf", "/media/usb0/other.3mf", 5, 1)],
+        &[entry(
+            "job.gcode.3mf",
+            "/userdata/model/bbl/job.gcode.3mf",
+            7,
+            99,
+        )],
+    )
+    .await;
+
+    let file = file.expect("the internal copy is the job's file");
+    assert_eq!(file.path(), "/userdata/model/bbl/job.gcode.3mf");
+    assert_eq!(file.storage, StorageKind::Internal);
+    assert_eq!(file.kind, FileKind::Model);
+    assert_eq!(file.size, 99);
+    assert_eq!(seen[0]["req"]["type"], "model");
+    assert_eq!(storage_of(&seen[0]), None);
+    assert_eq!(storage_of(&seen[1]), Some("emmc"));
+}
+
+#[tokio::test]
+async fn test_job_file_over_the_tunnel_is_none_when_the_name_is_listed_twice() {
+    let (file, _) = job_file_over_tunnel(
+        &[entry("job.gcode.3mf", "/media/usb0/job.gcode.3mf", 5, 1)],
+        &[entry(
+            "job.gcode.3mf",
+            "/userdata/model/bbl/job.gcode.3mf",
+            7,
+            99,
+        )],
+    )
+    .await;
+    assert_eq!(file, None, "two files of the name can't be told apart");
+
+    let (file, _) = job_file_over_tunnel(&[], &[]).await;
+    assert_eq!(file, None, "a name nobody lists is not found");
+}
+
+/// A `FILE_UPLOAD` init reply asking for 1 KiB chunks from the start.
+fn upload_init_reply() -> Step {
+    Step::json(r#"{"cmdtype":5,"result":1,"sequence":@SEQ@,"reply":{"chunk_size":1,"offset":0}}"#)
+}
+
+/// The upload's one chunk, answered with the final reply.
+fn upload_final_reply() -> Step {
+    Step::json(r#"{"cmdtype":5,"result":0,"sequence":@SEQ@}"#)
+}
+
+#[tokio::test]
+async fn test_upload_to_internal_storage_goes_over_the_tunnel_and_finds_the_file() {
+    let (factory, server) = serve(vec![
+        upload_init_reply(),
+        upload_final_reply(),
+        Step::listing(&format!(
+            "[{},{}]",
+            entry("old.3mf", "/userdata/model/history/old.3mf", 1, 3),
+            entry(
+                "job.3mf",
+                "/userdata/model/history/job.3mf",
+                1_700_000_100,
+                3
+            )
+        )),
+    ]);
+    let mut printer = p2s!(factory);
+
+    let file = printer
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Skip,
+        )
+        .await
+        .expect("internal upload");
+
+    assert_eq!(file.name, "job.3mf");
+    assert_eq!(file.path(), "/userdata/model/history/job.3mf");
+    assert_eq!(file.storage, StorageKind::Internal);
+    assert_eq!(file.kind, FileKind::Model);
+    assert_eq!(file.modified, FileTime::Unix(1_700_000_100));
+    assert_eq!(file.size, 3);
+    let seen = requests(server).await;
+    assert_eq!(seen[0]["cmdtype"], 5);
+    assert_eq!(seen[0]["req"]["storage"], "emmc");
+    assert_eq!(seen[0]["req"]["path"], "job.3mf");
+    assert_eq!(seen[0]["req"]["total"], 3);
+    assert_eq!(seen[1]["cmdtype"], 5, "the chunk");
+    assert_eq!(seen[2]["cmdtype"], 1);
+    assert_eq!(seen[2]["req"]["type"], "model");
+    assert_eq!(storage_of(&seen[2]), Some("emmc"));
+}
+
+#[tokio::test]
+async fn test_upload_to_internal_storage_without_a_unique_listing_is_addressed_by_name() {
+    // The listing doesn't name the file: the H2C ring may already have evicted it, or the
+    // listing failed. Either way the upload itself succeeded.
+    let (factory, _server) = serve(vec![
+        upload_init_reply(),
+        upload_final_reply(),
+        Step::listing("[]"),
+    ]);
+    let mut printer = p2s!(factory);
+
+    let file = printer
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Skip,
+        )
+        .await
+        .expect("internal upload");
+
+    assert_eq!(file.name, "job.3mf");
+    assert_eq!(file.path(), "job.3mf", "no path: addressed by name");
+    assert_eq!(file.storage, StorageKind::Internal);
+    assert_eq!(file.modified, FileTime::Unknown);
+    assert_eq!(file.size, 3, "the source's length");
+}
+
+#[tokio::test]
+async fn test_upload_to_internal_storage_is_refused_without_dialing() {
+    // A chamber-image printer's port 6000 is its camera server: no tunnel, no dial.
+    let factory = MockDataStreamFactory::empty();
+    let dialed = factory.dialed.clone();
+    let mut p1s = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S))
+        .with_file_tunnel(DummyTlsConnector, factory);
+    let result = p1s
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Skip,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::NotConfigured(_))), "{result:?}");
+    assert!(dialed.lock().await.is_empty());
+
+    // A printer that serves the tunnel, with it not configured.
+    let mut unconfigured =
+        PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P2S));
+    let result = unconfigured
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Skip,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::NotConfigured(_))), "{result:?}");
+}
+
+#[tokio::test]
+async fn test_upload_to_internal_storage_returns_a_failed_connect_and_checks_the_model_first() {
+    // No FTPS fallback: FTPS can't reach internal storage.
+    let mut printer = p2s!(MockDataStreamFactory::empty());
+    let result = printer
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Skip,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
+
+    // The model check runs before any route: bytes that aren't a `.3mf` are refused by it.
+    let factory = MockDataStreamFactory::empty();
+    let dialed = factory.dialed.clone();
+    let mut printer = p2s!(factory);
+    let result = printer
+        .upload_file(
+            StorageKind::Internal,
+            "job.3mf",
+            &b"abc"[..],
+            ModelCheck::Enforce,
+        )
+        .await;
+    assert!(
+        result.is_err() && !matches!(result, Err(Error::Network(_) | Error::NotConfigured(_))),
+        "{result:?}"
+    );
+    assert!(dialed.lock().await.is_empty());
+}

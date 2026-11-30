@@ -11,7 +11,9 @@
 //! rather than loaded.
 //!
 //! Only the file the caller holds locally is read this way. Reading it from the printer would
-//! mean downloading the whole file over FTPS, which has no `REST`; the file tunnel is #636.
+//! mean downloading the whole file over FTPS, which has no `REST`. The file tunnel can read the
+//! member alone (`FileTunnel::read_file_member`, as `start_print`'s model lookup does), but no
+//! call reads a plate's filaments through it.
 //!
 //! Zip64 is refused, not parsed: a `.3mf` under 4 GiB never needs it, and the printer's own
 //! upload limit is far below that.

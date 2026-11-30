@@ -79,6 +79,7 @@ async fn root_models(fixture: &mut Fixture) -> Vec<PrinterFile> {
         .list_files(FileKind::Model)
         .await
         .expect("list_files")
+        .files
 }
 
 #[tokio::test]
@@ -153,6 +154,7 @@ async fn test_read_thumbnail_reads_the_matching_jpg() {
         .list_files(FileKind::Timelapse)
         .await
         .expect("list")
+        .files
         .remove(0);
 
     let mut got = Vec::new();
@@ -201,6 +203,7 @@ async fn test_read_thumbnail_550_after_the_cover_arrived_is_an_error() {
         .list_files(FileKind::Timelapse)
         .await
         .expect("list")
+        .files
         .remove(0);
     assert!(matches!(
         fx.client.read_thumbnail(&video, |_| Ok(())).await,
@@ -235,6 +238,7 @@ async fn test_read_plate_images_is_none_for_a_timelapse_without_a_request() {
         .list_files(FileKind::Timelapse)
         .await
         .expect("list")
+        .files
         .remove(0);
     let mut buf = [0u8; 64];
     let images = fx
@@ -262,6 +266,7 @@ async fn test_read_gcode_plates_is_empty_for_a_timelapse_without_a_request() {
         .list_files(FileKind::Timelapse)
         .await
         .expect("list")
+        .files
         .remove(0);
     let mut buf = [0u8; 64];
     let plates = fx
@@ -287,7 +292,8 @@ async fn test_list_timelapses_skips_the_thumbnail_directory() {
         .client
         .list_files(FileKind::Timelapse)
         .await
-        .expect("list_files");
+        .expect("list_files")
+        .files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "video_2025-06-17_12-12-18.mp4");
     assert_eq!(files[0].kind, FileKind::Timelapse);
@@ -298,8 +304,9 @@ async fn test_list_timelapses_skips_the_thumbnail_directory() {
 async fn test_list_videos_is_empty_without_touching_ftps() {
     // No session queued: a dial would be refused.
     let mut fx = Fixture::new();
-    let files = fx.client.list_files(FileKind::Video).await.expect("list");
-    assert!(files.is_empty());
+    let listing = fx.client.list_files(FileKind::Video).await.expect("list");
+    assert!(listing.files.is_empty());
+    assert!(listing.unavailable.is_empty());
     let mut delivered = 0;
     fx.client
         .list_files_each(FileKind::Video, |_| delivered += 1)
@@ -325,7 +332,7 @@ async fn test_list_files_each_delivers_what_list_files_returns() {
         ])
         .await;
     for kind in [FileKind::Model, FileKind::Timelapse] {
-        let listed = fx.client.list_files(kind).await.expect("list_files");
+        let listed = fx.client.list_files(kind).await.expect("list_files").files;
         let mut delivered = Vec::new();
         fx.client
             .list_files_each(kind, |file| delivered.push(file))

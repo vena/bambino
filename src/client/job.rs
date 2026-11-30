@@ -21,13 +21,14 @@
 //! FTPS read, and if it only works on some models, it is gated by a `ModelQuirks` method, never
 //! a model match.
 //!
-//! **Two routes to the images.** The FTPS route finds the job's file with [`job_file`] and reads
+//! **Two routes to the images.** The file route finds the job's file with [`job_file`] and reads
 //! it with [`read_plate_images`], passing [`job_plate`]'s plate, so the running job's plate only
-//! ever applies to the running job's file. [`read_running_job_images`] first asks the port-6000
+//! ever applies to the running job's file; both calls go through the file tunnel on a printer
+//! that serves it and over FTPS otherwise. [`read_running_job_images`] first asks the port-6000
 //! file tunnel for the running job's members by name ([REF-FILESVC]), which needs no path and
-//! reaches internal storage FTPS can't, and falls back to the FTPS route. The tunnel route needs
-//! the plate from [`job_plate`]: it reads one plate's members and cannot tell which plate is
-//! printing.
+//! reaches internal storage FTPS can't, and falls back to the file route. The by-name route
+//! needs the plate from [`job_plate`]: it reads one plate's members and cannot tell which plate
+//! is printing.
 //!
 //! [`job_plate`]: super::PrinterClient::job_plate
 //! [`job_file`]: super::PrinterClient::job_file
@@ -38,6 +39,8 @@
 use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
+#[cfg(not(feature = "std"))]
+use alloc::vec::Vec;
 
 use core::ops::Range;
 
@@ -83,9 +86,9 @@ pub struct JobImages<'b> {
     /// The plate the images belong to; `None` when no source could tell, and then every image
     /// is `None` too.
     pub plate: Option<JobPlate>,
-    /// The job's file the images were read from on the FTPS route; `None` on the file tunnel
-    /// route, which reads the running job's members without learning its file, and when no
-    /// file was found.
+    /// The job's file the images were read from on the file route; `None` on the by-name file
+    /// tunnel route, which reads the running job's members without learning its file, and when
+    /// no file was found.
     pub file: Option<PrinterFile>,
     /// `Metadata/plate_<N>.png`, or `None` when the file has none for this plate.
     pub plate_image: Option<&'b [u8]>,
@@ -209,9 +212,19 @@ where
             .then_some(start)
     }
 
-    /// Returns the running job's `.3mf` on the printer's card, or `None` when it can't be found exactly.
+    /// Returns the running job's `.3mf` on the printer's storage, or `None` when it can't be found exactly.
     ///
-    /// The path comes from the `url` of the start command the printer echoed for this job, when
+    /// **Over the file tunnel** (a printer that serves it, with
+    /// [`.with_file_tunnel()`](Self::with_file_tunnel) configured, and no failed connect since the
+    /// last MQTT connection) the job's name is the start command's `file`, or a bare `.3mf`
+    /// `gcode_file`. One `LIST_INFO` per storage lists the models, external then internal (a
+    /// storage answering `17` is skipped), and the file whose name matches is the job's. Exactly
+    /// one match is returned, with its path and storage; none, or several, is `None`. That finds a
+    /// file in a folder of your own and on internal storage, which the FTPS route can't. The
+    /// session is left open (close it with
+    /// [`disconnect_file_tunnel()`](Self::disconnect_file_tunnel)). Not yet run against a printer.
+    ///
+    /// **Over FTPS** (every other printer, and a tunnel that failed to connect) the path comes from the `url` of the start command the printer echoed for this job, when
     /// this client saw one, and otherwise from `/` followed by `gcode_file`. A `SIZE` request
     /// confirms the file is there and gives its size; a file that isn't is `None`, not an error.
     ///
@@ -234,22 +247,33 @@ where
     /// Whatever connecting FTPS or the `SIZE` and `MDTM` requests return, except the `550` of a
     /// missing file from `SIZE`.
     pub async fn job_file(&mut self) -> Result<Option<PrinterFile>, Error> {
-        let path = match self.running_job_start() {
-            Some(start) => start.path.clone(),
-            None => self
-                .core
-                .cache
-                .last_gcode_file
-                .as_deref()
-                .filter(|name| {
-                    !name.contains('/')
-                        && name.len() > PROJECT_FILE_EXTENSION.len()
-                        && name
-                            .get(name.len() - PROJECT_FILE_EXTENSION.len()..)
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case(PROJECT_FILE_EXTENSION))
-                })
-                .map(|name| format!("/{name}")),
+        let bare_name = self
+            .core
+            .cache
+            .last_gcode_file
+            .as_deref()
+            .filter(|name| {
+                !name.contains('/')
+                    && name.len() > PROJECT_FILE_EXTENSION.len()
+                    && name
+                        .get(name.len() - PROJECT_FILE_EXTENSION.len()..)
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case(PROJECT_FILE_EXTENSION))
+            })
+            .map(String::from);
+        let start = self.running_job_start();
+        let name = match start {
+            Some(start) => Some(start.file.clone()),
+            None => bare_name.clone(),
         };
+        let path = match start {
+            Some(start) => start.path.clone(),
+            None => bare_name.map(|name| format!("/{name}")),
+        };
+        if let Some(name) = name
+            && self.route_through_file_tunnel().await
+        {
+            return self.tunnel_job_file(&name).await;
+        }
         let Some(path) = path else {
             return Ok(None);
         };
@@ -291,9 +315,10 @@ where
     /// the caller had opened with [`file_tunnel()`](Self::file_tunnel). This route never learns
     /// the job's file, so [`JobImages::file`] is `None`.
     ///
-    /// The FTPS route ([`job_file`](Self::job_file), then
+    /// The file route ([`job_file`](Self::job_file), then
     /// [`read_plate_images`](Self::read_plate_images) with [`job_plate`](Self::job_plate)'s
-    /// plate) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
+    /// plate, each through the tunnel again on a printer that serves it and over FTPS
+    /// otherwise) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
     /// none of the images. A failed connect is remembered until the next MQTT connection, so a
     /// printer that ignores the tunnel costs its 8 s handshake timeout once rather than on every
     /// call. Without a plate from `job_plate`, the plate comes from the file when it holds G-code
@@ -355,8 +380,31 @@ where
         })
     }
 
+    /// Finds the job's `.3mf` named `name` by listing the models on both storages through the file tunnel, which is connected.
+    ///
+    /// Exactly one file of that name is the job's; none, or several (the name alone can't say
+    /// which), is `None`, never a guess. A storage the printer reports unavailable is skipped.
+    async fn tunnel_job_file(&mut self, name: &str) -> Result<Option<PrinterFile>, Error> {
+        let mut found = Vec::new();
+        self.tunnel_list_each(FileKind::Model, &mut |file: PrinterFile| {
+            if file.name == name {
+                found.push(file);
+            }
+        })
+        .await?;
+        let mut found = found.into_iter();
+        match (found.next(), found.next()) {
+            (Some(file), None) => Ok(Some(file)),
+            (Some(_), Some(_)) => {
+                log::debug!("job_file: several models on the printer are named {name:?}");
+                Ok(None)
+            }
+            (None, _) => Ok(None),
+        }
+    }
+
     /// Whether a routed operation should try the file tunnel before FTPS.
-    fn file_tunnel_worth_trying(&self) -> bool {
+    pub(super) fn file_tunnel_worth_trying(&self) -> bool {
         self.capabilities().file_tunnel_support().is_supported()
             && self.camera_config.is_some()
             && self.core.file_tunnel_failed_generation != Some(self.core.connection_generation)

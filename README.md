@@ -335,18 +335,18 @@ let data = ftp.download_file("/timelapse/video.mp4").await?;
 let free = ftp.get_available_space().await?;
 ```
 
-To list, download and delete print files and timelapses without working with card paths, use the `PrinterClient` calls. They run over FTPS today and will also cover internal storage, through the file tunnel below, without code changes (#636):
+To list, download and delete print files and timelapses without working with card paths, use the `PrinterClient` calls. On a printer that serves the file tunnel below (with `.with_file_tunnel()` configured) they run through it and cover internal storage too; on any other printer they run over FTPS:
 
 ```rust
 use bambino::client::FileKind;
 
-let files = printer.list_files(FileKind::Model).await?; // the .3mf files in /cache and at the root
+let files = printer.list_files(FileKind::Model).await?.files; // over FTPS: the .3mf files in /cache and at the root
 let mut out = Vec::new();
 printer.download_file(&files[0], |chunk| { out.extend_from_slice(chunk); Ok(()) }).await?;
 printer.delete_file(&files[0]).await?;
 ```
 
-`download_file` hands each read to the closure, so a file never has to fit in memory. An error from the closure stops the transfer and ends the FTPS session, which the next call reconnects. Likewise, `list_files_each(kind, |file| ...)` hands each file to its closure as it is listed, so a listing never has to fit in memory either: keep only the files you need, such as one page. If it returns an error, discard what the closure already received. A name can appear in both `/cache` and the root, so `file.path()` tells two listed files apart. Folders you create on the card aren't listed. `FileKind::Timelapse` lists `/timelapse`, and `printer.read_thumbnail(&file, sink)` reads a timelapse's cover image. `printer.read_plate_images(&file, plate, &mut buf)` reads a print file's plate image, 128×128 thumbnail and pick image from the start of its `.3mf`; with `None` for `plate`, it takes the plate from a file sliced for exactly one plate and otherwise returns none. `FileKind::Video` is always empty over FTPS. A listed file's `modified` is a `FileTime`: see the timestamps section below for why its year may be rebuilt, and for `.with_printer_clock_probe(true)`.
+`download_file` hands each read to the closure, so a file never has to fit in memory. An error from the closure stops the transfer and ends the FTPS session, which the next call reconnects. Likewise, `list_files_each(kind, |file| ...)` hands each file to its closure as it is listed, so a listing never has to fit in memory either: keep only the files you need, such as one page. If it returns an error, discard what the closure already received. A name can appear in both `/cache` and the root, so `file.path()` tells two listed files apart. Folders you create on the card aren't listed. `FileKind::Timelapse` lists `/timelapse`, and `printer.read_thumbnail(&file, sink)` reads a timelapse's cover image. `printer.read_plate_images(&file, plate, &mut buf)` reads a print file's plate image, 128×128 thumbnail and pick image from the start of its `.3mf`; with `None` for `plate`, it takes the plate from a file sliced for exactly one plate and otherwise returns none. `FileKind::Video` is always empty over FTPS. Over the file tunnel, `list_files` lists the card and internal storage, and a storage the printer reports missing (no USB stick, say) is in the listing's `unavailable` rather than looking empty. A listed file's `modified` is a `FileTime`: see the timestamps section below for why its year may be rebuilt, and for `.with_printer_clock_probe(true)`.
 
 > **Reading only the start of a file:** `ftp.download_prefix(path, &mut buf)` fills `buf` from the start of the file and stops the transfer, so a few tens of KB of a large file (a `.3mf`'s plate images, say) never cost the whole download. Stopping early ends the FTPS session, and the next `ftps()` call reconnects. The printer has no other partial read: see [REF-FTPS-PARTIAL] in `reference/02_ftps.md`.
 >

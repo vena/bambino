@@ -290,7 +290,11 @@ async fn read_listed(
     ])
     .await;
     let mut client = client_after(frames).await.with_attached_ftps(ftps);
-    let files = client.list_files(FileKind::Model).await.expect("list");
+    let files = client
+        .list_files(FileKind::Model)
+        .await
+        .expect("list")
+        .files;
     let [listed] = files.as_slice() else {
         panic!("expected one file, got {files:?}");
     };
@@ -332,7 +336,11 @@ async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option
     ])
     .await;
     let mut client = client_after(Vec::new()).await.with_attached_ftps(ftps);
-    let files = client.list_files(FileKind::Model).await.expect("list");
+    let files = client
+        .list_files(FileKind::Model)
+        .await
+        .expect("list")
+        .files;
     let [listed] = files.as_slice() else {
         panic!("expected one file, got {files:?}");
     };

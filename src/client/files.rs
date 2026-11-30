@@ -1,9 +1,20 @@
 //! Listing, uploading, downloading and deleting a printer's print files and timelapses, and reading timelapse covers and print files' plate images, whichever service holds them.
 //!
-//! Only FTPS backs these calls today, so every file is on external storage. The port-6000 file
-//! tunnel (#636) will add a second [`FileAddress`] arm for internal storage without changing
-//! anything public: a [`PrinterFile`] carries its own address, so a caller never sends one
-//! service's path to the other.
+//! **One service per printer, never merged** (BambuStudio's routing, `reference/08_file_service.md`
+//! §8.6). A printer that serves the port-6000 file tunnel
+//! ([`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support), with
+//! [`.with_file_tunnel()`](PrinterClient::with_file_tunnel) configured) lists, reads, downloads
+//! and deletes through it, on both storages; any other printer uses FTPS, which only reaches the
+//! card. A tunnel that fails to *connect* sends that call to FTPS and is not retried until the
+//! next MQTT connection; an error after a successful connect is returned. A [`PrinterFile`]
+//! carries its own address, so a caller never sends one service's path to the other, and a file
+//! found over the tunnel is read through the tunnel.
+//!
+//! A routed call leaves a working tunnel session open, as FTPS sessions stay open: close it with
+//! [`disconnect_file_tunnel()`](PrinterClient::disconnect_file_tunnel). A session an error may
+//! have poisoned is closed by the call itself.
+//!
+//! **The tunnel routes have not been run against a printer** (#637 still lists what is open).
 
 #[cfg(not(feature = "std"))]
 use alloc::format;
@@ -12,11 +23,15 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use core::ops::Range;
+
 use crate::error::Error;
-use crate::file_tunnel::FileKind;
+use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
 use crate::ftps::client::PrinterClockProbe;
 use crate::ftps::parser::{FTP_MAX_LISTING_ENTRIES, advance_timestamp};
-use crate::ftps::project::{front_members, read_sliced_for};
+use crate::ftps::project::{
+    GcodeWalk, JobPrefix, front_members, read_sliced_for, walk_gcode_plates,
+};
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
@@ -25,6 +40,32 @@ use crate::upload::UploadSource;
 use super::PrinterClient;
 use super::job::plate_member_names;
 use super::print::refuse_unaccepted_model;
+
+/// The file tunnel's storage label for internal storage, the `emmc` in `brtc://emmc/<name>`.
+///
+/// Used for print files (`LIST_INFO` of [`FileKind::Model`], and every upload). The tunnel
+/// lists a storage under whichever label the printer accepts, and an X2D lists `emmc` and
+/// `internal` alike for models; for timelapses it answers `17` to `emmc` (`reference/08_file_service.md`
+/// §8.4, "The labels don't select the storage their names suggest").
+pub(crate) const INTERNAL_STORAGE_LABEL: &str = "emmc";
+/// The file tunnel's storage label for internal storage when listing [`FileKind::Timelapse`] or [`FileKind::Video`].
+///
+/// This is the label BambuStudio's Internal tab sends. For `type:timelapse` an X2D answers `17`
+/// to `emmc` but lists (an empty list) under `internal` (`reference/08_file_service.md` §8.4).
+pub(crate) const INTERNAL_MEDIA_STORAGE_LABEL: &str = "internal";
+/// The file tunnel `result` for a storage that isn't there: no stick in the port, or no internal storage (`STORAGE_UNAVAILABLE`).
+///
+/// An H2C on `01.02.00.00` with no stick answers it for every label, internal ones included.
+pub(crate) const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
+/// The file tunnel `result` for a file that isn't there (`FILE_NO_EXIST`).
+pub(crate) const TUNNEL_FILE_NO_EXIST: i64 = 10;
+/// The `SUB_FILE` member naming a video's thumbnail, as BambuStudio's `UpdateFocusThumbnail2` asks for it.
+const TUNNEL_THUMBNAIL_MEMBER: &str = "thumbnail";
+/// The largest raw `SUB_FILE` reply the printer answers, in bytes, reply JSON included.
+///
+/// A larger raw reply gets no answer and stalls the session for about 12 s
+/// (`reference/08_file_service.md` §8.4, `SUB_FILE`).
+pub(crate) const TUNNEL_SUB_FILE_MAX_BYTES: usize = 262_144;
 
 /// Directories FTPS keeps timelapses in [REF-FTPS-OPS].
 const TIMELAPSE_DIRS: &[&str] = &["/timelapse"];
@@ -61,9 +102,25 @@ pub enum StorageKind {
     External,
     /// The printer's internal storage, which only the port-6000 file tunnel reaches.
     ///
-    /// No listing returns it yet; it arrives with the file tunnel's support in
-    /// [`PrinterClient::list_files`] (#636).
+    /// A listing returns it on a printer that serves the tunnel, and [`PrinterClient::upload_file`]
+    /// sends to it over the tunnel. FTPS never reaches it.
     Internal,
+}
+
+/// The files [`PrinterClient::list_files`] found, and the storages that couldn't be listed.
+///
+/// An empty `files` with an empty `unavailable` means the printer has nothing of that kind. A
+/// storage in `unavailable` isn't empty, it isn't there: the printer answered the file tunnel's
+/// `STORAGE_UNAVAILABLE` (`17`), as an H2C does for every label with no USB stick in it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileListing {
+    /// The files found, external storage first.
+    pub files: Vec<PrinterFile>,
+    /// The storages the printer reported unavailable; the other storage is still listed.
+    ///
+    /// Always empty from an FTPS listing, which can't tell a missing card from an empty one.
+    pub unavailable: Vec<StorageKind>,
 }
 
 /// Whether [`PrinterClient::upload_file`] checks the model a `.3mf` was sliced for against the printer's.
@@ -162,17 +219,40 @@ pub struct PrinterFile {
 enum FileAddress {
     /// A full card path over FTPS.
     Ftps { path: String },
+    /// A file the port-6000 file tunnel listed (or uploaded), addressed by its `path` or, without one, its name.
+    Tunnel { file: TunnelFile },
 }
 
 impl PrinterFile {
     /// The service's own path for the file, which tells apart two listed files with the same name.
     ///
-    /// Over FTPS it is the full card path, such as `/cache/job.3mf`. It is for display and
-    /// comparison; pass the `PrinterFile` itself back to reach the file.
+    /// Over FTPS it is the full card path, such as `/cache/job.3mf`. Over the file tunnel it is
+    /// the `path` the printer listed (`/media/usb0/...`, `/userdata/model/...`), or the file's
+    /// name when the printer gave none. It is for display and comparison; pass the `PrinterFile`
+    /// itself back to reach the file.
     #[must_use]
     pub fn path(&self) -> &str {
         match &self.address {
             FileAddress::Ftps { path } => path,
+            FileAddress::Tunnel { file } => file.path.as_deref().unwrap_or(&file.name),
+        }
+    }
+
+    /// A file the file tunnel listed on `storage`, its time in Unix seconds, or unknown when the printer gave `0`.
+    fn from_tunnel(file: TunnelFile, kind: FileKind, storage: StorageKind) -> Self {
+        let modified = if file.time == 0 {
+            FileTime::Unknown
+        } else {
+            FileTime::Unix(file.time)
+        };
+        Self {
+            name: file.name.clone(),
+            size: file.size,
+            modified,
+            kind,
+            storage,
+            sliced_for: None,
+            address: FileAddress::Tunnel { file },
         }
     }
 
@@ -307,6 +387,86 @@ impl PlateImages<'_> {
     };
 }
 
+/// The storage label `LIST_INFO` carries for `storage` and `kind`, or `None` for external storage.
+///
+/// Studio's Internal tab sends `internal`, and its model reads send `emmc`
+/// ([`INTERNAL_MEDIA_STORAGE_LABEL`], [`INTERNAL_STORAGE_LABEL`]); the card sends no label.
+fn tunnel_storage_label(kind: FileKind, storage: StorageKind) -> Option<&'static str> {
+    match (storage, kind) {
+        (StorageKind::External, _) => None,
+        (StorageKind::Internal, FileKind::Model) => Some(INTERNAL_STORAGE_LABEL),
+        (StorageKind::Internal, FileKind::Timelapse | FileKind::Video) => {
+            Some(INTERNAL_MEDIA_STORAGE_LABEL)
+        }
+    }
+}
+
+/// Reads the start of a tunnel file into `buf` until it fills, the file ends, or `done` returns `true` for the bytes so far.
+///
+/// Returns the bytes read and whether the file ended. A read that stops early cancels the rest
+/// of the transfer (`TASK_CANCEL`), which leaves the session usable.
+async fn tunnel_prefix_until<S: AsyncIo, T: TimerProvider>(
+    tunnel: &mut FileTunnel<'_, S, T>,
+    file: &TunnelFile,
+    buf: &mut [u8],
+    mut done: impl FnMut(&[u8]) -> bool,
+) -> Result<(usize, bool), Error> {
+    let mut filled = 0usize;
+    let mut stopped = false;
+    let read = tunnel
+        .download(file, |chunk| {
+            let take = chunk.len().min(buf.len() - filled);
+            buf[filled..filled + take].copy_from_slice(&chunk[..take]);
+            filled += take;
+            if take < chunk.len() || filled == buf.len() || done(&buf[..filled]) {
+                stopped = true;
+                return Err(Error::InvalidArgument("prefix read complete".into()));
+            }
+            Ok(())
+        })
+        .await;
+    match read {
+        Ok(_) => Ok((filled, true)),
+        Err(_) if stopped => Ok((filled, false)),
+        Err(e) => Err(e),
+    }
+}
+
+/// Reads the start of a tunnel `.3mf` into `buf` until its list of plate G-code is complete, as [`FtpsClient::read_job_prefix`] does over FTPS.
+async fn tunnel_job_prefix<'b, S: AsyncIo, T: TimerProvider>(
+    tunnel: &mut FileTunnel<'_, S, T>,
+    file: &TunnelFile,
+    buf: &'b mut [u8],
+) -> Result<JobPrefix<'b>, Error> {
+    if buf.is_empty() {
+        return Err(Error::InvalidArgument(
+            "reading the .3mf's plate G-code list needs a non-empty buffer".into(),
+        ));
+    }
+    let capacity = buf.len();
+    let (filled, eof) = tunnel_prefix_until(tunnel, file, &mut *buf, |read| {
+        !matches!(walk_gcode_plates(read), Ok(GcodeWalk::NeedMore))
+    })
+    .await?;
+    let buf: &'b [u8] = buf;
+    let bytes = &buf[..filled];
+    match walk_gcode_plates(bytes)? {
+        GcodeWalk::Done(gcode_plates) => Ok(JobPrefix {
+            bytes,
+            gcode_plates,
+        }),
+        GcodeWalk::NeedMore if eof => Err(Error::ProtocolViolation(
+            "the .3mf ends before its list of plate G-code does".into(),
+        )),
+        GcodeWalk::NeedMore => Err(Error::InvalidArgument(
+            format!(
+                "a {capacity}-byte buffer ends before the .3mf's list of plate G-code does; pass a larger one"
+            )
+            .into(),
+        )),
+    }
+}
+
 /// The FTPS path of a timelapse's cover: `<dir>/thumbnail/<name without extension>.jpg`.
 fn ftps_thumbnail_path(video_path: &str) -> String {
     let (dir, name) = video_path.rsplit_once('/').unwrap_or(("", video_path));
@@ -436,17 +596,32 @@ where
     /// across sessions, take it with [`printer_clock_reading`](Self::printer_clock_reading) and
     /// supply it with [`set_printer_clock_reading`](Self::set_printer_clock_reading), which takes
     /// precedence over this setting.
+    ///
+    /// A listing over the file tunnel needs no reference clock (its times are Unix seconds), so
+    /// it never probes, and a supplied reading goes unused by it and stays set for the next FTPS
+    /// listing.
     #[must_use]
     pub fn with_printer_clock_probe(mut self, enabled: bool) -> Self {
         self.core.ftps_clock_probe = enabled;
         self
     }
 
-    /// Lists the printer's files of one kind.
+    /// Lists the printer's files of one kind, on both storages where the printer serves the file tunnel.
     ///
-    /// Served over FTPS, so only external storage (card or USB stick) is listed; internal storage
-    /// arrives with the port-6000 file tunnel (#636). One `LIST` per directory below, never
-    /// recursive, so a file in a folder of your own isn't listed:
+    /// **Over the file tunnel** (a printer that serves it, with
+    /// [`.with_file_tunnel()`](Self::with_file_tunnel) configured, and no failed connect since
+    /// the last MQTT connection) one `LIST_INFO` per storage lists external storage, then
+    /// internal storage, whatever the kind: [`FileKind::Video`] is listed too. Each file has its
+    /// storage, its Unix time ([`FileTime::Unix`], or [`FileTime::Unknown`] when the printer
+    /// gave none) and the `path` the printer listed. A storage the printer answers `17`
+    /// (`STORAGE_UNAVAILABLE`) is in [`FileListing::unavailable`] and the other is still listed:
+    /// an H2C with no USB stick answers `17` for internal storage too. The file tunnel's
+    /// listing reads no clock, so it never touches FTPS. The session is left open; see the
+    /// module doc.
+    ///
+    /// **Over FTPS** (every other printer, and a tunnel that failed to connect) only external
+    /// storage (card or USB stick) is listed, and `unavailable` is empty. One `LIST` per
+    /// directory below, never recursive, so a file in a folder of your own isn't listed:
     ///
     /// - [`FileKind::Timelapse`]: the files in `/timelapse`, not its `thumbnail` covers; read a
     ///   cover with [`read_thumbnail`](Self::read_thumbnail).
@@ -464,50 +639,56 @@ where
     /// upload, an `MDTM` and a delete once per FTPS session, or supply a kept reading with
     /// [`set_printer_clock_reading`](Self::set_printer_clock_reading) to skip the probe.
     ///
-    /// Returns at most [`FTP_MAX_LISTING_ENTRIES`] files. To place a listing's memory yourself,
-    /// use [`list_files_each`](Self::list_files_each).
+    /// Returns at most [`FTP_MAX_LISTING_ENTRIES`] files across both storages. To place a
+    /// listing's memory yourself, use [`list_files_each`](Self::list_files_each).
     ///
     /// # Errors
     ///
-    /// [`Error::NotConfigured`] without FTPS, and whatever
-    /// [`FtpsClient::list_directory`] returns.
-    pub async fn list_files(&mut self, kind: FileKind) -> Result<Vec<PrinterFile>, Error> {
+    /// [`Error::NotConfigured`] without FTPS on the FTPS route, and whatever
+    /// [`FtpsClient::list_directory`] returns there. On the tunnel route, an error from the
+    /// listing other than `17` (a [`Error::TunnelReply`] with another `result`, or a transport
+    /// failure, which also closes the session).
+    pub async fn list_files(&mut self, kind: FileKind) -> Result<FileListing, Error> {
         let mut files = Vec::new();
         let mut capped = false;
-        self.list_files_each(kind, |file| {
-            if files.len() < FTP_MAX_LISTING_ENTRIES {
-                files.push(file);
-            } else if !capped {
-                capped = true;
-                log::warn!(
-                    "more than {FTP_MAX_LISTING_ENTRIES} {kind:?} files; truncating the listing"
-                );
-            }
-        })
-        .await?;
-        Ok(files)
+        let unavailable = self
+            .list_files_each(kind, |file| {
+                if files.len() < FTP_MAX_LISTING_ENTRIES {
+                    files.push(file);
+                } else if !capped {
+                    capped = true;
+                    log::warn!(
+                        "more than {FTP_MAX_LISTING_ENTRIES} {kind:?} files; truncating the listing"
+                    );
+                }
+            })
+            .await?;
+        Ok(FileListing { files, unavailable })
     }
 
-    /// Lists the printer's files of one kind like [`list_files`](Self::list_files), handing each file to `on_file` as it is listed.
+    /// Lists the printer's files of one kind like [`list_files`](Self::list_files), handing each file to `on_file` as it is listed, and returns the storages that were unavailable.
     ///
     /// Nothing is collected, so the caller decides where files live, and can keep only the ones
-    /// it needs. Directories, filters, order and clock reference are `list_files`'. No entry cap
-    /// applies; every listed file is delivered.
+    /// it needs. Routes, directories, filters, order and clock reference are `list_files`'. No
+    /// entry cap applies; every listed file is delivered.
     ///
     /// # Errors
     ///
     /// As for `list_files`. **Files delivered before an error are not a complete listing;
     /// discard them.** That includes files from `/cache` when listing the card root then fails,
-    /// for [`FileKind::Model`].
+    /// for [`FileKind::Model`], and external files when the tunnel's internal listing then fails.
     pub async fn list_files_each(
         &mut self,
         kind: FileKind,
         mut on_file: impl FnMut(PrinterFile),
-    ) -> Result<(), Error> {
+    ) -> Result<Vec<StorageKind>, Error> {
+        if self.route_through_file_tunnel().await {
+            return self.tunnel_list_each(kind, &mut on_file).await;
+        }
         let (dirs, keep): (&[&str], fn(&FtpFile) -> bool) = match kind {
             FileKind::Timelapse => (TIMELAPSE_DIRS, |f| !f.is_dir),
             FileKind::Model => (MODEL_DIRS, |f| !f.is_dir && is_model_file(&f.name)),
-            FileKind::Video => return Ok(()),
+            FileKind::Video => return Ok(Vec::new()),
         };
         let reference = self.listing_reference().await?;
         let ftps = self.ftps().await?;
@@ -519,14 +700,89 @@ where
             })
             .await?;
         }
-        Ok(())
+        Ok(Vec::new())
+    }
+
+    /// Lists `kind` on the external then the internal storage through the file tunnel, which is already connected, and returns the storages answered `17`.
+    pub(super) async fn tunnel_list_each(
+        &mut self,
+        kind: FileKind,
+        on_file: &mut impl FnMut(PrinterFile),
+    ) -> Result<Vec<StorageKind>, Error> {
+        let mut unavailable = Vec::new();
+        let result = match self.file_tunnel().await {
+            Ok(mut tunnel) => {
+                let mut outcome = Ok(());
+                for storage in [StorageKind::External, StorageKind::Internal] {
+                    let label = tunnel_storage_label(kind, storage);
+                    match tunnel.list_files(kind, label).await {
+                        Ok(files) => {
+                            for file in files {
+                                on_file(PrinterFile::from_tunnel(file, kind, storage));
+                            }
+                        }
+                        Err(Error::TunnelReply {
+                            result: TUNNEL_STORAGE_UNAVAILABLE,
+                            ..
+                        }) => {
+                            log::debug!("file tunnel: {storage:?} storage is unavailable (17)");
+                            unavailable.push(storage);
+                        }
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                outcome
+            }
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&result).await;
+        result.map(|()| unavailable)
+    }
+
+    /// Whether this call goes through the file tunnel, connecting it first; `false` sends it to FTPS.
+    ///
+    /// The tunnel is chosen when [`file_tunnel_worth_trying`](Self::file_tunnel_worth_trying)
+    /// allows. A failed connect is logged, remembered until the next MQTT connection (so a
+    /// printer that ignores the tunnel costs its handshake timeout once, not on every call),
+    /// and answers `false`.
+    pub(super) async fn route_through_file_tunnel(&mut self) -> bool {
+        if !self.file_tunnel_worth_trying() {
+            return false;
+        }
+        match self.ensure_file_tunnel().await {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("file tunnel unavailable, using FTPS: {e}");
+                self.core.file_tunnel_failed_generation = Some(self.core.connection_generation);
+                self.disconnect_file_tunnel().await;
+                false
+            }
+        }
+    }
+
+    /// Closes the file tunnel session when `result` is an error that may have left it unusable.
+    ///
+    /// A [`Error::TunnelReply`] is a refusal the printer sent in full and leaves the session
+    /// working; any other error is taken as poisoned, and the next tunnel call redials.
+    pub(super) async fn settle_file_tunnel<R>(&mut self, result: &Result<R, Error>) {
+        if let Err(e) = result
+            && !matches!(e, Error::TunnelReply { .. })
+        {
+            self.disconnect_file_tunnel().await;
+        }
     }
 
     /// Downloads a listed file, passing each read to `sink` in order, and returns its size.
     ///
-    /// Checked against the printer's `SIZE` once the transfer ends, so treat what `sink` received
-    /// as provisional until this returns `Ok`. **An error from `sink` ends the FTPS session**
-    /// (see [`FtpsClient::download_file_each`]); the next FTPS call reconnects.
+    /// Over FTPS it is checked against the printer's `SIZE` once the transfer ends. Over the file
+    /// tunnel it is checked against the reply's `total` and the final frame's MD5. Either way,
+    /// treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
+    /// ends the FTPS session** (see [`FtpsClient::download_file_each`]); the next FTPS call
+    /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
+    /// is closed with the error.
     pub async fn download_file(
         &mut self,
         file: &PrinterFile,
@@ -534,13 +790,31 @@ where
     ) -> Result<u64, Error> {
         match &file.address {
             FileAddress::Ftps { path } => self.ftps().await?.download_file_each(path, sink).await,
+            FileAddress::Tunnel { file } => {
+                let result = self.file_tunnel().await?.download(file, sink).await;
+                self.settle_file_tunnel(&result).await;
+                result
+            }
         }
     }
 
     /// Deletes a listed file. Deleting one that is already gone succeeds.
+    ///
+    /// Over the file tunnel the printer's `FILE_NO_EXIST` (`10`) counts as gone.
     pub async fn delete_file(&mut self, file: &PrinterFile) -> Result<(), Error> {
         match &file.address {
             FileAddress::Ftps { path } => self.ftps().await?.delete_file(path).await,
+            FileAddress::Tunnel { file } => {
+                let result = self.file_tunnel().await?.delete_file(file).await;
+                self.settle_file_tunnel(&result).await;
+                match result {
+                    Err(Error::TunnelReply {
+                        result: TUNNEL_FILE_NO_EXIST,
+                        ..
+                    }) => Ok(()),
+                    other => other,
+                }
+            }
         }
     }
 
@@ -549,8 +823,33 @@ where
     /// `source` is read a chunk at a time, so a file larger than RAM can be sent from a card or
     /// disk: pass a slice, or a file of your own as `&mut file` (see [`UploadSource`]).
     /// [`StorageKind::External`] sends it over FTPS to the card's root as `/<name>`, where Bambu
-    /// Studio's LAN send puts it (`reference/02_ftps.md`). Internal storage needs the file tunnel
-    /// (#636) and is refused with [`Error::NotConfigured`].
+    /// Studio's LAN send puts it (`reference/02_ftps.md`), on every model.
+    /// [`StorageKind::Internal`] sends it over the file tunnel (`FILE_UPLOAD`, storage label
+    /// `emmc`), because FTPS can't reach internal storage; it needs
+    /// [`.with_file_tunnel()`](Self::with_file_tunnel) and a printer that serves the tunnel
+    /// (see [`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support)).
+    /// A printer that doesn't, or a client without the tunnel configured, gets
+    /// [`Error::NotConfigured`] with nothing dialed. A tunnel that fails to connect is returned
+    /// as the error: there is no FTPS fallback for internal storage. The tunnel session is left
+    /// open; see the module doc.
+    ///
+    /// **Internal storage keeps few files.** On an H2C and H2D the printer files an `emmc` upload
+    /// in an 8-entry `history/` ring that silently evicts the oldest file when a ninth arrives,
+    /// and cuts every path to its basename (`reference/08_file_service.md` §8.4, `FILE_UPLOAD`,
+    /// single source). A printer with `fun2` bit 17 clear (an H2C) also can't read the file back
+    /// (`FILE_DOWNLOAD` of it answers `2`), so a later
+    /// [`read_plate_images`](Self::read_plate_images) or [`start_print`](Self::start_print)'s
+    /// model lookup of it fails there; an X2D reads it back. Print it with
+    /// [`PrintJobConfig::from_internal_storage`](crate::mqtt::PrintJobConfig::from_internal_storage).
+    ///
+    /// The returned internal file is found by listing the `emmc` models after the upload and
+    /// matching `name`; with exactly one match it is that listing's entry (its `path`, Unix
+    /// time and size). When the listing fails or doesn't name the file once, a warning is logged
+    /// and the file is returned addressed by name alone, as Studio does without a path: its
+    /// `size` is the source's length, its `modified` is [`FileTime::Unknown`], and
+    /// [`read_plate_images`](Self::read_plate_images) of it fails (`SUB_FILE` needs a path).
+    ///
+    /// **Not yet run against a printer.**
     ///
     /// `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
     /// because the returned file is a [`FileKind::Model`], which is what
@@ -573,9 +872,12 @@ where
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a bad `name` or a source over
+    /// [`Error::InvalidArgument`] for a bad `name`, or for an external upload whose source is over
     /// [`MAX_TRANSFER_BYTES`](crate::ftps::MAX_TRANSFER_BYTES), [`Error::NotConfigured`] for
-    /// internal storage or without FTPS, and whatever [`FtpsClient::upload_from`] returns.
+    /// external storage without FTPS and for internal storage without a file tunnel to use
+    /// (above), and whatever [`FtpsClient::upload_from`] (external) or
+    /// [`FileTunnelClient::upload`](crate::file_tunnel::FileTunnelClient::upload) (internal)
+    /// returns, and the tunnel's connect error.
     ///
     /// [`Error::ModelMismatch`] under [`ModelCheck::Enforce`] when the file's `printer_model_id`
     /// isn't one this printer accepts
@@ -599,14 +901,6 @@ where
                 format!("upload name {name:?} must be a bare, non-empty .3mf file name").into(),
             ));
         }
-        match storage {
-            StorageKind::External => {}
-            StorageKind::Internal => {
-                return Err(Error::NotConfigured(
-                    "uploading to internal storage needs the file tunnel (#636)".into(),
-                ));
-            }
-        }
         let sliced_for = match model_check {
             ModelCheck::Enforce => {
                 let id = read_sliced_for(&mut source).await?;
@@ -626,6 +920,11 @@ where
             },
         };
         let size = source.len();
+        if storage == StorageKind::Internal {
+            let mut file = self.upload_internal(name, size, source).await?;
+            file.sliced_for = sliced_for;
+            return Ok(file);
+        }
         let path = format!("/{name}");
         let ftps = self.ftps().await?;
         ftps.upload_from(&path, source).await?;
@@ -651,28 +950,128 @@ where
         })
     }
 
-    /// Reads a listed timelapse's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
+    /// Uploads to internal storage over the file tunnel and finds the stored file, as [`upload_file`](Self::upload_file) describes.
+    async fn upload_internal(
+        &mut self,
+        name: &str,
+        size: u64,
+        source: impl UploadSource,
+    ) -> Result<PrinterFile, Error> {
+        if !self.capabilities().file_tunnel_support().is_supported() {
+            return Err(Error::NotConfigured(
+                "this printer has no internal storage reachable over LAN: it doesn't serve the \
+                 port-6000 file tunnel"
+                    .into(),
+            ));
+        }
+        let uploaded = match self.file_tunnel().await {
+            Ok(mut tunnel) => tunnel.upload(INTERNAL_STORAGE_LABEL, name, source).await,
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&uploaded).await;
+        uploaded?;
+        let listing = match self.file_tunnel().await {
+            Ok(mut tunnel) => {
+                tunnel
+                    .list_files(FileKind::Model, Some(INTERNAL_STORAGE_LABEL))
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&listing).await;
+        let found = match listing {
+            Ok(files) => {
+                let mut named = files.into_iter().filter(|f| f.name == name);
+                match (named.next(), named.next()) {
+                    (Some(file), None) => Some(file),
+                    (found, _) => {
+                        log::warn!(
+                            "uploaded {name} to internal storage, but the listing {} it; \
+                             returning it addressed by name",
+                            if found.is_some() {
+                                "names it more than once for"
+                            } else {
+                                "doesn't list"
+                            }
+                        );
+                        None
+                    }
+                }
+            }
+            Err(e) => {
+                log::warn!(
+                    "uploaded {name} to internal storage, but listing it failed ({e}); \
+                     returning it addressed by name"
+                );
+                None
+            }
+        };
+        let file = found.unwrap_or_else(|| TunnelFile {
+            name: String::from(name),
+            path: None,
+            time: 0,
+            size,
+            storage: Some(String::from(INTERNAL_STORAGE_LABEL)),
+        });
+        Ok(PrinterFile::from_tunnel(
+            file,
+            FileKind::Model,
+            StorageKind::Internal,
+        ))
+    }
+
+    /// Reads a listed timelapse's or video's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
     ///
     /// Over FTPS the cover is `thumbnail/<video name without extension>.jpg` beside the video,
     /// as ha-bambulab's `_download_timelapse_thumbnail` reads it (P1S: one `.jpg` per `.avi`).
-    /// The file tunnel (#636) will read it as Bambu Studio does, through the video's
-    /// `#thumbnail` member. Only a [`FileKind::Timelapse`] file has a cover; any other kind
-    /// returns `None` without a request. A print file's images are inside its `.3mf`.
+    /// Over the file tunnel it is the video's `#thumbnail` member, one `SUB_FILE` request as
+    /// BambuStudio's `UpdateFocusThumbnail2` reads it, so it needs the `path` the listing gave;
+    /// a [`FileKind::Timelapse`] or [`FileKind::Video`] file has one. FTPS has only timelapse
+    /// covers. Any other kind returns `None` without a request. A print file's images are inside
+    /// its `.3mf`.
     ///
-    /// A cover the printer refuses with `550` before sending anything is `None`; FTPS can't tell
-    /// a missing file from an unreadable one. A `550` after bytes reached `sink` (from the
-    /// closing `SIZE` check) is an error, not `None`. The read and its `sink` behave as
-    /// [`download_file`](Self::download_file)'s.
+    /// Over FTPS, a cover the printer refuses with `550` before sending anything is `None`; FTPS
+    /// can't tell a missing file from an unreadable one. A `550` after bytes reached `sink`
+    /// (from the closing `SIZE` check) is an error, not `None`. The read and its `sink` behave as
+    /// [`download_file`](Self::download_file)'s. Over the tunnel the member is read whole (the
+    /// printer answers no raw reply over 262 144 bytes) and handed to `sink` in one piece; a
+    /// missing member is `None`, and an error from `sink` is returned with the session left
+    /// working.
     pub async fn read_thumbnail(
         &mut self,
         file: &PrinterFile,
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<Option<u64>, Error> {
-        if file.kind != FileKind::Timelapse {
-            return Ok(None);
-        }
         match &file.address {
+            FileAddress::Tunnel { file: tunnel_file } => {
+                if !matches!(file.kind, FileKind::Timelapse | FileKind::Video) {
+                    return Ok(None);
+                }
+                let read = match self.file_tunnel().await {
+                    Ok(mut tunnel) => {
+                        tunnel
+                            .read_file_member(
+                                tunnel_file,
+                                TUNNEL_THUMBNAIL_MEMBER,
+                                TUNNEL_SUB_FILE_MAX_BYTES,
+                            )
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                self.settle_file_tunnel(&read).await;
+                match read? {
+                    None => Ok(None),
+                    Some(bytes) => {
+                        sink(&bytes)?;
+                        Ok(Some(bytes.len() as u64))
+                    }
+                }
+            }
             FileAddress::Ftps { path } => {
+                if file.kind != FileKind::Timelapse {
+                    return Ok(None);
+                }
                 let cover = ftps_thumbnail_path(path);
                 let mut delivered = false;
                 let read = self
@@ -706,9 +1105,14 @@ where
     /// needs room for the file's front section and the list of plate G-code after it: about
     /// 30–55 KB on the files measured.
     ///
+    /// Over the file tunnel no request names just that list, so the file is downloaded from
+    /// the start until the list is complete or `buf` is full, and the rest is cancelled
+    /// (`TASK_CANCEL`), which leaves the tunnel session working. The list is parsed as over FTPS.
+    ///
     /// # Errors
     ///
-    /// As [`FtpsClient::read_job_prefix`], plus whatever connecting FTPS returns.
+    /// As [`FtpsClient::read_job_prefix`], plus whatever connecting FTPS returns. Over the
+    /// tunnel, the same parse errors, and the tunnel's.
     pub async fn read_gcode_plates(
         &mut self,
         file: &PrinterFile,
@@ -724,7 +1128,62 @@ where
                 .read_job_prefix(path, buf)
                 .await?
                 .gcode_plates),
+            FileAddress::Tunnel { file } => {
+                Ok(self.tunnel_job_prefix(file, buf).await?.gcode_plates)
+            }
         }
+    }
+
+    /// Reads a tunnel `.3mf`'s front into `buf` until its plate G-code list is complete, closing the session on a failure.
+    async fn tunnel_job_prefix<'b>(
+        &mut self,
+        file: &TunnelFile,
+        buf: &'b mut [u8],
+    ) -> Result<JobPrefix<'b>, Error> {
+        let prefix = match self.file_tunnel().await {
+            Ok(mut tunnel) => tunnel_job_prefix(&mut tunnel, file, buf).await,
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&prefix).await;
+        prefix
+    }
+
+    /// Reads plate `plate`'s three images of a tunnel `.3mf` into `buf` with one `SUB_FILE` request each, returning where each landed.
+    ///
+    /// Never one request for all three: a failing entry ends a multi-entry request. A member the
+    /// file lacks is `None`; one that doesn't fit what is left of `buf` is an error.
+    async fn tunnel_plate_members(
+        &mut self,
+        file: &TunnelFile,
+        plate: u32,
+        buf: &mut [u8],
+    ) -> Result<[Option<Range<usize>>; 3], Error> {
+        let names = plate_member_names(plate);
+        let mut ranges = [None, None, None];
+        let result = match self.file_tunnel().await {
+            Ok(mut tunnel) => {
+                let mut used = 0;
+                let mut outcome = Ok(());
+                for (slot, name) in ranges.iter_mut().zip(names.iter()) {
+                    match tunnel.read_file_member(file, name, buf.len() - used).await {
+                        Ok(Some(bytes)) => {
+                            buf[used..used + bytes.len()].copy_from_slice(&bytes);
+                            *slot = Some(used..used + bytes.len());
+                            used += bytes.len();
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            outcome = Err(e);
+                            break;
+                        }
+                    }
+                }
+                outcome
+            }
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&result).await;
+        result.map(|()| ranges)
     }
 
     /// Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf`, into `buf`.
@@ -744,10 +1203,19 @@ where
     /// the plate isn't given, its list of plate G-code after it: about 30–55 KB on the files
     /// measured.
     ///
+    /// **Over the file tunnel**, `Some(n)` makes three `SUB_FILE` requests (one per image, the
+    /// path being `<file path>#Metadata/plate_<N>.png` and so on), each member copied after the
+    /// last into `buf`; the three images must fit together in `buf`, and a file with no
+    /// listed `path` (one [`upload_file`](Self::upload_file) returned addressed by name) can't be
+    /// read this way. `None` has no `SUB_FILE` source for the G-code plate list, so the file is
+    /// downloaded from the start until the list is complete or `buf` is full, the rest is
+    /// cancelled (`TASK_CANCEL`, which leaves the session working), and the front is parsed as
+    /// over FTPS; `buf` needs the same room.
+    ///
     /// # Errors
     ///
     /// As [`FtpsClient::read_front_members`] and [`FtpsClient::read_job_prefix`], plus whatever
-    /// connecting FTPS returns.
+    /// connecting FTPS returns. Over the tunnel, the same parse errors, and the tunnel's.
     pub async fn read_plate_images<'b>(
         &mut self,
         file: &PrinterFile,
@@ -757,47 +1225,54 @@ where
         if file.kind != FileKind::Model {
             return Ok(PlateImages::NONE);
         }
-        match &file.address {
-            FileAddress::Ftps { path } => {
-                if let Some(plate) = plate {
+        if let Some(plate) = plate {
+            let [plate_image, small_image, pick_image] = match &file.address {
+                FileAddress::Ftps { path } => {
                     let names = plate_member_names(plate);
-                    let [plate_image, small_image, pick_image] = self
-                        .ftps()
+                    self.ftps()
                         .await?
                         .read_front_members(path, buf, names.each_ref().map(String::as_str))
-                        .await?;
-                    return Ok(PlateImages {
-                        plate: Some(plate),
-                        from_file: false,
-                        plate_image,
-                        small_image,
-                        pick_image,
-                        gcode_plates: None,
-                    });
+                        .await?
                 }
-                let prefix = self.ftps().await?.read_job_prefix(path, buf).await?;
-                let bytes = prefix.bytes;
-                let gcode_plates = prefix.gcode_plates;
-                let [plate] = gcode_plates.as_slice() else {
-                    return Ok(PlateImages {
-                        gcode_plates: Some(gcode_plates),
-                        ..PlateImages::NONE
-                    });
-                };
-                let plate = *plate;
-                let names = plate_member_names(plate);
-                let [plate_image, small_image, pick_image] =
-                    front_members(bytes, names.each_ref().map(String::as_str))?;
-                Ok(PlateImages {
-                    plate: Some(plate),
-                    from_file: true,
-                    plate_image,
-                    small_image,
-                    pick_image,
-                    gcode_plates: Some(gcode_plates),
-                })
-            }
+                FileAddress::Tunnel { file } => {
+                    let ranges = self.tunnel_plate_members(file, plate, buf).await?;
+                    let buf: &'b [u8] = buf;
+                    ranges.map(|range| range.map(|range| &buf[range]))
+                }
+            };
+            return Ok(PlateImages {
+                plate: Some(plate),
+                from_file: false,
+                plate_image,
+                small_image,
+                pick_image,
+                gcode_plates: None,
+            });
         }
+        let prefix = match &file.address {
+            FileAddress::Ftps { path } => self.ftps().await?.read_job_prefix(path, buf).await?,
+            FileAddress::Tunnel { file } => self.tunnel_job_prefix(file, buf).await?,
+        };
+        let bytes = prefix.bytes;
+        let gcode_plates = prefix.gcode_plates;
+        let [plate] = gcode_plates.as_slice() else {
+            return Ok(PlateImages {
+                gcode_plates: Some(gcode_plates),
+                ..PlateImages::NONE
+            });
+        };
+        let plate = *plate;
+        let names = plate_member_names(plate);
+        let [plate_image, small_image, pick_image] =
+            front_members(bytes, names.each_ref().map(String::as_str))?;
+        Ok(PlateImages {
+            plate: Some(plate),
+            from_file: true,
+            plate_image,
+            small_image,
+            pick_image,
+            gcode_plates: Some(gcode_plates),
+        })
     }
 
     /// The printer's clock as this FTPS session's probe read it, or `None` when it hasn't.

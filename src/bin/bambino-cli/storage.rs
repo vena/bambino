@@ -681,8 +681,12 @@ async fn run_catalog(
     op: Option<CatalogOp>,
 ) -> Result<(), CliError> {
     let started = Instant::now();
-    let files = printer.list_files(kind).await?;
+    let listing = printer.list_files(kind).await?;
     print_transfer_time("list_files", started);
+    for storage in &listing.unavailable {
+        println!("{storage:?} storage is unavailable (no card or stick, or none reachable).");
+    }
+    let files = listing.files;
     // A path names one file; a name may name one in /cache and one at the root.
     let find = |name: &str| -> Result<&PrinterFile, CliError> {
         if let Some(file) = files.iter().find(|f| f.path() == name) {
