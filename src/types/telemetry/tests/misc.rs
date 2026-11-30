@@ -1049,3 +1049,24 @@ fn test_batch_accessors_decode_wire_spellings() {
         serde_json::from_str(r#"{"gcode_start_time":"1681479206"}"#).unwrap();
     assert_eq!(print.gcode_start_time_secs(), Some(1_681_479_206));
 }
+
+#[test]
+fn test_filament_remain_edit_support_flags_parse() {
+    let print = parse_print(
+        r#"{"print":{"support_filament_remain_edit":true,"support_filament_remain_edit_rfid":false}}"#,
+    );
+    assert_eq!(print.support_filament_remain_edit, Some(true));
+    assert_eq!(print.support_filament_remain_edit_rfid, Some(false));
+
+    let absent = parse_print(r#"{"print":{"gcode_state":"IDLE"}}"#);
+    assert_eq!(absent.support_filament_remain_edit, None);
+    assert_eq!(absent.support_filament_remain_edit_rfid, None);
+
+    // An integer reads; a value of no boolean shape degrades the one field, not the frame.
+    let loose = parse_print(
+        r#"{"print":{"support_filament_remain_edit":1,"support_filament_remain_edit_rfid":{"x":1},"gcode_state":"IDLE"}}"#,
+    );
+    assert_eq!(loose.support_filament_remain_edit, Some(true));
+    assert_eq!(loose.support_filament_remain_edit_rfid, None);
+    assert_eq!(loose.gcode_state.as_deref(), Some("IDLE"));
+}

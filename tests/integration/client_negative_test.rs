@@ -11,7 +11,13 @@ use bambino::quirks::Support;
 use bambino::types::DryingMaterial;
 use bambino::types::telemetry::AmsUnitModel;
 
-use crate::common::client::{SERIAL, connect_idle_client, with_broker, with_broker_sized};
+use bambino::io::TokioIo;
+use tokio::io::DuplexStream;
+use tokio::task::JoinHandle;
+
+use crate::common::client::{
+    SERIAL, TestClient, connect_idle_client, with_broker, with_broker_sized,
+};
 use crate::common::mock_mqtt::{
     ReportPublisher, handle_mqtt_handshake, read_gcode_param, read_packet, read_publish_payload,
 };
@@ -1973,7 +1979,15 @@ const AMS_LITE_ON_A2L_IDS: [u8; 2] = [6, 16];
 async fn test_ams_commands_address_ams_lite_on_a2l() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::A2L, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
             handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    // `cfg`/`fun`/`aux`/`stat` keep `scan_rfid` on `ams_get_rfid` (np format).
+                    br#"{"print":{"command":"push_status","cfg":"0","fun":"0","aux":"0","stat":"0","support_filament_remain_edit":true}}"#,
+                )
+                .await;
 
             // Each spelling below must reach the wire as the physical 16.
             for _ in AMS_LITE_ON_A2L_IDS {
@@ -2002,9 +2016,18 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
                 assert_eq!(json["print"]["ams_id"], 16);
                 assert_eq!(json["print"]["slot_id"], 1);
                 assert_eq!(json["print"]["tray_id"], 1);
+
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "set_filament_weight");
+                assert_eq!(json["print"]["ams_id"], 16);
+                assert_eq!(json["print"]["slot_id"], 1);
             }
         })
         .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
 
     for id in AMS_LITE_ON_A2L_IDS {
         client
@@ -2027,6 +2050,10 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
             .set_tray_filament(id, 1, TEST_FILAMENT, TrayFilamentDetails::default())
             .await
             .unwrap_or_else(|e| panic!("set_tray_filament({id}) failed: {e:?}"));
+        client
+            .set_filament_weight(id, 1, 1000, 500)
+            .await
+            .unwrap_or_else(|e| panic!("set_filament_weight({id}) failed: {e:?}"));
         // Issue #355: no AMS telemetry has arrived, but the address alone says AMS Lite — no
         // heater.
         let err = client.dry(id).temp(50).duration_hours(4).send().await;
@@ -2119,6 +2146,176 @@ async fn test_scan_rfid_rejects_invalid_ams_id() {
 
     let result = client.scan_rfid(255, 2).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// `set_filament_weight` sends BambuStudio's payload, with the pair as given.
+#[tokio::test]
+async fn test_set_filament_weight_wire_payload() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","support_filament_remain_edit":true}}"#,
+                )
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            let print = &json["print"];
+            assert_eq!(print["command"], "set_filament_weight");
+            assert_eq!(print["ams_id"], 2);
+            assert_eq!(print["slot_id"], 3);
+            assert_eq!(print["total"], 1000);
+            assert_eq!(print["remain"], 750);
+            assert_eq!(print["src_id"], 1);
+
+            // An external spool: slot 0 on the main holder.
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["ams_id"], 255);
+            assert_eq!(json["print"]["slot_id"], 0);
+            assert_eq!(json["print"]["total"], 10000);
+            assert_eq!(json["print"]["remain"], 1);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+
+    client
+        .set_filament_weight(2, 3, 1000, 750)
+        .await
+        .expect("set_filament_weight failed");
+    client
+        .set_filament_weight(255, 0, 10_000, 1)
+        .await
+        .expect("external spool set_filament_weight failed");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A `push_status` frame with the two `set_filament_weight` flags (each optional) and a unit 0
+/// whose slot 0 holds a Bambu RFID spool and slot 1 an untagged one.
+fn weight_gate_frame(plain: Option<bool>, rfid: Option<bool>) -> String {
+    let flag = |key: &str, value: Option<bool>| {
+        value.map_or(String::new(), |v| format!(r#""{key}":{v},"#))
+    };
+    format!(
+        r#"{{"print":{{{}{}"command":"push_status","ams":{{"ams":[{{"id":"0","tray":[{{"id":"0","tag_uid":"A1B2C3D400000000"}},{{"id":"1","tag_uid":"0000000000000000"}}]}}]}}}}}}"#,
+        flag("support_filament_remain_edit", plain),
+        flag("support_filament_remain_edit_rfid", rfid),
+    )
+}
+
+/// Connects a client that has polled one `weight_gate_frame`, then expects `published` commands.
+async fn weight_gate_client(
+    plain: Option<bool>,
+    rfid: Option<bool>,
+    published: usize,
+) -> (TestClient<TokioIo<DuplexStream>>, JoinHandle<()>) {
+    let frame = weight_gate_frame(plain, rfid);
+    let (mut client, broker_task) = with_broker(
+        SERIAL,
+        PrinterModel::P1S,
+        move |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports.publish(&mut server_stream, frame.as_bytes()).await;
+            for _ in 0..published {
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "set_filament_weight");
+            }
+        },
+    )
+    .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    (client, broker_task)
+}
+
+/// Each branch of BambuStudio's `can_edit_filament_weight`: the plain flag is always needed, and
+/// a Bambu RFID spool (non-zero `tag_uid`) needs the `_rfid` flag as well. A flag the printer
+/// has not reported reads as false.
+#[tokio::test]
+async fn test_set_filament_weight_is_gated_on_the_reported_flags() {
+    // (plain, rfid, slot 0 = RFID spool allowed, slot 1 = untagged spool allowed)
+    let cases = [
+        (None, None, false, false),
+        (None, Some(true), false, false),
+        (Some(false), Some(true), false, false),
+        (Some(true), None, false, true),
+        (Some(true), Some(false), false, true),
+        (Some(true), Some(true), true, true),
+    ];
+    for (plain, rfid, rfid_spool_ok, plain_spool_ok) in cases {
+        let published = usize::from(rfid_spool_ok) + usize::from(plain_spool_ok);
+        let (mut client, broker_task) = weight_gate_client(plain, rfid, published).await;
+        for (slot, ok) in [(0, rfid_spool_ok), (1, plain_spool_ok)] {
+            let result = client.set_filament_weight(0, slot, 1000, 500).await;
+            if ok {
+                result.unwrap_or_else(|e| panic!("{plain:?}/{rfid:?} slot {slot}: {e:?}"));
+            } else {
+                assert!(
+                    matches!(result, Err(Error::ModelMismatch(_))),
+                    "{plain:?}/{rfid:?} slot {slot} must be refused: {result:?}"
+                );
+            }
+        }
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
+/// The gate reports whether a flag was reported or only assumed, and an invalid weight pair
+/// is refused as `InvalidArgument` before the gate is asked.
+#[tokio::test]
+async fn test_set_filament_weight_gate_message_and_order() {
+    let (mut client, broker_task) = weight_gate_client(None, None, 0).await;
+    let Err(Error::ModelMismatch(message)) = client.set_filament_weight(0, 1, 1000, 500).await
+    else {
+        panic!("an unreported flag must be refused");
+    };
+    assert!(message.contains("not reported"), "{message}");
+    let result = client.set_filament_weight(0, 1, 1000, 2000).await;
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+    broker_task.await.expect("Broker task panicked");
+
+    let (mut client, broker_task) = weight_gate_client(Some(false), None, 0).await;
+    let Err(Error::ModelMismatch(message)) = client.set_filament_weight(0, 1, 1000, 500).await
+    else {
+        panic!("a false flag must be refused");
+    };
+    assert!(message.contains("reports no support"), "{message}");
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A weight pair that breaks `DevFilamentWeight::Validate`, or an address no tray answers to, is
+/// refused before anything is published.
+#[tokio::test]
+async fn test_set_filament_weight_refuses_invalid_input() {
+    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+
+    for (total, remain) in [(1000, 1001), (1000, 0), (1000, -1), (10_001, 500), (0, 0)] {
+        let result = client.set_filament_weight(0, 0, total, remain).await;
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "total {total}, remain {remain} must be refused: {result:?}"
+        );
+    }
+    // Slot 4 of a 4-slot unit, slot 1 of an AMS-HT, an external spool's slot 1, and unit 4.
+    // 254 is the second external holder, which a single-nozzle P1S doesn't have.
+    for (ams_id, slot_id) in [(0, 4), (128, 1), (255, 1), (4, 0), (254, 0)] {
+        let result = client.set_filament_weight(ams_id, slot_id, 1000, 500).await;
+        assert!(
+            matches!(result, Err(Error::InvalidArgument(_))),
+            "({ams_id}, {slot_id}) must be refused: {result:?}"
+        );
+    }
 
     broker_task.await.expect("Broker task panicked");
 }

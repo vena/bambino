@@ -16,14 +16,15 @@ use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::commands::{
     AmsGetSlotsRfidRequest, AmsUserOption, AmsUserSettingRequest, ChangeTemps, FilamentSpec,
-    TrayFilamentDetails,
+    SetFilamentWeightRequest, TrayFilamentDetails,
 };
 use crate::types::VersionInfo;
 use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
 use super::{CommandHandle, PrinterClient};
 
-use crate::types::telemetry::{AmsUnitModel, NozzleInfo};
+use crate::quirks::Support;
+use crate::types::telemetry::{AmsTray, AmsUnitModel, NozzleInfo};
 
 /// `change_filament` slot meaning "load from the single-nozzle external spool".
 const SLOT_EXTERNAL_LOAD: u8 = 254;
@@ -50,6 +51,16 @@ const CFG_AMS_READ_ON_STARTUP: u32 = 1;
 const CFG_AMS_READ_ON_INSERT: u32 = 0;
 /// `print.cfg` bit 17: update remaining capacity (`SetDetectRemainEnabled`).
 const CFG_AMS_REMAINING_CAPACITY: u32 = 17;
+
+/// Whether a tray's `tag_uid` has a non-zero digit, which is BambuStudio's test for a Bambu spool.
+///
+/// `DevFilaSystem::IsBBL_Filament` (`DevFilaSystem.cpp`): an empty tag, or one of only `0`s, is
+/// not.
+fn is_bambu_spool(tray: &AmsTray) -> bool {
+    tray.tag_uid
+        .as_deref()
+        .is_some_and(|tag| tag.chars().any(|c| c != '0'))
+}
 
 /// `ams.tray_now` value meaning no filament is loaded to the toolhead.
 const AMS_TRAY_NOW_UNLOADED: &str = "255";
@@ -707,6 +718,138 @@ where
             request
         })
         .await
+    }
+
+    /// Sets a tray's spool weight and the weight left on it, as BambuStudio's AMS material dialog does.
+    ///
+    /// Takes the unit and its **local** slot, addressed as [`set_tray_filament`](Self::set_tray_filament)
+    /// does.
+    ///
+    /// * `total`: the full spool weight in grams.
+    /// * `remain`: the weight left in grams.
+    ///
+    /// The pair must satisfy BambuStudio's `DevFilamentWeight::Validate`: `remain <= total`, and
+    /// both `1..=10000`, so a `remain` of `0` is refused. BambuStudio's dialog also caps `remain`
+    /// at `1000` g on a Bambu RFID spool; that is an input limit, not a rule of the command, and
+    /// is not enforced here.
+    ///
+    /// **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
+    /// [`filament_weight_edit_support`](Self::filament_weight_edit_support). The printer must
+    /// report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
+    /// `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
+    /// printer that has not reported them is refused too: poll telemetry first. Whether the tray
+    /// holds a Bambu spool comes from its cached `tag_uid`; an uncached tray counts as not Bambu.
+    /// Read the result back from the tray's `remain_g` and `tray_weight` in the next AMS push;
+    /// the ack is not tracked.
+    ///
+    /// Single-source (BambuStudio's `DevFilaSystem::CtrlSetFilamentWeight`), no ack evidence, wire
+    /// framing unverified on hardware. For an external spool BambuStudio's choice of `slot_id` is
+    /// not verified; `0` is sent as for `ams_filament_setting`.
+    ///
+    /// # Errors
+    ///
+    /// * [`Error::InvalidArgument`] for an address no unit answers to, or a weight pair that
+    ///   breaks a rule above.
+    /// * [`Error::ModelMismatch`] when the printer reports the needed flag `false`, or has not
+    ///   reported it.
+    ///
+    /// Nothing is published in any of these cases.
+    pub async fn set_filament_weight(
+        &mut self,
+        ams_id: u8,
+        slot_id: u8,
+        total: i32,
+        remain: i32,
+    ) -> Result<CommandHandle, Error> {
+        let address_valid = if self.quirks().is_external_spool_id(ams_id) {
+            slot_id == 0
+                && (ams_id != AMS_EXTERNAL_SPOOL_DEPUTY_ID
+                    || self.quirks().physical_nozzle_count() > 1)
+        } else {
+            is_unit_slot(ams_id, slot_id)
+        };
+        if !address_valid {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "set_filament_weight: ams_id {ams_id} slot_id {slot_id} is not a tray address \
+                     (ams_id 0..=3, 6 or 16, 128..=135; slot 0..=3, 0 on AMS-HT; or an external \
+                     spool, slot 0: ams_id 255, or 254 on a model with two nozzles)"
+                )
+                .into(),
+            ));
+        }
+        // Built before the gate and before dispatch, with a placeholder sequence id the closure
+        // replaces, so an invalid weight pair is refused first and nothing is sent.
+        let mut request = SetFilamentWeightRequest::new(
+            i32::from(wire_ams_id(ams_id)),
+            i32::from(slot_id),
+            total,
+            remain,
+            0u64,
+        )?;
+        let rfid_spool = self
+            .cached_tray(ams_id, slot_id)
+            .is_some_and(is_bambu_spool);
+        let support = self.filament_weight_edit_support(rfid_spool);
+        if !support.is_supported() {
+            let reason = match support {
+                Support::Reported(_) | Support::Inferred(_) => format!(
+                    "the printer reports no support for editing the weight of {} \
+                     (support_filament_remain_edit{})",
+                    if rfid_spool {
+                        "a Bambu RFID spool"
+                    } else {
+                        "this tray"
+                    },
+                    if rfid_spool { "_rfid" } else { "" },
+                ),
+                Support::Assumed(_) => "the printer has not reported support for editing a \
+                     tray's weight (support_filament_remain_edit); poll telemetry first"
+                    .to_string(),
+            };
+            return Err(Error::ModelMismatch(
+                format!("set_filament_weight: {reason}").into(),
+            ));
+        }
+        self.dispatch(|seq| {
+            request.print.sequence_id = seq.into();
+            request
+        })
+        .await
+    }
+
+    /// Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
+    ///
+    /// BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
+    /// `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
+    /// non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
+    /// flag as `false`; that case is [`Support::Assumed`]`(false)`, a reported `false` is
+    /// [`Support::Reported`]. Reads cached telemetry, so poll it first. This is the check
+    /// [`set_filament_weight`](Self::set_filament_weight) applies.
+    #[must_use]
+    pub fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support {
+        let cache = &self.core.cache;
+        match cache.last_support_filament_remain_edit {
+            None => Support::Assumed(false),
+            Some(false) => Support::Reported(false),
+            Some(true) if !rfid_spool => Support::Reported(true),
+            Some(true) => match cache.last_support_filament_remain_edit_rfid {
+                Some(rfid) => Support::Reported(rfid),
+                None => Support::Assumed(false),
+            },
+        }
+    }
+
+    /// The cached tray at `ams_id`/`slot_id`: an AMS slot, or an external holder named by id.
+    fn cached_tray(&self, ams_id: u8, slot_id: u8) -> Option<&AmsTray> {
+        let ams_id = normalize_ams_unit_id(ams_id);
+        if let Some(tray) = self.ams().and_then(|ams| ams.tray(ams_id, slot_id)) {
+            return Some(tray);
+        }
+        let id = ams_id.to_string();
+        self.vir_slot()
+            .and_then(|holders| holders.iter().find(|tray| tray.id == id))
+            .or_else(|| self.vt_tray().filter(|_| is_external_spool_id(ams_id)))
     }
 
     /// Binds a stored K-profile calibration entry to an AMS material slot [REF-AMS-MAP].

@@ -5,7 +5,10 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use super::loose::deserialize_permissive_opt_int;
 use super::merge::{Mergeable, keep_new, merge_keyed, merge_opt};
+use super::refill::deserialize_lenient_vec;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// Normalizes `AmsUnit::id` on the way in, so the whole crate addresses one id per unit.
@@ -153,6 +156,127 @@ impl From<AmsFilamentStep> for i64 {
     }
 }
 
+/// A row of step codes, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StepRow {
+    Steps(Vec<AmsFilamentStep>),
+    Other(IgnoredAny),
+}
+
+/// The `cfs_m` value: a list of rows, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StepMatrix {
+    Rows(Vec<StepRow>),
+    Other(IgnoredAny),
+}
+
+/// Reads `cfs_m`, a row that isn't a list of integers as an empty row and a non-list as no rows.
+///
+/// BambuStudio reads the whole value with `DevJsonValParser::GetVal`, which turns any type
+/// mismatch into an empty list (`DevFilaSystemParser::ParseV1_0`). A row is kept, empty, rather
+/// than dropped, because a row's position is the printer's sub-step it belongs to.
+fn deserialize_cfs_m<'de, D>(deserializer: D) -> Result<Option<Vec<Vec<AmsFilamentStep>>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(Some(match StepMatrix::deserialize(deserializer)? {
+        StepMatrix::Rows(rows) => rows
+            .into_iter()
+            .map(|row| match row {
+                StepRow::Steps(steps) => steps,
+                StepRow::Other(_) => Vec::new(),
+            })
+            .collect(),
+        StepMatrix::Other(_) => Vec::new(),
+    }))
+}
+
+/// Reads `csl`/`cs`, the slots currently changing filament, dropping an entry that isn't an integer.
+fn deserialize_slot_codes<'de, D>(deserializer: D) -> Result<Option<Vec<i32>>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_lenient_vec(deserializer).map(Some)
+}
+
+/// Reads a tray's `print_status`, an integer or a decimal string, as an [`AmsTrayPrintStatus`].
+fn deserialize_tray_print_status<'de, D>(
+    deserializer: D,
+) -> Result<Option<AmsTrayPrintStatus>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(deserialize_permissive_opt_int::<_, i64>(deserializer)?.map(AmsTrayPrintStatus::from))
+}
+
+/// What the AMS is doing with a tray, from the tray's `print_status`.
+///
+/// Mirrors BambuStudio's `DevAmsTray::PrintStatus` (`DeviceCore/DevFilaSystem.h`), which
+/// reads the value as an integer and treats a tray that doesn't report it (older firmware) as
+/// not known, not as `Idle`; that is `None` on [`AmsTray::print_status`]. BambuStudio's dryer
+/// logic reads anything but `Idle` as the tray being in use for a print (`DevDryer::IsInPrintUse`).
+/// Single-source: ha-bambulab's `MOCK-H3C.json` and `MOCK-P3C.json` carry `"print_status": 0`
+/// on their trays, which fits `Idle` but shows no other value.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "i64", into = "i64")]
+pub enum AmsTrayPrintStatus {
+    /// Not in use (wire `0`).
+    Idle,
+    /// Feeding the print (wire `1`).
+    Using,
+    /// Waiting as a refill backup for another tray (wire `2`).
+    RefillBackup,
+    /// Any other wire value, preserved verbatim.
+    Unknown(i64),
+}
+
+impl From<i64> for AmsTrayPrintStatus {
+    fn from(raw: i64) -> Self {
+        match raw {
+            0 => Self::Idle,
+            1 => Self::Using,
+            2 => Self::RefillBackup,
+            other => Self::Unknown(other),
+        }
+    }
+}
+
+impl From<AmsTrayPrintStatus> for i64 {
+    fn from(status: AmsTrayPrintStatus) -> Self {
+        match status {
+            AmsTrayPrintStatus::Idle => 0,
+            AmsTrayPrintStatus::Using => 1,
+            AmsTrayPrintStatus::RefillBackup => 2,
+            AmsTrayPrintStatus::Unknown(raw) => raw,
+        }
+    }
+}
+
+/// The AMS task run status in bits 0-3 of `ams.stat`.
+///
+/// Mirrors BambuStudio's `DevAmsTaskRunStatus` (`DeviceCore/DevDefs.h`), which only names `0` and
+/// `1`; BambuStudio uses `Abnormal` to offer a filament-change retry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AmsTaskRunStatus {
+    /// No fault (value `0`).
+    Normal,
+    /// The running AMS task faulted (value `1`).
+    Abnormal,
+    /// Any other value of the four bits, preserved verbatim.
+    Unknown(u8),
+}
+
+/// Mask of the task-run-status bits of `ams.stat` (bits 0-3).
+const AMS_STAT_TASK_RUN_MASK: i32 = 0xF;
+
+/// Shift of the AMS id in a `csl`/`cs` entry (`ams_id << 8 | slot`).
+const CHANGING_SLOT_AMS_SHIFT: u32 = 8;
+
+/// Mask of one byte of a `csl`/`cs` entry.
+const CHANGING_SLOT_BYTE_MASK: i32 = 0xFF;
+
 /// Top-level AMS status wrapper containing the units array and bus-wide metadata [REF-AMS-DECODE].
 ///
 /// On the wire, AMS telemetry is nested as `print.ams.ams[...]` — this struct represents
@@ -216,9 +340,109 @@ pub struct AmsStatusReport {
     /// `DevFilaSystem.cpp` (`GetVal<std::vector<DevFilamentStep>>(jj["ams"], "cfs")`);
     /// consistent with pybambu's `MOCK-X2D.json:184-189` fixture (`"cfs": [2, 9, 5, 7]`).
     pub cfs: Option<Vec<AmsFilamentStep>>,
+
+    /// The AMS-wide status word, read with [`task_run_status`](AmsStatusReport::task_run_status).
+    ///
+    /// BambuStudio reads it as an integer (`m_ams_stat`, `DevFilaSystemParser::ParseV1_0`) and
+    /// decodes only bits 0-3. Not the same field as `print.ams_status` or a nozzle's `stat`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
+    pub stat: Option<i32>,
+
+    /// Filament-change steps per changing slot, one row each: the multi-slot counterpart of
+    /// [`cfs`](Self::cfs), with the same step codes. Read it with
+    /// [`filament_change_steps`](AmsStatusReport::filament_change_steps).
+    ///
+    /// Single-source (BambuStudio's `m_filament_change_steps_multi`, `ParseV1_0`); the only
+    /// captures (ha-bambulab `MOCK-H3C.json`, `MOCK-P3C.json`) carry `"cfs_m": []`, so no row has
+    /// been seen on the wire.
+    #[serde(default, deserialize_with = "deserialize_cfs_m")]
+    pub cfs_m: Option<Vec<Vec<AmsFilamentStep>>>,
+
+    /// The slots currently changing filament, as the firmware encodes them; read with
+    /// [`changing_slots`](AmsStatusReport::changing_slots). Newer firmware's spelling of
+    /// [`cs`](Self::cs), and BambuStudio prefers it when both are present.
+    ///
+    /// Each entry is `ams_id << 8 | slot`. The captures carry `[8192]` (`0x2000`, unit `32` slot
+    /// `0`) on the H3C and P3C while idle, so that value is observed; BambuStudio's decoding
+    /// (`DevFilaSystem::DecodeFilamentChangingSlot`) is the rest of the evidence.
+    #[serde(default, deserialize_with = "deserialize_slot_codes")]
+    pub csl: Option<Vec<i32>>,
+
+    /// The older spelling of [`csl`](Self::csl), used when the push has no `csl` key.
+    #[serde(default, deserialize_with = "deserialize_slot_codes")]
+    pub cs: Option<Vec<i32>>,
 }
 
 impl AmsStatusReport {
+    /// The AMS task run status from bits 0-3 of [`stat`](Self::stat), or `None` before it is reported.
+    #[must_use]
+    pub fn task_run_status(&self) -> Option<AmsTaskRunStatus> {
+        let bits = self.stat? & AMS_STAT_TASK_RUN_MASK;
+        Some(match bits {
+            0 => AmsTaskRunStatus::Normal,
+            1 => AmsTaskRunStatus::Abnormal,
+            other => AmsTaskRunStatus::Unknown(other as u8),
+        })
+    }
+
+    /// The raw `ams_id << 8 | slot` entries of the slots changing filament: [`csl`](Self::csl) when
+    /// the push carried it, else [`cs`](Self::cs), else none (BambuStudio's `csl`-then-`cs` rule).
+    #[must_use]
+    pub fn changing_slot_codes(&self) -> &[i32] {
+        self.csl
+            .as_deref()
+            .or(self.cs.as_deref())
+            .unwrap_or_default()
+    }
+
+    /// The `(ams_id, slot)` of each slot changing filament, in the order the firmware lists them.
+    ///
+    /// Decodes each entry as BambuStudio's `DecodeFilamentChangingSlot` does: the high byte is the
+    /// unit and the low byte the slot, and an entry that names no reported tray that way is tried
+    /// with the bytes swapped. An external spool (`254`/`255`) in the high byte decodes to slot `0`.
+    /// An entry that matches no reported tray, or is negative, is left out, so the list can be
+    /// shorter than [`changing_slot_codes`](Self::changing_slot_codes). The unit id is normalized
+    /// (an A2L-attached AMS Lite is `6`).
+    #[must_use]
+    pub fn changing_slots(&self) -> Vec<(u8, u8)> {
+        self.changing_slot_codes()
+            .iter()
+            .filter_map(|&code| self.decode_changing_slot(code))
+            .collect()
+    }
+
+    fn decode_changing_slot(&self, code: i32) -> Option<(u8, u8)> {
+        if code < 0 {
+            return None;
+        }
+        let first = ((code >> CHANGING_SLOT_AMS_SHIFT) & CHANGING_SLOT_BYTE_MASK) as u8;
+        let second = (code & CHANGING_SLOT_BYTE_MASK) as u8;
+        let ams_id = crate::ams::normalize_ams_unit_id(first);
+        if self.unit(ams_id).is_some() {
+            if self.tray(ams_id, second).is_some() {
+                return Some((ams_id, second));
+            }
+            let swapped = crate::ams::normalize_ams_unit_id(second);
+            return self.tray(swapped, first).map(|_| (swapped, first));
+        }
+        crate::ams::ids::is_external_spool_id(first).then_some((first, 0))
+    }
+
+    /// The filament-change steps of the change in progress.
+    ///
+    /// With more than one slot changing and a [`cfs_m`](Self::cfs_m) row for `sub_step` (the
+    /// printer's current sub-step), that row; otherwise [`cfs`](Self::cfs). This is BambuStudio's
+    /// `DevFilaSystem::GetCurrentFilamentChangeSteps`; it takes the sub-step from the print task,
+    /// so the caller supplies it.
+    #[must_use]
+    pub fn filament_change_steps(&self, sub_step: usize) -> &[AmsFilamentStep] {
+        let rows = self.cfs_m.as_deref().unwrap_or_default();
+        if rows.len() > 1 && rows.len() > sub_step && self.changing_slots().len() > 1 {
+            return &rows[sub_step];
+        }
+        self.cfs.as_deref().unwrap_or_default()
+    }
+
     /// The reported units, or an empty slice when the `ams` key was absent.
     #[must_use]
     pub fn units(&self) -> &[AmsUnit] {
@@ -277,7 +501,19 @@ impl Mergeable for AmsStatusReport {
             cali_stat,
             calibrate_remain_flag,
             cfs,
+            stat,
+            cfs_m,
+            csl,
+            cs,
         } = incoming;
+        if ams.is_some() {
+            // BambuStudio reads these only from a push that carries the unit array, and clears
+            // them when that push omits them (`ParseV1_0`): they say what is changing *now*, so a
+            // stale value would keep reporting a finished change.
+            self.cfs_m.clone_from(cfs_m);
+            self.csl.clone_from(csl);
+            self.cs.clone_from(cs);
+        }
         if let Some(list) = ams {
             // Keyed per-unit merge, then prune: BambuStudio's `DevFilaSystemParser::ParseV1_0`
             // (`DevFilaSystem.cpp`) drops every cached unit whose id is absent from a present
@@ -303,6 +539,7 @@ impl Mergeable for AmsStatusReport {
         keep_new(&mut self.cali_stat, cali_stat);
         keep_new(&mut self.calibrate_remain_flag, calibrate_remain_flag);
         keep_new(&mut self.cfs, cfs);
+        keep_new(&mut self.stat, stat);
     }
 }
 
@@ -692,6 +929,15 @@ pub struct AmsTray {
     /// `filament_id` when auto-matching a spool to a slicer preset.
     #[serde(rename = "setting_id")]
     pub filament_setting_id: Option<String>,
+
+    /// What the AMS is doing with this tray, on firmware that reports it; `None` on older firmware.
+    ///
+    /// BambuStudio resets it on every tray push that omits it and never holds it back with the
+    /// tray's edit hold-off (`ParseAmsTrayInfo`). This crate keeps the last reported value across a
+    /// push that omits it, like every other tray field, because minimal `{"id":"N"}` pushes are
+    /// routine.
+    #[serde(default, deserialize_with = "deserialize_tray_print_status")]
+    pub print_status: Option<AmsTrayPrintStatus>,
 }
 
 /// Which Filament Track Switch inlet an AMS unit feeds through.
@@ -1546,6 +1792,7 @@ impl Mergeable for AmsTray {
             total_len,
             remain_g,
             filament_setting_id,
+            print_status,
         } = incoming;
         // A no-op for an AMS tray, which is matched by id before merging; an external holder's
         // cached copy may have been created from a push that omitted it.
@@ -1580,5 +1827,6 @@ impl Mergeable for AmsTray {
         keep_new(&mut self.total_len, total_len);
         keep_new(&mut self.remain_g, remain_g);
         keep_new(&mut self.filament_setting_id, filament_setting_id);
+        keep_new(&mut self.print_status, print_status);
     }
 }

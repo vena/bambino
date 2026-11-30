@@ -25,10 +25,11 @@ pub mod status;
 pub use ams::{
     AmsChangeFilamentRequest, AmsControlOp, AmsControlRequest, AmsFilamentDryingRequest,
     AmsFilamentSettingRequest, AmsGetRfidRequest, AmsGetSlotsRfidRequest, AmsUserOption,
-    AmsUserSettingRequest, ChangeTemps, DryingParams, FilamentSpec,
-    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, RefillBlockCode, RefillBlockLevel,
-    RefillBlocked, RefillPayload, RefillPos, RefillQueryResult, RefillQuerySlot, RefillReply,
-    RefillRequest, RefillResponse, RefillResult, TrayFilamentDetails,
+    AmsUserSettingRequest, ChangeTemps, DryingParams, FILAMENT_WEIGHT_MAX_GRAMS,
+    FILAMENT_WEIGHT_MIN_GRAMS, FilamentSpec, MultiSlotAmsChangeFilamentRequest,
+    MultiSlotChangeEntry, RefillBlockCode, RefillBlockLevel, RefillBlocked, RefillPayload,
+    RefillPos, RefillQueryResult, RefillQuerySlot, RefillReply, RefillRequest, RefillResponse,
+    RefillResult, SetFilamentWeightRequest, TrayFilamentDetails,
 };
 pub use camera::{CameraRecordRequest, SwitchLiveviewCameraRequest};
 pub use control::{

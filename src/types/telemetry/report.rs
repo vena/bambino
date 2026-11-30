@@ -524,6 +524,26 @@ pub struct PrinterTelemetry {
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub support_flow_calibration: Option<bool>,
 
+    /// Whether the printer lets a tray's spool weight be edited (`set_filament_weight`).
+    ///
+    /// BambuStudio reads it from any `print` message into `m_support_filament_remain_edit`
+    /// (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
+    /// fields only when it is set; a Bambu RFID spool also needs
+    /// [`support_filament_remain_edit_rfid`](Self::support_filament_remain_edit_rfid). Read it
+    /// with [`PrinterClient::filament_weight_edit_support`](crate::client::PrinterClient::filament_weight_edit_support).
+    /// BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
+    /// string, like every other boolean here. No capture in this repo carries it.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
+    pub support_filament_remain_edit: Option<bool>,
+
+    /// Whether the printer also lets the weight of a Bambu RFID spool be edited.
+    ///
+    /// BambuStudio's `m_support_filament_remain_edit_rfid`, default `false`, read next to
+    /// [`support_filament_remain_edit`](Self::support_filament_remain_edit); it is the extra
+    /// capability an RFID spool needs on top of that one (`can_edit_filament_weight`).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
+    pub support_filament_remain_edit_rfid: Option<bool>,
+
     /// Error string field.
     #[serde(default)]
     pub err: Option<String>,

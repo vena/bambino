@@ -1424,3 +1424,245 @@ fn test_ams_typed_accessors() {
     assert_eq!(report.tray(1, 2).and_then(AmsTray::material), Some("PETG"));
     assert!(report.tray(1, 3).is_none());
 }
+
+/// Parses an `ams` object (the value of `print.ams`) on its own.
+fn parse_ams_status(json: &str) -> AmsStatusReport {
+    serde_json::from_str(json).expect("ams object parses")
+}
+
+#[test]
+fn test_ams_filament_change_fields_parse() {
+    let ams = parse_ams_status(
+        r#"{"ams":[],"stat":257,"cfs":[2,5],"cfs_m":[[2,5],[3,99]],"csl":[8192,8193],"cs":[1]}"#,
+    );
+    assert_eq!(ams.stat, Some(257));
+    assert_eq!(
+        ams.cfs_m,
+        Some(vec![
+            vec![
+                AmsFilamentStep::HeatNozzle,
+                AmsFilamentStep::PushNewFilament
+            ],
+            vec![AmsFilamentStep::CutFilament, AmsFilamentStep::Unknown(99)],
+        ])
+    );
+    assert_eq!(ams.csl, Some(vec![8192, 8193]));
+    assert_eq!(ams.cs, Some(vec![1]));
+}
+
+/// The H3C/P3C captures (ha-bambulab `MOCK-H3C.json`, `MOCK-P3C.json`) idle with these values.
+#[test]
+fn test_ams_filament_change_fields_idle_capture_shape() {
+    let ams = parse_ams_status(r#"{"ams":[],"cfs":[2,5,7],"cfs_m":[],"csl":[8192],"stat":0}"#);
+    assert_eq!(ams.cfs_m, Some(vec![]));
+    assert_eq!(ams.csl, Some(vec![8192]));
+    assert_eq!(ams.cs, None);
+    assert_eq!(ams.task_run_status(), Some(AmsTaskRunStatus::Normal));
+}
+
+#[test]
+fn test_ams_filament_change_fields_absent_are_none() {
+    let ams = parse_ams_status(r#"{"ams":[]}"#);
+    assert_eq!(ams.stat, None);
+    assert_eq!(ams.cfs_m, None);
+    assert_eq!(ams.csl, None);
+    assert_eq!(ams.cs, None);
+    assert_eq!(ams.task_run_status(), None);
+    assert!(ams.changing_slot_codes().is_empty());
+    assert!(ams.filament_change_steps(0).is_empty());
+}
+
+#[test]
+fn test_ams_task_run_status_reads_the_low_four_bits() {
+    let status = |stat: i32| {
+        AmsStatusReport {
+            stat: Some(stat),
+            ..Default::default()
+        }
+        .task_run_status()
+    };
+    assert_eq!(status(0), Some(AmsTaskRunStatus::Normal));
+    assert_eq!(status(1), Some(AmsTaskRunStatus::Abnormal));
+    // Bits above the low four belong to other fields.
+    assert_eq!(status(0x10), Some(AmsTaskRunStatus::Normal));
+    assert_eq!(status(0x21), Some(AmsTaskRunStatus::Abnormal));
+    assert_eq!(status(0x7), Some(AmsTaskRunStatus::Unknown(7)));
+}
+
+/// A wrong type degrades its own field, never the whole report.
+#[test]
+fn test_ams_filament_change_fields_tolerate_wrong_types() {
+    let ams = parse_ams_status(
+        r#"{"ams":[],"stat":"3","cfs_m":"x","csl":{"a":1},"cs":[1,"b",2.5,3],"tray_now":"1"}"#,
+    );
+    assert_eq!(ams.stat, Some(3));
+    assert_eq!(ams.cfs_m, Some(vec![]));
+    assert_eq!(ams.csl, Some(vec![]));
+    assert_eq!(ams.cs, Some(vec![1, 3]));
+    assert_eq!(ams.tray_now.as_deref(), Some("1"));
+
+    // A bad row stays in place, empty, so later rows keep their sub-step index.
+    let ams = parse_ams_status(r#"{"ams":[],"cfs_m":[[2],"x",[5]]}"#);
+    assert_eq!(
+        ams.cfs_m,
+        Some(vec![
+            vec![AmsFilamentStep::HeatNozzle],
+            vec![],
+            vec![AmsFilamentStep::PushNewFilament],
+        ])
+    );
+
+    let ams = parse_ams_status(r#"{"ams":[],"stat":null,"cfs_m":null,"csl":null}"#);
+    assert_eq!(ams.stat, None);
+    assert_eq!(ams.cfs_m, Some(vec![]));
+    assert_eq!(ams.csl, Some(vec![]));
+}
+
+#[test]
+fn test_ams_changing_slot_codes_prefer_csl_over_cs() {
+    let both = parse_ams_status(r#"{"csl":[1],"cs":[2]}"#);
+    assert_eq!(both.changing_slot_codes(), [1]);
+    let cs_only = parse_ams_status(r#"{"cs":[2]}"#);
+    assert_eq!(cs_only.changing_slot_codes(), [2]);
+    // A present but unreadable `csl` still wins, as BambuStudio's key test is on presence.
+    let bad_csl = parse_ams_status(r#"{"csl":"x","cs":[2]}"#);
+    assert!(bad_csl.changing_slot_codes().is_empty());
+}
+
+#[test]
+fn test_ams_changing_slots_decode_against_reported_trays() {
+    let ams = parse_ams_status(
+        r#"{"ams":[
+            {"id":"0","tray":[{"id":"0"},{"id":"1"}]},
+            {"id":"2","tray":[{"id":"0"},{"id":"1"}]},
+            {"id":"16","tray":[{"id":"1"}]}
+        ],"csl":[1,2,65280,-1,3584,4097,4096]}"#,
+    );
+    assert_eq!(
+        ams.changing_slots(),
+        [
+            // 0x0001: unit 0, slot 1.
+            (0, 1),
+            // 0x0002: unit 0 has no slot 2, so the bytes swap to unit 2, slot 0.
+            (2, 0),
+            // 0xFF00: an external spool decodes to slot 0.
+            (255, 0),
+            // 0x1001: the physical 16 is the A2L-attached AMS Lite, reported as 6.
+            (6, 1),
+        ]
+    );
+    // Negative (-1), 0x0E00 (no unit 14) and 0x1000 (16 has no slot 0, nor unit 0 a slot 16)
+    // match no tray.
+}
+
+#[test]
+fn test_ams_filament_change_steps_pick_the_sub_step_row_only_for_a_multi_slot_change() {
+    let base = r#"{"ams":[{"id":"0","tray":[{"id":"0"},{"id":"1"}]}],"cfs":[2],
+        "cfs_m":[[3],[4]]"#;
+    // Two slots changing: the row for the sub-step.
+    let ams = parse_ams_status(&format!(r#"{base},"csl":[0,1]}}"#));
+    assert_eq!(
+        ams.filament_change_steps(1),
+        [AmsFilamentStep::PullCurrFilament]
+    );
+    assert_eq!(ams.filament_change_steps(0), [AmsFilamentStep::CutFilament]);
+    // A sub-step with no row falls back to `cfs`.
+    assert_eq!(ams.filament_change_steps(5), [AmsFilamentStep::HeatNozzle]);
+    // One slot changing: `cfs`, whatever `cfs_m` holds.
+    let ams = parse_ams_status(&format!(r#"{base},"csl":[1]}}"#));
+    assert_eq!(ams.filament_change_steps(1), [AmsFilamentStep::HeatNozzle]);
+}
+
+#[test]
+fn test_ams_status_report_merge_clears_change_fields_only_with_the_unit_array() {
+    let cached =
+        || parse_ams_status(r#"{"ams":[{"id":"0"}],"stat":1,"cfs_m":[[2]],"csl":[1],"cs":[2]}"#);
+
+    // A partial push without the unit array leaves everything as it was.
+    let mut c = cached();
+    c.merge_from(&parse_ams_status(r#"{"tray_tar":"3"}"#));
+    assert_eq!(c.cfs_m, Some(vec![vec![AmsFilamentStep::HeatNozzle]]));
+    assert_eq!(c.csl, Some(vec![1]));
+    assert_eq!(c.cs, Some(vec![2]));
+    assert_eq!(c.stat, Some(1));
+
+    // A push carrying the unit array replaces the change fields, so an omitted one is cleared,
+    // while `stat` keeps its last value like any other field.
+    let mut c = cached();
+    c.merge_from(&parse_ams_status(r#"{"ams":[{"id":"0"}],"csl":[7]}"#));
+    assert_eq!(c.cfs_m, None);
+    assert_eq!(c.csl, Some(vec![7]));
+    assert_eq!(c.cs, None);
+    assert_eq!(c.stat, Some(1));
+
+    // `stat` takes a new value when sent.
+    c.merge_from(&parse_ams_status(r#"{"stat":0}"#));
+    assert_eq!(c.stat, Some(0));
+}
+
+#[test]
+fn test_ams_tray_print_status_parses_and_round_trips() {
+    let status = |json: &str| {
+        serde_json::from_str::<AmsTray>(json)
+            .expect("tray parses")
+            .print_status
+    };
+    assert_eq!(status(r#"{"id":"0"}"#), None);
+    assert_eq!(
+        status(r#"{"id":"0","print_status":0}"#),
+        Some(AmsTrayPrintStatus::Idle)
+    );
+    assert_eq!(
+        status(r#"{"id":"0","print_status":1}"#),
+        Some(AmsTrayPrintStatus::Using)
+    );
+    assert_eq!(
+        status(r#"{"id":"0","print_status":2}"#),
+        Some(AmsTrayPrintStatus::RefillBackup)
+    );
+    assert_eq!(
+        status(r#"{"id":"0","print_status":9}"#),
+        Some(AmsTrayPrintStatus::Unknown(9))
+    );
+    // A string integer reads; an unreadable value leaves the tray's other fields intact.
+    assert_eq!(
+        status(r#"{"id":"0","print_status":"1"}"#),
+        Some(AmsTrayPrintStatus::Using)
+    );
+    let tray: AmsTray =
+        serde_json::from_str(r#"{"id":"3","print_status":{"x":1},"tray_type":"PLA"}"#).unwrap();
+    assert_eq!(tray.print_status, None);
+    assert_eq!(tray.tray_type.as_deref(), Some("PLA"));
+
+    let tray = AmsTray {
+        print_status: Some(AmsTrayPrintStatus::Unknown(9)),
+        ..Default::default()
+    };
+    let back: AmsTray = serde_json::from_slice(&serde_json::to_vec(&tray).unwrap()).unwrap();
+    assert_eq!(back.print_status, Some(AmsTrayPrintStatus::Unknown(9)));
+}
+
+#[test]
+fn test_ams_tray_print_status_applies_to_virtual_trays_and_merges() {
+    // `VirtualTray` is the same type, so an external holder carries the field too.
+    let holder: VirtualTray = serde_json::from_str(r#"{"id":"254","print_status":1}"#).unwrap();
+    assert_eq!(holder.print_status, Some(AmsTrayPrintStatus::Using));
+
+    // A minimal push keeps the last reported value; a new one replaces it.
+    let mut cached = AmsTray {
+        id: "0".into(),
+        print_status: Some(AmsTrayPrintStatus::Using),
+        ..Default::default()
+    };
+    cached.merge_from(&AmsTray {
+        id: "0".into(),
+        ..Default::default()
+    });
+    assert_eq!(cached.print_status, Some(AmsTrayPrintStatus::Using));
+    cached.merge_from(&AmsTray {
+        id: "0".into(),
+        print_status: Some(AmsTrayPrintStatus::Idle),
+        ..Default::default()
+    });
+    assert_eq!(cached.print_status, Some(AmsTrayPrintStatus::Idle));
+}

@@ -18,13 +18,14 @@ pub use control::{
 pub use telemetry::{
     AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
     AmsDryFanStatus, AmsDrySetting, AmsDryStatus, AmsDrySubStatus, AmsFilamentStep,
-    AmsStatusReport, AmsTray, AmsUnit, AmsUnitModel, AmsZone, BedInfo, BedTelemetry, CtcInfo,
-    CtcTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
-    ExtrusionDirection, FilamentEngagement, HmsEntry, HolderTelemetry, HtDryerTelemetry,
-    IpcamTelemetry, LightReport, NetInfo, NozzleCollection, NozzleFlow, NozzleInfo, NozzleTool,
-    PrinterTelemetry, RackHotendTempState, RackStatus, RackType, RefillColor, RefillGroup,
-    RefillInfo, RefillNozzle, RefillOrigin, RefillSlot, RefillSpool, SdcardState, TelemetryReport,
-    VirtualTray, XcamDetector, XcamSensitivity, XcamTelemetry, is_developer_mode,
+    AmsStatusReport, AmsTaskRunStatus, AmsTray, AmsTrayPrintStatus, AmsUnit, AmsUnitModel, AmsZone,
+    BedInfo, BedTelemetry, CtcInfo, CtcTelemetry, DeviceTelemetry, ExtToolTelemetry,
+    ExtruderCollection, ExtruderInfo, ExtrusionDirection, FilamentEngagement, HmsEntry,
+    HolderTelemetry, HtDryerTelemetry, IpcamTelemetry, LightReport, NetInfo, NozzleCollection,
+    NozzleFlow, NozzleInfo, NozzleTool, PrinterTelemetry, RackHotendTempState, RackStatus,
+    RackType, RefillColor, RefillGroup, RefillInfo, RefillNozzle, RefillOrigin, RefillSlot,
+    RefillSpool, SdcardState, TelemetryReport, VirtualTray, XcamDetector, XcamSensitivity,
+    XcamTelemetry, is_developer_mode,
 };
 pub use telemetry::{HeaterTemps, NozzleTemps, hex_bit, unpack_temperature};
 pub use version::{VersionInfo, VersionModule};

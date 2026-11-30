@@ -128,6 +128,10 @@ pub(crate) struct TelemetryCache {
     // `quirk_context()`: neither is on every incremental frame.
     pub(crate) last_support_flow_calibration: Option<bool>,
     pub(crate) last_cali_version: Option<i32>,
+    // `print.support_filament_remain_edit` and `..._rfid`, cached like the two above: they are
+    // not on every incremental frame. Read by `filament_weight_edit_support()`.
+    pub(crate) last_support_filament_remain_edit: Option<bool>,
+    pub(crate) last_support_filament_remain_edit_rfid: Option<bool>,
     // The running job's identity for `job_plate()` (`client/job.rs`): `gcode_file`, the
     // `plate_idx` reported for that file (dropped when the file changes), and the plate of the
     // start command the printer echoed for it.
@@ -468,6 +472,14 @@ where
             &print.support_flow_calibration,
         );
         keep_new(&mut self.core.cache.last_cali_version, &print.cali_version);
+        keep_new(
+            &mut self.core.cache.last_support_filament_remain_edit,
+            &print.support_filament_remain_edit,
+        );
+        keep_new(
+            &mut self.core.cache.last_support_filament_remain_edit_rfid,
+            &print.support_filament_remain_edit_rfid,
+        );
         if print.reports_np_format() {
             self.core.cache.last_np_format = Some(true);
         } else if self.core.cache.last_np_format.is_none()

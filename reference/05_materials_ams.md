@@ -195,6 +195,19 @@ The `print.ams_status` field is a 32-bit integer encoding the combined operation
 
 This field provides a high-level summary of the AMS bus state (e.g. idle, feeding, retracting, error) without requiring inspection of individual unit or tray states.
 
+#### Filament-Change Telemetry (`ams.stat`, `cfs_m`, `csl`/`cs`, tray `print_status`)
+Fields of `print.ams` and of each tray that say a filament change is under way. **Single-source for their meaning (BambuStudio `DevFilaSystemParser::ParseV1_0` and `ParseAmsTrayInfo`, `DeviceCore/DevFilaSystem.cpp`; `DevAmsTray::PrintStatus` in `DevFilaSystem.h`).** ha-bambulab's `pybambu/mock_data/MOCK-H3C.json` and `MOCK-P3C.json` carry `ams.cfs` (`[2, 5, 7]`), `"cfs_m": []`, `"csl": [8192]`, `"stat": 0` and `"print_status": 0` on their trays, which confirms the key names and types at idle; bambuddy's `backend/tests/unit/test_h3c_ams3h.py` carries `"csl": [8193]`. Neither project's code reads them. No capture shows a change in progress, so the non-idle values below come from BambuStudio alone.
+
+| Field | Wire type | Meaning |
+| :--- | :--- | :--- |
+| `ams.stat` | integer | AMS-wide status word, `m_ams_stat`. Bits 0-3 are the task run status (`DevAmsTaskRunStatus`: `0` normal, `1` abnormal; BambuStudio offers a filament-change retry on `1`). Other bits are not decoded there. |
+| `ams.cfs` | integer array | Step codes of the current change (`DevFilamentStep`, the same codes as `AmsFilamentStep`). |
+| `ams.cfs_m` | array of integer arrays | Multi-slot counterpart of `cfs`: one row of the same step codes per changing slot. Used instead of `cfs` when more than one slot is changing and a row exists for the print task's current sub-step (`GetCurrentFilamentChangeSteps`). |
+| `ams.csl`, else `ams.cs` | integer array | The slots changing, each `ams_id << 8 \| slot`. BambuStudio takes `csl` when the key is present, else `cs`. It decodes an entry with the high byte as the unit and the low byte as the slot, tries the bytes swapped when that names no tray, and reads an external-spool unit (`254`/`255`) as slot `0` (`DecodeFilamentChangingSlot`). The slot at index `n` is the one for sub-step `n` (`GetCurrentChangingSlot`). `8192` is `0x2000`, unit `32` slot `0`. |
+| tray `print_status` | integer | `DevAmsTray::PrintStatus`: `0` idle, `1` using, `2` refill backup. Absent on older firmware, which BambuStudio keeps distinct from idle. `DevDryer::IsInPrintUse` reads anything but idle as the tray being in use for a print. |
+
+BambuStudio reads `cfs`, `cfs_m`, `csl` and `cs` only from a push that carries the `ams.ams` unit array, and clears them when that push omits them; it reads `stat` whenever present. It reads `cfs_m` and `csl` with a type-tolerant getter (a wrong type gives an empty list) and `print_status` only when it is an integer. bambino: `AmsStatusReport::{stat, cfs_m, csl, cs}` (`task_run_status()`, `changing_slot_codes()`, `changing_slots()`, `filament_change_steps(sub_step)`) and `AmsTray::print_status` (`AmsTrayPrintStatus`). Its merge replaces `cfs_m`, `csl` and `cs` when a push carries the unit array and keeps them otherwise; `stat` and `print_status` keep their last value across a push that omits them. The existing `cfs` is kept on absence, which differs from BambuStudio's clear.
+
 #### Bus Module Firmware & Serial Number Query (get_version Response)
 The unique hardware serial numbers and active firmware versions of expansion bus modules are not broadcast in standard telemetry heartbeats. Instead, they are queried over the command channel using the `get_version` request (`[REF-MQTT-LIFECYCLE]`).
 
@@ -272,6 +285,21 @@ Sets the AMS-wide RFID-read and remaining-capacity options in one command. **Sin
 Sources: `MachineObject::parse_new_info` (`DeviceManager.cpp`, `get_flag_bits(cfg, 0/1/17/54)`) and `DevFilaSystemParser::ParseV1_0` (`DevFilaSystem.cpp`, `jj["ams"]["insert_flag"]`/`power_on_flag`/`calibrate_remain_flag`). BambuStudio ignores telemetry for these for a short hold after sending the command (`ams_user_setting_start`). `PrinterClient::set_ams_user_option` reads the other two options from `cfg` when the printer has sent it, else from the `ams` flags, and refuses when either is unreported.
 
 **`print.cfg` bit 54 is the option's current value, not support for it.** The printer-wide `cfg` bit does not say whether a unit has the feature: support is per unit, `info` bit 32 above. An earlier backlog note read bit 54 as the support flag; `SetFilamentTabAutoReadRfidEnabled(get_flag_bits(cfg, 54))` and the `DevAmsSystemSetting` accessor `IsFilamentTabAutoReadRfidEnabled` show it is the state. `PrinterClient::set_filament_tab_auto_read_rfid` is refused unless some reported unit has `info` bit 32 (BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`, the same any-unit test) and sends all four options, as `AMSSetting::on_filament_tab_auto_read_rfid` does; `filament_tab_auto_read_rfid()` reads bit 54.
+
+#### Setting a Tray's Weight (`set_filament_weight`)
+Sets a tray's spool weight and the weight left on it. **Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`); neither bambuddy nor ha-bambulab sends it.** No ack capture, not in `ACK_CORRELATED_COMMANDS`, wire framing unverified on hardware.
+
+```json
+{"print": {"command": "set_filament_weight", "sequence_id": "10030", "ams_id": 2, "slot_id": 3, "total": 1000, "remain": 750, "src_id": 1}}
+```
+
+All of `ams_id`, `slot_id`, `total`, `remain` and `src_id` are integers in the source; `src_id` is always `1` and its meaning is unrecorded. `total` and `remain` are grams.
+
+**Validation (`DevFilamentWeight::Validate`, `DeviceCore/DevFilamentWeight.h`).** In this order: `remain` greater than `total` is refused; `remain` outside `1..=10000` is refused; `total` outside `1..=10000` is refused. BambuStudio does not send an invalid pair (it logs and returns `-1`), so its `remain: -1` for "unknown" on a non-Bambu spool never reaches the wire. The dialog separately caps `remain` at `1000` g for a Bambu RFID spool (`MAX_RFID_REMAIN_GRAMS`, `AMSMaterialsSetting::remain_weight_upper_bound`); that is an input limit, not part of `Validate`. bambino: `SetFilamentWeightRequest::new` and `PrinterClient::set_filament_weight`, refusing with `InvalidArgument`.
+
+**Gate.** BambuStudio shows the weight fields only when the printer reports `print.support_filament_remain_edit` (`DevConfig::ParsePrintOptionsConfig`), and lets the user edit a Bambu RFID spool's weight only when it also reports `support_filament_remain_edit_rfid`; a non-Bambu spool needs only the first (`AMSMaterialsSetting::support_filament_remain_edit`, `can_edit_filament_weight`). Both default to `false` there, so an unreported flag denies. The flags are documented in `reference/03_mqtt_telemetry.md`. A Bambu spool is one whose `tag_uid` has a non-zero digit (`DevFilaSystem::IsBBL_Filament`). bambino: `PrinterClient::filament_weight_edit_support(rfid_spool)` answers `Support::Reported` for a flag the printer sent and `Support::Assumed(false)` for one it has not; `set_filament_weight` refuses with `ModelMismatch` on either denial (a different message for each) and takes `rfid_spool` from the cached tray's `tag_uid` (an uncached tray counts as not Bambu). BambuStudio also hides the fields for a tray with no filament type; bambino does not check that. The external-spool `slot_id` BambuStudio sends is not verified; bambino sends `0`.
+
+BambuStudio sends it after `ams_filament_setting` when the slot was unknown and that command succeeded (`CtrlSetFilamentWeightAfter`), and mirrors the weight into its local tray on a successful publish; the printer's own report is `remain_g` and `tray_weight` in the next AMS push.
 
 #### Remaining Filament (`remain`)
 `remain` is the AMS's estimate of the filament left on a spool, `0`–`100` percent, or `-1` when it has none. `remain_g` is a separate weight in grams (`-1` = not provided).

@@ -373,6 +373,98 @@ impl AmsGetRfidRequest {
     }
 }
 
+/// Smallest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+///
+/// BambuStudio's `DevFilamentWeight::MIN_TOTAL_GRAMS` (`DeviceCore/DevFilamentWeight.h`), which it
+/// applies to `remain` as well, so `0` is refused for both.
+pub const FILAMENT_WEIGHT_MIN_GRAMS: i32 = 1;
+
+/// Largest weight in grams `set_filament_weight` accepts, for `total` and for `remain`.
+///
+/// BambuStudio's `DevFilamentWeight::MAX_TOTAL_GRAMS`. Its dialog additionally caps `remain` at
+/// `1000` g for a Bambu RFID spool (`MAX_RFID_REMAIN_GRAMS`), which is an input limit in the UI,
+/// not part of `DevFilamentWeight::Validate`, so it is not enforced here.
+pub const FILAMENT_WEIGHT_MAX_GRAMS: i32 = 10_000;
+
+/// The `src_id` BambuStudio sends with every `set_filament_weight`; its meaning is unrecorded.
+const SET_FILAMENT_WEIGHT_SRC_ID: i32 = 1;
+
+/// Payload of `set_filament_weight`: a tray's spool weight and the weight left on it.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetFilamentWeightPayload {
+    /// Wire command name, always `"set_filament_weight"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// Target AMS unit or external-spool address.
+    pub ams_id: i32,
+    /// Target slot within the unit.
+    pub slot_id: i32,
+    /// The full spool weight in grams.
+    pub total: i32,
+    /// The weight left on the spool in grams.
+    pub remain: i32,
+    /// Always `1`, as BambuStudio sends it.
+    pub src_id: i32,
+}
+
+/// Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
+///
+/// Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
+/// neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
+/// `ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
+/// hardware.
+pub type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
+
+impl SetFilamentWeightRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "set_filament_weight";
+
+    /// Builds a `set_filament_weight` request after BambuStudio's `DevFilamentWeight::Validate`.
+    ///
+    /// The rules, in BambuStudio's order: `remain` must not exceed `total`; `remain` and `total`
+    /// must each be `1..=10000` ([`FILAMENT_WEIGHT_MIN_GRAMS`]..=[`FILAMENT_WEIGHT_MAX_GRAMS`]).
+    /// BambuStudio drops an invalid pair without sending, and so does this.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a pair that breaks a rule above.
+    pub fn new(
+        ams_id: i32,
+        slot_id: i32,
+        total: i32,
+        remain: i32,
+        sequence_id: impl Into<ClampedTaskId>,
+    ) -> Result<Self, Error> {
+        let valid = FILAMENT_WEIGHT_MIN_GRAMS..=FILAMENT_WEIGHT_MAX_GRAMS;
+        let problem = if remain > total {
+            Some("remain must not exceed total")
+        } else if !valid.contains(&remain) {
+            Some("remain must be 1..=10000 g")
+        } else if !valid.contains(&total) {
+            Some("total must be 1..=10000 g")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            return Err(Error::InvalidArgument(
+                format!("set_filament_weight: {problem} (total {total}, remain {remain})").into(),
+            ));
+        }
+        Ok(Self {
+            print: SetFilamentWeightPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                ams_id,
+                slot_id,
+                total,
+                remain,
+                src_id: SET_FILAMENT_WEIGHT_SRC_ID,
+            },
+        })
+    }
+}
+
 /// `ams_get_slots_rfid` `mode` that has the unit read every slot's tag now.
 const RFID_MODE_READ_ALL: i32 = 1;
 /// `ams_get_slots_rfid` `mode` BambuStudio's automatic refresh and its probe send.
@@ -1456,5 +1548,53 @@ impl RefillReply {
             }
         }
         Some(RefillQueryResult { result, blocked })
+    }
+}
+
+#[cfg(test)]
+mod set_filament_weight_tests {
+    use super::*;
+
+    #[test]
+    fn test_set_filament_weight_request_json() {
+        let request = SetFilamentWeightRequest::new(2, 3, 1000, 750, 10030).unwrap();
+        assert_eq!(
+            serde_json::to_vec(&request).unwrap(),
+            br#"{"print":{"command":"set_filament_weight","sequence_id":"10030","ams_id":2,"slot_id":3,"total":1000,"remain":750,"src_id":1}}"#
+        );
+    }
+
+    #[test]
+    fn test_set_filament_weight_accepts_the_bounds() {
+        let (min, max) = (FILAMENT_WEIGHT_MIN_GRAMS, FILAMENT_WEIGHT_MAX_GRAMS);
+        assert!(SetFilamentWeightRequest::new(0, 0, min, min, 1u64).is_ok());
+        assert!(SetFilamentWeightRequest::new(0, 0, max, max, 1u64).is_ok());
+        // remain == total is allowed; only remain > total is refused.
+        assert!(SetFilamentWeightRequest::new(0, 0, 500, 500, 1u64).is_ok());
+    }
+
+    #[test]
+    fn test_set_filament_weight_refuses_each_broken_rule() {
+        let (min, max) = (FILAMENT_WEIGHT_MIN_GRAMS, FILAMENT_WEIGHT_MAX_GRAMS);
+        let refused = [
+            // remain > total
+            (1000, 1001),
+            // remain below the minimum, including BambuStudio's "-1: not provided"
+            (1000, min - 1),
+            (1000, -1),
+            // remain above the maximum (also exceeds total)
+            (max + 1, max + 1),
+            // total outside the range with a valid remain
+            (min - 1, min),
+            (max + 1, 500),
+            (0, 0),
+        ];
+        for (total, remain) in refused {
+            let result = SetFilamentWeightRequest::new(0, 0, total, remain, 1u64);
+            assert!(
+                matches!(result, Err(Error::InvalidArgument(_))),
+                "total {total}, remain {remain} must be refused"
+            );
+        }
     }
 }
