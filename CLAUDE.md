@@ -77,7 +77,7 @@ Non-obvious type decisions and behavioral invariants live close to the code they
 - Single-directory invariants → a nested `CLAUDE.md` in that directory (currently: `src/types/telemetry/`, `src/camera/`, `src/file_tunnel/`, `src/ftps/`, `src/io/`, plus the two hardware probes).
 - Only truly global content (Key Invariants above, build/test commands, verification gate, architecture overview) stays here.
 
-**`ctx_read` doesn't load these.** Nested `CLAUDE.md` files and `.claude/rules/` load automatically on a native `Read` but not on `ctx_read` (verified 2026-11-24 in a main session, lean-ctx 3.12.7, and 2026-12-02 on 3.12.11; 2026-10-19 in a subagent). Before working out or reviewing a change to a file you read with `ctx_*` tools, load them yourself:
+**With `ctx_*` tools, a hook loads these.** Claude Code loads nested `CLAUDE.md` files and `.claude/rules/` on a native `Read`, not on `ctx_read`. The global hook `~/.claude/hooks/ctx-instructions.py` (a `PreToolUse` hook on `ctx_read`/`ctx_patch`/`ctx_search`) injects them once per session, in subagents too, as a `PreToolUse` hook notice beside the tool result. It is per-machine and not in this repo. If a `ctx_*` call in a directory with a nested `CLAUDE.md` shows no such notice, load them yourself:
 
 1. `ctx_read` the `CLAUDE.md` in the file's directory and in each parent directory below the repo root, where one exists. A file over ~4k tokens truncates: read the rest with `mode="lines:N-M"`.
 2. `ctx_search` the `.claude/rules/` directory for the pattern `^(paths:|  - ")` with `max_results` 500. That lists every rule's `paths:` globs, whether written as a list or inline. `ctx_read` each rule whose globs match a file you will edit.

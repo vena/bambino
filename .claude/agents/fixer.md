@@ -17,7 +17,7 @@ You implement one batch of GitHub Issues that the calling session has already pl
 
 ## Before editing
 
-Use the `ctx_*` tools for all reading, searching, editing and shell commands. `ctx_read` doesn't load nested `CLAUDE.md` files or `.claude/rules/`, so before you work out the fix, load the ones matching each file you will edit, following the two steps under "Where Other Invariants Live" in the root `CLAUDE.md`.
+Use the `ctx_*` tools for all reading, searching, editing and shell commands. A hook loads the nested `CLAUDE.md` files and `.claude/rules/` for files you reach with `ctx_*` tools (see "Where Other Invariants Live" in the root `CLAUDE.md`). If no hook notice appears, load them yourself with that section's two steps before you work out the fix.
 
 ## Scope
 
