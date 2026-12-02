@@ -177,7 +177,7 @@ fn negotiated_against(
 /// per process: a second `Tls::new` returns `AlreadyCreated`, and `cargo test` runs every test in
 /// this binary in one process. Splitting these in two therefore fails whichever runs second, no
 /// matter how the shared instance is handed around. That single-instance rule is the same one
-/// `src/io/CLAUDE.md` records as the reason `EmbassyTlsConnector` holds a `TlsReference` rather
+/// `.claude/rules/io-embassy.md` records as the reason `EmbassyTlsConnector` holds a `TlsReference` rather
 /// than a `Tls`, so this is the library's constraint showing through, not a testing artifact.
 #[test]
 fn negotiated_version_reports_the_version_actually_negotiated() {

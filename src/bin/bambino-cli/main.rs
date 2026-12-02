@@ -191,7 +191,7 @@ enum Commands {
         #[command(subcommand)]
         action: storage::FilesAction,
         // The embassy escape hatch, ported to the CLI for testing; see src/ftps/CLAUDE.md and
-        // src/io/CLAUDE.md.
+        // .claude/rules/io-embassy.md.
         /// Skip the check that P2S/X2D FTPS negotiated TLS 1.2. The CLI already requests
         /// TLS 1.2 for those models; this proceeds even if the connection reports another version.
         #[arg(long)]

@@ -207,7 +207,7 @@ pub(crate) struct ClientCore {
     pub(crate) mqtt_port: u16,
     pub(crate) ftps_port: u16,
     /// Bypasses `FtpsClient`'s TLS-1.2-enforcement rejection for P2S/X2D when set —
-    /// see `src/ftps/CLAUDE.md` and `src/io/CLAUDE.md`. Only meaningful for the `embassy`
+    /// see `src/ftps/CLAUDE.md` and `.claude/rules/io-embassy.md`. Only meaningful for the `embassy`
     /// feature; on `tokio`, build the `TlsConnector` with `TlsVersions::Tls12Only` instead.
     /// Default `false`.
     pub(crate) ftps_tls_version_check: crate::ftps::TlsVersionCheck,

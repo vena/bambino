@@ -581,7 +581,7 @@ where
     ///
     /// Rarely needed. Every backend can now *report* the negotiated version, so
     /// `require_tls_1_2_if_enforced` passes on its own whenever a P2S/X2D actually negotiates
-    /// TLS 1.2 — see `src/ftps/CLAUDE.md` and `src/io/CLAUDE.md`. What differs between
+    /// TLS 1.2 — see `src/ftps/CLAUDE.md` and `.claude/rules/io-embassy.md`. What differs between
     /// backends is the ability to *cap* the peer at 1.2: only `tokio` has that knob
     /// (`TlsVersions::Tls12Only` on `TokioTlsConnector::verified`/`unverified`). `esp-idf` and
     /// `embassy` set no maximum

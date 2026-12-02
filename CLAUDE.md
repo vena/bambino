@@ -21,7 +21,7 @@ Run `make install-hooks` once after cloning, and again after changing `scripts/h
 
 **Docs-only commits and pushes skip the cargo gate** — both hooks match every changed path against the shared allowlist of known-inert paths in `scripts/check-inert-paths.sh` (`*.md`, `.claude/`, `docs/`, `reference/`, `.github/`, `LICENSE`, `.gitignore`) and run the gate the moment one path falls outside it. The allowlist is shared precisely so the two gates can't drift. It's an allowlist, not a denylist, so an unrecognized new file type fails safe (runs the gate) rather than slipping through unchecked; `pre-push` additionally fails safe to running the gate whenever it can't resolve the pushed range (new branch, stale fetch). Note `scripts/` is itself *not* inert — it holds the gate scripts. `scripts/check-doc-latex.sh` is the one check that runs *before* that skip — it rejects LaTeX `\text` math macros in tracked `*.md`/`*.rs`, which GitHub's KaTeX renderer breaks on, and a `reference/*.md` edit is exactly the docs-only commit the skip would otherwise wave through. Write protocol formulas as code spans or fenced blocks, not math. (Note the phrasing here avoids the literal trigger string — the check has no ignore mechanism, so a scanned file cannot spell out the pattern it bans.) `tests/mocks/*.json`/`.ndjson` and `MODEL_MATRIX.csv` are deliberately *not* inert — tests read them (`model_matrix_test.rs` compares the CSV with the quirks rows), so an edit can fail the suite. `.git/hooks/` isn't tracked by git, so `install-hooks` is what makes both gates survive a fresh clone before a first push; CI is the backstop after that.
 
-The `esp-idf` target needs `scripts/check-esp-idf.sh [chip]` instead of plain `cargo check` — see `src/io/CLAUDE.md` for the toolchain/Docker details.
+The `esp-idf` target needs `scripts/check-esp-idf.sh [chip]` instead of plain `cargo check` — see `.claude/rules/io-esp-idf.md` for the toolchain/Docker details.
 
 ## Verification Gate
 
@@ -79,7 +79,7 @@ Non-obvious type decisions and behavioral invariants live close to the code they
 
 **`ctx_read` doesn't load these.** Nested `CLAUDE.md` files and `.claude/rules/` load automatically on a native `Read` but not on `ctx_read` (verified 2026-11-24 in a main session, lean-ctx 3.12.7, and 2026-12-02 on 3.12.11; 2026-10-19 in a subagent). Before working out or reviewing a change to a file you read with `ctx_*` tools, load them yourself:
 
-1. `ctx_read` the `CLAUDE.md` in the file's directory and in each parent directory below the repo root, where one exists. A file over ~4k tokens (`src/io/CLAUDE.md`) truncates: read the rest with `mode="lines:N-M"`.
+1. `ctx_read` the `CLAUDE.md` in the file's directory and in each parent directory below the repo root, where one exists. A file over ~4k tokens truncates: read the rest with `mode="lines:N-M"`.
 2. `ctx_search` the `.claude/rules/` directory for the pattern `^(paths:|  - ")` with `max_results` 500. That lists every rule's `paths:` globs, whether written as a list or inline. `ctx_read` each rule whose globs match a file you will edit.
 
 ## Key Conventions

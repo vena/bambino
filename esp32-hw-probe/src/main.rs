@@ -53,7 +53,7 @@ const PIN_PROXY: Option<&str> = option_env!("PROBE_PIN_PROXY");
 /// A server name neither certificate carries.
 const MADE_UP_NAME: &str = "pin-test-not-the-cert-name";
 /// The TLS work runs on its own thread: the main task's 8 KB stack (`sdkconfig.defaults`) is
-/// too small for a TLS handshake (`src/io/CLAUDE.md`).
+/// too small for a TLS handshake (`.claude/rules/io-esp-idf.md`).
 const WORKER_STACK: usize = 48 * 1024;
 
 type TlsStream = <EspIdfTlsConnector as TlsConnector<EspIdfTcpStream>>::Stream;
