@@ -28,7 +28,7 @@ find src tests -name '*.rs' | xargs wc -l | sort -rn
 
 Out of scope: `embassy-hw-probe/` and `esp32-hw-probe/` (separate crates, excluded from the workspace) and `docs/` (generated — stale docs are a `make docs` pass).
 
-## Step 2 — Partition and match invariants
+## Step 2 — Partition into units
 
 Heuristics, not a fixed list:
 
@@ -37,11 +37,11 @@ Heuristics, not a fixed list:
 - Put each `tests/integration/*_test.rs` in the unit whose code it exercises, so one agent sees mock and implementation together. They are modules of one test binary rooted at `tests/integration/main.rs` (#245). `tests/integration/common/` goes in its own small unit or with its heaviest user; `tests/embassy_tls_version_test.rs` and `tests/embassy_socket_teardown_test.rs` go with `io`.
 - Aim for 3–12 files per unit, weighted by size: a file over ~800 lines counts as 2–3, or becomes its own unit.
 
-Then match invariants once for all units: `ctx_search` `.claude/rules/*.md` for `paths:` globs, and check each unit's directories for a nested `CLAUDE.md`. Record unit → files → matched invariant excerpts.
+Record unit → files. Don't pre-match invariants: the `ctx-instructions` hook (root `CLAUDE.md`, "Where Other Invariants Live") loads each file's nested `CLAUDE.md` and matching rules when a unit agent reads it.
 
 ## Step 3 — Choose the model, write the skeleton
 
-Ask via `AskUserQuestion` which model the unit agents run as, stating the unit count: **Sonnet (Recommended)** — bounded reading against pre-matched invariants, a fraction of the cost — or **Opus** — deeper on subtle invariant violations, several times the spend. On resume, ask again with the recorded model as the default.
+Ask via `AskUserQuestion` which model the unit agents run as, stating the unit count: **Sonnet (Recommended)** — bounded reading of a unit's files with their invariants hook-loaded, a fraction of the cost — or **Opus** — deeper on subtle invariant violations, several times the spend. On resume, ask again with the recorded model as the default.
 
 Fresh run: before spawning anything, write `<MM-DD>-REVIEW.md` at the repo root:
 
@@ -70,7 +70,7 @@ Review ONLY these bambino files for correctness; other agents cover the rest: <f
 
 Architecture (from README.md): <opening paragraph — LAN-only, no cloud> <unit-specific passage, if any>. If a finding seems to contradict this, ctx_read README.md with mode="full".
 
-Invariants for these files: <matched excerpts>. If a finding looks like it collides with an unstated cross-cutting convention, ctx_search(pattern="paths:", path=".claude/rules") for your files in case a rule was missed. When a finding depends on code outside your files, check it rather than assume: ctx_callgraph for who calls a function, ctx_graph for which files depend on a file. Both track call edges and file dependencies only; for uses of a const, static or type, use ctx_search.
+Invariants: reading a file with ctx_read loads its nested CLAUDE.md and matching .claude/rules/ as a PreToolUse hook notice. If your first ctx_read shows no such notice, ctx_search(pattern="paths:", path=".claude/rules", max_results=500) and ctx_read each rule matching your files, plus any CLAUDE.md in their directories. When a finding depends on code outside your files, check it rather than assume: ctx_callgraph for who calls a function, ctx_graph for which files depend on a file. Both track call edges and file dependencies only; for uses of a const, static or type, use ctx_search.
 
 In scope: correctness bugs; violations of CLAUDE.md, .claude/rules/, or nested CLAUDE.md invariants; missing error handling at real boundaries (network I/O, FFI); names or doc comments that state the opposite of what the code does.
 Out of scope: hypothetical internal-invariant validation; minor security issues that follow from the crate being LAN-only (cert-verification bypass, plaintext fallback) unless they contradict the crate's own stated behavior; style, naming and refactor suggestions.
