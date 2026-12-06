@@ -550,6 +550,73 @@ OrcaSlicer all send `extrusion_cali_del` that way (`reference/07_diagnostics_hms
 
 - <span id="standardcalidelentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `KProfileScope`
+
+```rust
+struct KProfileScope {
+    pub filament_id: String,
+    pub nozzle_diameter: String,
+    pub extruder_id: Option<u8>,
+    pub nozzle_flow: Option<crate::types::telemetry::NozzleFlow>,
+}
+```
+
+What a slot's K-profile list and selection are scoped to, as BambuStudio fills them for its AMS material dialog.
+
+Returned by [`PrinterClient::k_profile_scope`](../client/index.md#printerclient).
+Pass [`filament_id`](kprofile_scope/index.md#kprofilescope) and [`nozzle_diameter`](kprofile_scope/index.md#kprofilescope) to
+[`get_k_profiles`](../client/index.md#printerclient) and
+[`select_k_profile`](../client/index.md#printerclient). To pick a slot's
+profiles out of a reply the way Studio's `update_pa_profile_items` does, keep an entry whose
+`filament_id` and
+`nozzle_diameter` equal these, whose
+`extruder_id` equals
+[`extruder_id`](kprofile_scope/index.md#kprofilescope) when that is `Some`, and whose flow code (the first two
+characters of `nozzle_id`) agrees with
+[`nozzle_flow`](kprofile_scope/index.md#kprofilescope) when that is `Some`.
+
+#### Fields
+
+- **`filament_id`**: `String`
+
+  The slot's filament preset id, its tray's `tray_info_idx` (for example `"GFA01"`).
+
+- **`nozzle_diameter`**: `String`
+
+  The diameter of the nozzle the slot feeds, as the wire string: one decimal place, for example `"0.4"`.
+  
+  BambuStudio's `slot_nozzle_diameter_str` is `setprecision(1)` of the nozzle's diameter.
+
+- **`extruder_id`**: `Option<u8>`
+
+  The extruder the slot feeds (`0` right/main, `1` left/deputy), or `None` on a printer with one extruder.
+  
+  BambuStudio's PA history filter applies the extruder only when
+  `MachineObject::is_multi_extruders()`.
+
+- **`nozzle_flow`**: `Option<crate::types::telemetry::NozzleFlow>`
+
+  The nozzle's flow type, or `None` when the printer reports none.
+  
+  A nozzle reported only through the legacy `nozzle_diameter` field has none: BambuStudio
+  defaults it to standard there, or to E3D high flow from a flag bambino does not read.
+
+#### Trait Implementations
+
+##### `impl Clone for KProfileScope`
+
+- <span id="kprofilescope-clone"></span>`fn clone(&self) -> KProfileScope` — [`KProfileScope`](#kprofilescope)
+
+##### `impl Debug for KProfileScope`
+
+- <span id="kprofilescope-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for KProfileScope`
+
+##### `impl PartialEq for KProfileScope`
+
+- <span id="kprofilescope-partialeq-eq"></span>`fn eq(&self, other: &KProfileScope) -> bool` — [`KProfileScope`](#kprofilescope)
+
 ### `HmsSeverity`
 
 ```rust

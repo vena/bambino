@@ -655,9 +655,10 @@ defaults for calibration flags.
   [`SlicedFor::NotSupplied`](#slicedfor) until [`sliced_for`](#printjobconfig) or
   [`model_unchecked`](#printjobconfig) is called. While it is `NotSupplied`,
   `start_print` reads the file's `slice_info.config` through the port-6000 file tunnel where
-  the printer serves it, and refuses where it doesn't or the read fails. A caller can instead
-  read a local copy with [`read_sliced_for`](../../../ftps/project/index.md) or
-  override. The tunnel lookup is not verified on hardware (#637).
+  the printer serves it, over FTPS (a read of the whole file) where it doesn't, and refuses
+  when the read fails. A caller can instead read a local copy with
+  [`read_sliced_for`](../../../ftps/project/index.md) or override. The tunnel lookup
+  is not verified on hardware (#637), nor is the FTPS read's timing (#717).
 
 #### Implementations
 
@@ -1277,11 +1278,13 @@ Read the id with [`read_sliced_for`](../../../ftps/project/index.md), or take
   BambuStudio checks a file already on the printer by fetching its `slice_info.config`
   through the file tunnel, and `start_print` does the same on a printer that serves the
   tunnel (needs `.with_file_tunnel()`): it lists the models on the file's storage, finds
-  `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series),
-  or any failure of that read, is refused with [`Error::ModelMismatch`](../../../error/index.md#error), and the caller then
-  supplies the id or overrides with [`PrintJobConfig::model_unchecked`](#printjobconfig). FTPS can only read
-  the member by downloading the whole file (FTPS has no `REST`), which `start_print` doesn't
-  do. **The tunnel lookup is not verified on hardware (#637).**
+  `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series)
+  streams the card file over FTPS instead (FTPS has no `REST`, so this reads the file
+  from the front until the member has passed: about a full download, though only the
+  member is kept). Any failure of either read is refused with [`Error::ModelMismatch`](../../../error/index.md#error), and
+  the caller then supplies the id or overrides with [`PrintJobConfig::model_unchecked`](#printjobconfig).
+  Supplying the id skips the read. **The tunnel lookup is not verified on hardware
+  (#637), nor is the FTPS read's timing (#717).**
 
 - **`Model`**
 

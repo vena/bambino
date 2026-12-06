@@ -32,6 +32,74 @@ sub-structures like [`AmsTray`](telemetry/ams/index.md#amstray), [`DeviceTelemet
 
 ## Types
 
+### `GenericFilament`
+
+```rust
+struct GenericFilament {
+    pub preset: &'static str,
+    pub material: &'static str,
+    pub nozzle_temp_min: u32,
+    pub nozzle_temp_max: u32,
+}
+```
+
+The generic filament preset BambuStudio writes to a tray for a material.
+
+Returned by [`DryingMaterial::generic_filament`](drying/index.md#dryingmaterial). It carries what `ams_filament_setting`
+needs to describe a tray whose filament is a plain material rather than a branded one.
+
+**No `setting_id`, deliberately.** BambuStudio's "Generic X @BBL ..." profiles carry a
+model- and nozzle-specific `setting_id` (Generic PLA is `GFSL99_04` for "@BBL A1",
+`GFSL99_10` for "@BBL P1P" and `GFSL99_05` for "@BBL A1 0.2 nozzle"), which would need a
+per-model, per-nozzle table that changes every Studio release. The firmware accepts the key's
+absence (see [`TrayFilamentDetails::setting_id`](../mqtt/commands/index.md)),
+so [`spec`](drying/index.md#genericfilament) plus default details omits it.
+
+The preset code and nozzle window do **not** vary by model or nozzle: the machine-specific
+profiles inherit them unchanged from the `Generic X @base` profile.
+
+#### Fields
+
+- **`preset`**: `&'static str`
+
+  Short-format preset code (`tray_info_idx`), e.g. `"GFL99"`.
+
+- **`material`**: `&'static str`
+
+  Material string (`tray_type`), e.g. `"PLA"`.
+
+- **`nozzle_temp_min`**: `u32`
+
+  Minimum nozzle temperature, °C.
+
+- **`nozzle_temp_max`**: `u32`
+
+  Maximum nozzle temperature, °C.
+
+#### Implementations
+
+- <span id="genericfilament-spec"></span>`const fn spec(&self) -> FilamentSpec<'static>` — [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec)
+
+  The [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec) that `PrinterClient::set_tray_filament` takes for this preset.
+
+#### Trait Implementations
+
+##### `impl Clone for GenericFilament`
+
+- <span id="genericfilament-clone"></span>`fn clone(&self) -> GenericFilament` — [`GenericFilament`](drying/index.md#genericfilament)
+
+##### `impl Copy for GenericFilament`
+
+##### `impl Debug for GenericFilament`
+
+- <span id="genericfilament-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for GenericFilament`
+
+##### `impl PartialEq for GenericFilament`
+
+- <span id="genericfilament-partialeq-eq"></span>`fn eq(&self, other: &GenericFilament) -> bool` — [`GenericFilament`](drying/index.md#genericfilament)
+
 ### `CalibrationOption`
 
 ```rust
@@ -4656,6 +4724,16 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
   `DevUtilBackend.cpp`). So the seven materials with no key of their own — ABS, ASA,
   HIPS, PC, PA, PVA, TPU — are fully dryable by the AMS-HT and not the AMS 2 Pro. PPA and
   PPS name `["-1"]` explicitly.
+
+- <span id="dryingmaterial-generic-filament"></span>`const fn generic_filament(self) -> GenericFilament` — [`GenericFilament`](drying/index.md#genericfilament)
+
+  The generic filament preset BambuStudio writes to a tray of this material.
+
+  Use `generic_filament().spec()` as the [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec) for `PrinterClient::set_tray_filament`
+  instead of guessing a preset code. See [`GenericFilament`](drying/index.md#genericfilament) for why there is no `setting_id`.
+
+  [`Ppa`](drying/index.md#dryingmaterial) resolves to "Generic PPA-CF" (`GFN97`, material `"PPA-CF"`), the only
+  generic PPA profile BambuStudio ships.
 
 #### Trait Implementations
 

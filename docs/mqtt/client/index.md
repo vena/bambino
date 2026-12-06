@@ -148,6 +148,10 @@ Lightweight MQTT client session running over an established `AsyncIo` stream.
   and acknowledges `PINGRESP` — only application-level `PUBLISH` payloads are
   returned.
 
+  A file transfer on the same task keeps the session alive meanwhile and buffers what
+  arrives, so those messages are returned here afterwards, in order
+  (`.claude/rules/transfer-keepalive.md`).
+
   `timer` drives the keepalive PINGREQ the CONNECT keepalive obliges this client to send,
   and the 30s per-read deadline. Pass a real platform
   timer: with one that has no real clock ([`TimerProvider::has_real_clock`](../../io/index.md#timerprovider)) no keepalive

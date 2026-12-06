@@ -1600,7 +1600,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
     any of its inputs `247..=255`).
   * `slot_id`: Slot within the unit (`0..=3`, `0` on AMS-HT), or `0` for an external spool.
   * `filament` / `details`: what to store; see [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec) and
-    [`TrayFilamentDetails`](../mqtt/commands/ams/index.md#trayfilamentdetails).
+    [`TrayFilamentDetails`](../mqtt/commands/ams/index.md#trayfilamentdetails). For a plain material, `DryingMaterial::generic_filament().spec()`
+    (`DryingMaterial`) gives the generic preset BambuStudio
+    writes, so the preset code needn't be guessed.
 
   **External-spool addressing cheat-sheet.** This command (`ams_filament_setting`) uses
   different `ams_id`/`tray_id` external-spool addressing than `extrusion_cali_sel`
@@ -1765,6 +1767,24 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
   message. Decode the message with [`ExtrusionCaliGetResponse::from_reply`](../diagnostics/kprofile/index.md#extrusioncaligetresponse).
 
+- <span id="superprinterclient-k-profile-scope"></span>`fn k_profile_scope(&self, ams_id: u8, slot_id: u8) -> Result<crate::diagnostics::KProfileScope, Error>` — [`KProfileScope`](../diagnostics/index.md#kprofilescope), [`Error`](../error/index.md#error)
+
+  Returns what to pass [`get_k_profiles()`](#printerclient) and [`select_k_profile()`](#printerclient) for a slot, and how to filter the profiles it returns.
+
+  Resolves the slot's filament id and the diameter string of the nozzle it feeds the way
+  BambuStudio's AMS material dialog does (`AMSMaterialsSetting::get_slot_nozzle`,
+  `slot_nozzle_diameter_str`); see `KProfileScope` and
+  the `kprofile_scope` module for the rules. Takes either spelling of an A2L-attached AMS
+  Lite. Does no I/O: it reads cached telemetry, so poll first.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) when no tray answers to that address. [`Error::InvalidState`](../error/index.md#error)
+  when a report the answer needs has not arrived, the slot is empty, the nozzle's diameter is
+  unknown, or the nozzle cannot be determined from the slot: a unit behind a Filament Track
+  Switch, a hotend rack that is not directly connected, a unit bound to no extruder.
+  BambuStudio asks the user in those cases.
+
 - <span id="superprinterclient-set-k-profile-primed"></span>`fn set_k_profile_primed(&mut self, primed: bool)`
 
   Controls whether `get_k_profiles()` sends an automatic priming request.
@@ -1892,14 +1912,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   the client is what releases the session's memory — on MbedTLS/embassy that is ~48 KB,
   freed in `Drop`, not in `close()`. Without this, a dead stream (a
   [`tick_zombie_check()`](../mqtt/index.md)-detected
-  zombie, a transport error) left `self.mqtt` stuck `Some(...)` forever, since
-  `ensure_mqtt()`'s `is_some()` short-circuit kept handing back the same broken
-  connection with no supported redial path.
+  zombie) left `self.mqtt` stuck `Some(...)` forever, since `ensure_mqtt()` kept handing
+  back the same broken connection. `ensure_mqtt()` now calls this itself for a poisoned
+  session, so the next command redials; call it directly to drop a session that is dead
+  but not poisoned (a zombie, a transport error).
 
-  Idempotent. Reconnecting requires [`.attach_mqtt()`](#printerclient) with a fresh
-  `MqttClient` for a [`from_mqtt()`](#printerclient)-built client — its
-  `PreConnected` factory's `dial()` always errors, so `ensure_mqtt()`'s lazy-dial fallback
-  only recovers a `new()`-built client, never one built via `from_mqtt()`.
+  Idempotent. A [`from_mqtt()`](#printerclient)-built client can't redial: its
+  `PreConnected` factory's `dial()` always errors, so `ensure_mqtt()`'s lazy dial only
+  recovers a `new()`-built client. Reconnecting there requires
+  [`.attach_mqtt()`](#printerclient) with a fresh `MqttClient`.
 
 - <span id="superprinterclient-with-timer"></span>`fn with_timer<NewTimer: TimerProvider>(self, timer: NewTimer) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, NewTimer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>` — [`PrinterClient`](#printerclient)
 
@@ -2284,6 +2305,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
   is closed with the error.
 
+  **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
+  keep-alive when one is due and reads the frames already waiting into the buffer
+  [`poll_telemetry`](#printerclient) drains, so telemetry that arrives meanwhile is
+  delivered by later `poll_telemetry()` calls, in order. It needs a real clock
+  ([`.with_timer()`](#printerclient)) and an MQTT session that is already connected (it
+  never dials one). A failure of that servicing is logged and does not fail the transfer; a
+  session it broke is redialed by the next command. **Not yet verified on hardware.**
+
 - <span id="superprinterclient-delete-file"></span>`async fn delete_file(&mut self, file: &PrinterFile) -> Result<(), Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
   Deletes a listed file. Deleting one that is already gone succeeds.
@@ -2324,6 +2353,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`read_plate_images`](#printerclient) of it fails (`SUB_FILE` needs a path).
 
   **Not yet run against a printer.**
+
+  **The MQTT session stays alive during the transfer.** Between chunks this sends the MQTT
+  keep-alive when one is due and reads the frames already waiting into the buffer
+  [`poll_telemetry`](#printerclient) drains, so telemetry that arrives meanwhile is
+  delivered by later `poll_telemetry()` calls, in order. It needs a real clock
+  ([`.with_timer()`](#printerclient)) and an MQTT session that is already connected (it
+  never dials one). A failure of that servicing is logged and does not fail the transfer; a
+  session it broke is redialed by the next command. The printer's wait for the final reply
+  after the last chunk is not serviced, and neither is the transfer's own setup.
+  **Not yet verified on hardware.**
 
   `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
   because the returned file is a [`FileKind::Model`](../file_tunnel/index.md#filekind), which is what
@@ -2405,6 +2444,38 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   As [`FtpsClient::read_job_prefix`](../ftps/client/index.md#ftpsclient), plus whatever connecting FTPS returns. Over the
   tunnel, the same parse errors, and the tunnel's.
+
+- <span id="superprinterclient-read-slice-info"></span>`async fn read_slice_info<'b>(&mut self, file: &PrinterFile, buf: &'b mut [u8]) -> Result<&'b str, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+
+  Reads a print file's `Metadata/slice_info.config`, inflated, into `buf`, and returns it as text.
+
+  The text is what [`parse_sliced_for`](../ftps/project/index.md) and
+  [`parse_slice_info`](../ftps/project/index.md) take: the printer type id a
+  file was sliced for, and each plate's filaments. The caller owns `buf` and so decides how
+  much memory the read costs; the file itself is never held.
+
+  **Over FTPS this reads the file from the front until the member has passed**, because
+  FTPS has no `REST` and the slicers write the member after the G-code, near the end. So
+  it takes about as long as downloading the file up to that point, at FTPS throughput:
+  nearly all of a file that is mostly G-code. The bytes are parsed as they arrive (ZIP
+  local headers, skipping every other member, inflating this one) and only the member is
+  kept. The MQTT session stays alive meanwhile, as in [`download_file`](#printerclient)
+  (`.claude/rules/transfer-keepalive.md`). **Once the member is complete the transfer is
+  stopped, which ends the FTPS session** (see [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the
+  next FTPS call reconnects. A read that runs to the end of the file keeps the session.
+
+  Over the file tunnel the member is read alone with `SUB_FILE`, so it is quick, and the
+  session is settled as for other tunnel calls. The file must carry the `path` its
+  listing gave.
+
+  # Errors
+
+  - [`Error::InvalidArgument`](../error/index.md#error) for an empty `buf` (nothing is sent), a file that isn't a
+    [`FileKind::Model`](../file_tunnel/index.md#filekind), a member larger than `buf` (the message names the size when the
+    file's header gives one), or an archive with no `slice_info.config`: not a sliced file.
+  - [`Error::ProtocolViolation`](../error/index.md#error) for bytes that aren't a `.3mf` this reader follows, a
+    member that fails its size or CRC-32, or text that isn't UTF-8.
+  - Whatever connecting FTPS returns, and the transfer's own errors.
 
 - <span id="superprinterclient-read-plate-images"></span>`async fn read_plate_images<'b>(&mut self, file: &PrinterFile, plate: Option<u32>, buf: &'b mut [u8]) -> Result<PlateImages<'b>, Error>` — [`PrinterFile`](#printerfile), [`PlateImages`](#plateimages), [`Error`](../error/index.md#error)
 
@@ -2708,12 +2779,39 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) when `feedrate` is `Some(0)`.
 
-- <span id="superprinterclient-extrude"></span>`async fn extrude(&mut self, length: f32, feedrate: u32) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-extrude"></span>`async fn extrude(&mut self, length: Option<f32>, feedrate: Option<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Dispatches a manual relative extrusion command sequence [REF-GCODE-EXTRUDE].
 
-  Configures the active extruder drive gear to relative mode (`M83`) and feeds
-  the specified length of filament (in mm) at the designated feedrate (in mm/min).
+  Configures the active extruder drive gear to relative mode (`M83`) and feeds `length` mm
+  of filament at `feedrate` mm/min (`M83\nG0 E<length> F<feedrate>`). A negative `length`
+  retracts.
+
+  `None` takes BambuStudio's extrude button values: 10 mm at 900 mm/min. Studio's "down"
+  button sends `Ctrl_Axis("E", 1.0, 10.0, 900)` and its "up" button -10
+  (`StatusPanel::on_axis_ctrl_e_down_10` / `on_axis_ctrl_e_up_10`, and `run_extrude` in
+  `DeviceWeb/ViewModels/DevicePage/ControlPanel/ViewModelActions.cpp`), which
+  `DevAxis::Ctrl_Axis` (`DeviceCore/DevAxisCtrl.cpp`) formats as `M83 \nG0 E%0.1f F%d\n`.
+  There is no cap on the length's magnitude, as upstream has none. An explicit `feedrate` is
+  bounded by
+  [`max_extrude_feedrate()`](../quirks/index.md#modelquirks), the model's
+  `machine_max_speed_e` times 60.
+
+  Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
+  `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
+  temperature seen yet it logs a warning and proceeds, as it does for unhomed axes.
+  `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
+  does not.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) when `length` is non-finite or exactly `0.0`, or when
+  `feedrate` is `Some(0)`.
+
+  [`Error::ModelMismatch`](../error/index.md#error) when an explicit `feedrate` exceeds the model's maximum, or when
+  the nozzle is below 170 °C.
+
+  Nothing is published on any error.
 
 - <span id="superprinterclient-wait-for-homing"></span>`async fn wait_for_homing(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
@@ -2942,20 +3040,34 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`read_sliced_for`](../ftps/project/index.md) on a local copy, and pass it to
   [`PrintJobConfig::sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig).
 
-  Without one, `start_print` does what BambuStudio does for a file on the printer: on a
-  printer that serves the port-6000 file tunnel
+  Without one, `start_print` looks it up on the printer. On a printer that serves the
+  port-6000 file tunnel
   (`Capabilities::file_tunnel_support`;
-  needs [`.with_file_tunnel()`](#printerclient)) it lists the models on the file's
-  storage (the card, or `emmc` for
+  needs [`.with_file_tunnel()`](#printerclient)) it does what BambuStudio does: it
+  lists the models on the file's storage (the card, or `emmc` for
   [`from_internal_storage`](../mqtt/commands/print_job/index.md#printjobconfig)), finds `job_filename`,
-  and reads its `Metadata/slice_info.config` with `SUB_FILE`. Then it applies the same check.
-  Any failure of that read (no tunnel, not listed or listed twice, no such member,
-  unreadable) is an [`Error::ModelMismatch`](../error/index.md#error) naming the cause, and nothing is published. A
-  printer without the tunnel (P1 and A1 series) is refused as before; FTPS can only read it
-  by a full download (FTPS has no `REST`). The tunnel session is disconnected afterwards,
-  including one the caller had opened with [`file_tunnel()`](#printerclient), as
+  and reads its `Metadata/slice_info.config` with `SUB_FILE`. The tunnel session is
+  disconnected afterwards, including one the caller had opened with
+  [`file_tunnel()`](#printerclient), as
   [`read_running_job_images`](#printerclient) does. **This tunnel read is not
   verified on hardware (#637).**
+
+  **A printer without the tunnel (P1 and A1 series) reads the card file over FTPS**, from
+  `/` + `job_filename`: FTPS has no `REST` and the slicers write that member after the
+  G-code, so this streams the file from the front until the member has passed, which takes
+  about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
+  throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
+  [`read_slice_info`](#printerclient)), so it suits an embedded caller, and the
+  transfer is stopped once the member is complete, which ends the FTPS session; the next
+  FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
+  [`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) to skip the read.** Its timing on a printer is
+  not verified (#717).
+
+  Then it applies the same check. Any failure of the read (no tunnel connection, not
+  listed or listed twice, no such member, unreadable, or the FTPS read failing) is an
+  [`Error::ModelMismatch`](../error/index.md#error) naming the cause and both ways forward
+  ([`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) and
+  [`model_unchecked`](../mqtt/commands/print_job/index.md#printjobconfig)), and nothing is published.
 
 - <span id="superprinterclient-get-auto-nozzle-mapping"></span>`async fn get_auto_nozzle_mapping(&mut self, job: &PrintJobConfig, plate: &PlateFilaments, filament_sequence: &[u32], ams: &AmsMappingResult) -> Result<Option<Vec<i32>>, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult), [`Error`](../error/index.md#error)
 
@@ -3719,6 +3831,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   a reported absence. Whether a load must name its hotend also depends on the AMS units'
   inlet bindings; ask [`load_extruder_requirement()`](#printerclient).
 
+- <span id="superprinterclient-nozzle-rack-supported"></span>`fn nozzle_rack_supported(&self) -> Option<bool>`
+
+  Returns whether the printer reports a supported hotend rack, from the last-observed `print.fun` bit 60.
+
+  `None` until a frame carrying `fun` has been seen.
+
 - <span id="superprinterclient-is-door-open"></span>`fn is_door_open(&self) -> Option<bool>`
 
   Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
@@ -4101,7 +4219,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`tick_zombie_check()`](../mqtt/client/index.md#mqttclient) by `KEEPALIVE_TICK_SECS`.
 
   An `Err` from either step means the connection is unusable — a failed write poisons
-  it, and a zombie is dead by definition — so reconnect rather than retry.
+  it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
+  dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
+  [`disconnect_mqtt()`](#printerclient).
 
 - <span id="printerclient-serial"></span>`fn serial(&self) -> &str`
 

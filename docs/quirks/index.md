@@ -385,6 +385,15 @@ must adapt to.
   `PrinterClient::move_relative` refuses a faster explicit feedrate. The fallback row for an
   unrecognized model uses the lowest value of every listed model.
 
+- <span id="modelquirks-max-extrude-feedrate"></span>`fn max_extrude_feedrate(&self) -> u32`
+
+  Returns the fastest extruder move this model accepts, in mm/min [REF-GCODE-EXTRUDE].
+
+  The first element (normal mode; the second is silent mode) of `machine_max_speed_e` in
+  BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60: 30 mm/s on every
+  model but H2D, H2D Pro and H2C, which allow 50. `PrinterClient::extrude` refuses a faster
+  explicit feedrate. The fallback row for an unrecognized model uses the lowest value.
+
 - <span id="modelquirks-camera-protocol"></span>`fn camera_protocol(&self) -> CameraProtocol` — [`CameraProtocol`](../camera/index.md#cameraprotocol)
 
   Returns the camera streaming protocol used by this model's hardware [REF-NET-PORTS].
