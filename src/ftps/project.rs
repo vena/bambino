@@ -21,11 +21,13 @@
 
 mod slice_info;
 
+pub(crate) use slice_info::{
+    CappedVec, FixedOutput, MemberOutput, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, SliceInfoStream,
+};
 pub use slice_info::{
     PlateFilament, PlateFilaments, SlicedNozzle, parse_filament_sequence, parse_slice_info,
     parse_sliced_for, read_filament_sequence, read_plate_filaments, read_sliced_for,
 };
-pub(crate) use slice_info::{SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER};
 
 #[cfg(not(feature = "std"))]
 use alloc::format;

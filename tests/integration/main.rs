@@ -43,6 +43,7 @@ mod client_rack_test;
 mod client_reconnect_test;
 mod client_refill_test;
 mod client_session_test;
+mod client_slice_info_test;
 mod client_telemetry_cache_test;
 mod client_transfer_keepalive_test;
 mod client_version_test;

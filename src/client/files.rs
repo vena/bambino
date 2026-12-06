@@ -30,7 +30,8 @@ use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
 use crate::ftps::client::PrinterClockProbe;
 use crate::ftps::parser::{FTP_MAX_LISTING_ENTRIES, advance_timestamp};
 use crate::ftps::project::{
-    GcodeWalk, JobPrefix, front_members, read_sliced_for, walk_gcode_plates,
+    FixedOutput, GcodeWalk, JobPrefix, MemberOutput, SLICE_INFO_MEMBER, SliceInfoStream,
+    front_members, read_sliced_for, walk_gcode_plates,
 };
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
@@ -1183,6 +1184,119 @@ where
                 Ok(self.tunnel_job_prefix(file, buf).await?.gcode_plates)
             }
         }
+    }
+
+    /// Reads a print file's `Metadata/slice_info.config`, inflated, into `buf`, and returns it as text.
+    ///
+    /// The text is what [`parse_sliced_for`](crate::ftps::project::parse_sliced_for) and
+    /// [`parse_slice_info`](crate::ftps::project::parse_slice_info) take: the printer type id a
+    /// file was sliced for, and each plate's filaments. The caller owns `buf` and so decides how
+    /// much memory the read costs; the file itself is never held.
+    ///
+    /// **Over FTPS this reads the file from the front until the member has passed**, because
+    /// FTPS has no `REST` and the slicers write the member after the G-code, near the end. So
+    /// it takes about as long as downloading the file up to that point, at FTPS throughput:
+    /// nearly all of a file that is mostly G-code. The bytes are parsed as they arrive (ZIP
+    /// local headers, skipping every other member, inflating this one) and only the member is
+    /// kept. The MQTT session stays alive meanwhile, as in [`download_file`](Self::download_file)
+    /// (`.claude/rules/transfer-keepalive.md`). **Once the member is complete the transfer is
+    /// stopped, which ends the FTPS session** (see [`FtpsClient::download_file_each`]); the
+    /// next FTPS call reconnects. A read that runs to the end of the file keeps the session.
+    ///
+    /// Over the file tunnel the member is read alone with `SUB_FILE`, so it is quick, and the
+    /// session is settled as for other tunnel calls. The file must carry the `path` its
+    /// listing gave.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::InvalidArgument`] for an empty `buf` (nothing is sent), a file that isn't a
+    ///   [`FileKind::Model`], a member larger than `buf` (the message names the size when the
+    ///   file's header gives one), or an archive with no `slice_info.config`: not a sliced file.
+    /// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows, a
+    ///   member that fails its size or CRC-32, or text that isn't UTF-8.
+    /// - Whatever connecting FTPS returns, and the transfer's own errors.
+    pub async fn read_slice_info<'b>(
+        &mut self,
+        file: &PrinterFile,
+        buf: &'b mut [u8],
+    ) -> Result<&'b str, Error> {
+        if buf.is_empty() {
+            return Err(Error::InvalidArgument(
+                "read_slice_info needs a non-empty buffer".into(),
+            ));
+        }
+        if file.kind != FileKind::Model {
+            return Err(Error::InvalidArgument(
+                "read_slice_info reads a print file (FileKind::Model)".into(),
+            ));
+        }
+        let len = match &file.address {
+            FileAddress::Ftps { path } => {
+                let (_, len) = self
+                    .read_slice_info_over_ftps(path, FixedOutput::new(&mut *buf))
+                    .await?;
+                len
+            }
+            FileAddress::Tunnel { file: tunnel_file } => {
+                let read = match self.file_tunnel().await {
+                    Ok(mut tunnel) => {
+                        tunnel
+                            .read_file_member(tunnel_file, SLICE_INFO_MEMBER, buf.len())
+                            .await
+                    }
+                    Err(e) => Err(e),
+                };
+                self.settle_file_tunnel(&read).await;
+                let bytes = read?.ok_or_else(|| {
+                    Error::InvalidArgument(
+                        format!("the .3mf has no {SLICE_INFO_MEMBER}: not a sliced file").into(),
+                    )
+                })?;
+                let Some(room) = buf.get_mut(..bytes.len()) else {
+                    return Err(Error::InvalidArgument(
+                        format!(
+                            "{SLICE_INFO_MEMBER} is {} bytes, but the buffer holds {}",
+                            bytes.len(),
+                            buf.len()
+                        )
+                        .into(),
+                    ));
+                };
+                room.copy_from_slice(&bytes);
+                bytes.len()
+            }
+        };
+        core::str::from_utf8(&buf[..len])
+            .map_err(|_| Error::ProtocolViolation("slice_info.config is not valid UTF-8".into()))
+    }
+
+    /// Streams the file at `path` over FTPS into `out` until its `slice_info.config` is complete, then stops the transfer.
+    ///
+    /// Returns the output and the member's length. The stop ends the FTPS session
+    /// (`src/ftps/CLAUDE.md`); a file that ends first keeps it. The MQTT session is serviced
+    /// between reads.
+    pub(super) async fn read_slice_info_over_ftps<O: MemberOutput>(
+        &mut self,
+        path: &str,
+        out: O,
+    ) -> Result<(O, usize), Error> {
+        self.ensure_ftps().await?;
+        let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+        let ftps = self
+            .ftps
+            .as_mut()
+            .expect("ensure_ftps() just verified self.ftps is Some");
+        let mut stream = SliceInfoStream::new(out);
+        let read = ftps
+            .download_file_each_with(path, |chunk| stream.sink(chunk), &mut hook)
+            .await;
+        match read {
+            Ok(_) => {}
+            // The sink's stop once the member is complete is the success path, not a failure.
+            Err(_) if stream.is_complete() => {}
+            Err(e) => return Err(e),
+        }
+        stream.finish()
     }
 
     /// Reads a tunnel `.3mf`'s front into `buf` until its plate G-code list is complete, closing the session on a failure.

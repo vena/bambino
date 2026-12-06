@@ -309,11 +309,13 @@ pub enum SlicedFor {
     /// BambuStudio checks a file already on the printer by fetching its `slice_info.config`
     /// through the file tunnel, and `start_print` does the same on a printer that serves the
     /// tunnel (needs `.with_file_tunnel()`): it lists the models on the file's storage, finds
-    /// `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series),
-    /// or any failure of that read, is refused with [`Error::ModelMismatch`], and the caller then
-    /// supplies the id or overrides with [`PrintJobConfig::model_unchecked`]. FTPS can only read
-    /// the member by downloading the whole file (FTPS has no `REST`), which `start_print` doesn't
-    /// do. **The tunnel lookup is not verified on hardware (#637).**
+    /// `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series)
+    /// streams the card file over FTPS instead (FTPS has no `REST`, so this reads the file
+    /// from the front until the member has passed: about a full download, though only the
+    /// member is kept). Any failure of either read is refused with [`Error::ModelMismatch`], and
+    /// the caller then supplies the id or overrides with [`PrintJobConfig::model_unchecked`].
+    /// Supplying the id skips the read. **The tunnel lookup is not verified on hardware
+    /// (#637), nor is the FTPS read's timing (#717).**
     #[default]
     NotSupplied,
     /// The file's own `printer_model_id`, or `None` for a sliced file that records none.
@@ -391,9 +393,10 @@ pub struct PrintJobConfig {
     /// [`SlicedFor::NotSupplied`] until [`sliced_for`](Self::sliced_for) or
     /// [`model_unchecked`](Self::model_unchecked) is called. While it is `NotSupplied`,
     /// `start_print` reads the file's `slice_info.config` through the port-6000 file tunnel where
-    /// the printer serves it, and refuses where it doesn't or the read fails. A caller can instead
-    /// read a local copy with [`read_sliced_for`](crate::ftps::project::read_sliced_for) or
-    /// override. The tunnel lookup is not verified on hardware (#637).
+    /// the printer serves it, over FTPS (a read of the whole file) where it doesn't, and refuses
+    /// when the read fails. A caller can instead read a local copy with
+    /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) or override. The tunnel lookup
+    /// is not verified on hardware (#637), nor is the FTPS read's timing (#717).
     pub sliced_for: SlicedFor,
 }
 

@@ -1,0 +1,374 @@
+//! # `read_slice_info` and `start_print`'s model lookup over FTPS (#717)
+//!
+//! A printer without the file tunnel (P1, A1) has its file's `slice_info.config` read from a
+//! stream of the whole file, keeping only the member. These tests drive that against a scripted
+//! FTPS session: the archive is built with the slicers' flag bit 3 on every entry and the member
+//! after the G-code, and the mock sends the file as a P1S does once the client resets the data
+//! channel (`Step::RetrStopped`).
+//!
+//! **What this cannot show:** how long the read takes on a printer, or that the printer ends the
+//! session as it did in #629 for this read. Both are hardware checks.
+
+use tokio::task::JoinHandle;
+
+use bambino::client::{DummyTimer, FileKind, PrinterClient};
+use bambino::error::Error;
+use bambino::io::TokioIo;
+use bambino::models::PrinterModel;
+use bambino::mqtt::PrintJobConfig;
+
+use crate::common::client::{spawn_broker, test_identity};
+use crate::common::io::{DataContainer, DummyTlsConnector, MockDataStreamFactory};
+use crate::common::mock_ftps::{self, Step};
+use crate::common::mock_mqtt::{handle_mqtt_handshake, read_publish_payload};
+
+/// A P1S's own type id, and the A1's (the file of #657).
+const P1S_ID: &str = "C12";
+const A1_ID: &str = "N2S";
+
+fn slice_info(printer_model_id: &str) -> String {
+    format!(
+        "<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    \
+         <metadata key=\"printer_model_id\" value=\"{printer_model_id}\"/>\n  </plate>\n</config>\n"
+    )
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |mut crc, &b| {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+        }
+        crc
+    })
+}
+
+/// Appends an entry as the slicers write it: flag bit 3, then a signed data descriptor.
+fn entry(out: &mut Vec<u8>, name: &str, deflate: bool, raw: &[u8]) {
+    let data = if deflate {
+        miniz_oxide::deflate::compress_to_vec(raw, 6)
+    } else {
+        raw.to_vec()
+    };
+    out.extend_from_slice(b"PK\x03\x04\x14\x00\x08\x08");
+    out.extend_from_slice(&(if deflate { 8u16 } else { 0 }).to_le_bytes());
+    out.extend_from_slice(&[0; 16]);
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(&data);
+    out.extend_from_slice(b"PK\x07\x08");
+    out.extend_from_slice(&crc32(raw).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+}
+
+/// Bytes that don't compress, so the G-code is as big as it says.
+fn noise(len: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9u32;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+/// A `.3mf` in the slicers' order: images, G-code, then the member, then the central directory.
+fn three_mf(xml: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    entry(&mut out, "[Content_Types].xml", true, b"<Types/>");
+    entry(&mut out, "Metadata/plate_1.png", false, &noise(3000));
+    entry(&mut out, "Metadata/plate_1.gcode", true, &noise(60_000));
+    entry(&mut out, "Metadata/slice_info.config", true, xml.as_bytes());
+    // Something after the member, which a stopped read never takes.
+    entry(
+        &mut out,
+        "Metadata/model_settings.config",
+        true,
+        &noise(30_000),
+    );
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&[0; 42]);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 18]);
+    out
+}
+
+/// The FTPS side: the factory the client dials and the slot each session's control stream goes in.
+struct FtpsSide {
+    factory: Option<MockDataStreamFactory>,
+    slot: DataContainer,
+}
+
+impl FtpsSide {
+    fn new() -> Self {
+        let factory = MockDataStreamFactory::empty();
+        let slot = factory.active_stream.clone();
+        Self {
+            factory: Some(factory),
+            slot,
+        }
+    }
+
+    fn factory(&mut self) -> MockDataStreamFactory {
+        self.factory.take().expect("the factory is handed out once")
+    }
+
+    /// Queues one FTPS session running `steps`, for the client's next dial.
+    async fn session(&self, steps: Vec<Step>) -> JoinHandle<()> {
+        let (client_control, server_control) = tokio::io::duplex(8192);
+        *self.slot.lock().await = Some(TokioIo::new(client_control));
+        tokio::spawn(mock_ftps::run_script(
+            server_control,
+            self.slot.clone(),
+            steps,
+        ))
+    }
+}
+
+/// The `LIST` line for the card's `job.3mf`.
+fn listing_line(size: usize) -> Vec<u8> {
+    format!("-rw-r--r--    1 1000     1000    {size:>8} Jun 17  2025 job.3mf\r\n").into_bytes()
+}
+
+/// Steps that list `job.3mf` (`/cache`, then the root), then `RETR` it and stop reading.
+fn list_then_stopped_retr(file: &[u8]) -> Vec<Step> {
+    vec![
+        Step::List("/cache".into(), Vec::new()),
+        Step::List("/".into(), listing_line(file.len())),
+        Step::RetrStopped("/job.3mf".into(), file.to_vec()),
+    ]
+}
+
+/// A P1S client whose MQTT dials `$mqtt` and whose FTPS dials `$ftps`'s sessions.
+macro_rules! p1s_client {
+    ($mqtt:expr, $ftps:expr) => {
+        PrinterClient::new(DummyTlsConnector, $mqtt, test_identity(PrinterModel::P1S)).with_ftps(
+            DummyTlsConnector,
+            $ftps.factory(),
+            DummyTimer,
+        )
+    };
+}
+
+/// The one file `job.3mf` the scripted listing shows.
+macro_rules! listed_file {
+    ($client:expr) => {
+        $client
+            .list_files(FileKind::Model)
+            .await
+            .expect("listing")
+            .files
+            .into_iter()
+            .next()
+            .expect("one file")
+    };
+}
+
+fn job() -> PrintJobConfig {
+    PrintJobConfig::new(
+        "job.3mf",
+        "Metadata/plate_1.gcode",
+        "Test Print",
+        12345,
+        "textured",
+    )
+}
+
+#[tokio::test]
+async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
+    let xml = slice_info(P1S_ID);
+    let file = three_mf(&xml);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    // The listing leaves the session open, and the read goes down the same one.
+    let read = ftps.session(list_then_stopped_retr(&file)).await;
+    let listed = listed_file!(client);
+
+    let mut buf = [0u8; 512];
+    let text = client
+        .read_slice_info(&listed, &mut buf)
+        .await
+        .expect("read_slice_info");
+    assert_eq!(text, xml);
+    assert_eq!(
+        bambino::ftps::project::parse_sliced_for(text)
+            .unwrap()
+            .as_deref(),
+        Some(P1S_ID)
+    );
+    read.await.expect("read session");
+
+    // The early stop ended the session (#629); the next FTPS call dials a new one.
+    assert!(!client.is_ftps_connected());
+    let third = ftps
+        .session(vec![
+            Step::List("/cache".into(), Vec::new()),
+            Step::List("/".into(), listing_line(file.len())),
+        ])
+        .await;
+    assert_eq!(
+        client
+            .list_files(FileKind::Model)
+            .await
+            .unwrap()
+            .files
+            .len(),
+        1
+    );
+    third.await.expect("third session");
+}
+
+#[tokio::test]
+async fn test_read_slice_info_refuses_a_small_or_empty_buffer() {
+    let file = three_mf(&slice_info(P1S_ID));
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let read = ftps.session(list_then_stopped_retr(&file)).await;
+    let listed = listed_file!(client);
+
+    // An empty buffer is refused before anything is sent: the script's RETR is still waiting.
+    let result = client.read_slice_info(&listed, &mut []).await;
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "{result:?}"
+    );
+
+    let mut small = [0u8; 40];
+    let result = client.read_slice_info(&listed, &mut small).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("40")),
+        "{result:?}"
+    );
+    read.await.expect("read session");
+}
+
+#[tokio::test]
+async fn test_read_slice_info_of_a_file_without_the_member_keeps_the_session() {
+    let mut file = Vec::new();
+    entry(&mut file, "Metadata/plate_1.gcode", true, &noise(9000));
+    file.extend_from_slice(b"PK\x01\x02");
+    file.extend_from_slice(&[0; 42]);
+    file.extend_from_slice(b"PK\x05\x06");
+    file.extend_from_slice(&[0; 18]);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let session = ftps
+        .session(vec![
+            Step::List("/cache".into(), Vec::new()),
+            Step::List("/".into(), listing_line(file.len())),
+            Step::Retr("/job.3mf".into(), file.clone()),
+            Step::expect("SIZE /job.3mf", &format!("213 {}", file.len())),
+        ])
+        .await;
+    let listed = listed_file!(client);
+
+    let mut buf = [0u8; 512];
+    let result = client.read_slice_info(&listed, &mut buf).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
+        "{result:?}"
+    );
+    session.await.expect("session");
+    // The transfer ran to its end, so nothing was reset.
+    assert!(client.is_ftps_connected());
+}
+
+#[tokio::test]
+async fn test_start_print_on_a_p1s_reads_the_card_file_and_accepts_its_own_model() {
+    let file = three_mf(&slice_info(P1S_ID));
+    let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let _pushall = read_publish_payload(&mut server).await;
+        read_publish_payload(&mut server).await
+    });
+    let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    let session = ftps
+        .session(vec![Step::RetrStopped("/job.3mf".into(), file)])
+        .await;
+
+    client.start_print(&job()).await.expect("start_print");
+
+    session.await.expect("session");
+    let json = broker.await.expect("broker");
+    assert_eq!(json["print"]["command"], "project_file");
+    assert_eq!(json["print"]["url"], "ftp://job.3mf");
+}
+
+#[tokio::test]
+async fn test_start_print_on_a_p1s_refuses_an_a1_file_and_publishes_nothing() {
+    let file = three_mf(&slice_info(A1_ID));
+    // No MQTT stream: a start that got past the check would fail with `Network`.
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let session = ftps
+        .session(vec![Step::RetrStopped("/job.3mf".into(), file)])
+        .await;
+
+    let result = client.start_print(&job()).await;
+    let Err(Error::ModelMismatch(message)) = result else {
+        panic!("expected ModelMismatch, got {result:?}");
+    };
+    assert!(
+        message.contains(A1_ID) || message.contains("model_unchecked"),
+        "{message}"
+    );
+    session.await.expect("session");
+}
+
+#[tokio::test]
+async fn test_start_print_on_a_p1s_refuses_when_the_read_fails() {
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let session = ftps
+        .session(vec![Step::RetrMissing("/job.3mf".into())])
+        .await;
+
+    let result = client.start_print(&job()).await;
+    let Err(Error::ModelMismatch(message)) = result else {
+        panic!("expected ModelMismatch, got {result:?}");
+    };
+    assert!(
+        message.contains("FTPS")
+            && message.contains("sliced_for")
+            && message.contains("model_unchecked"),
+        "{message}"
+    );
+    session.await.expect("session");
+}
+
+#[tokio::test]
+async fn test_start_print_with_a_supplied_id_reads_nothing() {
+    let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let _pushall = read_publish_payload(&mut server).await;
+        read_publish_payload(&mut server).await
+    });
+    let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
+    // An FTPS factory with no session: any dial would fail the call.
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+
+    client
+        .start_print(&job().sliced_for(Some(P1S_ID.to_owned())))
+        .await
+        .expect("start_print");
+    assert_eq!(
+        broker.await.expect("broker")["print"]["command"],
+        "project_file"
+    );
+}
+
+#[tokio::test]
+async fn test_start_print_from_internal_storage_without_a_tunnel_is_refused() {
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let result = client.start_print(&job().from_internal_storage()).await;
+    assert!(
+        matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("internal storage") && m.contains("model_unchecked")),
+        "{result:?}"
+    );
+}

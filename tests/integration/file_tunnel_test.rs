@@ -377,8 +377,9 @@ async fn start_print_refused_by_lookup(file_lists: &str, member: Member) -> (Str
 }
 
 #[tokio::test]
-async fn start_print_without_a_tunnel_is_refused_without_dialing() {
-    // An empty factory turns any dial into `Network`, so `ModelMismatch` proves none happened.
+async fn start_print_without_a_tunnel_does_not_dial_the_tunnel() {
+    // A P1S reads the card file over FTPS (#717; `client_slice_info_test`). With no FTPS
+    // session to dial, that read fails, and the refusal still names both ways forward.
     let mut printer = PrinterClient::new(
         DummyTlsConnector,
         MockDataStreamFactory::empty(),
@@ -387,7 +388,7 @@ async fn start_print_without_a_tunnel_is_refused_without_dialing() {
     .with_file_tunnel(DummyTlsConnector, MockDataStreamFactory::empty());
     let result = printer.start_print(&unsupplied_job()).await;
     assert!(
-        matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("no file tunnel") && m.contains("model_unchecked")),
+        matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("FTPS") && m.contains("model_unchecked")),
         "{result:?}"
     );
 }

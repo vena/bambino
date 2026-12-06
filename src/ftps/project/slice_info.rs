@@ -10,10 +10,10 @@
 //! [`UploadSource`], so a file the caller holds on an SD card is read in a few small pieces
 //! rather than loaded.
 //!
-//! Only the file the caller holds locally is read this way. Reading it from the printer would
-//! mean downloading the whole file over FTPS, which has no `REST`. The file tunnel can read the
-//! member alone (`FileTunnel::read_file_member`, as `start_print`'s model lookup does), but no
-//! call reads a plate's filaments through it.
+//! Only the file the caller holds locally is read this way. From the printer, the file tunnel
+//! can read the member alone (`FileTunnel::read_file_member`), and over FTPS (which has no
+//! `REST`) the `stream` module reads the member while the file downloads, keeping nothing else;
+//! `PrinterClient::read_slice_info` returns its text for [`parse_slice_info`].
 //!
 //! Zip64 is refused, not parsed: a `.3mf` under 4 GiB never needs it, and the printer's own
 //! upload limit is far below that.
@@ -34,6 +34,10 @@ use super::{
 use crate::error::Error;
 use crate::types::telemetry::NozzleFlow;
 use crate::upload::{UploadSource, read_next};
+
+mod stream;
+
+pub(crate) use stream::{CappedVec, FixedOutput, MemberOutput, SliceInfoStream};
 
 /// The member that lists each plate's filaments.
 pub(crate) const SLICE_INFO_MEMBER: &str = "Metadata/slice_info.config";

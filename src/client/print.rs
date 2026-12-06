@@ -11,7 +11,7 @@ use crate::ams::AmsMappingResult;
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
 use crate::ftps::project::PlateFilaments;
-use crate::ftps::project::{SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, parse_sliced_for};
+use crate::ftps::project::{CappedVec, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, parse_sliced_for};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
@@ -46,6 +46,43 @@ fn sliced_for_of_member(member: Option<Vec<u8>>) -> Result<Option<String>, Strin
     let text = core::str::from_utf8(&bytes)
         .map_err(|_| String::from("Metadata/slice_info.config is not UTF-8"))?;
     parse_sliced_for(text).map_err(|e| format!("Metadata/slice_info.config can't be read: {e}"))
+}
+
+/// What a refusal of an unchecked file tells the caller to do.
+const WAYS_FORWARD: &str = "Supply the id with PrintJobConfig::sliced_for (from \
+                            PrinterFile::sliced_for after upload_file, or read_sliced_for on a \
+                            local copy), or call PrintJobConfig::model_unchecked()";
+
+/// Turns the outcome of reading a file's model id into the id, or the [`Error::ModelMismatch`] that refuses the start; `via` says how it was read.
+fn lookup_outcome(
+    model: PrinterModel,
+    config: &PrintJobConfig,
+    via: &str,
+    read: Result<Option<String>, String>,
+) -> Result<Option<String>, Error> {
+    match read {
+        Ok(id) => {
+            log::debug!(
+                "start_print: {via} says {} was sliced for {id:?}",
+                config.job_filename
+            );
+            Ok(id)
+        }
+        Err(reason) => {
+            log::debug!(
+                "start_print: check of {} through {via} failed: {reason}",
+                config.job_filename
+            );
+            Err(Error::ModelMismatch(
+                format!(
+                    "{} was not checked against this printer ({model}): reading what model it \
+                     was sliced for through {via} failed ({reason}). {WAYS_FORWARD}",
+                    config.job_filename
+                )
+                .into(),
+            ))
+        }
+    }
 }
 
 /// Refuses a sliced file whose `printer_model_id` `model` doesn't accept, or that has none, naming `override_hint` as the way past it.
@@ -418,20 +455,34 @@ where
     /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) on a local copy, and pass it to
     /// [`PrintJobConfig::sliced_for`].
     ///
-    /// Without one, `start_print` does what BambuStudio does for a file on the printer: on a
-    /// printer that serves the port-6000 file tunnel
+    /// Without one, `start_print` looks it up on the printer. On a printer that serves the
+    /// port-6000 file tunnel
     /// ([`Capabilities::file_tunnel_support`](crate::client::Capabilities::file_tunnel_support);
-    /// needs [`.with_file_tunnel()`](Self::with_file_tunnel)) it lists the models on the file's
-    /// storage (the card, or `emmc` for
+    /// needs [`.with_file_tunnel()`](Self::with_file_tunnel)) it does what BambuStudio does: it
+    /// lists the models on the file's storage (the card, or `emmc` for
     /// [`from_internal_storage`](PrintJobConfig::from_internal_storage)), finds `job_filename`,
-    /// and reads its `Metadata/slice_info.config` with `SUB_FILE`. Then it applies the same check.
-    /// Any failure of that read (no tunnel, not listed or listed twice, no such member,
-    /// unreadable) is an [`Error::ModelMismatch`] naming the cause, and nothing is published. A
-    /// printer without the tunnel (P1 and A1 series) is refused as before; FTPS can only read it
-    /// by a full download (FTPS has no `REST`). The tunnel session is disconnected afterwards,
-    /// including one the caller had opened with [`file_tunnel()`](Self::file_tunnel), as
+    /// and reads its `Metadata/slice_info.config` with `SUB_FILE`. The tunnel session is
+    /// disconnected afterwards, including one the caller had opened with
+    /// [`file_tunnel()`](Self::file_tunnel), as
     /// [`read_running_job_images`](Self::read_running_job_images) does. **This tunnel read is not
     /// verified on hardware (#637).**
+    ///
+    /// **A printer without the tunnel (P1 and A1 series) reads the card file over FTPS**, from
+    /// `/` + `job_filename`: FTPS has no `REST` and the slicers write that member after the
+    /// G-code, so this streams the file from the front until the member has passed, which takes
+    /// about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
+    /// throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
+    /// [`read_slice_info`](Self::read_slice_info)), so it suits an embedded caller, and the
+    /// transfer is stopped once the member is complete, which ends the FTPS session; the next
+    /// FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
+    /// [`sliced_for`](PrintJobConfig::sliced_for) to skip the read.** Its timing on a printer is
+    /// not verified (#717).
+    ///
+    /// Then it applies the same check. Any failure of the read (no tunnel connection, not
+    /// listed or listed twice, no such member, unreadable, or the FTPS read failing) is an
+    /// [`Error::ModelMismatch`] naming the cause and both ways forward
+    /// ([`sliced_for`](PrintJobConfig::sliced_for) and
+    /// [`model_unchecked`](PrintJobConfig::model_unchecked)), and nothing is published.
     pub async fn start_print(&mut self, config: &PrintJobConfig) -> Result<CommandHandle, Error> {
         if config.run_flow_calibration == CalibrationMode::Auto {
             let support = self.capabilities().pa_calibration_auto_support();
@@ -597,28 +648,19 @@ where
         .map(Some)
     }
 
-    /// Finds what model an on-printer file was sliced for when the config doesn't say, through the file tunnel as BambuStudio does.
+    /// Finds what model an on-printer file was sliced for when the config doesn't say: through the file tunnel as BambuStudio does, or on a printer without one by streaming the card file over FTPS.
     ///
-    /// Unverified on hardware (#637). Every failure is an [`Error::ModelMismatch`] naming the cause
-    /// and both ways forward.
+    /// The tunnel read is unverified on hardware (#637), and so is the full FTPS read's timing
+    /// (#717). Every failure is an [`Error::ModelMismatch`] naming the cause and both ways
+    /// forward.
     async fn sliced_for_from_printer(
         &mut self,
         config: &PrintJobConfig,
     ) -> Result<Option<String>, Error> {
         let model = self.core.identity.model;
-        let ways_forward = "Supply the id with PrintJobConfig::sliced_for (from \
-                            PrinterFile::sliced_for after upload_file, or read_sliced_for on a \
-                            local copy), or call PrintJobConfig::model_unchecked()";
         if !self.capabilities().file_tunnel_support().is_supported() {
-            return Err(Error::ModelMismatch(
-                format!(
-                    "{} was not checked against this printer ({model}): the config doesn't say \
-                     what model the file was sliced for, and this printer has no file tunnel to \
-                     read it with. {ways_forward}",
-                    config.job_filename
-                )
-                .into(),
-            ));
+            let read = self.read_sliced_for_over_ftps(config).await;
+            return lookup_outcome(model, config, "FTPS, reading the whole file up to it", read);
         }
         // A printer that reports it doesn't serve these reads answers the member read with `2`,
         // so refuse now, before any tunnel traffic. Nothing reported: try, as before.
@@ -629,7 +671,7 @@ where
                 format!(
                     "{} was not checked against this printer ({model}): the printer reports \
                      (fun2 bit 17) that it does not serve reads of internal-storage models, so \
-                     what model the file was sliced for can't be read. {ways_forward}",
+                     what model the file was sliced for can't be read. {WAYS_FORWARD}",
                     config.job_filename
                 )
                 .into(),
@@ -638,29 +680,32 @@ where
         let read = self.read_sliced_for_through_tunnel(config).await;
         // A session that failed mid-read can't be reused, and one that worked isn't needed again.
         self.disconnect_file_tunnel().await;
-        match read {
-            Ok(id) => {
-                log::debug!(
-                    "start_print: file tunnel says {} was sliced for {id:?}",
-                    config.job_filename
-                );
-                Ok(id)
-            }
-            Err(reason) => {
-                log::debug!(
-                    "start_print: file tunnel check of {} failed: {reason}",
-                    config.job_filename
-                );
-                Err(Error::ModelMismatch(
-                    format!(
-                        "{} was not checked against this printer ({model}): reading what model \
-                         it was sliced for through the file tunnel failed ({reason}). {ways_forward}",
-                        config.job_filename
-                    )
-                    .into(),
-                ))
-            }
+        lookup_outcome(model, config, "the file tunnel", read)
+    }
+
+    /// Streams the job's card file over FTPS until its `slice_info.config` has passed, and parses the model id out of it.
+    ///
+    /// For a printer without the file tunnel (P1 and A1). The path is the one the start command
+    /// will name: `url: "ftp://<job_filename>"` is the card root, so `/` + `job_filename`
+    /// (`record_job_start` reads it back the same way). Internal storage isn't on FTPS, so
+    /// that location is a failure here.
+    async fn read_sliced_for_over_ftps(
+        &mut self,
+        config: &PrintJobConfig,
+    ) -> Result<Option<String>, String> {
+        if config.file_location == JobFileLocation::InternalStorage {
+            return Err(String::from(
+                "this printer has no file tunnel, and FTPS reaches only the card, not internal storage",
+            ));
         }
+        let path = format!("/{}", config.job_filename.trim_start_matches('/'));
+        let (out, len) = self
+            .read_slice_info_over_ftps(&path, CappedVec::new(SLICE_INFO_MAX_BYTES))
+            .await
+            .map_err(|e| format!("{e}"))?;
+        let mut bytes = out.into_vec();
+        bytes.truncate(len);
+        sliced_for_of_member(Some(bytes))
     }
 
     /// Lists the models on the job's storage, finds the job's file and parses its `slice_info.config`, over the file tunnel.
