@@ -7,6 +7,11 @@ use alloc::vec::Vec;
 
 use super::*;
 
+/// A dual-nozzle printer whose `aux` reports no Filament Track Switch.
+const DUAL_NO_SWITCH: MappingNozzles<'static> = MappingNozzles::Dual {
+    filament_switch: Some(false),
+};
+
 const RED: &str = "FF0000FF";
 const BLUE: &str = "0000FFFF";
 const WHITE_TRAY: &str = "FFFFFFFF";
@@ -523,7 +528,7 @@ fn test_dual_nozzle_filaments_use_only_their_extruders_units() {
         ],
         Some(vec![2, 1]),
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], DUAL_NO_SWITCH);
     assert_eq!(sources(&result), [standard(1, 0), standard(0, 0)]);
 }
 
@@ -548,7 +553,7 @@ fn test_dual_nozzle_external_spool_only_when_no_unit_is_bound() {
         Some("003"),
         vec![tray(1, "PLA", BLUE, "GFA00", None)],
     )]);
-    let result = derive_ams_mapping(&file, Some(&ams), &external, MappingNozzles::Dual);
+    let result = derive_ams_mapping(&file, Some(&ams), &external, DUAL_NO_SWITCH);
     assert_eq!(
         sources(&result),
         [Some(MaterialSource::ExternalSpoolLeft), standard(0, 1)]
@@ -561,7 +566,7 @@ fn test_dual_nozzle_external_spool_only_when_no_unit_is_bound() {
         }
     );
     // No AMS at all: each side takes its own external spool.
-    let result = derive_ams_mapping(&file, None, &external, MappingNozzles::Dual);
+    let result = derive_ams_mapping(&file, None, &external, DUAL_NO_SWITCH);
     assert_eq!(
         sources(&result),
         [
@@ -573,16 +578,20 @@ fn test_dual_nozzle_external_spool_only_when_no_unit_is_bound() {
 
 #[test]
 fn test_dual_nozzle_filament_switch_unit_reaches_both_extruders() {
-    // `E03`: type 3, extruder 0xE; `1000E03` adds a bound switch inlet (bits 24-27).
-    let ams = report(vec![
-        unit(
+    // `1000E03`: type 3, extruder 0xE, `bind_switch_in` 1 (In-A, bits 24-27).
+    let bound = || {
+        report(vec![unit(
             "0",
             Some("1000E03"),
             vec![tray(0, "PLA", RED, "GFA00", None)],
-        ),
-        // 0xE without an inlet is unbound, which BambuStudio treats as reaching neither.
-        unit("1", Some("E03"), vec![tray(0, "PLA", RED, "GFA00", None)]),
-    ]);
+        )])
+    };
+    // `F000E03`: extruder 0xE, `bind_switch_in` 0xF, not an inlet.
+    let unbound = report(vec![unit(
+        "0",
+        Some("F000E03"),
+        vec![tray(0, "PLA", RED, "GFA00", None)],
+    )]);
     let file = plate(
         vec![
             filament(1, "PLA", "#FF0000", "GFA00"),
@@ -590,9 +599,38 @@ fn test_dual_nozzle_filament_switch_unit_reaches_both_extruders() {
         ],
         Some(vec![1, 2]),
     );
-    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
-    // Both sides reach unit 0, and the sides don't see each other's picks.
-    assert_eq!(sources(&result), [standard(0, 0), standard(0, 0)]);
+    let with = |filament_switch| MappingNozzles::Dual { filament_switch };
+
+    // Switch installed, or not yet known: the bound unit reaches both sides, and the sides
+    // don't see each other's picks.
+    for filament_switch in [Some(true), None] {
+        let result = derive_ams_mapping(&file, Some(&bound()), &[], with(filament_switch));
+        assert_eq!(
+            sources(&result),
+            [standard(0, 0), standard(0, 0)],
+            "{filament_switch:?}"
+        );
+    }
+    // No switch: 0xE is an uninitialized unit, whatever its inlet bits say.
+    let result = derive_ams_mapping(&file, Some(&bound()), &[], DUAL_NO_SWITCH);
+    assert_eq!(sources(&result), [None, None]);
+    // A unit off every inlet reaches neither side, even with a switch.
+    let result = derive_ams_mapping(&file, Some(&unbound), &[], with(Some(true)));
+    assert_eq!(sources(&result), [None, None]);
+}
+
+/// `bind_switch_in` `0` is In-B, so an uninitialized `0xE` unit (`E03`) decodes as bound. Only
+/// the switch's own `aux` bit tells the two apart.
+#[test]
+fn test_dual_nozzle_uninitialized_unit_reaches_nothing_without_a_switch() {
+    let ams = report(vec![unit(
+        "0",
+        Some("E03"),
+        vec![tray(0, "PLA", RED, "GFA00", None)],
+    )]);
+    let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], Some(vec![2]));
+    let result = derive_ams_mapping(&file, Some(&ams), &[], DUAL_NO_SWITCH);
+    assert_eq!(sources(&result), [None]);
 }
 
 #[test]
@@ -603,17 +641,12 @@ fn test_dual_nozzle_without_filament_maps_leaves_filaments_unmatched() {
         vec![tray(0, "PLA", RED, "GFA00", None)],
     )]);
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Dual);
+    let result = derive_ams_mapping(&file, Some(&ams), &[], DUAL_NO_SWITCH);
     assert_eq!(sources(&result), [None]);
     // A value that is neither extruder is left out as well.
     let file = plate(vec![filament(1, "PLA", "#FF0000", "GFA00")], Some(vec![3]));
     assert_eq!(
-        sources(&derive_ams_mapping(
-            &file,
-            Some(&ams),
-            &[],
-            MappingNozzles::Dual
-        )),
+        sources(&derive_ams_mapping(&file, Some(&ams), &[], DUAL_NO_SWITCH)),
         [None]
     );
 }

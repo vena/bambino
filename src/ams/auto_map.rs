@@ -48,11 +48,11 @@
 //!   cache holds stale fields for an emptied tray (BambuStudio blanks the type itself).
 //! - **Single-nozzle printers ignore a unit's extruder binding.** BambuStudio filters units by
 //!   binding on every printer; the binding only means something with two extruders.
-//! - **No filament switch signal.** For a unit reporting `0xE` ("not fixed"), BambuStudio uses
-//!   both extruders only when a Filament Track Switch is installed and the unit's
-//!   `bind_switch_in` is a valid inlet, and none otherwise (`ParseAmsInfo`, `DevFilaSystem.cpp`).
-//!   bambino doesn't model the switch's own telemetry (bambuddy detects it from the presence of
-//!   `device.fila_switch`), so it checks the inlet alone: both extruders with one, none without.
+//! - **Filament Track Switch before `aux`.** For a unit reporting `0xE` ("not fixed"),
+//!   BambuStudio uses both extruders only when a Filament Track Switch is installed
+//!   (`print.aux` bit 29) and the unit's `bind_switch_in` is a valid inlet, and none otherwise
+//!   (`ParseAmsInfo`, `DevFilaSystem.cpp`). bambino does the same once it has seen `aux`
+//!   ([`MappingNozzles::Dual`]'s `filament_switch`). Before that, it checks the inlet alone.
 //!
 //! # Printers with two extruders
 //!
@@ -194,7 +194,15 @@ pub enum MappingNozzles<'a> {
     /// One nozzle: every unit is a candidate and the external spool never is.
     Single,
     /// Two extruders: filaments are split by `filament_maps` and units by their extruder binding.
-    Dual,
+    Dual {
+        /// Whether a Filament Track Switch is installed, from `print.aux` bit 29
+        /// ([`PrinterClient::filament_switch_installed`](crate::client::PrinterClient::filament_switch_installed)).
+        ///
+        /// It decides what a unit reporting extruder `0xE` reaches. With a switch, a unit
+        /// bound to an inlet reaches both extruders. Without one, `0xE` means an uninitialized
+        /// unit, which reaches neither. `None`, before any `aux`, falls back to the inlet alone.
+        filament_switch: Option<bool>,
+    },
     /// A directly connected hotend rack (H3C, P3C): each hotend reaches its own slots.
     DirectRack(RackMapping<'a>),
 }
@@ -216,13 +224,18 @@ pub struct RackMapping<'a> {
 }
 
 impl<'a> MappingNozzles<'a> {
-    /// The arrangement for a model's `layout` and its cached `device.nozzle` telemetry.
+    /// The arrangement for a model's `layout` and its cached `device.nozzle` and Filament Track Switch telemetry.
     ///
     /// A rack with no fixed hotend is [`DirectRack`](Self::DirectRack), BambuStudio's
     /// `DevNozzleRack::IsDirectConnectedRack`; the H2C's rack keeps its fixed hotend and maps as
-    /// [`Dual`](Self::Dual). `nozzles` is read only for a direct rack.
+    /// [`Dual`](Self::Dual). `nozzles` is read only for a direct rack, and `filament_switch`
+    /// only for [`Dual`](Self::Dual).
     #[must_use]
-    pub fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>) -> Self {
+    pub fn for_model(
+        layout: NozzleLayout,
+        nozzles: Option<&'a NozzleCollection>,
+        filament_switch: Option<bool>,
+    ) -> Self {
         match layout {
             NozzleLayout::Rack {
                 docks,
@@ -232,7 +245,7 @@ impl<'a> MappingNozzles<'a> {
                 nozzles,
                 allow_manual_feed: false,
             }),
-            _ if layout.nozzle_count() > 1 => Self::Dual,
+            _ if layout.nozzle_count() > 1 => Self::Dual { filament_switch },
             _ => Self::Single,
         }
     }
@@ -270,7 +283,7 @@ pub fn derive_ams_mapping(
 
     let usable: Vec<usize> = (0..wanted.len()).filter(|&i| valid(&wanted[i])).collect();
     match nozzles {
-        MappingNozzles::Dual => {
+        MappingNozzles::Dual { filament_switch } => {
             for (map_value, extruder) in [
                 (FILAMENT_MAP_DEPUTY, EXTRUDER_DEPUTY),
                 (FILAMENT_MAP_MAIN, EXTRUDER_MAIN),
@@ -280,7 +293,10 @@ pub fn derive_ams_mapping(
                     .copied()
                     .filter(|&i| filaments.extruder_of(wanted[i].id) == Some(map_value))
                     .collect();
-                run(&side, &extruder_candidates(ams, external_spools, extruder));
+                run(
+                    &side,
+                    &extruder_candidates(ams, external_spools, extruder, filament_switch),
+                );
             }
         }
         MappingNozzles::DirectRack(rack) => {
@@ -379,8 +395,9 @@ fn extruder_candidates(
     ams: Option<&AmsStatusReport>,
     external_spools: &[VirtualTray],
     extruder: u8,
+    filament_switch: Option<bool>,
 ) -> Vec<Candidate> {
-    let reaches = |unit: &AmsUnit| unit_extruders(unit).contains(&extruder);
+    let reaches = |unit: &AmsUnit| unit_extruders(unit, filament_switch).contains(&extruder);
     let mut out = Vec::new();
     let mut has_ams = false;
     if let Some(report) = ams {
@@ -419,12 +436,13 @@ fn extruder_candidates(
 
 /// The extruders a unit feeds, as BambuStudio's `GetBindedExtruderSet` reads its `info` bits 8 to 11.
 ///
-/// No `info`: the main extruder, BambuStudio's default. `0xE`: both, when a Filament Track
-/// Switch inlet is bound, else neither. Any other value is that extruder alone, so a value
-/// beyond the two extruders feeds none.
-fn unit_extruders(unit: &AmsUnit) -> Vec<u8> {
+/// No `info`: the main extruder, BambuStudio's default. `0xE`: both when a Filament Track
+/// Switch is installed and the unit is bound to one of its inlets, else neither
+/// (`ParseAmsInfo`). With `filament_switch` unknown, the inlet alone decides. Any other value
+/// is that extruder alone, so a value beyond the two extruders feeds none.
+fn unit_extruders(unit: &AmsUnit, filament_switch: Option<bool>) -> Vec<u8> {
     if unit.has_unfixed_extruder() {
-        return if unit.filament_switch_inlet().is_some() {
+        return if filament_switch != Some(false) && unit.filament_switch_inlet().is_some() {
             vec![EXTRUDER_MAIN, EXTRUDER_DEPUTY]
         } else {
             Vec::new()

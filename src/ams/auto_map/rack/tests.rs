@@ -611,7 +611,7 @@ fn test_mapping_nozzles_for_model() {
         fixed_hotend: false,
     };
     assert!(matches!(
-        MappingNozzles::for_model(rack(9), Some(&nozzles)),
+        MappingNozzles::for_model(rack(9), Some(&nozzles), None),
         MappingNozzles::DirectRack(RackMapping {
             docks: 9,
             nozzles: Some(_),
@@ -619,7 +619,7 @@ fn test_mapping_nozzles_for_model() {
         })
     ));
     assert!(matches!(
-        MappingNozzles::for_model(rack(7), None),
+        MappingNozzles::for_model(rack(7), None, None),
         MappingNozzles::DirectRack(RackMapping { docks: 7, .. })
     ));
     // The H2C's rack has a fixed hotend and maps as a dual-nozzle printer.
@@ -628,15 +628,19 @@ fn test_mapping_nozzles_for_model() {
         fixed_hotend: true,
     };
     assert!(matches!(
-        MappingNozzles::for_model(h2c, None),
-        MappingNozzles::Dual
+        MappingNozzles::for_model(h2c, None, Some(true)),
+        MappingNozzles::Dual {
+            filament_switch: Some(true)
+        }
     ));
     assert!(matches!(
-        MappingNozzles::for_model(NozzleLayout::Dual, None),
-        MappingNozzles::Dual
+        MappingNozzles::for_model(NozzleLayout::Dual, None, None),
+        MappingNozzles::Dual {
+            filament_switch: None
+        }
     ));
     assert!(matches!(
-        MappingNozzles::for_model(NozzleLayout::Single, None),
+        MappingNozzles::for_model(NozzleLayout::Single, None, Some(false)),
         MappingNozzles::Single
     ));
 }
