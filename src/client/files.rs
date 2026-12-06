@@ -40,6 +40,7 @@ use crate::upload::UploadSource;
 use super::PrinterClient;
 use super::job::plate_member_names;
 use super::print::refuse_unaccepted_model;
+use super::transfer_keepalive::MqttService;
 
 /// The file tunnel's storage label for internal storage, the `emmc` in `brtc://emmc/<name>`.
 ///
@@ -783,15 +784,39 @@ where
     /// ends the FTPS session** (see [`FtpsClient::download_file_each`]); the next FTPS call
     /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
     /// is closed with the error.
+    ///
+    /// **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
+    /// keep-alive when one is due and reads the frames already waiting into the buffer
+    /// [`poll_telemetry`](Self::poll_telemetry) drains, so telemetry that arrives meanwhile is
+    /// delivered by later `poll_telemetry()` calls, in order. It needs a real clock
+    /// ([`.with_timer()`](Self::with_timer)) and an MQTT session that is already connected (it
+    /// never dials one). A failure of that servicing is logged and does not fail the transfer; a
+    /// session it broke is redialed by the next command. **Not yet verified on hardware.**
     pub async fn download_file(
         &mut self,
         file: &PrinterFile,
         sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<u64, Error> {
         match &file.address {
-            FileAddress::Ftps { path } => self.ftps().await?.download_file_each(path, sink).await,
+            FileAddress::Ftps { path } => {
+                self.ensure_ftps().await?;
+                let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+                let ftps = self
+                    .ftps
+                    .as_mut()
+                    .expect("ensure_ftps() just verified self.ftps is Some");
+                ftps.download_file_each_with(path, sink, &mut hook).await
+            }
             FileAddress::Tunnel { file } => {
-                let result = self.file_tunnel().await?.download(file, sink).await;
+                self.ensure_file_tunnel().await?;
+                let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+                let tunnel = self
+                    .file_tunnel
+                    .as_mut()
+                    .expect("ensure_file_tunnel() just connected the file tunnel");
+                let result = tunnel
+                    .download_with(&self.timer, file, sink, &mut hook)
+                    .await;
                 self.settle_file_tunnel(&result).await;
                 result
             }
@@ -850,6 +875,16 @@ where
     /// [`read_plate_images`](Self::read_plate_images) of it fails (`SUB_FILE` needs a path).
     ///
     /// **Not yet run against a printer.**
+    ///
+    /// **The MQTT session stays alive during the transfer.** Between chunks this sends the MQTT
+    /// keep-alive when one is due and reads the frames already waiting into the buffer
+    /// [`poll_telemetry`](Self::poll_telemetry) drains, so telemetry that arrives meanwhile is
+    /// delivered by later `poll_telemetry()` calls, in order. It needs a real clock
+    /// ([`.with_timer()`](Self::with_timer)) and an MQTT session that is already connected (it
+    /// never dials one). A failure of that servicing is logged and does not fail the transfer; a
+    /// session it broke is redialed by the next command. The printer's wait for the final reply
+    /// after the last chunk is not serviced, and neither is the transfer's own setup.
+    /// **Not yet verified on hardware.**
     ///
     /// `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
     /// because the returned file is a [`FileKind::Model`], which is what
@@ -926,8 +961,15 @@ where
             return Ok(file);
         }
         let path = format!("/{name}");
-        let ftps = self.ftps().await?;
-        ftps.upload_from(&path, source).await?;
+        self.ensure_ftps().await?;
+        let ftps = self
+            .ftps
+            .as_mut()
+            .expect("ensure_ftps() just verified self.ftps is Some");
+        {
+            let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+            ftps.upload_from_with(&path, source, &mut hook).await?;
+        }
         let modified = match ftps.modification_time(&path).await {
             Ok(Some(at)) => FileTime::Calendar {
                 at,
@@ -964,8 +1006,17 @@ where
                     .into(),
             ));
         }
-        let uploaded = match self.file_tunnel().await {
-            Ok(mut tunnel) => tunnel.upload(INTERNAL_STORAGE_LABEL, name, source).await,
+        let uploaded = match self.ensure_file_tunnel().await {
+            Ok(()) => {
+                let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+                let tunnel = self
+                    .file_tunnel
+                    .as_mut()
+                    .expect("ensure_file_tunnel() just connected the file tunnel");
+                tunnel
+                    .upload_with(&self.timer, INTERNAL_STORAGE_LABEL, name, source, &mut hook)
+                    .await
+            }
             Err(e) => Err(e),
         };
         self.settle_file_tunnel(&uploaded).await;

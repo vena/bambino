@@ -65,7 +65,8 @@ pub const MQTT_ZOMBIE_TIMEOUT_SECS: u32 = 10;
 pub(crate) const MQTT_STALE_CONNECTION_SECS: u32 = 60;
 
 /// How long the connection may go with no client-to-broker traffic before
-/// `poll_telemetry` sends a keepalive PINGREQ.
+/// `poll_telemetry` sends a keepalive PINGREQ. A file transfer on the same task sends it between
+/// chunks instead (`.claude/rules/transfer-keepalive.md`).
 ///
 /// `MQTT_KEEP_ALIVE_SECS` (30) obliges this client to send *something* within 1.5× that
 /// window — 45s — or the broker drops the connection (MQTT 3.1.1 §3.1.2.10). Nothing in the
@@ -78,6 +79,34 @@ pub(crate) const MQTT_STALE_CONNECTION_SECS: u32 = 60;
 /// `MQTT_READ_TIMEOUT_SECS` (30), so a ping still falls due between two consecutive
 /// blocking reads on a link with no inbound telemetry at all.
 pub(crate) const MQTT_PING_INTERVAL_SECS: u64 = 20;
+
+/// How long [`MqttClient::drain_available`] waits for the next frame before deciding nothing more is
+/// arriving, in milliseconds.
+///
+/// This is the stall a file transfer pays at each service tick when the broker is quiet, so it
+/// has to be small against a transfer chunk (a 64 KiB FTPS write takes tens of milliseconds to
+/// seconds on a LAN or Wi-Fi link). It also has to be long enough for a frame the broker has
+/// already sent to cross the stack: 10 ms covers the TLS record and socket hop on every target,
+/// and a frame that is still arriving when it expires is not lost, because `read_state` resumes
+/// it on the next tick or the next `poll_telemetry` (`.claude/rules/wire-read-deadline.md`).
+/// One tick per [`TRANSFER_SERVICE_INTERVAL_MS`] makes the cost at most 1% of transfer time.
+pub(crate) const MQTT_DRAIN_READ_BUDGET_MS: u64 = 10;
+
+/// Most frames [`MqttClient::drain_available`] reads in one call.
+///
+/// Bounds the time one service tick can take when the broker is sending steadily: eight frames
+/// is more than the printer publishes between ticks (about one report a second, plus the
+/// acknowledgements of this client's own commands), so a steady stream is caught up on within
+/// a tick or two, and a burst cannot hold a transfer chunk back for long.
+pub(crate) const MQTT_DRAIN_MAX_FRAMES: usize = 8;
+
+/// How often a transfer reads MQTT frames between chunks, in milliseconds.
+///
+/// The keep-alive check runs on every chunk because it only writes when a ping is due. The read
+/// is the part with a cost (up to [`MQTT_DRAIN_READ_BUDGET_MS`] of waiting), so it runs at most
+/// this often. One second keeps up with the printer's report rate, so the socket buffer never
+/// holds more than a few reports, without slowing a fast transfer.
+pub(crate) const TRANSFER_SERVICE_INTERVAL_MS: u64 = 1000;
 
 // ============================================================================
 // MQTT Client Session Management
@@ -732,6 +761,10 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// and acknowledges `PINGRESP` — only application-level `PUBLISH` payloads are
     /// returned.
     ///
+    /// A file transfer on the same task keeps the session alive meanwhile and buffers what
+    /// arrives, so those messages are returned here afterwards, in order
+    /// (`.claude/rules/transfer-keepalive.md`).
+    ///
     /// `timer` drives the keepalive PINGREQ the CONNECT keepalive obliges this client to send,
     /// and the 30s per-read deadline. Pass a real platform
     /// timer: with one that has no real clock ([`TimerProvider::has_real_clock`]) no keepalive
@@ -782,6 +815,59 @@ impl<IO: AsyncIo> MqttClient<IO> {
         self.send_ping(timer).await
     }
 
+    /// Reads the frames already arriving on the wire into the pending buffer, without waiting for more.
+    ///
+    /// Built for a long file transfer on the same task (`PrinterClient::upload_file`): the
+    /// transfer cannot also be reading MQTT, so this is called between its chunks. Each read has a
+    /// [`MQTT_DRAIN_READ_BUDGET_MS`] deadline and the first expiry ends the call, as does
+    /// [`MQTT_DRAIN_MAX_FRAMES`] frames. A frame cut short by that deadline is resumed by the next
+    /// read through `read_state`. Messages go to the back of the pending buffer, so
+    /// [`poll_telemetry`](Self::poll_telemetry) returns them later, in order, after anything
+    /// already pending; `PUBACK`s and control frames are handled as [`poll_wire`](Self::poll_wire) does.
+    ///
+    /// Reading stops without evicting when the buffer is within one worst-case message of
+    /// `MQTT_PENDING_BUFFER_MAX_BYTES`: the transfer must not discard telemetry the caller has yet
+    /// to poll, and a full buffer leaves the rest in the socket, where TCP flow control holds it.
+    ///
+    /// No-op without a real clock ([`TimerProvider::has_real_clock`]): without one the read could
+    /// block forever, since nothing bounds it.
+    ///
+    /// # Errors
+    ///
+    /// A read or `PUBACK`-write failure other than the deadline, or a malformed frame. The session
+    /// may be poisoned ([`is_poisoned`](Self::is_poisoned)).
+    pub(crate) async fn drain_available<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+    ) -> Result<(), Error> {
+        if !timer.has_real_clock() {
+            return Ok(());
+        }
+        let headroom_limit = pending::MQTT_PENDING_BUFFER_MAX_BYTES
+            .saturating_sub(frame::MQTT_MAX_PAYLOAD_BYTES + usize::from(u16::MAX));
+        for _ in 0..MQTT_DRAIN_MAX_FRAMES {
+            if self.pending_bytes > headroom_limit {
+                break;
+            }
+            let (header, payload_buf) = match read_exact_packet(
+                &mut self.stream,
+                &mut self.read_state,
+                timer,
+                MQTT_DRAIN_READ_BUDGET_MS,
+            )
+            .await
+            {
+                Ok(packet) => packet,
+                Err(SocketError::TimedOut) => break,
+                Err(e) => return Err(e.into()),
+            };
+            if let Some(message) = self.handle_packet(header, payload_buf, timer).await? {
+                self.push_pending(message);
+            }
+        }
+        Ok(())
+    }
+
     /// Reads the next message directly from the wire, bypassing the pending buffer.
     ///
     /// Used by `PrinterClient::poll_until()` which manages its own buffer stashing
@@ -817,149 +903,167 @@ impl<IO: AsyncIo> MqttClient<IO> {
             )
             .await?;
 
-            self.secs_since_last_message = 0;
-
-            let packet_type = header >> 4;
-
-            log::trace!(
-                "Parsed wire packet type: {}, size: {} bytes",
-                packet_type,
-                payload_buf.len()
-            );
-
-            match packet_type {
-                PACKET_TYPE_PUBLISH => {
-                    let qos = codec::qos_of(header);
-
-                    if payload_buf.len() < 2 {
-                        return Err(Error::ProtocolViolation("Short publish payload".into()));
-                    }
-                    let topic_len = u16::from_be_bytes([payload_buf[0], payload_buf[1]]) as usize;
-                    if payload_buf.len() < 2 + topic_len {
-                        return Err(Error::ProtocolViolation(
-                            "Invalid topic length bounds".into(),
-                        ));
-                    }
-
-                    let topic = core::str::from_utf8(&payload_buf[2..2 + topic_len])
-                        .map_err(|_| Error::ProtocolViolation("Non-UTF8 topic name".into()))?
-                        .to_string();
-
-                    let mut payload_start = 2 + topic_len;
-                    let mut packet_id = None;
-                    if qos >= 1 {
-                        if payload_buf.len() < payload_start + 2 {
-                            return Err(Error::ProtocolViolation(
-                                "Missing packet ID in QoS 1+".into(),
-                            ));
-                        }
-                        let id = u16::from_be_bytes([
-                            payload_buf[payload_start],
-                            payload_buf[payload_start + 1],
-                        ]);
-                        packet_id = Some(id);
-                        payload_start += 2;
-                    }
-
-                    let payload = payload_buf[payload_start..].to_vec();
-
-                    log::debug!(
-                        "Received PUBLISH frame on topic: '{}', QoS: {}, packet_id: {:?}, payload size: {} bytes",
-                        topic,
-                        qos,
-                        packet_id,
-                        payload.len()
-                    );
-
-                    // Reset write channel zombie tracking only when this PUBLISH's echoed
-                    // command and sequence_id [REF-MQTT-ACK] match the outstanding command's — not
-                    // on any incoming PUBLISH. Background telemetry (push_status) carries its own
-                    // independent, low-value sequence_id counter and arrives far more often than
-                    // MQTT_ZOMBIE_TIMEOUT_SECS, so an unconditional reset here would mask a real
-                    // zombie episode (broker discarding commands) forever [REF-MQTT-ZOMBIE].
-                    // A pending command with no known sequence_id (pushall's `pushing` wrapper
-                    // has no echoed ack, see `ACK_CORRELATED_COMMANDS`) falls back to clearing on any
-                    // PUBLISH, matching pre-correlation behavior for that case only.
-                    let should_clear = match &self.write_pending_echo {
-                        Some(expected) => echo_key(&payload).as_ref() == Some(expected),
-                        None => self.write_pending_secs.is_some(),
-                    };
-                    if should_clear {
-                        self.write_pending_secs = None;
-                        self.write_pending_echo = None;
-                    }
-
-                    let message = MqttMessage { topic, payload };
-
-                    // QoS 1 requires PUBACK; QoS 2 requires a PUBREC/PUBREL/PUBCOMP handshake,
-                    // which this client doesn't implement — Bambu printers never
-                    // publish above QoS 1 in practice, so this stays a logged, non-fatal gap
-                    // rather than a full protocol extension for a case never observed against
-                    // real hardware. A broker that did send genuine QoS 2 would see no PUBREC
-                    // and may retransmit with DUP set.
-                    if let (1, Some(id)) = (qos, packet_id) {
-                        log::trace!("Sending automatic PUBACK for packet_id: {}", id);
-
-                        // Park the message in the pending buffer across the ack write. The frame
-                        // is already consumed and `read_state` reset, so if a `select!` drops this
-                        // future while the write is pending, the next poll delivers the message
-                        // from the buffer instead of losing it (#306).
-                        let size = Self::message_size(&message);
-                        self.pending_messages.push_front(message);
-                        self.pending_bytes += size;
-
-                        // Deliver the message even if the ack write fails: the payload is
-                        // already off the wire and parsed, and `write_frame_guarded` sets
-                        // `write_poisoned` internally, so propagating here would destroy
-                        // received data and then reject every subsequent QoS 1 PUBLISH the
-                        // same way, silently ending telemetry on a still-readable socket.
-                        let ack = encode_puback(id);
-                        let ack_result = self.write_frame_guarded(&ack, timer).await;
-
-                        let message = self
-                            .take_pending()
-                            .expect("message parked above; nothing else runs in between");
-                        if let Err(e) = ack_result {
-                            log::warn!(
-                                "Failed to PUBACK packet_id {}: {:?} (write channel poisoned, \
-                                 message still delivered)",
-                                id,
-                                e
-                            );
-                        }
-                        return Ok(message);
-                    } else if qos >= 2 {
-                        log::warn!(
-                            "Received QoS {} PUBLISH (packet_id: {:?}) — QoS 2 handshake \
-                             (PUBREC/PUBREL/PUBCOMP) is not implemented; broker may retransmit",
-                            qos,
-                            packet_id
-                        );
-                    }
-
-                    return Ok(message);
-                }
-                PACKET_TYPE_PUBACK => {
-                    if payload_buf.len() < 2 {
-                        return Err(Error::ProtocolViolation("Invalid PUBACK length".into()));
-                    }
-                    let ack_id = u16::from_be_bytes([payload_buf[0], payload_buf[1]]);
-
-                    log::trace!(
-                        "Received PUBACK from broker for outbound packet_id: {}",
-                        ack_id
-                    );
-
-                    self.in_flight.remove(&ack_id);
-                }
-                PACKET_TYPE_PINGRESP => {
-                    log::trace!("Received keep-alive PINGRESP from broker");
-                }
-                _ => {
-                    log::debug!("Ignoring un-handled control frame code: {}", packet_type);
-                }
+            if let Some(message) = self.handle_packet(header, payload_buf, timer).await? {
+                return Ok(message);
             }
         }
+    }
+
+    /// Handles one complete wire packet, returning the application message it carried, if any.
+    ///
+    /// The per-packet half of [`poll_wire`](Self::poll_wire), shared with
+    /// [`drain_available`](Self::drain_available) so both reply to a QoS 1 `PUBLISH` with a
+    /// `PUBACK`, retire a matching `PUBACK` from `in_flight` and clear the zombie timer the same way.
+    /// `None` means a control frame (`PUBACK`, `PINGRESP`, anything else) that carries no message.
+    async fn handle_packet<T: TimerProvider>(
+        &mut self,
+        header: u8,
+        payload_buf: Vec<u8>,
+        timer: &T,
+    ) -> Result<Option<MqttMessage>, Error> {
+        self.secs_since_last_message = 0;
+
+        let packet_type = header >> 4;
+
+        log::trace!(
+            "Parsed wire packet type: {}, size: {} bytes",
+            packet_type,
+            payload_buf.len()
+        );
+
+        match packet_type {
+            PACKET_TYPE_PUBLISH => {
+                let qos = codec::qos_of(header);
+
+                if payload_buf.len() < 2 {
+                    return Err(Error::ProtocolViolation("Short publish payload".into()));
+                }
+                let topic_len = u16::from_be_bytes([payload_buf[0], payload_buf[1]]) as usize;
+                if payload_buf.len() < 2 + topic_len {
+                    return Err(Error::ProtocolViolation(
+                        "Invalid topic length bounds".into(),
+                    ));
+                }
+
+                let topic = core::str::from_utf8(&payload_buf[2..2 + topic_len])
+                    .map_err(|_| Error::ProtocolViolation("Non-UTF8 topic name".into()))?
+                    .to_string();
+
+                let mut payload_start = 2 + topic_len;
+                let mut packet_id = None;
+                if qos >= 1 {
+                    if payload_buf.len() < payload_start + 2 {
+                        return Err(Error::ProtocolViolation(
+                            "Missing packet ID in QoS 1+".into(),
+                        ));
+                    }
+                    let id = u16::from_be_bytes([
+                        payload_buf[payload_start],
+                        payload_buf[payload_start + 1],
+                    ]);
+                    packet_id = Some(id);
+                    payload_start += 2;
+                }
+
+                let payload = payload_buf[payload_start..].to_vec();
+
+                log::debug!(
+                    "Received PUBLISH frame on topic: '{}', QoS: {}, packet_id: {:?}, payload size: {} bytes",
+                    topic,
+                    qos,
+                    packet_id,
+                    payload.len()
+                );
+
+                // Reset write channel zombie tracking only when this PUBLISH's echoed
+                // command and sequence_id [REF-MQTT-ACK] match the outstanding command's — not
+                // on any incoming PUBLISH. Background telemetry (push_status) carries its own
+                // independent, low-value sequence_id counter and arrives far more often than
+                // MQTT_ZOMBIE_TIMEOUT_SECS, so an unconditional reset here would mask a real
+                // zombie episode (broker discarding commands) forever [REF-MQTT-ZOMBIE].
+                // A pending command with no known sequence_id (pushall's `pushing` wrapper
+                // has no echoed ack, see `ACK_CORRELATED_COMMANDS`) falls back to clearing on any
+                // PUBLISH, matching pre-correlation behavior for that case only.
+                let should_clear = match &self.write_pending_echo {
+                    Some(expected) => echo_key(&payload).as_ref() == Some(expected),
+                    None => self.write_pending_secs.is_some(),
+                };
+                if should_clear {
+                    self.write_pending_secs = None;
+                    self.write_pending_echo = None;
+                }
+
+                let message = MqttMessage { topic, payload };
+
+                // QoS 1 requires PUBACK; QoS 2 requires a PUBREC/PUBREL/PUBCOMP handshake,
+                // which this client doesn't implement — Bambu printers never
+                // publish above QoS 1 in practice, so this stays a logged, non-fatal gap
+                // rather than a full protocol extension for a case never observed against
+                // real hardware. A broker that did send genuine QoS 2 would see no PUBREC
+                // and may retransmit with DUP set.
+                if let (1, Some(id)) = (qos, packet_id) {
+                    log::trace!("Sending automatic PUBACK for packet_id: {}", id);
+
+                    // Park the message in the pending buffer across the ack write. The frame
+                    // is already consumed and `read_state` reset, so if a `select!` drops this
+                    // future while the write is pending, the next poll delivers the message
+                    // from the buffer instead of losing it (#306).
+                    let size = Self::message_size(&message);
+                    self.pending_messages.push_front(message);
+                    self.pending_bytes += size;
+
+                    // Deliver the message even if the ack write fails: the payload is
+                    // already off the wire and parsed, and `write_frame_guarded` sets
+                    // `write_poisoned` internally, so propagating here would destroy
+                    // received data and then reject every subsequent QoS 1 PUBLISH the
+                    // same way, silently ending telemetry on a still-readable socket.
+                    let ack = encode_puback(id);
+                    let ack_result = self.write_frame_guarded(&ack, timer).await;
+
+                    let message = self
+                        .take_pending()
+                        .expect("message parked above; nothing else runs in between");
+                    if let Err(e) = ack_result {
+                        log::warn!(
+                            "Failed to PUBACK packet_id {}: {:?} (write channel poisoned, \
+                             message still delivered)",
+                            id,
+                            e
+                        );
+                    }
+                    return Ok(Some(message));
+                } else if qos >= 2 {
+                    log::warn!(
+                        "Received QoS {} PUBLISH (packet_id: {:?}) — QoS 2 handshake \
+                         (PUBREC/PUBREL/PUBCOMP) is not implemented; broker may retransmit",
+                        qos,
+                        packet_id
+                    );
+                }
+
+                return Ok(Some(message));
+            }
+            PACKET_TYPE_PUBACK => {
+                if payload_buf.len() < 2 {
+                    return Err(Error::ProtocolViolation("Invalid PUBACK length".into()));
+                }
+                let ack_id = u16::from_be_bytes([payload_buf[0], payload_buf[1]]);
+
+                log::trace!(
+                    "Received PUBACK from broker for outbound packet_id: {}",
+                    ack_id
+                );
+
+                self.in_flight.remove(&ack_id);
+            }
+            PACKET_TYPE_PINGRESP => {
+                log::trace!("Received keep-alive PINGRESP from broker");
+            }
+            _ => {
+                log::debug!("Ignoring un-handled control frame code: {}", packet_type);
+            }
+        }
+        Ok(None)
     }
 
     /// Dispatches an asynchronous `PINGREQ` keep-alive frame to maintain socket validity.
@@ -1241,6 +1345,133 @@ mod tests {
             assert_eq!(msg.payload, b"{\"print\":{}}");
 
             server_task.await.unwrap();
+        }
+
+        const DRAIN_TOPIC: &str = "device/01P000000000000/report";
+
+        /// A client handshaken against a broker task, and the broker's stream afterwards.
+        async fn drain_fixture() -> (
+            MqttClient<TokioIo<tokio::io::DuplexStream>>,
+            tokio::io::DuplexStream,
+        ) {
+            let (client_stream, mut server_stream) = tokio::io::duplex(65536);
+            let handshake = tokio::spawn(async move {
+                serve_handshake(&mut server_stream, 0x01).await;
+                server_stream
+            });
+            let client =
+                MqttClient::connect(TokioIo::new(client_stream), "01P000000000000", "12345678")
+                    .await
+                    .unwrap();
+            (client, handshake.await.unwrap())
+        }
+
+        #[tokio::test]
+        async fn test_drain_available_buffers_frames_in_order_and_acknowledges_them() {
+            let (mut client, mut server) = drain_fixture().await;
+            for (id, body) in [(1u16, &b"one"[..]), (2, b"two")] {
+                server
+                    .write_all(&encode_publish_qos1(id, DRAIN_TOPIC, body))
+                    .await
+                    .unwrap();
+            }
+            // A frame already pending was buffered earlier: the drained ones go after it.
+            client.push_pending(MqttMessage {
+                topic: "earlier".into(),
+                payload: b"zero".to_vec(),
+            });
+            let timer = crate::io::tokio::TokioTimer::new();
+
+            // Nothing more arrives after two frames, so the third read hits its deadline:
+            // that is the normal end of a drain, not an error.
+            client.drain_available(&timer).await.unwrap();
+
+            let payloads: Vec<Vec<u8>> = core::iter::from_fn(|| client.take_pending())
+                .map(|m| m.payload)
+                .collect();
+            assert_eq!(
+                payloads,
+                vec![b"zero".to_vec(), b"one".to_vec(), b"two".to_vec()]
+            );
+            let mut acks = [0u8; 8];
+            server.read_exact(&mut acks).await.unwrap();
+            assert_eq!(acks, [0x40, 0x02, 0, 1, 0x40, 0x02, 0, 2]);
+        }
+
+        #[tokio::test]
+        async fn test_drain_available_stops_after_its_frame_limit() {
+            let (mut client, mut server) = drain_fixture().await;
+            let sent = MQTT_DRAIN_MAX_FRAMES + 4;
+            for id in 1..=sent as u16 {
+                server
+                    .write_all(&encode_publish_qos1(id, DRAIN_TOPIC, b"x"))
+                    .await
+                    .unwrap();
+            }
+            let timer = crate::io::tokio::TokioTimer::new();
+
+            client.drain_available(&timer).await.unwrap();
+            assert_eq!(client.pending_messages.len(), MQTT_DRAIN_MAX_FRAMES);
+
+            // The rest is still on the wire, and the next call carries on in order.
+            client.drain_available(&timer).await.unwrap();
+            assert_eq!(client.pending_messages.len(), sent);
+        }
+
+        #[tokio::test]
+        async fn test_drain_available_resumes_a_frame_its_deadline_cut_short() {
+            let (mut client, mut server) = drain_fixture().await;
+            let frame = encode_publish_qos1(1, DRAIN_TOPIC, b"{\"print\":{}}");
+            let split = frame.len() / 2;
+            server.write_all(&frame[..split]).await.unwrap();
+            let timer = crate::io::tokio::TokioTimer::new();
+
+            client.drain_available(&timer).await.unwrap();
+            assert!(
+                client.pending_messages.is_empty(),
+                "half a frame is no message"
+            );
+
+            server.write_all(&frame[split..]).await.unwrap();
+            client.drain_available(&timer).await.unwrap();
+            let message = client.take_pending().expect("the completed frame");
+            assert_eq!(message.payload, b"{\"print\":{}}");
+        }
+
+        #[tokio::test]
+        async fn test_drain_available_does_nothing_without_a_real_clock() {
+            let (mut client, mut server) = drain_fixture().await;
+            server
+                .write_all(&encode_publish_qos1(1, DRAIN_TOPIC, b"x"))
+                .await
+                .unwrap();
+
+            client.drain_available(&DummyTimer).await.unwrap();
+
+            assert!(
+                client.pending_messages.is_empty(),
+                "an unbounded read would hang a transfer on a quiet broker"
+            );
+        }
+
+        #[tokio::test]
+        async fn test_drain_available_does_not_evict_a_full_buffer() {
+            let (mut client, mut server) = drain_fixture().await;
+            client.push_pending(MqttMessage {
+                topic: "old".into(),
+                payload: vec![0; pending::MQTT_PENDING_BUFFER_MAX_BYTES - 1000],
+            });
+            server
+                .write_all(&encode_publish_qos1(1, DRAIN_TOPIC, b"new"))
+                .await
+                .unwrap();
+            let timer = crate::io::tokio::TokioTimer::new();
+
+            client.drain_available(&timer).await.unwrap();
+
+            // The new frame stays in the socket for `poll_telemetry` to read later.
+            assert_eq!(client.pending_messages.len(), 1);
+            assert_eq!(client.pending_messages[0].topic, "old");
         }
 
         #[tokio::test]

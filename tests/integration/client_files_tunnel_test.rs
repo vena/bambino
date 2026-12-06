@@ -32,7 +32,7 @@ const STORAGE_UNAVAILABLE: i64 = 17;
 const TASK_CANCEL: u64 = 0x1000;
 
 /// What the mock tunnel sends back for one request: zero or more frames.
-struct Step {
+pub(crate) struct Step {
     /// Each frame's JSON, with `@SEQ@` standing for the request's `sequence`, and its binary part.
     frames: Vec<(String, Option<Vec<u8>>)>,
 }
@@ -46,19 +46,19 @@ impl Step {
     }
 
     /// No reply: the request is read and recorded only (a `TASK_CANCEL`, or an upload's chunks).
-    fn silent() -> Self {
+    pub(crate) fn silent() -> Self {
         Self { frames: Vec::new() }
     }
 
     /// A `LIST_INFO` reply listing `files`, a JSON array.
-    fn listing(files: &str) -> Self {
+    pub(crate) fn listing(files: &str) -> Self {
         Self::json(&format!(
             r#"{{"cmdtype":1,"result":0,"sequence":@SEQ@,"reply":{{"file_lists":{files}}}}}"#
         ))
     }
 
     /// A `LIST_INFO` reply of `17`, `STORAGE_UNAVAILABLE`.
-    fn unavailable() -> Self {
+    pub(crate) fn unavailable() -> Self {
         Self::json(&format!(
             r#"{{"cmdtype":1,"result":{STORAGE_UNAVAILABLE},"sequence":@SEQ@}}"#
         ))
@@ -78,7 +78,7 @@ impl Step {
     }
 
     /// A `FILE_DOWNLOAD` reply of `data` in fragments of `fragment` bytes, the last carrying the MD5.
-    fn download(data: &[u8], fragment: usize) -> Self {
+    pub(crate) fn download(data: &[u8], fragment: usize) -> Self {
         let total = data.len();
         let md5 = format!("{:x}", md5::compute(data));
         let chunks: Vec<&[u8]> = data.chunks(fragment).collect();
@@ -103,7 +103,7 @@ impl Step {
 }
 
 /// One `LIST_INFO` entry.
-fn entry(name: &str, path: &str, time: u64, size: u64) -> String {
+pub(crate) fn entry(name: &str, path: &str, time: u64, size: u64) -> String {
     format!(r#"{{"name":"{name}","path":"{path}","time":{time},"size":{size}}}"#)
 }
 
@@ -134,14 +134,14 @@ async fn run_steps(mut server: DuplexStream, steps: Vec<Step>) -> Vec<Value> {
 }
 
 /// A tunnel factory whose one session runs `steps`, and the task returning the requests it saw.
-fn serve(steps: Vec<Step>) -> (MockDataStreamFactory, JoinHandle<Vec<Value>>) {
+pub(crate) fn serve(steps: Vec<Step>) -> (MockDataStreamFactory, JoinHandle<Vec<Value>>) {
     let (stream, server) = spawn_broker(move |s| run_steps(s, steps));
     let (factory, _) = MockDataStreamFactory::with_stream(stream);
     (factory, server)
 }
 
 /// The requests the mock saw, once the session's script has run out.
-async fn requests(server: JoinHandle<Vec<Value>>) -> Vec<Value> {
+pub(crate) async fn requests(server: JoinHandle<Vec<Value>>) -> Vec<Value> {
     tokio::time::timeout(Duration::from_secs(5), server)
         .await
         .expect("mock tunnel stalled: the client sent fewer requests than the script expects")
@@ -670,12 +670,12 @@ async fn test_job_file_over_the_tunnel_is_none_when_the_name_is_listed_twice() {
 }
 
 /// A `FILE_UPLOAD` init reply asking for 1 KiB chunks from the start.
-fn upload_init_reply() -> Step {
+pub(crate) fn upload_init_reply() -> Step {
     Step::json(r#"{"cmdtype":5,"result":1,"sequence":@SEQ@,"reply":{"chunk_size":1,"offset":0}}"#)
 }
 
 /// The upload's one chunk, answered with the final reply.
-fn upload_final_reply() -> Step {
+pub(crate) fn upload_final_reply() -> Step {
     Step::json(r#"{"cmdtype":5,"result":0,"sequence":@SEQ@}"#)
 }
 

@@ -16,6 +16,7 @@ use alloc::vec::Vec;
 
 use embedded_io_async::{Error as _, Write};
 
+use crate::client::transfer_keepalive::{NoHook, TransferHook};
 use crate::error::Error;
 use crate::ftps::parser::{
     CurrentDateTime, FTP_MAX_LISTING_ENTRIES, FtpFile, FtpTimestamp, parse_listing_line,
@@ -918,7 +919,22 @@ where
     pub async fn upload_from(
         &mut self,
         remote_path: &str,
+        source: impl UploadSource,
+    ) -> Result<(), Error> {
+        self.upload_from_with(remote_path, source, &mut NoHook)
+            .await
+    }
+
+    /// [`upload_from`](Self::upload_from) that runs `hook` after every chunk is written.
+    ///
+    /// For `PrinterClient::upload_file`, which keeps its MQTT session alive between chunks
+    /// (`.claude/rules/transfer-keepalive.md`). The hook runs after the last chunk too, before the
+    /// final reply is awaited.
+    pub(crate) async fn upload_from_with(
+        &mut self,
+        remote_path: &str,
         mut source: impl UploadSource,
+        hook: &mut impl TransferHook,
     ) -> Result<(), Error> {
         let total = source.len();
         if total > FTPS_MAX_TRANSFER_BYTES as u64 {
@@ -951,6 +967,7 @@ where
                 return Err(e);
             }
             offset += n as u64;
+            hook.between_chunks().await;
         }
         let deadline_ms = ftps_deadline_ms(&self.timer, FTPS_WRITE_TIMEOUT_SECS);
         if let Err(e) = write_bounded(data_channel.flush(), &self.timer, deadline_ms).await {
@@ -1018,6 +1035,21 @@ where
         remote_path: &str,
         sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<u64, Error> {
+        self.download_file_each_with(remote_path, sink, &mut NoHook)
+            .await
+    }
+
+    /// [`download_file_each`](Self::download_file_each) that runs `hook` after every read `sink` accepted.
+    ///
+    /// For `PrinterClient::download_file`, which keeps its MQTT session alive between reads
+    /// (`.claude/rules/transfer-keepalive.md`). Every full-file streaming read through this client
+    /// should use it.
+    pub(crate) async fn download_file_each_with(
+        &mut self,
+        remote_path: &str,
+        sink: impl FnMut(&[u8]) -> Result<(), Error>,
+        hook: &mut impl TransferHook,
+    ) -> Result<u64, Error> {
         let mut data_channel = self.open_transfer("RETR", remote_path).await?;
         let read = read_each_to_eof(
             &mut data_channel,
@@ -1025,6 +1057,7 @@ where
             FTPS_READ_TIMEOUT_SECS * 1000,
             FTPS_MAX_TRANSFER_BYTES as u64,
             sink,
+            hook,
         )
         .await;
         let total = match read {

@@ -6,6 +6,7 @@ use alloc::{format, string::String, vec, vec::Vec};
 use serde::Serialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 
+use crate::client::transfer_keepalive::{NoHook, TransferHook};
 use crate::error::Error;
 use crate::ftps::protocol::{ftps_deadline_ms, write_bounded};
 use crate::identity::PrinterIdentity;
@@ -536,7 +537,22 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         &mut self,
         timer: &T,
         file: &TunnelFile,
+        sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<u64, Error> {
+        self.download_with(timer, file, sink, &mut NoHook).await
+    }
+
+    /// [`download`](Self::download) that runs `hook` after every fragment but the last.
+    ///
+    /// For `PrinterClient::download_file`, which keeps its MQTT session alive between fragments
+    /// (`.claude/rules/transfer-keepalive.md`). The hook only awaits work off this session, so
+    /// the fragments it lets queue up are read after it as usual.
+    pub(crate) async fn download_with<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        file: &TunnelFile,
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
+        hook: &mut impl TransferHook,
     ) -> Result<u64, Error> {
         self.check_poisoned()?;
         let req = DownloadReq {
@@ -548,7 +564,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let sequence = self
             .send_request(timer, cmd::FILE_DOWNLOAD, &req, &[])
             .await?;
-        self.receive_download(timer, "FILE_DOWNLOAD", sequence, None, &mut sink)
+        self.receive_download(timer, "FILE_DOWNLOAD", sequence, None, &mut sink, hook)
             .await
     }
 
@@ -578,6 +594,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 out.extend_from_slice(chunk);
                 Ok(())
             },
+            &mut NoHook,
         )
         .await?;
         Ok(out)
@@ -608,6 +625,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 filled += chunk.len();
                 Ok(())
             },
+            &mut NoHook,
         )
         .await?;
         Ok(filled)
@@ -815,7 +833,25 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         timer: &T,
         storage: &str,
         name: &str,
+        source: impl UploadSource,
+    ) -> Result<(), Error> {
+        self.upload_with(timer, storage, name, source, &mut NoHook)
+            .await
+    }
+
+    /// [`upload`](Self::upload) that runs `hook` after every chunk is written.
+    ///
+    /// For `PrinterClient::upload_file`, which keeps its MQTT session alive between chunks
+    /// (`.claude/rules/transfer-keepalive.md`). The hook runs after the last chunk too, before the
+    /// final reply is awaited. It adds no read on this session, so the chunks still go out back
+    /// to back (see the module's note on `-9203`).
+    pub(crate) async fn upload_with<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        storage: &str,
+        name: &str,
         mut source: impl UploadSource,
+        hook: &mut impl TransferHook,
     ) -> Result<(), Error> {
         self.check_poisoned()?;
         if storage.is_empty() || name.is_empty() {
@@ -941,6 +977,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 return self.poison(e);
             }
             offset += n as u64;
+            hook.between_chunks().await;
         }
         // One final reply; skip any progress frames a firmware sends in between, at most one per
         // chunk plus the usual slack.
@@ -971,6 +1008,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         sequence: u32,
         max_total: Option<u64>,
         sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
+        hook: &mut impl TransferHook,
     ) -> Result<u64, Error> {
         let mut digest = md5::Context::new();
         let mut received: u64 = 0;
@@ -1084,6 +1122,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             digest.consume(chunk);
             received += body.size;
             if more {
+                hook.between_chunks().await;
                 continue;
             }
 

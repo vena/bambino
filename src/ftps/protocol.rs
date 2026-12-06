@@ -3,6 +3,7 @@ use alloc::string::{String, ToString};
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use crate::client::transfer_keepalive::TransferHook;
 use crate::error::Error;
 use crate::io::{
     AsyncIo, Raced, SocketError, TimerProvider, map_embedded_io_error_kind, race, read_chunk,
@@ -597,12 +598,16 @@ pub(crate) enum EachStop {
 ///
 /// Holds one `FTPS_DATA_READ_BUF_SIZE` buffer, the same reads [`read_to_eof`] makes, with its
 /// per-read deadline. `max_bytes` caps the total like [`read_to_eof_bounded`]'s.
+///
+/// `hook` runs after every chunk the sink accepted. It lives in this loop rather than in the
+/// sink because the sink is a synchronous `FnMut`, which can't await the work a hook does.
 pub(crate) async fn read_each_to_eof<IO: AsyncIo, T: TimerProvider>(
     stream: &mut IO,
     timer: &T,
     budget_ms: u64,
     max_bytes: u64,
     mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
+    hook: &mut impl TransferHook,
 ) -> Result<u64, EachStop> {
     let mut chunk = [0u8; FTPS_DATA_READ_BUF_SIZE];
     let mut total = 0u64;
@@ -620,6 +625,7 @@ pub(crate) async fn read_each_to_eof<IO: AsyncIo, T: TimerProvider>(
             )));
         }
         sink(&chunk[..n]).map_err(EachStop::Stopped)?;
+        hook.between_chunks().await;
     }
 }
 

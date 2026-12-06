@@ -35,6 +35,7 @@ mod refill;
 mod storage;
 mod telemetry;
 mod thermal;
+pub(crate) mod transfer_keepalive;
 pub mod types;
 
 pub use crate::file_tunnel::FileKind;

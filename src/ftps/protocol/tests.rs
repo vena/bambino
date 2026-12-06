@@ -1,5 +1,6 @@
 use super::*;
 use crate::client::dummy::DummyTimer;
+use crate::client::transfer_keepalive::NoHook;
 use crate::test_support::MockIo;
 
 #[tokio::test]
@@ -157,13 +158,35 @@ async fn test_read_to_eof_rejects_oversized_transfer() {
 async fn test_read_each_hands_every_chunk_to_the_sink() {
     let mut stream = MockIo::with_chunks(&[b"PK\x03\x04", b"abc", b"defg"]);
     let mut got = Vec::new();
-    let read = read_each_to_eof(&mut stream, &DummyTimer, 30_000, 1024, |chunk| {
-        got.extend_from_slice(chunk);
-        Ok(())
-    })
+    let mut hook = CountingHook::default();
+    let read = read_each_to_eof(
+        &mut stream,
+        &DummyTimer,
+        30_000,
+        1024,
+        |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        },
+        &mut hook,
+    )
     .await;
     assert!(matches!(read, Ok(11)));
     assert_eq!(got, b"PK\x03\x04abcdefg");
+    // The hook runs after each accepted chunk, not at the end of the stream.
+    assert_eq!(hook.calls, 3);
+}
+
+/// A [`TransferHook`] that counts its calls.
+#[derive(Default)]
+struct CountingHook {
+    calls: usize,
+}
+
+impl TransferHook for CountingHook {
+    async fn between_chunks(&mut self) {
+        self.calls += 1;
+    }
 }
 
 #[tokio::test]
@@ -172,10 +195,17 @@ async fn test_read_each_stops_at_the_cap_without_passing_it_on() {
     const TEST_MAX_BYTES: u64 = FTPS_DATA_READ_BUF_SIZE as u64 * 4;
     let mut stream = MockIo::infinite();
     let mut delivered = 0u64;
-    let read = read_each_to_eof(&mut stream, &DummyTimer, 30_000, TEST_MAX_BYTES, |chunk| {
-        delivered += chunk.len() as u64;
-        Ok(())
-    })
+    let read = read_each_to_eof(
+        &mut stream,
+        &DummyTimer,
+        30_000,
+        TEST_MAX_BYTES,
+        |chunk| {
+            delivered += chunk.len() as u64;
+            Ok(())
+        },
+        &mut NoHook,
+    )
     .await;
     assert!(matches!(
         read,
@@ -188,16 +218,25 @@ async fn test_read_each_stops_at_the_cap_without_passing_it_on() {
 async fn test_read_each_stops_on_a_sink_error() {
     let mut stream = MockIo::infinite();
     let mut calls = 0;
-    let read = read_each_to_eof(&mut stream, &DummyTimer, 30_000, u64::MAX, |_| {
-        calls += 1;
-        Err(Error::InvalidArgument("full".into()))
-    })
+    let mut hook = CountingHook::default();
+    let read = read_each_to_eof(
+        &mut stream,
+        &DummyTimer,
+        30_000,
+        u64::MAX,
+        |_| {
+            calls += 1;
+            Err(Error::InvalidArgument("full".into()))
+        },
+        &mut hook,
+    )
     .await;
     assert!(matches!(
         read,
         Err(EachStop::Stopped(Error::InvalidArgument(_)))
     ));
     assert_eq!(calls, 1);
+    assert_eq!(hook.calls, 0, "a refused chunk is not followed by the hook");
 }
 
 #[tokio::test]
