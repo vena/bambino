@@ -338,6 +338,35 @@ These are **two separate wire fields**, and conflating them is a real failure mo
 
 **Verification source:** BambuStudio's `command_ams_filament_settings` (`DeviceManager.cpp`) assigns the two keys from separate arguments — `j["print"]["tray_info_idx"] = filament_id;` and `j["print"]["setting_id"] = setting_id;`. bambuddy's `ams_set_filament_setting` agrees independently, documenting its `tray_info_idx` parameter as "Filament ID short format (e.g. `GFL05`)" against a distinct optional `setting_id` it includes only when non-empty.
 
+#### Generic Presets per Material
+BambuStudio's AMS material dialog (`AMSMaterialsSetting::on_select_ok`, `AMSMaterialsSetting.cpp`) sends `tray_info_idx` = the chosen preset's `filament_id` (via `PresetBundle::get_filament_by_filament_id`) and that preset's `nozzle_temperature_range_low`/`_high`. For a plain material, the preset is `Generic <X> @base.json` in `resources/profiles/BBL/filament/`; `filament_type` and the temperature window resolve through `inherits` to `fdm_filament_<type>.json` (`Generic PETG @base` overrides only the high end). bambino exposes this as `DryingMaterial::generic_filament()`.
+
+| Material | `tray_info_idx` | `tray_type` | Nozzle min-max °C | Studio profile |
+|---|---|---|---|---|
+| PLA | `GFL99` | PLA | 190-240 | Generic PLA |
+| PETG | `GFG99` | PETG | 220-270 | Generic PETG |
+| PCTG | `GFG97` | PCTG | 240-270 | Generic PCTG |
+| ABS | `GFB99` | ABS | 240-280 | Generic ABS |
+| ASA | `GFB98` | ASA | 240-280 | Generic ASA |
+| HIPS | `GFS98` | HIPS | 220-270 | Generic HIPS |
+| PC | `GFC99` | PC | 260-290 | Generic PC |
+| PA | `GFN99` | PA | 240-280 | Generic PA |
+| PVA | `GFS99` | PVA | 190-240 | Generic PVA |
+| BVOH | `GFS97` | BVOH | 190-240 | Generic BVOH |
+| TPU | `GFU99` | TPU | 200-250 | Generic TPU |
+| PP | `GFP97` | PP | 220-250 | Generic PP |
+| PE | `GFP99` | PE | 175-220 | Generic PE |
+| PHA | `GFR98` | PHA | 190-240 | Generic PHA |
+| EVA | `GFR99` | EVA | 175-220 | Generic EVA |
+| PPA | `GFN97` | PPA-CF | 280-320 | Generic PPA-CF |
+| PPS | `GFT97` | PPS | 300-340 | Generic PPS |
+
+Studio has no plain "Generic PPA"; PPA-GF is `GFN96`.
+
+**`setting_id` is omitted.** The machine-specific "Generic X @BBL <machine>" profiles carry a model- and nozzle-specific `setting_id` (Generic PLA: `GFSL99_04` for "@BBL A1", `GFSL99_10` for "@BBL P1P", `GFSL99_05` for "@BBL A1 0.2 nozzle"), which would need a per-model, per-nozzle table that drifts every Studio release. The firmware accepts its absence and bambuddy omits it when empty. The preset code and temperature window do **not** vary by model or nozzle; those profiles inherit them unchanged.
+
+**Verification sources:** the Studio profile files above (spot-checked directly). bambuddy `backend/app/utils/filament_ids.py` agrees on PLA, PETG, ABS, ASA, PC, PA, TPU, PVA, HIPS, PCTG, PE and PP. ha-bambulab `pybambu/filaments.json` (an id-to-name list) agrees on all seventeen codes, including `GFN97` = "Generic PPA-CF".
+
 #### Color Encoding
 Color parameters (`"tray_color"` and `"cols"`) are formatted as 8-character hexadecimal strings representing RRGGBBAA. Empty or unconfigured slots transmit `"00000000"` (zeroed alpha channel), whereas configured filaments use `"RRGGBBAA"` with `"FF"` alpha (e.g., `"FF0000FF"`).
 

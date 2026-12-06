@@ -691,7 +691,9 @@ where
     ///   any of its inputs `247..=255`).
     /// * `slot_id`: Slot within the unit (`0..=3`, `0` on AMS-HT), or `0` for an external spool.
     /// * `filament` / `details`: what to store; see [`FilamentSpec`] and
-    ///   [`TrayFilamentDetails`].
+    ///   [`TrayFilamentDetails`]. For a plain material, `DryingMaterial::generic_filament().spec()`
+    ///   ([`DryingMaterial`](crate::types::DryingMaterial)) gives the generic preset BambuStudio
+    ///   writes, so the preset code needn't be guessed.
     ///
     /// **External-spool addressing cheat-sheet.** This command (`ams_filament_setting`) uses
     /// different `ams_id`/`tray_id` external-spool addressing than `extrusion_cali_sel`

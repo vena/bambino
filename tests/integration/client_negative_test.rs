@@ -2025,6 +2025,36 @@ async fn test_set_tray_filament_wire_payload() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// A generic preset's spec publishes the short code, material and window, and no `setting_id`.
+#[tokio::test]
+async fn test_set_tray_filament_generic_preset_wire_payload() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_filament_setting");
+            assert_eq!(json["print"]["tray_info_idx"], "GFL99");
+            assert_eq!(json["print"]["tray_type"], "PLA");
+            assert_eq!(json["print"]["nozzle_temp_min"], 190);
+            assert_eq!(json["print"]["nozzle_temp_max"], 240);
+            assert!(json["print"].get("setting_id").is_none());
+        })
+        .await;
+
+    client
+        .set_tray_filament(
+            0,
+            0,
+            DryingMaterial::Pla.generic_filament().spec(),
+            TrayFilamentDetails::default(),
+        )
+        .await
+        .expect("generic PLA");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// Ext-L (`254`) is accepted only on a model with two nozzles.
 #[tokio::test]
 async fn test_set_tray_filament_deputy_spool_needs_two_nozzles() {

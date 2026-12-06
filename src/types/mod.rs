@@ -10,7 +10,7 @@ pub mod drying;
 pub mod telemetry;
 pub mod version;
 
-pub use drying::{DEFAULT_COMMAND_COOLING_TEMP, DryingMaterial};
+pub use drying::{DEFAULT_COMMAND_COOLING_TEMP, DryingMaterial, GenericFilament};
 
 pub use control::{
     BuzzerMode, CalibrationOption, FanTarget, LedNode, LightMode, PrintSpeed, PrintStatus,

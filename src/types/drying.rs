@@ -17,6 +17,7 @@
 //! `print_scheduler.py`) and selects the per-unit column the same way
 //! (`temp_key = module_type if module_type in ("n3f", "n3s") else "n3f"`).
 
+use crate::mqtt::commands::FilamentSpec;
 use crate::types::telemetry::AmsUnitModel;
 
 /// A base filament material with vendor-published drying parameters.
@@ -433,6 +434,107 @@ impl DryingMaterial {
     }
 }
 
+/// The generic filament preset BambuStudio writes to a tray for a material.
+///
+/// Returned by [`DryingMaterial::generic_filament`]. It carries what `ams_filament_setting`
+/// needs to describe a tray whose filament is a plain material rather than a branded one.
+///
+/// **No `setting_id`, deliberately.** BambuStudio's "Generic X @BBL ..." profiles carry a
+/// model- and nozzle-specific `setting_id` (Generic PLA is `GFSL99_04` for "@BBL A1",
+/// `GFSL99_10` for "@BBL P1P" and `GFSL99_05` for "@BBL A1 0.2 nozzle"), which would need a
+/// per-model, per-nozzle table that changes every Studio release. The firmware accepts the key's
+/// absence (see [`TrayFilamentDetails::setting_id`](crate::mqtt::commands::TrayFilamentDetails::setting_id)),
+/// so [`spec`](Self::spec) plus default details omits it.
+///
+/// The preset code and nozzle window do **not** vary by model or nozzle: the machine-specific
+/// profiles inherit them unchanged from the `Generic X @base` profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GenericFilament {
+    /// Short-format preset code (`tray_info_idx`), e.g. `"GFL99"`.
+    pub preset: &'static str,
+    /// Material string (`tray_type`), e.g. `"PLA"`.
+    pub material: &'static str,
+    /// Minimum nozzle temperature, °C.
+    pub nozzle_temp_min: u32,
+    /// Maximum nozzle temperature, °C.
+    pub nozzle_temp_max: u32,
+}
+
+impl GenericFilament {
+    /// The [`FilamentSpec`] that `PrinterClient::set_tray_filament` takes for this preset.
+    #[must_use]
+    pub const fn spec(&self) -> FilamentSpec<'static> {
+        FilamentSpec {
+            preset: self.preset,
+            material: self.material,
+            nozzle_temp_min: self.nozzle_temp_min,
+            nozzle_temp_max: self.nozzle_temp_max,
+        }
+    }
+}
+
+impl From<GenericFilament> for FilamentSpec<'static> {
+    fn from(generic: GenericFilament) -> Self {
+        generic.spec()
+    }
+}
+
+/// The generic presets, in [`DryingMaterial`] declaration order, so a material's row is
+/// `GENERIC[material as usize]` (pinned by a test).
+///
+/// Transcribed from BambuStudio `resources/profiles/BBL/filament/Generic <X> @base.json`
+/// (`filament_id`), with `filament_type` and `nozzle_temperature_range_low`/`_high` resolved
+/// through `inherits` to `fdm_filament_<type>.json`.
+const GENERIC: [GenericFilament; 17] = {
+    const fn row(
+        preset: &'static str,
+        material: &'static str,
+        nozzle_temp_min: u32,
+        nozzle_temp_max: u32,
+    ) -> GenericFilament {
+        GenericFilament {
+            preset,
+            material,
+            nozzle_temp_min,
+            nozzle_temp_max,
+        }
+    }
+    [
+        row("GFL99", "PLA", 190, 240),
+        row("GFG99", "PETG", 220, 270),
+        row("GFG97", "PCTG", 240, 270),
+        row("GFB99", "ABS", 240, 280),
+        row("GFB98", "ASA", 240, 280),
+        row("GFS98", "HIPS", 220, 270),
+        row("GFC99", "PC", 260, 290),
+        row("GFN99", "PA", 240, 280),
+        row("GFS99", "PVA", 190, 240),
+        row("GFS97", "BVOH", 190, 240),
+        row("GFU99", "TPU", 200, 250),
+        row("GFP97", "PP", 220, 250),
+        row("GFP99", "PE", 175, 220),
+        row("GFR98", "PHA", 190, 240),
+        row("GFR99", "EVA", 175, 220),
+        // Studio has no plain "Generic PPA"; this is "Generic PPA-CF" (PPA-GF is GFN96).
+        row("GFN97", "PPA-CF", 280, 320),
+        row("GFT97", "PPS", 300, 340),
+    ]
+};
+
+impl DryingMaterial {
+    /// The generic filament preset BambuStudio writes to a tray of this material.
+    ///
+    /// Use `generic_filament().spec()` as the [`FilamentSpec`] for `PrinterClient::set_tray_filament`
+    /// instead of guessing a preset code. See [`GenericFilament`] for why there is no `setting_id`.
+    ///
+    /// [`Ppa`](Self::Ppa) resolves to "Generic PPA-CF" (`GFN97`, material `"PPA-CF"`), the only
+    /// generic PPA profile BambuStudio ships.
+    #[must_use]
+    pub const fn generic_filament(self) -> GenericFilament {
+        GENERIC[self as usize]
+    }
+}
+
 impl core::fmt::Display for DryingMaterial {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str(self.wire_name())
@@ -753,5 +855,77 @@ mod tests {
     #[test]
     fn test_display_is_the_wire_name() {
         assert_eq!(DryingMaterial::Petg.to_string(), "PETG");
+    }
+
+    /// `GENERIC` is indexed by `material as usize`: every material resolves to a distinct row,
+    /// and no row has an inverted or empty nozzle window.
+    #[test]
+    fn test_generic_table_covers_every_material() {
+        assert_eq!(GENERIC.len(), DryingMaterial::all().len());
+        for (i, material) in DryingMaterial::all().iter().enumerate() {
+            assert_eq!(*material as usize, i);
+            let generic = material.generic_filament();
+            assert!(generic.preset.starts_with("GF") && generic.preset.len() == 5);
+            assert!(
+                generic.nozzle_temp_min > 0 && generic.nozzle_temp_min < generic.nozzle_temp_max
+            );
+            // The material string is the wire name, except PPA, which Studio ships as PPA-CF.
+            if *material != DryingMaterial::Ppa {
+                assert_eq!(generic.material, material.wire_name(), "{material:?}");
+            }
+            for other in &DryingMaterial::all()[i + 1..] {
+                assert_ne!(generic.preset, other.generic_filament().preset);
+            }
+        }
+    }
+
+    /// Spot rows from BambuStudio's `Generic <X> @base.json` profiles.
+    #[test]
+    fn test_generic_filament_values() {
+        let pla = DryingMaterial::Pla.generic_filament();
+        assert_eq!(
+            (
+                pla.preset,
+                pla.material,
+                pla.nozzle_temp_min,
+                pla.nozzle_temp_max
+            ),
+            ("GFL99", "PLA", 190, 240)
+        );
+        let petg = DryingMaterial::Petg.generic_filament();
+        assert_eq!(
+            (petg.preset, petg.nozzle_temp_min, petg.nozzle_temp_max),
+            ("GFG99", 220, 270)
+        );
+        let ppa = DryingMaterial::Ppa.generic_filament();
+        assert_eq!(
+            (
+                ppa.preset,
+                ppa.material,
+                ppa.nozzle_temp_min,
+                ppa.nozzle_temp_max
+            ),
+            ("GFN97", "PPA-CF", 280, 320)
+        );
+        let pps = DryingMaterial::Pps.generic_filament();
+        assert_eq!((pps.preset, pps.nozzle_temp_max), ("GFT97", 340));
+    }
+
+    #[test]
+    fn test_generic_filament_spec_carries_every_field() {
+        let spec = DryingMaterial::Tpu.generic_filament().spec();
+        assert_eq!(
+            spec,
+            FilamentSpec {
+                preset: "GFU99",
+                material: "TPU",
+                nozzle_temp_min: 200,
+                nozzle_temp_max: 250,
+            }
+        );
+        assert_eq!(
+            FilamentSpec::from(DryingMaterial::Tpu.generic_filament()),
+            spec
+        );
     }
 }
