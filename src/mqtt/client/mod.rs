@@ -240,14 +240,25 @@ pub fn echo_key(payload: &[u8]) -> Option<EchoKey> {
 /// zombie", never to a hang. Also absent, with *negative* P1S evidence from the 2026-10-07
 /// `ack-probe` run: `xcam_control_set`, `set_door_stat` and `print_cache_set` drew no reply
 /// in a 5s window while `push_status` kept arriving (#616, #617, #619). The P1S has none of
-/// those features, so a supporting model may still answer; re-run there before adding them.
+/// those features, so a supporting model may still answer; re-run there, or find BambuStudio's
+/// reply matcher for them, before adding them.
 ///
-/// To add a further command, run `bambino-cli ack-probe` against real hardware and cite its
-/// report: it publishes the command with a known `sequence_id` and records whether a response
-/// echoing that exact ID arrives, which is the only evidence that distinguishes a real ack from
-/// the background `push_status` stream. Do not add an entry on the strength of a payload's
-/// *shape* alone. The P1S run above does not generalize to other models either — re-run it on
-/// the model in question before assuming a command behaves the same there.
+/// To add a further command, cite either kind of evidence that the printer echoes the request's
+/// `sequence_id`:
+///
+/// - **A `bambino-cli ack-probe` report from real hardware.** It publishes the command with a
+///   known `sequence_id` and records whether a response echoing that exact ID arrives, which
+///   tells a real ack apart from the background `push_status` stream. A run on one model does not
+///   generalize: the P1S runs above say nothing about another model's firmware.
+/// - **BambuStudio source that matches the command's reply by its echoed `sequence_id`**, cited
+///   by file and function: for example a `DevCtrlToken` built for the request
+///   (`DevCtrlToken::MatchesReply`, `DevCtrlToken.cpp`), or a parser that compares the reply's
+///   `sequence_id` with the one it sent. This is sufficient on its own. BambuStudio is the
+///   vendor's client and authoritative for the wire, and for hardware nobody here owns it is the
+///   only evidence there is. Other upstreams count as `.claude/skills/backlog/evidence.md` says.
+///
+/// Do not add an entry on the strength of a payload's *shape* alone: a reply that carries a
+/// `sequence_id` field proves nothing until something shows it echoes the request's.
 const ACK_CORRELATED_COMMANDS: &[&str] = {
     use crate::diagnostics::kprofile::{
         ExtrusionCaliGetRequest, ExtrusionCaliSelRequest, ExtrusionCaliSetRequest,
