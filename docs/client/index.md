@@ -1703,7 +1703,25 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Sends a `get_version` command and waits for the response, buffering any
   telemetry messages that arrive in the interim. Wrap in a platform-specific
-  timeout if you need a shorter deadline than the command timeout.
+  timeout if you need a shorter deadline than the command timeout. An event loop
+  that must not block uses [`request_version()`](#printerclient) instead.
+
+  # Errors
+
+  [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply arrives; [`Error::Serialization`](../error/index.md#error) when the reply matches
+  the request but doesn't parse (issue #52).
+
+- <span id="superprinterclient-request-version"></span>`async fn request_version(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends a `get_version` command without waiting, returning the handle that names it.
+
+  The reply arrives from [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
+  message. Decode the message with [`VersionInfo::from_reply`](../types/version/index.md#versioninfo). The event's
+  [`CommandOutcome`](command/index.md#commandoutcome) is not the answer: a `get_version` reply carries
+  no `result`, so it reads as [`NoVerdict`](command/index.md#commandoutcome).
+
+  The firmware version cache is updated when the reply is read by `poll_telemetry()`.
 
 - <span id="superprinterclient-get-k-profiles"></span>`async fn get_k_profiles(&mut self, filament_id: Option<&str>, nozzle_diameter: Option<&str>) -> Result<ExtrusionCaliGetResponse, Error>` — [`ExtrusionCaliGetResponse`](../diagnostics/kprofile/index.md#extrusioncaligetresponse), [`Error`](../error/index.md#error)
 
@@ -1725,6 +1743,27 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   bypass this wrapper and hand-manage the priming quirk through
   [`set_k_profile_primed()`](#printerclient), forfeiting the automatic priming
   this method exists to guarantee.
+
+  An event loop that must not block uses
+  [`request_k_profiles()`](#printerclient) instead.
+
+  # Errors
+
+  [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply arrives; [`Error::Serialization`](../error/index.md#error) when the reply matches
+  the request but doesn't parse.
+
+- <span id="superprinterclient-request-k-profiles"></span>`async fn request_k_profiles(&mut self, filament_id: Option<&str>, nozzle_diameter: Option<&str>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends an `extrusion_cali_get` command without waiting, returning the handle that names it.
+
+  Takes the same arguments as [`get_k_profiles()`](#printerclient) and primes the
+  firmware the same way: on the first call after connection, a priming request goes out
+  first, with no handle. It carries no echo key, so the prime's lost answer cannot arm
+  write-zombie detection (#718); the handle returned is the real request's.
+
+  The reply arrives from [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
+  message. Decode the message with [`ExtrusionCaliGetResponse::from_reply`](../diagnostics/kprofile/index.md#extrusioncaligetresponse).
 
 - <span id="superprinterclient-set-k-profile-primed"></span>`fn set_k_profile_primed(&mut self, primed: bool)`
 
@@ -2959,6 +2998,24 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply with this request's `sequence_id` arrives within
     [`set_command_timeout`](#printerclient).
 
+- <span id="superprinterclient-request-auto-nozzle-mapping"></span>`async fn request_auto_nozzle_mapping(&mut self, job: &PrintJobConfig, plate: &PlateFilaments, filament_sequence: &[u32], ams: &AmsMappingResult) -> Result<Option<CommandHandle>, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the `get_auto_nozzle_mapping` request without waiting, returning the handle that names it.
+
+  Takes the same arguments as
+  [`get_auto_nozzle_mapping()`](#printerclient) and builds the same request.
+  `Ok(None)` when that method would send nothing.
+
+  The reply arrives from [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
+  message. Decode the message with [`AutoNozzleMappingReply::from_reply`](../mqtt/commands/print_job/index.md#autonozzlemappingreply), then
+  [`into_mapping()`](../mqtt/commands/print_job/index.md#autonozzlemappingreply) for the verdict. The event's
+  [`CommandOutcome`](command/index.md#commandoutcome) is not that verdict.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) when this printer has no nozzle rack. Nothing is sent.
+
 - <span id="superprinterclient-set-prompt-sound"></span>`async fn set_prompt_sound(&mut self, enable: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Turns prompt notification sounds on or off.
@@ -3377,7 +3434,23 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26; [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply
-  arrives; [`Error::ProtocolViolation`](../error/index.md#error) for a refusal or a reply that isn't a query result.
+  arrives; [`Error::ProtocolViolation`](../error/index.md#error) for a refusal or a reply that isn't a query result;
+  [`Error::Serialization`](../error/index.md#error) for a reply to this request that doesn't parse.
+
+- <span id="superprinterclient-request-refill-query"></span>`async fn request_refill_query(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_query`](#printerclient) request without waiting, returning the handle that names it.
+
+  The reply arrives from [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
+  message. Decode the message with [`RefillReply::from_reply`](../mqtt/commands/ams/index.md#refillreply), then
+  [`query_verdict()`](../mqtt/commands/ams/index.md#refillreply). The event's
+  [`CommandOutcome`](command/index.md#commandoutcome) is not the verdict: the reply carries an integer
+  `result`, which the outcome decoder doesn't read.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26.
 
 - <span id="superprinterclient-refill-query-next"></span>`async fn refill_query_next(&mut self, to: RefillSlot) -> Result<RefillQueryResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillQueryResult`](../mqtt/commands/ams/index.md#refillqueryresult), [`Error`](../error/index.md#error)
 
@@ -3387,6 +3460,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   As [`refill_query`](#printerclient), plus [`Error::InvalidArgument`](../error/index.md#error) for a slot that
   isn't an AMS slot or external spool; nothing is published then.
+
+- <span id="superprinterclient-request-refill-query-next"></span>`async fn request_refill_query_next(&mut self, to: RefillSlot) -> Result<CommandHandle, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_query_next`](#printerclient) request without waiting, returning the handle that names it.
+
+  Decode the reply as [`request_refill_query`](#printerclient) says.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26, [`Error::InvalidArgument`](../error/index.md#error) for a
+  slot that isn't an AMS slot or external spool.
 
 - <span id="superprinterclient-refill-edit"></span>`async fn refill_edit(&mut self, slot: RefillSlot, to_slot: RefillSlot, as_head: bool) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
 
@@ -3403,6 +3487,21 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   As [`refill_query_next`](#printerclient).
 
+- <span id="superprinterclient-request-refill-edit"></span>`async fn request_refill_edit(&mut self, slot: RefillSlot, to_slot: RefillSlot, as_head: bool) -> Result<CommandHandle, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_edit`](#printerclient) request without waiting, returning the handle that names it.
+
+  The reply arrives from [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) carrying this handle and the
+  message. Decode the message with [`RefillReply::from_reply`](../mqtt/commands/ams/index.md#refillreply), then
+  [`verdict()`](../mqtt/commands/ams/index.md#refillreply). The event's
+  [`CommandOutcome`](command/index.md#commandoutcome) is not the verdict: the reply carries an integer
+  `result`, which the outcome decoder doesn't read.
+
+  # Errors
+
+  As [`request_refill_query_next`](#printerclient).
+
 - <span id="superprinterclient-refill-create-group"></span>`async fn refill_create_group(&mut self, head: RefillSlot, members: &[RefillSlot]) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
 
   Creates a refill group headed by `head`, with `members` after it.
@@ -3414,6 +3513,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   As [`refill_edit`](#printerclient).
 
+- <span id="superprinterclient-request-refill-create-group"></span>`async fn request_refill_create_group(&mut self, head: RefillSlot, members: &[RefillSlot]) -> Result<CommandHandle, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_create_group`](#printerclient) request without waiting, returning the handle that names it.
+
+  Decode the reply as [`request_refill_edit`](#printerclient) says.
+
+  # Errors
+
+  As [`request_refill_edit`](#printerclient).
+
 - <span id="superprinterclient-refill-remove"></span>`async fn refill_remove(&mut self, slot: RefillSlot) -> Result<RefillResult, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
 
   Unlinks `slot` from its refill group.
@@ -3421,6 +3530,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   As [`refill_edit`](#printerclient).
+
+- <span id="superprinterclient-request-refill-remove"></span>`async fn request_refill_remove(&mut self, slot: RefillSlot) -> Result<CommandHandle, Error>` — [`RefillSlot`](../types/telemetry/refill/index.md#refillslot), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_remove`](#printerclient) request without waiting, returning the handle that names it.
+
+  Decode the reply as [`request_refill_edit`](#printerclient) says.
+
+  # Errors
+
+  As [`request_refill_edit`](#printerclient).
 
 - <span id="superprinterclient-refill-reset"></span>`async fn refill_reset(&mut self, group_tag: &str) -> Result<RefillResult, Error>` — [`RefillResult`](../mqtt/commands/ams/index.md#refillresult), [`Error`](../error/index.md#error)
 
@@ -3434,6 +3553,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) for an empty `group_tag` (BambuStudio refuses it too); otherwise as
   [`refill_query`](#printerclient).
+
+- <span id="superprinterclient-request-refill-reset"></span>`async fn request_refill_reset(&mut self, group_tag: &str) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Sends the [`refill_reset`](#printerclient) request without waiting, returning the handle that names it.
+
+  Decode the reply as [`request_refill_edit`](#printerclient) says.
+
+  # Errors
+
+  [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26, [`Error::InvalidArgument`](../error/index.md#error) for an
+  empty `group_tag`.
 
 - <span id="superprinterclient-attach-ftps"></span>`async fn attach_ftps(&mut self, ftps_client: FtpsClient<FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer>)` — [`FtpsClient`](../ftps/client/index.md#ftpsclient)
 

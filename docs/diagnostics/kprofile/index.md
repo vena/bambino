@@ -233,6 +233,24 @@ JSON response wrapper containing the printer's stored calibration profile databa
 
   The `print` namespace envelope wrapping the returned calibration data.
 
+#### Implementations
+
+- <span id="extrusioncaligetresponse-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../../error/index.md#error)
+
+  Reads an `extrusion_cali_get` reply out of a report-topic payload.
+
+  Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one alike. Single-nozzle firmware omits `nozzle_diameter` per
+  entry and sets it only on the envelope, so each entry missing one is filled from the
+  envelope (see [`KProfileEntry::nozzle_diameter`](#kprofileentry)).
+
+  - `None`: the payload is not an `extrusion_cali_get` reply (another or no `command`, or
+    not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names `extrusion_cali_get` but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+
 #### Trait Implementations
 
 ##### `impl Clone for ExtrusionCaliGetResponse`

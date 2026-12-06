@@ -4329,6 +4329,20 @@ Typed response from a `get_version` command containing all expansion bus modules
 
 #### Implementations
 
+- <span id="versioninfo-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../error/index.md#error)
+
+  Reads a `get_version` reply out of a report-topic payload.
+
+  Reads the fields under `info`, falling back to the top level, which is where the reply
+  sits on the wire. Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one (a reply to another client's request) alike.
+
+  - `None`: the payload is not a `get_version` reply (another or no `command`, or not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names `get_version` but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+
 - <span id="versioninfo-module"></span>`fn module(&self, name: &str) -> Option<&VersionModule>` — [`VersionModule`](version/index.md#versionmodule)
 
   The module named `name` (e.g. [`OTA_MODULE_NAME`](version/index.md#ota-module-name), `"esp32"`, `"mc"`), if reported.

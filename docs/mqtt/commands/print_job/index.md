@@ -192,6 +192,32 @@ BambuStudio's `ParseAutoNozzleMapping` also reads `detail`, which is left out he
 
 #### Implementations
 
+- <span id="autonozzlemappingreply-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../../../error/index.md#error)
+
+  Reads a `get_auto_nozzle_mapping` reply out of a report-topic payload.
+
+  Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one alike.
+
+  - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+  Turn the reply into the mapping with [`into_mapping`](#autonozzlemappingreply).
+
+- <span id="autonozzlemappingreply-into-mapping"></span>`fn into_mapping(self) -> Result<Option<Vec<i32>>, Error>` — [`Error`](../../../error/index.md#error)
+
+  Decides what the printer's answer means for the job: the nozzle position of each filament index, or no mapping.
+
+  `Ok(None)` for a reply with no `mapping` or an empty one, logged at `warn`: the job then
+  goes without one.
+
+  # Errors
+
+  [`Error::ProtocolViolation`](../../../error/index.md#error) when the printer answers `result` `"fail"` or `"failed"`,
+  carrying its `reason` and `errno`.
+
 - <span id="autonozzlemappingreply-is-failure"></span>`fn is_failure(&self) -> bool`
 
   Whether `result` is one of the refusals BambuStudio blocks Send on, `"fail"` or `"failed"`.
@@ -1300,9 +1326,11 @@ type AutoNozzleMappingRequest = super::Print<AutoNozzleMappingPayload>;
 
 Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE].
 
-Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. Not in
-`ACK_CORRELATED_COMMANDS`: its reply is the answer, matched by `sequence_id` in
-[`PrinterClient::get_auto_nozzle_mapping`](../../../client/index.md#printerclient).
+Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. In
+`ACK_CORRELATED_COMMANDS` on BambuStudio's reply matching alone. The reply is the answer:
+decode it with [`AutoNozzleMappingReply::from_reply`](#autonozzlemappingreply), not the event's outcome.
+[`PrinterClient::get_auto_nozzle_mapping`](../../../client/index.md#printerclient)
+matches it by `sequence_id`.
 
 ### `ProjectFileRequest`
 

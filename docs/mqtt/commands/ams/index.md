@@ -1125,6 +1125,39 @@ The `print` object of a `refill` reply.
 
 #### Implementations
 
+- <span id="refillreply-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../../../error/index.md#error)
+
+  Reads a `refill` reply out of a report-topic payload.
+
+  Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one alike. The event's `CommandOutcome` is not this reply's
+  verdict: `result` is an integer, which the outcome decoder doesn't read. Decide with
+  [`verdict`](#refillreply) or [`query_verdict`](#refillreply).
+
+  - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+
+- <span id="refillreply-verdict"></span>`fn verdict(&self) -> Result<RefillResult, Error>` — [`RefillResult`](#refillresult), [`Error`](../../../error/index.md#error)
+
+  Decodes an edit reply's `result`, failing for a refusal or a code BambuStudio doesn't know.
+
+  # Errors
+
+  [`Error::ProtocolViolation`](../../../error/index.md#error) for a refusal, an unknown code or a reply with no integer
+  `result`.
+
+- <span id="refillreply-query-verdict"></span>`fn query_verdict(&self) -> Result<RefillQueryResult, Error>` — [`RefillQueryResult`](#refillqueryresult), [`Error`](../../../error/index.md#error)
+
+  Decodes a query reply, refusing a failed one or one that doesn't answer a query.
+
+  # Errors
+
+  As [`verdict`](#refillreply), plus [`Error::ProtocolViolation`](../../../error/index.md#error) when the reply isn't a
+  query result (its `refill_command` isn't `5` or `6`).
+
 - <span id="refillreply-result-code"></span>`fn result_code(&self) -> Option<RefillResult>` — [`RefillResult`](#refillresult)
 
   The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
@@ -1838,10 +1871,11 @@ type RefillRequest = super::Print<RefillPayload>;
 Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
 
 Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
-sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
-reply carries an integer `result`, not `"success"`, and is the answer, matched by
-`sequence_id` in [`PrinterClient::refill_query`](../../../client/index.md#printerclient).
-Wire framing is unverified on hardware.
+sends it, and no request or reply was ever captured. In `ACK_CORRELATED_COMMANDS`, on
+BambuStudio's reply matching alone. The reply carries an integer `result`, not `"success"`,
+so it is the answer: decode it with [`RefillReply::from_reply`](#refillreply), not the event's outcome.
+[`PrinterClient::refill_query`](../../../client/index.md#printerclient) matches it by
+`sequence_id`. Wire framing is unverified on hardware.
 
 ### `SetFilamentWeightRequest`
 

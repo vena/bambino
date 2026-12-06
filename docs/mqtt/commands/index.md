@@ -537,6 +537,39 @@ The `print` object of a `refill` reply.
 
 #### Implementations
 
+- <span id="refillreply-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../../error/index.md#error)
+
+  Reads a `refill` reply out of a report-topic payload.
+
+  Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one alike. The event's `CommandOutcome` is not this reply's
+  verdict: `result` is an integer, which the outcome decoder doesn't read. Decide with
+  [`verdict`](ams/index.md#refillreply) or [`query_verdict`](ams/index.md#refillreply).
+
+  - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+
+- <span id="refillreply-verdict"></span>`fn verdict(&self) -> Result<RefillResult, Error>` — [`RefillResult`](ams/index.md#refillresult), [`Error`](../../error/index.md#error)
+
+  Decodes an edit reply's `result`, failing for a refusal or a code BambuStudio doesn't know.
+
+  # Errors
+
+  [`Error::ProtocolViolation`](../../error/index.md#error) for a refusal, an unknown code or a reply with no integer
+  `result`.
+
+- <span id="refillreply-query-verdict"></span>`fn query_verdict(&self) -> Result<RefillQueryResult, Error>` — [`RefillQueryResult`](ams/index.md#refillqueryresult), [`Error`](../../error/index.md#error)
+
+  Decodes a query reply, refusing a failed one or one that doesn't answer a query.
+
+  # Errors
+
+  As [`verdict`](ams/index.md#refillreply), plus [`Error::ProtocolViolation`](../../error/index.md#error) when the reply isn't a
+  query result (its `refill_command` isn't `5` or `6`).
+
 - <span id="refillreply-result-code"></span>`fn result_code(&self) -> Option<RefillResult>` — [`RefillResult`](ams/index.md#refillresult)
 
   The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
@@ -844,6 +877,32 @@ BambuStudio's `ParseAutoNozzleMapping` also reads `detail`, which is left out he
   The nozzle position of each filament index; absent on a refusal.
 
 #### Implementations
+
+- <span id="autonozzlemappingreply-from-reply"></span>`fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>>` — [`Error`](../../error/index.md#error)
+
+  Reads a `get_auto_nozzle_mapping` reply out of a report-topic payload.
+
+  Works on the payload of a `TelemetryEvent::Command` message and of a
+  `TelemetryEvent::Unknown` one alike.
+
+  - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+  - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+  - `Some(Ok(_))`: parsed.
+
+  The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+  Turn the reply into the mapping with [`into_mapping`](print_job/index.md#autonozzlemappingreply).
+
+- <span id="autonozzlemappingreply-into-mapping"></span>`fn into_mapping(self) -> Result<Option<Vec<i32>>, Error>` — [`Error`](../../error/index.md#error)
+
+  Decides what the printer's answer means for the job: the nozzle position of each filament index, or no mapping.
+
+  `Ok(None)` for a reply with no `mapping` or an empty one, logged at `warn`: the job then
+  goes without one.
+
+  # Errors
+
+  [`Error::ProtocolViolation`](../../error/index.md#error) when the printer answers `result` `"fail"` or `"failed"`,
+  carrying its `reason` and `errno`.
 
 - <span id="autonozzlemappingreply-is-failure"></span>`fn is_failure(&self) -> bool`
 
@@ -3634,10 +3693,11 @@ type RefillRequest = super::Print<RefillPayload>;
 Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
 
 Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
-sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
-reply carries an integer `result`, not `"success"`, and is the answer, matched by
-`sequence_id` in [`PrinterClient::refill_query`](../../client/index.md#printerclient).
-Wire framing is unverified on hardware.
+sends it, and no request or reply was ever captured. In `ACK_CORRELATED_COMMANDS`, on
+BambuStudio's reply matching alone. The reply carries an integer `result`, not `"success"`,
+so it is the answer: decode it with [`RefillReply::from_reply`](ams/index.md#refillreply), not the event's outcome.
+[`PrinterClient::refill_query`](../../client/index.md#printerclient) matches it by
+`sequence_id`. Wire framing is unverified on hardware.
 
 ### `SetFilamentWeightRequest`
 
@@ -3906,9 +3966,11 @@ type AutoNozzleMappingRequest = super::Print<AutoNozzleMappingPayload>;
 
 Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE].
 
-Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. Not in
-`ACK_CORRELATED_COMMANDS`: its reply is the answer, matched by `sequence_id` in
-[`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient).
+Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. In
+`ACK_CORRELATED_COMMANDS` on BambuStudio's reply matching alone. The reply is the answer:
+decode it with [`AutoNozzleMappingReply::from_reply`](print_job/index.md#autonozzlemappingreply), not the event's outcome.
+[`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+matches it by `sequence_id`.
 
 ### `ProjectFileRequest`
 
