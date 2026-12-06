@@ -235,7 +235,9 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 ```rust
 enum MappingNozzles<'a> {
     Single,
-    Dual,
+    Dual {
+        filament_switch: Option<bool>,
+    },
     DirectRack(RackMapping<'a>),
 }
 ```
@@ -260,13 +262,14 @@ Build it with [`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles).
 
 #### Implementations
 
-- <span id="mappingnozzles-for-model"></span>`fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>) -> Self` — [`NozzleLayout`](../quirks/index.md#nozzlelayout), [`NozzleCollection`](../types/telemetry/device/index.md#nozzlecollection)
+- <span id="mappingnozzles-for-model"></span>`fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>, filament_switch: Option<bool>) -> Self` — [`NozzleLayout`](../quirks/index.md#nozzlelayout), [`NozzleCollection`](../types/telemetry/device/index.md#nozzlecollection)
 
-  The arrangement for a model's `layout` and its cached `device.nozzle` telemetry.
+  The arrangement for a model's `layout` and its cached `device.nozzle` and Filament Track Switch telemetry.
 
   A rack with no fixed hotend is [`DirectRack`](auto_map/index.md#mappingnozzles), BambuStudio's
   `DevNozzleRack::IsDirectConnectedRack`; the H2C's rack keeps its fixed hotend and maps as
-  [`Dual`](auto_map/index.md#mappingnozzles). `nozzles` is read only for a direct rack.
+  [`Dual`](auto_map/index.md#mappingnozzles). `nozzles` is read only for a direct rack, and `filament_switch`
+  only for [`Dual`](auto_map/index.md#mappingnozzles).
 
 #### Trait Implementations
 
@@ -279,6 +282,67 @@ Build it with [`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles).
 ##### `impl Debug for MappingNozzles<'a>`
 
 - <span id="mappingnozzles-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+### `LoadExtruderRequirement`
+
+```rust
+enum LoadExtruderRequirement {
+    Derived,
+    Required,
+    SwitchNotSetUp,
+    Unknown,
+}
+```
+
+What a filament load needs as its `extruder_id`, from the Filament Track Switch's state.
+
+Returned by
+[`PrinterClient::load_extruder_requirement`](../client/index.md#printerclient).
+It applies to every load address, external spools included, and never to an unload.
+
+#### Variants
+
+- **`Derived`**
+
+  No Filament Track Switch is installed. The firmware derives the hotend from the AMS's
+  own extruder binding, so pass `extruder_id: None`.
+
+- **`Required`**
+
+  A switch is installed and set up, and any AMS can reach either hotend through it.
+  The firmware discards a load that does not name the hotend, so pass `Some(0)`
+  (right/main) or `Some(1)` (left/deputy).
+
+- **`SwitchNotSetUp`**
+
+  A switch is installed, but at least one AMS is not bound to one of its inlets.
+  
+  The firmware cannot route a load until the switch is set up on the printer, so every
+  load is refused. This mirrors BambuStudio, which refuses with "The Filament Track
+  Switch has not been setup. Please setup on printer."
+
+- **`Unknown`**
+
+  Not known yet. No `print.aux` has been seen, or a switch is reported but no AMS
+  report has arrived. Poll telemetry and ask again.
+
+#### Trait Implementations
+
+##### `impl Clone for LoadExtruderRequirement`
+
+- <span id="loadextruderrequirement-clone"></span>`fn clone(&self) -> LoadExtruderRequirement` — [`LoadExtruderRequirement`](#loadextruderrequirement)
+
+##### `impl Copy for LoadExtruderRequirement`
+
+##### `impl Debug for LoadExtruderRequirement`
+
+- <span id="loadextruderrequirement-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for LoadExtruderRequirement`
+
+##### `impl PartialEq for LoadExtruderRequirement`
+
+- <span id="loadextruderrequirement-partialeq-eq"></span>`fn eq(&self, other: &LoadExtruderRequirement) -> bool` — [`LoadExtruderRequirement`](#loadextruderrequirement)
 
 ### `AmsEntryKind`
 

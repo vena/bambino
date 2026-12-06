@@ -816,8 +816,10 @@ Modular standard expansion unit managing up to 4 physical spool slots.
   Track Switch is installed, this is the only way to recover which physical nozzle the unit
   actually feeds. That matters beyond display: BambuStudio uses the resolved inlet to pick
   the K-profile for the feeding nozzle. Note `extruder_assignment` collapses `0xE` into
-  `None` and cannot distinguish "uninitialized" from "routed through a switch", so a caller
-  wanting that distinction must consult this method as well.
+  `None` and cannot distinguish "uninitialized" from "routed through a switch". This method
+  cannot either: an uninitialized unit's `0` reads as In-B. Check that a switch is installed
+  (`PrinterTelemetry::filament_switch_installed`)
+  before trusting the inlet.
 
   The field is four bits, not the two this crate documented before BUG-136 — a 2-bit read
   aliases values 4–15 into 0–3 and reports a valid inlet for a unit that has none.
@@ -830,11 +832,13 @@ Modular standard expansion unit managing up to 4 physical spool slots.
 
   True when this unit reports `0xE` ("not wired to a fixed extruder") in bits 8–11.
 
-  Distinguishes the two cases [`extruder_assignment`](ams/index.md#amsunit) folds into
-  `None`: a unit routed through a Filament Track Switch, versus one whose assignment the
-  firmware simply has not initialized. Pair with
-  [`filament_switch_inlet`](ams/index.md#amsunit) to tell them apart — an unbound
-  `bind_switch_in` alongside `0xE` means uninitialized.
+  It covers both cases that [`extruder_assignment`](ams/index.md#amsunit) folds into
+  `None`: a unit routed through a Filament Track Switch, and one whose assignment the
+  firmware has not initialized. The unit alone cannot tell them apart, because
+  `bind_switch_in` `0` decodes as [`FilamentSwitchInlet::InB`](ams/index.md#filamentswitchinlet). Whether a switch is
+  installed is `print.aux` bit 29
+  (`PrinterTelemetry::filament_switch_installed`),
+  which BambuStudio's `ParseAmsInfo` checks before it reads the inlet.
 
 - <span id="amsunit-dry-sub-status"></span>`fn dry_sub_status(&self) -> Option<AmsDrySubStatus>` — [`AmsDrySubStatus`](ams/index.md#amsdrysubstatus)
 
@@ -3901,6 +3905,13 @@ raw field and re-implementing the decode:
 
   `None` when the frame carries no `aux` (or an empty one), as BambuStudio leaves its
   presence flag untouched then. Distinct from `Some(false)`, a reported absence.
+
+- <span id="printertelemetry-filament-switch-installed"></span>`fn filament_switch_installed(&self) -> Option<bool>`
+
+  Whether this frame's `aux` bit 29 reports a Filament Track Switch installed (BambuStudio `DevFilaSwitch`).
+
+  `None` when the frame carries no `aux` (or an empty one), as BambuStudio leaves its
+  installed flag untouched then. Distinct from `Some(false)`, a reported absence.
 
 - <span id="printertelemetry-is-door-open-from-home-flag"></span>`fn is_door_open_from_home_flag(&self) -> bool`
 

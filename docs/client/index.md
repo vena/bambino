@@ -1345,7 +1345,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   # Errors
 
-  [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to.
+  [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or for a load with
+  `extruder_id` `None` when [`load_extruder_requirement`](#printerclient)
+  is [`Required`](../ams/fila_switch/index.md#loadextruderrequirement). [`Error::InvalidState`](../error/index.md#error) for any load
+  while it is [`SwitchNotSetUp`](../ams/fila_switch/index.md#loadextruderrequirement). Nothing is
+  published in either case.
 
   **A load on the AMS 3P (unit `33`) is accepted, but the printer then asks for the filament
   to be fed in by hand.** BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for `ZMULTI_B`,
@@ -1353,13 +1357,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   unit's unload ends with a hand pull; see
   [`unload_rack_ams_slot`](#printerclient).
 
-  `extruder_id` names the hotend to feed — `Some(0)` for right/main, `Some(1)` for
-  left/deputy. Pass `None` on any printer without a Filament Track Switch, where the
-  firmware derives the hotend from the AMS's own extruder binding and the payload is
-  byte-identical to the pre-FTS form. On a machine *with* a switch (an H2C, for example)
-  every AMS reports its extruder as "not fixed" (`0xE`) and can reach either hotend
-  through the switch, so a `None` here means the firmware has nothing to derive from and
-  **discards the command in silence** — load and unload simply do nothing.
+  `extruder_id` names the hotend a load feeds: `Some(0)` for right/main, `Some(1)` for
+  left/deputy. Ask [`load_extruder_requirement`](#printerclient) which a
+  load needs. Without a Filament Track Switch, pass `None`: the firmware derives the
+  hotend from the AMS's own extruder binding, and the payload is byte-identical to the
+  pre-switch form. With a switch (an H2C, for example) every AMS can reach either hotend,
+  and the firmware **discards a load without `extruder_id` in silence**, so such a load is
+  refused here instead. A load while the requirement is still
+  [`Unknown`](../ams/fila_switch/index.md#loadextruderrequirement) is published as given. An unload
+  (`slot_id` `255`) needs no `extruder_id`: neither BambuStudio nor bambuddy sends one,
+  with or without a switch.
 
 - <span id="superprinterclient-unload-rack-ams-slot"></span>`async fn unload_rack_ams_slot(&mut self, ams_id: u8, slot_id: u8, curr_temp: i32, tar_temp: i32, extruder_id: Option<u8>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -1433,6 +1440,22 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `capabilities().supports_ams_remote_drying()`;
   see there for how the answer is resolved and what has to be polled first.
 
+- <span id="superprinterclient-load-extruder-requirement"></span>`fn load_extruder_requirement(&self) -> LoadExtruderRequirement` — [`LoadExtruderRequirement`](../ams/index.md#loadextruderrequirement)
+
+  Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
+
+  One answer covers every load address, external spools included, since BambuStudio asks
+  for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
+  [`change_filament`](#printerclient) applies this before publishing a load. It is
+  read from `print.aux` bit 29 ([`filament_switch_installed`](#printerclient))
+  and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](../types/telemetry/index.md)),
+  so poll telemetry first. Before either has been seen, the answer is
+  [`Unknown`](../ams/fila_switch/index.md#loadextruderrequirement).
+
+  **Unverified on hardware here.** The `aux` bit and the readiness rule follow
+  BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
+  was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
+
 - <span id="superprinterclient-ams-unit-model"></span>`fn ams_unit_model(&self, ams_id: u8) -> Option<AmsUnitModel>` — [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel)
 
   Looks up the cached [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel) for the unit at `ams_id`, if one has been observed.
@@ -1455,8 +1478,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `mapping2` goes to
   [`PrintJobConfig::with_ams_mapping2`](../mqtt/index.md).
   `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
-  model never maps to its own) and, on an H3C or P3C, `device().nozzle` (which slots each rack
-  hotend reaches) are what it matches against, so poll telemetry first: with none cached,
+  model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
+  an H3C or P3C, `device().nozzle` (which slots each rack hotend reaches) are what it matches
+  against, so poll telemetry first: with none cached,
   every filament is unmatched, which is not an error. The rack path is single-source
   (BambuStudio) and unverified on hardware.
 
@@ -3556,6 +3580,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   `None` until a frame carrying `aux` has been seen — distinct from `Some(false)`, a
   reported absence. Which printers accept the accessory is not recorded.
+
+- <span id="superprinterclient-filament-switch-installed"></span>`fn filament_switch_installed(&self) -> Option<bool>`
+
+  Returns whether a Filament Track Switch is installed, from the last-observed `print.aux` bit 29.
+
+  `None` until a frame carrying `aux` has been seen, which is distinct from `Some(false)`,
+  a reported absence. Whether a load must name its hotend also depends on the AMS units'
+  inlet bindings; ask [`load_extruder_requirement()`](#printerclient).
 
 - <span id="superprinterclient-is-door-open"></span>`fn is_door_open(&self) -> Option<bool>`
 

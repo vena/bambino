@@ -913,6 +913,13 @@ raw field and re-implementing the decode:
   `None` when the frame carries no `aux` (or an empty one), as BambuStudio leaves its
   presence flag untouched then. Distinct from `Some(false)`, a reported absence.
 
+- <span id="printertelemetry-filament-switch-installed"></span>`fn filament_switch_installed(&self) -> Option<bool>`
+
+  Whether this frame's `aux` bit 29 reports a Filament Track Switch installed (BambuStudio `DevFilaSwitch`).
+
+  `None` when the frame carries no `aux` (or an empty one), as BambuStudio leaves its
+  installed flag untouched then. Distinct from `Some(false)`, a reported absence.
+
 - <span id="printertelemetry-is-door-open-from-home-flag"></span>`fn is_door_open_from_home_flag(&self) -> bool`
 
   Reads door sensor state from bit 23 of the `home_flag` register [REF-NET-DOOR].

@@ -54,11 +54,11 @@ material share a single loaded tray rather than going unmapped. A tie prefers an
   cache holds stale fields for an emptied tray (BambuStudio blanks the type itself).
 - **Single-nozzle printers ignore a unit's extruder binding.** BambuStudio filters units by
   binding on every printer; the binding only means something with two extruders.
-- **No filament switch signal.** For a unit reporting `0xE` ("not fixed"), BambuStudio uses
-  both extruders only when a Filament Track Switch is installed and the unit's
-  `bind_switch_in` is a valid inlet, and none otherwise (`ParseAmsInfo`, `DevFilaSystem.cpp`).
-  bambino doesn't model the switch's own telemetry (bambuddy detects it from the presence of
-  `device.fila_switch`), so it checks the inlet alone: both extruders with one, none without.
+- **Filament Track Switch before `aux`.** For a unit reporting `0xE` ("not fixed"),
+  BambuStudio uses both extruders only when a Filament Track Switch is installed
+  (`print.aux` bit 29) and the unit's `bind_switch_in` is a valid inlet, and none otherwise
+  (`ParseAmsInfo`, `DevFilaSystem.cpp`). bambino does the same once it has seen `aux`
+  ([`MappingNozzles::Dual`](#mappingnozzles)'s `filament_switch`). Before that, it checks the inlet alone.
 
 # Printers with two extruders
 
@@ -249,7 +249,9 @@ What the rack path of the mapping reads: the rack's size and the hotends' teleme
 ```rust
 enum MappingNozzles<'a> {
     Single,
-    Dual,
+    Dual {
+        filament_switch: Option<bool>,
+    },
     DirectRack(RackMapping<'a>),
 }
 ```
@@ -274,13 +276,14 @@ Build it with [`MappingNozzles::for_model`](#mappingnozzles).
 
 #### Implementations
 
-- <span id="mappingnozzles-for-model"></span>`fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>) -> Self` — [`NozzleLayout`](../../quirks/index.md#nozzlelayout), [`NozzleCollection`](../../types/telemetry/device/index.md#nozzlecollection)
+- <span id="mappingnozzles-for-model"></span>`fn for_model(layout: NozzleLayout, nozzles: Option<&'a NozzleCollection>, filament_switch: Option<bool>) -> Self` — [`NozzleLayout`](../../quirks/index.md#nozzlelayout), [`NozzleCollection`](../../types/telemetry/device/index.md#nozzlecollection)
 
-  The arrangement for a model's `layout` and its cached `device.nozzle` telemetry.
+  The arrangement for a model's `layout` and its cached `device.nozzle` and Filament Track Switch telemetry.
 
   A rack with no fixed hotend is [`DirectRack`](#mappingnozzles), BambuStudio's
   `DevNozzleRack::IsDirectConnectedRack`; the H2C's rack keeps its fixed hotend and maps as
-  [`Dual`](#mappingnozzles). `nozzles` is read only for a direct rack.
+  [`Dual`](#mappingnozzles). `nozzles` is read only for a direct rack, and `filament_switch`
+  only for [`Dual`](#mappingnozzles).
 
 #### Trait Implementations
 
