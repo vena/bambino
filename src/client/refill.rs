@@ -1,11 +1,13 @@
 //! AMS refill groups: reading and editing the slot chains the printer backs up from.
 //!
 //! The `refill` command's reply carries an integer `result`, not the `"success"` string
-//! [`CommandOutcome`](super::CommandOutcome) decodes, so these methods wait for the reply
-//! themselves, matched by `sequence_id`, and return it decoded: a [`RefillResult`] for an edit, a
+//! [`CommandOutcome`](super::CommandOutcome) decodes, so the typed reply decides the verdict, not
+//! the `CommandOutcome`. The inline methods wait for the reply themselves, matched by the
+//! command handle's `sequence_id`, and return it decoded: a [`RefillResult`] for an edit, a
 //! [`RefillQueryResult`] for a query. A refusal is an [`Error::ProtocolViolation`] naming the
-//! code. The command is not in `ACK_CORRELATED_COMMANDS`, so it has no
-//! [`CommandHandle`](super::CommandHandle).
+//! code. Each has a `request_refill_*` form that returns the [`CommandHandle`](super::CommandHandle)
+//! instead; its reply arrives as a `TelemetryEvent::Command` and is decoded with
+//! [`RefillReply::from_reply`] and its verdict methods.
 //!
 //! **Single-source and unverified on hardware.** Everything here follows BambuStudio's
 //! `DevFilaAutoRefillMgrCtrl.cpp`; no request, reply or populated `RefillInfo` was ever captured. Every
@@ -16,19 +18,15 @@
 
 #[cfg(not(feature = "std"))]
 use alloc::format;
-#[cfg(not(feature = "std"))]
-use alloc::string::ToString;
 
 use crate::ams::ids::{AMS_EXTERNAL_SPOOL_DEPUTY_ID, is_unit_slot, wire_ams_id};
 use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
-use crate::mqtt::commands::{
-    RefillQueryResult, RefillReply, RefillRequest, RefillResponse, RefillResult,
-};
+use crate::mqtt::commands::{RefillQueryResult, RefillReply, RefillRequest, RefillResult};
 use crate::types::telemetry::RefillSlot;
 
-use super::PrinterClient;
 use super::hardware::require;
+use super::{CommandHandle, PrinterClient};
 
 impl<
     MqttRawIO,
@@ -77,11 +75,28 @@ where
     /// # Errors
     ///
     /// [`Error::ModelMismatch`] without `fun2` bits 25 and 26; [`Error::Timeout`] when no reply
-    /// arrives; [`Error::ProtocolViolation`] for a refusal or a reply that isn't a query result.
+    /// arrives; [`Error::ProtocolViolation`] for a refusal or a reply that isn't a query result;
+    /// [`Error::Serialization`] for a reply to this request that doesn't parse.
     pub async fn refill_query(&mut self) -> Result<RefillQueryResult, Error> {
+        let handle = self.request_refill_query().await?;
+        self.refill_reply(&handle).await?.query_verdict()
+    }
+
+    /// Sends the [`refill_query`](Self::refill_query) request without waiting, returning the handle that names it.
+    ///
+    /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
+    /// message. Decode the message with [`RefillReply::from_reply`], then
+    /// [`query_verdict()`](RefillReply::query_verdict). The event's
+    /// [`CommandOutcome`](super::CommandOutcome) is not the verdict: the reply carries an integer
+    /// `result`, which the outcome decoder doesn't read.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ModelMismatch`] without `fun2` bits 25 and 26.
+    pub async fn request_refill_query(&mut self) -> Result<CommandHandle, Error> {
         self.require_refill()?;
-        let reply = self.refill_exchange(RefillRequest::query).await?;
-        query_result(&reply)
+        self.dispatch(RefillRequest::query).await
     }
 
     /// Asks which slots may still join a refill group once `to` has been picked.
@@ -91,12 +106,26 @@ where
     /// As [`refill_query`](Self::refill_query), plus [`Error::InvalidArgument`] for a slot that
     /// isn't an AMS slot or external spool; nothing is published then.
     pub async fn refill_query_next(&mut self, to: RefillSlot) -> Result<RefillQueryResult, Error> {
+        let handle = self.request_refill_query_next(to).await?;
+        self.refill_reply(&handle).await?.query_verdict()
+    }
+
+    /// Sends the [`refill_query_next`](Self::refill_query_next) request without waiting, returning the handle that names it.
+    ///
+    /// Decode the reply as [`request_refill_query`](Self::request_refill_query) says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ModelMismatch`] without `fun2` bits 25 and 26, [`Error::InvalidArgument`] for a
+    /// slot that isn't an AMS slot or external spool.
+    pub async fn request_refill_query_next(
+        &mut self,
+        to: RefillSlot,
+    ) -> Result<CommandHandle, Error> {
         self.require_refill()?;
         let to = self.refill_wire_slot(to)?;
-        let reply = self
-            .refill_exchange(|seq| RefillRequest::query_next(to, seq))
-            .await?;
-        query_result(&reply)
+        self.dispatch(|seq| RefillRequest::query_next(to, seq))
+            .await
     }
 
     /// Links `slot` to `to_slot`, making `slot` the chain's head when `as_head`.
@@ -117,13 +146,33 @@ where
         to_slot: RefillSlot,
         as_head: bool,
     ) -> Result<RefillResult, Error> {
+        let handle = self.request_refill_edit(slot, to_slot, as_head).await?;
+        self.refill_reply(&handle).await?.verdict()
+    }
+
+    /// Sends the [`refill_edit`](Self::refill_edit) request without waiting, returning the handle that names it.
+    ///
+    /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
+    /// message. Decode the message with [`RefillReply::from_reply`], then
+    /// [`verdict()`](RefillReply::verdict). The event's
+    /// [`CommandOutcome`](super::CommandOutcome) is not the verdict: the reply carries an integer
+    /// `result`, which the outcome decoder doesn't read.
+    ///
+    /// # Errors
+    ///
+    /// As [`request_refill_query_next`](Self::request_refill_query_next).
+    pub async fn request_refill_edit(
+        &mut self,
+        slot: RefillSlot,
+        to_slot: RefillSlot,
+        as_head: bool,
+    ) -> Result<CommandHandle, Error> {
         self.require_refill()?;
         let slot = self.refill_wire_slot(slot)?;
         let to_slot = self.refill_wire_slot(to_slot)?;
-        let reply = self
-            .refill_exchange(|seq| RefillRequest::edit(slot, to_slot, as_head, seq))
-            .await?;
-        refill_verdict(&reply)
+        self.dispatch(|seq| RefillRequest::edit(slot, to_slot, as_head, seq))
+            .await
     }
 
     /// Creates a refill group headed by `head`, with `members` after it.
@@ -139,19 +188,33 @@ where
         head: RefillSlot,
         members: &[RefillSlot],
     ) -> Result<RefillResult, Error> {
+        let handle = self.request_refill_create_group(head, members).await?;
+        self.refill_reply(&handle).await?.verdict()
+    }
+
+    /// Sends the [`refill_create_group`](Self::refill_create_group) request without waiting, returning the handle that names it.
+    ///
+    /// Decode the reply as [`request_refill_edit`](Self::request_refill_edit) says.
+    ///
+    /// # Errors
+    ///
+    /// As [`request_refill_edit`](Self::request_refill_edit).
+    pub async fn request_refill_create_group(
+        &mut self,
+        head: RefillSlot,
+        members: &[RefillSlot],
+    ) -> Result<CommandHandle, Error> {
         self.require_refill()?;
         if members.is_empty() {
-            return self.refill_edit(head, head, true).await;
+            return self.request_refill_edit(head, head, true).await;
         }
         let head = self.refill_wire_slot(head)?;
         let members = members
             .iter()
             .map(|slot| self.refill_wire_slot(*slot))
             .collect::<Result<alloc_vec::Vec<_>, _>>()?;
-        let reply = self
-            .refill_exchange(|seq| RefillRequest::edit_by_queue(head, &members, seq))
-            .await?;
-        refill_verdict(&reply)
+        self.dispatch(|seq| RefillRequest::edit_by_queue(head, &members, seq))
+            .await
     }
 
     /// Unlinks `slot` from its refill group.
@@ -161,6 +224,20 @@ where
     /// As [`refill_edit`](Self::refill_edit).
     pub async fn refill_remove(&mut self, slot: RefillSlot) -> Result<RefillResult, Error> {
         self.refill_edit(slot, slot, false).await
+    }
+
+    /// Sends the [`refill_remove`](Self::refill_remove) request without waiting, returning the handle that names it.
+    ///
+    /// Decode the reply as [`request_refill_edit`](Self::request_refill_edit) says.
+    ///
+    /// # Errors
+    ///
+    /// As [`request_refill_edit`](Self::request_refill_edit).
+    pub async fn request_refill_remove(
+        &mut self,
+        slot: RefillSlot,
+    ) -> Result<CommandHandle, Error> {
+        self.request_refill_edit(slot, slot, false).await
     }
 
     /// Resets the group whose `RefillInfo` `tag` is `group_tag`.
@@ -174,16 +251,35 @@ where
     /// [`Error::InvalidArgument`] for an empty `group_tag` (BambuStudio refuses it too); otherwise as
     /// [`refill_query`](Self::refill_query).
     pub async fn refill_reset(&mut self, group_tag: &str) -> Result<RefillResult, Error> {
+        let handle = self.request_refill_reset(group_tag).await?;
+        self.refill_reply(&handle).await?.verdict()
+    }
+
+    /// Sends the [`refill_reset`](Self::refill_reset) request without waiting, returning the handle that names it.
+    ///
+    /// Decode the reply as [`request_refill_edit`](Self::request_refill_edit) says.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ModelMismatch`] without `fun2` bits 25 and 26, [`Error::InvalidArgument`] for an
+    /// empty `group_tag`.
+    pub async fn request_refill_reset(&mut self, group_tag: &str) -> Result<CommandHandle, Error> {
         self.require_refill()?;
         if group_tag.is_empty() {
             return Err(Error::InvalidArgument(
                 "refill_reset: group_tag is empty".into(),
             ));
         }
-        let reply = self
-            .refill_exchange(|seq| RefillRequest::reset(group_tag, seq))
-            .await?;
-        refill_verdict(&reply)
+        self.dispatch(|seq| RefillRequest::reset(group_tag, seq))
+            .await
+    }
+
+    /// Waits for `handle`'s reply and reads it, a reply that matches but doesn't parse being an [`Error::Serialization`].
+    async fn refill_reply(&mut self, handle: &CommandHandle) -> Result<RefillReply, Error> {
+        let msg = self.await_reply(handle).await?;
+        RefillReply::from_reply(&msg.payload).ok_or_else(|| {
+            Error::ProtocolViolation("refill reply did not read as a refill reply".into())
+        })?
     }
 
     /// Refuses unless `fun2` bits 25 and 26 are reported.
@@ -219,74 +315,9 @@ where
         }
         Ok(RefillSlot::new(wire_ams_id(slot.ams_id), slot.slot_id))
     }
-
-    /// Publishes the request `build` makes and waits for the reply carrying its `sequence_id`.
-    async fn refill_exchange(
-        &mut self,
-        build: impl FnOnce(u64) -> RefillRequest,
-    ) -> Result<RefillReply, Error> {
-        // Connect before minting: a lazy connect reseeds the sequence counter.
-        self.ensure_mqtt().await?;
-        let seq = self.next_sequence_id();
-        self.publish_request(&build(seq)).await?;
-
-        let expected_seq = seq.to_string();
-        let command = RefillRequest::COMMAND;
-        self.poll_until_command_timeout(|msg| {
-            let resp: RefillResponse = match serde_json::from_slice(&msg.payload) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    // Most frames on this topic are unrelated telemetry, so a parse failure is
-                    // normally just "not our message". One that *names* this command and still
-                    // fails would otherwise read as an unexplained timeout.
-                    if msg
-                        .payload
-                        .windows(command.len())
-                        .any(|w| w == command.as_bytes())
-                    {
-                        log::debug!("{command} reply failed to deserialize: {e}");
-                    }
-                    return None;
-                }
-            };
-            (resp.print.command == command && resp.print.sequence_id == expected_seq)
-                .then_some(resp.print)
-        })
-        .await
-    }
 }
 
 #[cfg(not(feature = "std"))]
 use alloc::vec as alloc_vec;
 #[cfg(feature = "std")]
 use std::vec as alloc_vec;
-
-/// Decodes a reply's `result`, failing for a refusal or a code BambuStudio doesn't know.
-fn refill_verdict(reply: &RefillReply) -> Result<RefillResult, Error> {
-    match (reply.result, reply.result_code()) {
-        (_, Some(result)) if result.is_success() => Ok(result),
-        (_, Some(result)) => Err(Error::ProtocolViolation(
-            format!("refill refused: {result}").into(),
-        )),
-        (Some(code), None) => Err(Error::ProtocolViolation(
-            format!("refill reply carries an unknown result {code}").into(),
-        )),
-        (None, None) => Err(Error::ProtocolViolation(
-            "refill reply carries no integer result".into(),
-        )),
-    }
-}
-
-/// Decodes a query reply, refusing a failed one or one that doesn't answer a query.
-fn query_result(reply: &RefillReply) -> Result<RefillQueryResult, Error> {
-    refill_verdict(reply)?;
-    reply.query_result().ok_or_else(|| {
-        Error::ProtocolViolation(
-            format!(
-                "refill reply is not a query result (refill_command {:?})",
-                reply.refill_command
-            )
-            .into(),
-        )
-    })
-}

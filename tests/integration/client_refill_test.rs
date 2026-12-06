@@ -4,10 +4,10 @@
 //! BambuStudio's `DevFilaAutoRefillMgrCtrl.cpp`, so these tests prove the client's handling, not
 //! the printer's behaviour.
 
-use bambino::client::SEQUENCE_ID_FLOOR;
+use bambino::client::{AckExpectation, SEQUENCE_ID_FLOOR, TelemetryEvent};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
-use bambino::mqtt::commands::{RefillBlockCode, RefillBlockLevel, RefillResult};
+use bambino::mqtt::commands::{RefillBlockCode, RefillBlockLevel, RefillReply, RefillResult};
 use bambino::types::RefillSlot;
 
 use crate::common::client::{SERIAL, TestClient, with_broker};
@@ -343,4 +343,96 @@ async fn test_refill_info_is_cached_and_replaced() {
     assert_eq!(info.groups[0].tag.as_deref(), Some("c"));
     assert_eq!(info.groups[0].head(), Some(RefillSlot::new(2, 0)));
     broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_request_refill_edit_reply_arrives_as_a_command_event() {
+    let handler: Handler = Box::new(|json| {
+        assert_eq!(json["print"]["refill_command"], 3);
+        reply_to(&json, r#","result":1"#)
+    });
+    let (mut client, broker_task) =
+        refill_client(PrinterModel::H2D, Some(FUN2_REFILL), Some(handler)).await;
+
+    let handle = client
+        .request_refill_edit(RefillSlot::new(0, 2), RefillSlot::new(1, 3), false)
+        .await
+        .expect("request");
+    assert_eq!(handle.ack(), AckExpectation::Echoes);
+    // The broker's decoy for another client comes first.
+    assert!(matches!(
+        client.poll_telemetry().await.expect("poll_telemetry"),
+        TelemetryEvent::Unknown(_)
+    ));
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Command(resolution, Some(msg)) => {
+            assert_eq!(resolution.handle, handle);
+            let reply = RefillReply::from_reply(&msg.payload)
+                .expect("a refill reply")
+                .expect("parses");
+            assert_eq!(
+                reply.verdict().expect("accepted"),
+                RefillResult::SuccessWithWarning
+            );
+        }
+        other => panic!("expected a Command event with its message, got {other:?}"),
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_request_refill_query_reply_decodes_with_query_verdict() {
+    let handler: Handler =
+        Box::new(|json| reply_to(&json, r#","result":0,"blocked":[{"pos":1,"block":1}]"#));
+    let (mut client, broker_task) =
+        refill_client(PrinterModel::H2D, Some(FUN2_REFILL), Some(handler)).await;
+
+    let handle = client.request_refill_query().await.expect("request");
+    assert_eq!(handle.ack(), AckExpectation::Echoes);
+    let _decoy = client.poll_telemetry().await.expect("poll_telemetry");
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Command(resolution, Some(msg)) => {
+            assert_eq!(resolution.handle, handle);
+            let query = RefillReply::from_reply(&msg.payload)
+                .expect("a refill reply")
+                .expect("parses")
+                .query_verdict()
+                .expect("a query result");
+            assert_eq!(
+                query.blocks_of(RefillSlot::new(0, 1)),
+                [RefillBlockCode::EmptySlot]
+            );
+        }
+        other => panic!("expected a Command event with its message, got {other:?}"),
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_request_refill_refuses_before_publishing() {
+    // Without the fun2 bits, and for an empty tag, nothing is published.
+    let (mut client, broker_task) = refill_client(PrinterModel::H2D, None, None).await;
+    assert!(matches!(
+        client.request_refill_query().await,
+        Err(Error::ModelMismatch(_))
+    ));
+    broker_task.await.expect("Broker task panicked");
+
+    let (mut client, broker_task) = refill_client(PrinterModel::H2D, Some(FUN2_REFILL), None).await;
+    assert!(matches!(
+        client.request_refill_reset("").await,
+        Err(Error::InvalidArgument(_))
+    ));
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[test]
+fn test_refill_from_reply_none_for_another_command_and_error_for_a_malformed_one() {
+    assert!(RefillReply::from_reply(br#"{"print":{"command":"push_status"}}"#).is_none());
+    assert!(RefillReply::from_reply(b"not json").is_none());
+    // Names the command but lacks its `sequence_id`.
+    assert!(matches!(
+        RefillReply::from_reply(br#"{"print":{"command":"refill","result":0}}"#),
+        Some(Err(Error::Serialization(_)))
+    ));
 }

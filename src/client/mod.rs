@@ -555,14 +555,6 @@ where
         self.poll_until(self.core.command_timeout, matcher).await
     }
 
-    /// Serializes a request struct and publishes it to the printer's MQTT command channel.
-    pub(crate) async fn publish_request<T: Serialize>(&mut self, request: &T) -> Result<(), Error> {
-        self.ensure_mqtt().await?;
-        let payload = serialize(request)?;
-        let echo = crate::mqtt::client::echo_key(&payload);
-        self.publish_payload(&payload, echo).await
-    }
-
     /// Publishes `payload`, whose echo key the caller has already read, on the current session.
     ///
     /// Doesn't call `ensure_mqtt()`, so it is safe from inside the connect path.

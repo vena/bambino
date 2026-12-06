@@ -1,7 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::format;
 #[cfg(not(feature = "std"))]
-use alloc::string::{String, ToString};
+use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
@@ -16,7 +16,7 @@ use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
 use crate::mqtt::commands::{
-    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, IdleIgnoreScope,
+    AutoNozzleMappingReply, AutoNozzleMappingRequest, AutoNozzleMappingV0Input, IdleIgnoreScope,
     StandardCommand,
 };
 use crate::mqtt::{JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
@@ -518,6 +518,45 @@ where
         filament_sequence: &[u32],
         ams: &AmsMappingResult,
     ) -> Result<Option<Vec<i32>>, Error> {
+        let Some(handle) = self
+            .request_auto_nozzle_mapping(job, plate, filament_sequence, ams)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let msg = self.await_reply(&handle).await?;
+        AutoNozzleMappingReply::from_reply(&msg.payload)
+            .ok_or_else(|| {
+                Error::ProtocolViolation(
+                    "get_auto_nozzle_mapping reply did not read as a get_auto_nozzle_mapping reply"
+                        .into(),
+                )
+            })??
+            .into_mapping()
+    }
+
+    /// Sends the `get_auto_nozzle_mapping` request without waiting, returning the handle that names it.
+    ///
+    /// Takes the same arguments as
+    /// [`get_auto_nozzle_mapping()`](Self::get_auto_nozzle_mapping) and builds the same request.
+    /// `Ok(None)` when that method would send nothing.
+    ///
+    /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
+    /// message. Decode the message with [`AutoNozzleMappingReply::from_reply`], then
+    /// [`into_mapping()`](AutoNozzleMappingReply::into_mapping) for the verdict. The event's
+    /// [`CommandOutcome`](super::CommandOutcome) is not that verdict.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when this printer has no nozzle rack. Nothing is sent.
+    pub async fn request_auto_nozzle_mapping(
+        &mut self,
+        job: &PrintJobConfig,
+        plate: &PlateFilaments,
+        filament_sequence: &[u32],
+        ams: &AmsMappingResult,
+    ) -> Result<Option<CommandHandle>, Error> {
         if !self.quirks().has_nozzle_rack() {
             return Err(Error::InvalidArgument(
                 format!(
@@ -527,9 +566,11 @@ where
                 .into(),
             ));
         }
-        let seq = self.next_sequence_id();
+        // Whether there is anything to ask doesn't depend on the sequence id, so build once
+        // here and stamp the id the dispatch mints. The request reads cached telemetry, which
+        // can't be borrowed across `dispatch`'s `&mut self`.
         let request = if plate.dynamic_nozzle_map {
-            AutoNozzleMappingRequest::v1(plate, seq)
+            AutoNozzleMappingRequest::v1(plate, 0)
         } else {
             AutoNozzleMappingRequest::v0(
                 &AutoNozzleMappingV0Input {
@@ -541,59 +582,19 @@ where
                     external_spools: self.vir_slot().unwrap_or(&[]),
                     nozzles: self.device().and_then(|device| device.nozzle.as_ref()),
                 },
-                seq,
+                0,
             )
         };
-        let Some(request) = request else {
+        let Some(mut request) = request else {
             log::debug!("get_auto_nozzle_mapping: nothing to ask, no request sent");
             return Ok(None);
         };
-        self.publish_request(&request).await?;
-
-        let expected_seq = seq.to_string();
-        let command = AutoNozzleMappingRequest::COMMAND;
-        let reply = self
-            .poll_until_command_timeout(|msg| {
-                let resp: AutoNozzleMappingResponse = match serde_json::from_slice(&msg.payload) {
-                    Ok(resp) => resp,
-                    Err(e) => {
-                        // Most frames on this topic are unrelated telemetry, so a parse failure
-                        // is normally just "not our message". One that *names* this command and
-                        // still fails would otherwise read as an unexplained timeout.
-                        if msg
-                            .payload
-                            .windows(command.len())
-                            .any(|w| w == command.as_bytes())
-                        {
-                            log::debug!("{command} reply failed to deserialize: {e}");
-                        }
-                        return None;
-                    }
-                };
-                (resp.print.command == command && resp.print.sequence_id == expected_seq)
-                    .then_some(resp.print)
-            })
-            .await?;
-
-        if reply.is_failure() {
-            return Err(Error::ProtocolViolation(
-                format!(
-                    "{command} refused: result {:?}, reason {:?}, errno {:?}",
-                    reply.result, reply.reason, reply.errno
-                )
-                .into(),
-            ));
-        }
-        match reply.mapping {
-            Some(mapping) if !mapping.is_empty() => Ok(Some(mapping)),
-            _ => {
-                log::warn!(
-                    "{command}: reply (result {:?}) carries no mapping, so the job goes without one",
-                    reply.result
-                );
-                Ok(None)
-            }
-        }
+        self.dispatch(|seq| {
+            request.print.sequence_id = seq.into();
+            request
+        })
+        .await
+        .map(Some)
     }
 
     /// Finds what model an on-printer file was sliced for when the config doesn't say, through the file tunnel as BambuStudio does.

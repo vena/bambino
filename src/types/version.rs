@@ -1,11 +1,15 @@
 //! Firmware version information returned by the `get_version` command.
 
 #[cfg(not(feature = "std"))]
+use alloc::format;
+#[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
 use serde::Deserialize;
+
+use crate::error::Error;
 
 /// Name of the module carrying the printer's own controller firmware.
 pub const OTA_MODULE_NAME: &str = "ota";
@@ -64,6 +68,31 @@ pub struct VersionInfo {
 }
 
 impl VersionInfo {
+    /// Reads a `get_version` reply out of a report-topic payload.
+    ///
+    /// Reads the fields under `info`, falling back to the top level, which is where the reply
+    /// sits on the wire. Works on the payload of a `TelemetryEvent::Command` message and of a
+    /// `TelemetryEvent::Unknown` one (a reply to another client's request) alike.
+    ///
+    /// - `None`: the payload is not a `get_version` reply (another or no `command`, or not JSON).
+    /// - `Some(Err(Error::Serialization(_)))`: it names `get_version` but doesn't parse.
+    /// - `Some(Ok(_))`: parsed.
+    ///
+    /// The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+    #[must_use]
+    pub fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>> {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        let node = value.get("info").unwrap_or(&value);
+        let command = crate::mqtt::GetVersionRequest::COMMAND;
+        if node.get("command")?.as_str()? != command {
+            return None;
+        }
+        Some(
+            serde_json::from_value::<Self>(node.clone())
+                .map_err(|e| Error::Serialization(format!("{command} response: {e}").into())),
+        )
+    }
+
     /// The module named `name` (e.g. [`OTA_MODULE_NAME`], `"esp32"`, `"mc"`), if reported.
     #[must_use]
     pub fn module(&self, name: &str) -> Option<&VersionModule> {

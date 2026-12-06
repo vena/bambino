@@ -3,11 +3,14 @@
 //! Split from `client_test.rs` (see issue #35).
 
 use bambino::ams::LoadExtruderRequirement;
-use bambino::client::{CalibrationOption, PrintSpeed, PrintStatus, SEQUENCE_ID_FLOOR};
+use bambino::client::{
+    AckExpectation, CalibrationOption, PrintSpeed, PrintStatus, SEQUENCE_ID_FLOOR, TelemetryEvent,
+};
+use bambino::diagnostics::ExtrusionCaliGetResponse;
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{FilamentSpec, TrayFilamentDetails};
-use bambino::mqtt::{CalibrationMode, PrintJobConfig};
+use bambino::mqtt::{CalibrationMode, MQTT_ZOMBIE_TIMEOUT_SECS, PrintJobConfig};
 use bambino::quirks::Support;
 use bambino::types::DryingMaterial;
 use bambino::types::telemetry::AmsUnitModel;
@@ -2825,6 +2828,128 @@ async fn test_get_k_profiles_manual_prime_skip() {
     assert_eq!(resp.print.command, "extrusion_cali_get");
 
     broker_task.await.expect("Broker task panicked");
+}
+
+/// `request_k_profiles()` primes once per connection, publishing the prime with no handle, and
+/// delivers its reply as a `Command` event.
+#[tokio::test]
+async fn test_request_k_profiles_primes_once_and_replies_as_a_command_event() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+
+            let prime = read_publish_payload(&mut server_stream).await;
+            assert_eq!(prime["print"]["command"], "extrusion_cali_get");
+            assert_eq!(
+                prime["print"]["sequence_id"],
+                (SEQUENCE_ID_FLOOR + 1).to_string()
+            );
+            let real = read_publish_payload(&mut server_stream).await;
+            assert_eq!(
+                real["print"]["sequence_id"],
+                (SEQUENCE_ID_FLOOR + 2).to_string()
+            );
+            reports
+                .publish(&mut server_stream, k_profile_response(2).as_bytes())
+                .await;
+
+            // Already primed: the next request is the very next sequence id, with no prime.
+            let second = read_publish_payload(&mut server_stream).await;
+            assert_eq!(
+                second["print"]["sequence_id"],
+                (SEQUENCE_ID_FLOOR + 3).to_string()
+            );
+        })
+        .await;
+
+    let handle = client
+        .request_k_profiles(None, None)
+        .await
+        .expect("request_k_profiles");
+    assert_eq!(handle.ack(), AckExpectation::Echoes);
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Command(resolution, Some(msg)) => {
+            assert_eq!(resolution.handle, handle);
+            let resp = ExtrusionCaliGetResponse::from_reply(&msg.payload)
+                .expect("an extrusion_cali_get reply")
+                .expect("parses");
+            assert_eq!(resp.print.filaments[0].filament_id, "GFA01");
+        }
+        other => panic!("expected a Command event with its message, got {other:?}"),
+    }
+
+    client
+        .request_k_profiles(None, None)
+        .await
+        .expect("second request");
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// #718: the prime is never answered, so it must not arm write-zombie correlation on its own
+/// key; the real request's reply clears the timer.
+#[tokio::test]
+async fn test_unanswered_k_profile_prime_does_not_leave_a_write_zombie() {
+    for inline in [true, false] {
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+                let mut reports = ReportPublisher::new(SERIAL);
+                handle_mqtt_handshake(&mut server_stream).await;
+                let _prime = read_publish_payload(&mut server_stream).await;
+                let _real = read_publish_payload(&mut server_stream).await;
+                // Only the real request is answered.
+                reports
+                    .publish(&mut server_stream, k_profile_response(2).as_bytes())
+                    .await;
+            })
+            .await;
+
+        if inline {
+            client
+                .get_k_profiles(None, None)
+                .await
+                .expect("get_k_profiles");
+        } else {
+            client
+                .request_k_profiles(None, None)
+                .await
+                .expect("request_k_profiles");
+            assert!(matches!(
+                client.poll_telemetry().await.expect("poll_telemetry"),
+                TelemetryEvent::Command(..)
+            ));
+        }
+        let liveness = client
+            .mqtt()
+            .await
+            .expect("mqtt")
+            .tick_zombie_check(MQTT_ZOMBIE_TIMEOUT_SECS + 1);
+        assert!(liveness.is_ok(), "inline={inline}: {liveness:?}");
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
+#[test]
+fn test_extrusion_cali_get_from_reply_parses_fills_diameters_and_flags_malformed() {
+    assert!(
+        ExtrusionCaliGetResponse::from_reply(br#"{"print":{"command":"push_status"}}"#).is_none()
+    );
+    assert!(ExtrusionCaliGetResponse::from_reply(b"not json").is_none());
+    assert!(matches!(
+        ExtrusionCaliGetResponse::from_reply(
+            br#"{"print":{"command":"extrusion_cali_get","sequence_id":"1","filaments":"x"}}"#
+        ),
+        Some(Err(Error::Serialization(_)))
+    ));
+    // An entry without its own `nozzle_diameter` takes the envelope's.
+    let reply = br#"{"print":{"command":"extrusion_cali_get","sequence_id":"1","nozzle_diameter":"0.4","filaments":[{"cali_idx":4,"filament_id":"GFA01","nozzle_id":"HS00-0.4","extruder_id":0,"name":"Test PLA","k_value":"0.022000","setting_id":"GFSA00"}]}}"#;
+    let resp = ExtrusionCaliGetResponse::from_reply(reply)
+        .expect("a reply")
+        .expect("parses");
+    assert_eq!(
+        resp.print.filaments[0].nozzle_diameter.as_deref(),
+        Some("0.4")
+    );
 }
 
 // Sequence ID correlation hygiene

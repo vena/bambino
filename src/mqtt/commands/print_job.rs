@@ -1085,9 +1085,11 @@ pub struct AutoNozzleMappingPayload {
 
 /// Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE].
 ///
-/// Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. Not in
-/// `ACK_CORRELATED_COMMANDS`: its reply is the answer, matched by `sequence_id` in
-/// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping).
+/// Single-source (BambuStudio) and unverified on hardware: no reply was ever captured. In
+/// `ACK_CORRELATED_COMMANDS` on BambuStudio's reply matching alone. The reply is the answer:
+/// decode it with [`AutoNozzleMappingReply::from_reply`], not the event's outcome.
+/// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+/// matches it by `sequence_id`.
 pub type AutoNozzleMappingRequest = super::Print<AutoNozzleMappingPayload>;
 
 /// What a version 0 `get_auto_nozzle_mapping` request is built from.
@@ -1448,6 +1450,66 @@ pub struct AutoNozzleMappingReply {
 }
 
 impl AutoNozzleMappingReply {
+    /// Reads a `get_auto_nozzle_mapping` reply out of a report-topic payload.
+    ///
+    /// Works on the payload of a `TelemetryEvent::Command` message and of a
+    /// `TelemetryEvent::Unknown` one alike.
+    ///
+    /// - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+    /// - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+    /// - `Some(Ok(_))`: parsed.
+    ///
+    /// The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+    /// Turn the reply into the mapping with [`into_mapping`](Self::into_mapping).
+    #[must_use]
+    pub fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>> {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        if value.get("print")?.get("command")?.as_str()? != AutoNozzleMappingRequest::COMMAND {
+            return None;
+        }
+        Some(
+            serde_json::from_value::<AutoNozzleMappingResponse>(value)
+                .map(|resp| resp.print)
+                .map_err(|e| {
+                    Error::Serialization(
+                        format!("{} reply: {e}", AutoNozzleMappingRequest::COMMAND).into(),
+                    )
+                }),
+        )
+    }
+
+    /// Decides what the printer's answer means for the job: the nozzle position of each filament index, or no mapping.
+    ///
+    /// `Ok(None)` for a reply with no `mapping` or an empty one, logged at `warn`: the job then
+    /// goes without one.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ProtocolViolation`] when the printer answers `result` `"fail"` or `"failed"`,
+    /// carrying its `reason` and `errno`.
+    pub fn into_mapping(self) -> Result<Option<Vec<i32>>, Error> {
+        let command = AutoNozzleMappingRequest::COMMAND;
+        if self.is_failure() {
+            return Err(Error::ProtocolViolation(
+                format!(
+                    "{command} refused: result {:?}, reason {:?}, errno {:?}",
+                    self.result, self.reason, self.errno
+                )
+                .into(),
+            ));
+        }
+        match self.mapping {
+            Some(mapping) if !mapping.is_empty() => Ok(Some(mapping)),
+            _ => {
+                log::warn!(
+                    "{command}: reply (result {:?}) carries no mapping, so the job goes without one",
+                    self.result
+                );
+                Ok(None)
+            }
+        }
+    }
+
     /// Whether `result` is one of the refusals BambuStudio blocks Send on, `"fail"` or `"failed"`.
     #[must_use]
     pub fn is_failure(&self) -> bool {

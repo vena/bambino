@@ -339,6 +339,46 @@ pub struct ExtrusionCaliGetResponse {
     pub print: ExtrusionCaliGetResponsePayload,
 }
 
+impl ExtrusionCaliGetResponse {
+    /// Reads an `extrusion_cali_get` reply out of a report-topic payload.
+    ///
+    /// Works on the payload of a `TelemetryEvent::Command` message and of a
+    /// `TelemetryEvent::Unknown` one alike. Single-nozzle firmware omits `nozzle_diameter` per
+    /// entry and sets it only on the envelope, so each entry missing one is filled from the
+    /// envelope (see [`KProfileEntry::nozzle_diameter`]).
+    ///
+    /// - `None`: the payload is not an `extrusion_cali_get` reply (another or no `command`, or
+    ///   not JSON).
+    /// - `Some(Err(Error::Serialization(_)))`: it names `extrusion_cali_get` but doesn't parse.
+    /// - `Some(Ok(_))`: parsed.
+    ///
+    /// The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+    #[must_use]
+    pub fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>> {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        if value.get("print")?.get("command")?.as_str()? != ExtrusionCaliGetRequest::COMMAND {
+            return None;
+        }
+        Some(
+            serde_json::from_value::<Self>(value)
+                .map(|mut resp| {
+                    let envelope_diameter = resp.print.nozzle_diameter.clone();
+                    for entry in &mut resp.print.filaments {
+                        if entry.nozzle_diameter.is_none() {
+                            entry.nozzle_diameter = envelope_diameter.clone();
+                        }
+                    }
+                    resp
+                })
+                .map_err(|e| {
+                    Error::Serialization(
+                        format!("{} response: {e}", ExtrusionCaliGetRequest::COMMAND).into(),
+                    )
+                }),
+        )
+    }
+}
+
 // ============================================================================
 // 3. Save or Write Calibration Commands (extrusion_cali_set)
 // ============================================================================

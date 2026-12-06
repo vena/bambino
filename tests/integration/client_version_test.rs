@@ -3,8 +3,10 @@
 //! Split from the "Command-response round-trip tests" section of the former
 //! `client_test.rs` (see issue #35).
 
+use bambino::client::{AckExpectation, CommandOutcome, TelemetryEvent};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
+use bambino::types::VersionInfo;
 
 use crate::common::client::{SERIAL, with_broker};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
@@ -233,4 +235,83 @@ async fn test_poll_until_buffers_unmatched_messages() {
     }
 
     broker_task.await.expect("Broker task panicked");
+}
+
+// Another client's reply: our `ota` firmware version, under a `sequence_id` this client never sent.
+const VERSION_RESPONSE_OTHER_CLIENT: &str = r#"{"info":{"command":"get_version","sequence_id":"99999","module":[{"name":"ota","sw_ver":"01.10.00.00","sn":"01P000000000001"}]}}"#;
+
+#[tokio::test]
+async fn test_request_version_reply_arrives_as_a_command_event() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["info"]["command"], "get_version");
+            reports
+                .publish(&mut server_stream, VERSION_RESPONSE.as_bytes())
+                .await;
+        })
+        .await;
+
+    let handle = client.request_version().await.expect("request_version");
+    assert_eq!(handle.ack(), AckExpectation::Echoes);
+    assert_eq!(client.quirk_context().firmware, None);
+
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Command(resolution, Some(msg)) => {
+            assert_eq!(resolution.handle, handle);
+            // A `get_version` reply carries no `result`, so the outcome is not the answer.
+            assert_eq!(resolution.outcome, CommandOutcome::NoVerdict);
+            let info = VersionInfo::from_reply(&msg.payload)
+                .expect("a get_version reply")
+                .expect("parses");
+            assert_eq!(info.module.len(), 2);
+            assert_eq!(info.firmware_version(), Some("01.09.00.00"));
+        }
+        other => panic!("expected a Command event with its message, got {other:?}"),
+    }
+    assert_eq!(client.quirk_context().firmware, Some("01.09.00.00"));
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_another_clients_version_reply_is_unknown_but_still_sets_the_firmware_cache() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, VERSION_RESPONSE_OTHER_CLIENT.as_bytes())
+                .await;
+        })
+        .await;
+
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Unknown(msg) => {
+            let info = VersionInfo::from_reply(&msg.payload)
+                .expect("a get_version reply")
+                .expect("parses");
+            assert_eq!(info.sequence_id, "99999");
+        }
+        other => panic!("expected Unknown, got {other:?}"),
+    }
+    assert_eq!(client.quirk_context().firmware, Some("01.10.00.00"));
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[test]
+fn test_version_info_from_reply_none_for_another_command_and_error_for_a_malformed_one() {
+    assert!(VersionInfo::from_reply(br#"{"print":{"command":"push_status"}}"#).is_none());
+    assert!(VersionInfo::from_reply(br#"{"info":{"sequence_id":"1"}}"#).is_none());
+    assert!(VersionInfo::from_reply(b"not json").is_none());
+    assert!(matches!(
+        VersionInfo::from_reply(VERSION_RESPONSE_MALFORMED.as_bytes()),
+        Some(Err(Error::Serialization(_)))
+    ));
+    // The fields may also sit at the top level.
+    let flat = br#"{"command":"get_version","sequence_id":"1","module":[]}"#;
+    assert!(matches!(VersionInfo::from_reply(flat), Some(Ok(_))));
 }

@@ -1,7 +1,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::format;
 #[cfg(not(feature = "std"))]
-use alloc::string::{String, ToString};
+use alloc::string::ToString;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
@@ -944,55 +944,35 @@ where
     ///
     /// Sends a `get_version` command and waits for the response, buffering any
     /// telemetry messages that arrive in the interim. Wrap in a platform-specific
-    /// timeout if you need a shorter deadline than the command timeout.
+    /// timeout if you need a shorter deadline than the command timeout. An event loop
+    /// that must not block uses [`request_version()`](Self::request_version) instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when no reply arrives; [`Error::Serialization`] when the reply matches
+    /// the request but doesn't parse (issue #52).
     pub async fn get_version(&mut self) -> Result<VersionInfo, Error> {
-        let seq = self.next_sequence_id();
-        let req = crate::mqtt::GetVersionRequest::new(seq);
-        self.publish_request(&req).await?;
+        let handle = self.request_version().await?;
+        let msg = self.await_reply(&handle).await?;
+        let info = VersionInfo::from_reply(&msg.payload).ok_or_else(|| {
+            Error::ProtocolViolation("get_version reply did not read as a get_version reply".into())
+        })??;
+        // `await_reply` consumed the message, so `classify_message` never sees it.
+        self.record_version(&info);
+        Ok(info)
+    }
 
-        let expected_seq = seq.to_string();
-        // Distinguishes "a get_version response arrived but failed to deserialize" from "not
-        // my message" — without this, a malformed module (e.g. one missing a field that lacks
-        // #[serde(default)]) silently falls through as a non-match and the caller sees whatever
-        // error poll_until eventually surfaces (typically Error::Timeout, or a connection error
-        // if the stream drops) with no indication a response ever arrived (issue #52).
-        let mut parse_error: Option<String> = None;
-        let result = self
-            .poll_until_command_timeout(|msg| {
-                let v: serde_json::Value = serde_json::from_slice(&msg.payload).ok()?;
-                let node = v.get("info").unwrap_or(&v);
-                if node.get("command")?.as_str()? == "get_version" {
-                    match serde_json::from_value::<VersionInfo>(node.clone()) {
-                        Ok(info) if info.sequence_id == expected_seq => Some(info),
-                        Ok(_) => None,
-                        Err(e) => {
-                            // Keep the first failure: it names the field that didn't parse.
-                            parse_error.get_or_insert_with(|| e.to_string());
-                            None
-                        }
-                    }
-                } else {
-                    None
-                }
-            })
-            .await;
-
-        match result {
-            Err(_) if parse_error.is_some() => Err(Error::Serialization(
-                format!("get_version response: {}", parse_error.unwrap_or_default()).into(),
-            )),
-            Ok(info) => {
-                // Cache the OTA version for the quirk context — several capabilities are gated
-                // on it, and a caller should not have to re-query per check.
-                if let Some(firmware) = info.firmware_version() {
-                    self.core.cache.last_firmware = Some(firmware.to_string());
-                    self.core.cache.last_firmware_generation =
-                        Some(self.core.connection_generation);
-                }
-                Ok(info)
-            }
-            other => other,
-        }
+    /// Sends a `get_version` command without waiting, returning the handle that names it.
+    ///
+    /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
+    /// message. Decode the message with [`VersionInfo::from_reply`]. The event's
+    /// [`CommandOutcome`](super::CommandOutcome) is not the answer: a `get_version` reply carries
+    /// no `result`, so it reads as [`NoVerdict`](super::CommandOutcome::NoVerdict).
+    ///
+    /// The firmware version cache is updated when the reply is read by `poll_telemetry()`.
+    pub async fn request_version(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(crate::mqtt::GetVersionRequest::new).await
     }
 
     /// Requests a dump of the printer's stored K-profile calibration database [REF-DIAG-KPROF].
@@ -1013,11 +993,46 @@ where
     /// bypass this wrapper and hand-manage the priming quirk through
     /// [`set_k_profile_primed()`](Self::set_k_profile_primed), forfeiting the automatic priming
     /// this method exists to guarantee.
+    ///
+    /// An event loop that must not block uses
+    /// [`request_k_profiles()`](Self::request_k_profiles) instead.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Timeout`] when no reply arrives; [`Error::Serialization`] when the reply matches
+    /// the request but doesn't parse.
     pub async fn get_k_profiles(
         &mut self,
         filament_id: Option<&str>,
         nozzle_diameter: Option<&str>,
     ) -> Result<ExtrusionCaliGetResponse, Error> {
+        let handle = self
+            .request_k_profiles(filament_id, nozzle_diameter)
+            .await?;
+        let msg = self.await_reply(&handle).await?;
+        ExtrusionCaliGetResponse::from_reply(&msg.payload).ok_or_else(|| {
+            Error::ProtocolViolation(
+                "extrusion_cali_get reply did not read as an extrusion_cali_get reply".into(),
+            )
+        })?
+    }
+
+    /// Sends an `extrusion_cali_get` command without waiting, returning the handle that names it.
+    ///
+    /// Takes the same arguments as [`get_k_profiles()`](Self::get_k_profiles) and primes the
+    /// firmware the same way: on the first call after connection, a priming request goes out
+    /// first, with no handle. It carries no echo key, so the prime's lost answer cannot arm
+    /// write-zombie detection (#718); the handle returned is the real request's.
+    ///
+    /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
+    /// message. Decode the message with [`ExtrusionCaliGetResponse::from_reply`].
+    pub async fn request_k_profiles(
+        &mut self,
+        filament_id: Option<&str>,
+        nozzle_diameter: Option<&str>,
+    ) -> Result<CommandHandle, Error> {
+        self.ensure_mqtt().await?;
         if !self.core.k_profile_primed {
             let prime_seq = self.next_sequence_id();
             let prime_req = crate::diagnostics::ExtrusionCaliGetRequest::new(
@@ -1025,45 +1040,14 @@ where
                 nozzle_diameter,
                 prime_seq,
             );
-            self.publish_request(&prime_req).await?;
+            let payload = super::serialize(&prime_req)?;
+            // No echo key: the firmware ignores this request, so an armed write-zombie timer
+            // would never be answered (#718).
+            self.publish_payload(&payload, None).await?;
             self.core.k_profile_primed = true;
         }
-
-        let seq = self.next_sequence_id();
-        let req =
-            crate::diagnostics::ExtrusionCaliGetRequest::new(filament_id, nozzle_diameter, seq);
-        self.publish_request(&req).await?;
-
-        let expected_seq = seq.to_string();
-        self.poll_until_command_timeout(|msg| {
-            let mut resp: ExtrusionCaliGetResponse = match serde_json::from_slice(&msg.payload) {
-                Ok(resp) => resp,
-                Err(e) => {
-                    // Most frames on this topic are unrelated telemetry, so a parse failure is
-                    // normally just "not our message" and must stay silent. A payload that
-                    // *names* this command and still fails to parse is different: it makes
-                    // poll_until run to its timeout with no diagnostic at all, which is how a
-                    // single unexpected field shape reads to a caller as an unexplained hang.
-                    if msg.payload.windows(18).any(|w| w == b"extrusion_cali_get") {
-                        log::debug!("extrusion_cali_get reply failed to deserialize: {e}");
-                    }
-                    return None;
-                }
-            };
-            if resp.print.command == "extrusion_cali_get" && resp.print.sequence_id == expected_seq
-            {
-                // Single-nozzle firmware omits nozzle_diameter per-entry, setting it only at
-                // the envelope level — see KProfileEntry::nozzle_diameter's doc comment.
-                let envelope_diameter = resp.print.nozzle_diameter.clone();
-                for entry in &mut resp.print.filaments {
-                    if entry.nozzle_diameter.is_none() {
-                        entry.nozzle_diameter = envelope_diameter.clone();
-                    }
-                }
-                Some(resp)
-            } else {
-                None
-            }
+        self.dispatch(|seq| {
+            crate::diagnostics::ExtrusionCaliGetRequest::new(filament_id, nozzle_diameter, seq)
         })
         .await
     }

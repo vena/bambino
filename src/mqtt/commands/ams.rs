@@ -1127,10 +1127,11 @@ pub struct RefillPayload {
 /// Requests a read or an edit of the AMS refill groups, as BambuStudio's refill manager sends.
 ///
 /// Single-source (BambuStudio `DevFilaAutoRefillMgrCtrl.cpp`); neither bambuddy nor ha-bambulab
-/// sends it, and no request or reply was ever captured. Not in `ACK_CORRELATED_COMMANDS`: the
-/// reply carries an integer `result`, not `"success"`, and is the answer, matched by
-/// `sequence_id` in [`PrinterClient::refill_query`](crate::client::PrinterClient::refill_query).
-/// Wire framing is unverified on hardware.
+/// sends it, and no request or reply was ever captured. In `ACK_CORRELATED_COMMANDS`, on
+/// BambuStudio's reply matching alone. The reply carries an integer `result`, not `"success"`,
+/// so it is the answer: decode it with [`RefillReply::from_reply`], not the event's outcome.
+/// [`PrinterClient::refill_query`](crate::client::PrinterClient::refill_query) matches it by
+/// `sequence_id`. Wire framing is unverified on hardware.
 pub type RefillRequest = super::Print<RefillPayload>;
 
 impl RefillRequest {
@@ -1507,6 +1508,73 @@ impl RefillQueryResult {
 }
 
 impl RefillReply {
+    /// Reads a `refill` reply out of a report-topic payload.
+    ///
+    /// Works on the payload of a `TelemetryEvent::Command` message and of a
+    /// `TelemetryEvent::Unknown` one alike. The event's `CommandOutcome` is not this reply's
+    /// verdict: `result` is an integer, which the outcome decoder doesn't read. Decide with
+    /// [`verdict`](Self::verdict) or [`query_verdict`](Self::query_verdict).
+    ///
+    /// - `None`: the payload is not a reply to this command (another or no `command`, or not JSON).
+    /// - `Some(Err(Error::Serialization(_)))`: it names this command but doesn't parse.
+    /// - `Some(Ok(_))`: parsed.
+    ///
+    /// The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
+    #[must_use]
+    pub fn from_reply(payload: &[u8]) -> Option<Result<Self, Error>> {
+        let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
+        if value.get("print")?.get("command")?.as_str()? != RefillRequest::COMMAND {
+            return None;
+        }
+        Some(
+            serde_json::from_value::<RefillResponse>(value)
+                .map(|resp| resp.print)
+                .map_err(|e| {
+                    Error::Serialization(format!("{} reply: {e}", RefillRequest::COMMAND).into())
+                }),
+        )
+    }
+
+    /// Decodes an edit reply's `result`, failing for a refusal or a code BambuStudio doesn't know.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::ProtocolViolation`] for a refusal, an unknown code or a reply with no integer
+    /// `result`.
+    pub fn verdict(&self) -> Result<RefillResult, Error> {
+        match (self.result, self.result_code()) {
+            (_, Some(result)) if result.is_success() => Ok(result),
+            (_, Some(result)) => Err(Error::ProtocolViolation(
+                format!("refill refused: {result}").into(),
+            )),
+            (Some(code), None) => Err(Error::ProtocolViolation(
+                format!("refill reply carries an unknown result {code}").into(),
+            )),
+            (None, None) => Err(Error::ProtocolViolation(
+                "refill reply carries no integer result".into(),
+            )),
+        }
+    }
+
+    /// Decodes a query reply, refusing a failed one or one that doesn't answer a query.
+    ///
+    /// # Errors
+    ///
+    /// As [`verdict`](Self::verdict), plus [`Error::ProtocolViolation`] when the reply isn't a
+    /// query result (its `refill_command` isn't `5` or `6`).
+    pub fn query_verdict(&self) -> Result<RefillQueryResult, Error> {
+        self.verdict()?;
+        self.query_result().ok_or_else(|| {
+            Error::ProtocolViolation(
+                format!(
+                    "refill reply is not a query result (refill_command {:?})",
+                    self.refill_command
+                )
+                .into(),
+            )
+        })
+    }
+
     /// The decoded `result`, `None` when it is absent or a code BambuStudio doesn't know.
     #[must_use]
     pub fn result_code(&self) -> Option<RefillResult> {

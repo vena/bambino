@@ -4,11 +4,12 @@
 //! ever captured, so these tests prove the client's handling, not the printer's behaviour.
 
 use bambino::ams::AmsMappingResult;
-use bambino::client::SEQUENCE_ID_FLOOR;
+use bambino::client::{AckExpectation, SEQUENCE_ID_FLOOR, TelemetryEvent};
 use bambino::error::Error;
 use bambino::ftps::project::{PlateFilaments, parse_slice_info};
 use bambino::models::PrinterModel;
 use bambino::mqtt::PrintJobConfig;
+use bambino::mqtt::commands::AutoNozzleMappingReply;
 
 use crate::common::client::{SERIAL, with_broker};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
@@ -154,4 +155,92 @@ async fn test_get_auto_nozzle_mapping_sends_nothing_when_version_0_has_nothing_t
         .await;
     assert_eq!(result.expect("not an error"), None);
     broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_get_auto_nozzle_mapping_malformed_matching_reply_is_a_serialization_error() {
+    let outcome = run_dynamic_plate(|seq| {
+        format!(
+            r#"{{"print":{{"command":"get_auto_nozzle_mapping","sequence_id":"{seq}","result":"success","mapping":"x"}}}}"#
+        )
+    })
+    .await;
+    assert!(
+        matches!(outcome, Err(Error::Serialization(_))),
+        "{outcome:?}"
+    );
+}
+
+#[tokio::test]
+async fn test_request_auto_nozzle_mapping_reply_arrives_as_a_command_event() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "get_auto_nozzle_mapping");
+            let seq = json["print"]["sequence_id"].as_str().unwrap().to_owned();
+            assert_eq!(seq, (SEQUENCE_ID_FLOOR + 1).to_string());
+            let reply = format!(
+                r#"{{"print":{{"command":"get_auto_nozzle_mapping","sequence_id":"{seq}","result":"success","mapping":[16,0]}}}}"#
+            );
+            reports.publish(&mut server_stream, reply.as_bytes()).await;
+        })
+        .await;
+
+    let handle = client
+        .request_auto_nozzle_mapping(&job(), &plate(DYNAMIC_PLATE), &[], &no_ams())
+        .await
+        .expect("request")
+        .expect("a request is sent");
+    assert_eq!(handle.ack(), AckExpectation::Echoes);
+    match client.poll_telemetry().await.expect("poll_telemetry") {
+        TelemetryEvent::Command(resolution, Some(msg)) => {
+            assert_eq!(resolution.handle, handle);
+            let reply = AutoNozzleMappingReply::from_reply(&msg.payload)
+                .expect("a reply")
+                .expect("parses");
+            assert_eq!(reply.into_mapping().expect("verdict"), Some(vec![16, 0]));
+        }
+        other => panic!("expected a Command event with its message, got {other:?}"),
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_request_auto_nozzle_mapping_sends_nothing_when_there_is_nothing_to_ask() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+        })
+        .await;
+    let handle = client
+        .request_auto_nozzle_mapping(&job(), &plate(LEFT_ONLY_PLATE), &[], &no_ams())
+        .await
+        .expect("not an error");
+    assert!(handle.is_none());
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[test]
+fn test_auto_nozzle_mapping_from_reply_none_for_another_command_and_error_for_a_malformed_one() {
+    assert!(
+        AutoNozzleMappingReply::from_reply(br#"{"print":{"command":"push_status"}}"#).is_none()
+    );
+    assert!(AutoNozzleMappingReply::from_reply(b"not json").is_none());
+    assert!(matches!(
+        AutoNozzleMappingReply::from_reply(
+            br#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":"1","mapping":"x"}}"#
+        ),
+        Some(Err(Error::Serialization(_)))
+    ));
+    let ok = AutoNozzleMappingReply::from_reply(
+        br#"{"print":{"command":"get_auto_nozzle_mapping","sequence_id":"1","result":"fail","reason":"r"}}"#,
+    )
+    .expect("a reply")
+    .expect("parses");
+    assert!(matches!(
+        ok.into_mapping(),
+        Err(Error::ProtocolViolation(_))
+    ));
 }

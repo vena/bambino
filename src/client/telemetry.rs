@@ -33,7 +33,8 @@ use super::command::{
 };
 use super::print_options::ReplySettings;
 use super::types::{PrintProgress, TelemetryEvent};
-use crate::mqtt::commands::{ProjectFileRequest, PromptSoundRequest};
+use crate::mqtt::commands::{GetVersionRequest, ProjectFileRequest, PromptSoundRequest};
+use crate::types::VersionInfo;
 use crate::types::control::{PrintSpeed, PrintStatus};
 
 /// Cached "last-observed" telemetry values, updated by `PrinterClient::poll_telemetry()`.
@@ -311,6 +312,72 @@ where
         }
     }
 
+    /// Waits for the reply to one command this client published and returns the message that answers it.
+    ///
+    /// The inline methods' counterpart to receiving the same message as
+    /// [`TelemetryEvent::Command`] from [`poll_telemetry()`](Self::poll_telemetry): they decode it
+    /// with the reply type's `from_reply`. Messages read while waiting are buffered, as
+    /// [`await_ack()`](Self::await_ack) does.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Timeout`] when no reply arrives within the command timeout.
+    /// - [`Error::InvalidArgument`] for a handle that settles on publish, or one whose outcome is
+    ///   already known and so whose message was delivered elsewhere.
+    /// - [`Error::Network`] with `NotConnected` when the session ended before the reply.
+    pub(crate) async fn await_reply(
+        &mut self,
+        handle: &CommandHandle,
+    ) -> Result<MqttMessage, Error> {
+        if handle.ack() == AckExpectation::SettlesOnPublish {
+            return Err(Error::InvalidArgument(
+                "await_reply: this command never echoes".into(),
+            ));
+        }
+        if let Some(outcome) = self.core.commands.take_known(handle) {
+            return Err(match outcome {
+                CommandOutcome::TimedOut => Error::Timeout,
+                CommandOutcome::ConnectionLost => {
+                    Error::Network(crate::io::SocketError::NotConnected)
+                }
+                _ => Error::InvalidArgument("reply already delivered".into()),
+            });
+        }
+        if !self.core.commands.is_pending(handle) {
+            return Err(Error::InvalidArgument(
+                "no outcome held for this command handle".into(),
+            ));
+        }
+        let result = self
+            .poll_until_command_timeout(|msg| {
+                let echo = parse_command_echo(&msg.payload)?;
+                handle.is_answered_by(&echo).then(|| msg.clone())
+            })
+            .await;
+        match result {
+            Ok(msg) => {
+                self.core.commands.forget(handle);
+                Ok(msg)
+            }
+            Err(Error::Timeout) => {
+                self.core.commands.forget(handle);
+                Err(Error::Timeout)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Caches the firmware version and the connection generation a `get_version` reply was read on.
+    ///
+    /// Several capabilities are gated on the OTA version, and a caller should not have to
+    /// re-query per check.
+    pub(crate) fn record_version(&mut self, info: &VersionInfo) {
+        if let Some(firmware) = info.firmware_version() {
+            self.core.cache.last_firmware = Some(firmware.to_string());
+            self.core.cache.last_firmware_generation = Some(self.core.connection_generation);
+        }
+    }
+
     /// Pops a command outcome that needs no message, recording it as delivered.
     fn next_unanswered_outcome(&mut self) -> Option<TelemetryEvent> {
         let now_ms = self.timer.has_real_clock().then(|| self.timer.now_millis());
@@ -342,6 +409,12 @@ where
                 && matches!(decode_verdict(&echo), CommandOutcome::Accepted)
             {
                 self.record_job_start(&msg.payload);
+            }
+            // Whichever client asked: it describes the same printer.
+            if echo.command() == GetVersionRequest::COMMAND
+                && let Some(Ok(info)) = VersionInfo::from_reply(&msg.payload)
+            {
+                self.record_version(&info);
             }
             return match self.core.commands.take_answered(&echo) {
                 Some(handle) => {

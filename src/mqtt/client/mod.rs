@@ -214,6 +214,12 @@ pub fn echo_key(payload: &[u8]) -> Option<EchoKey> {
 ///   test fixture.
 /// - `get_access_code`: confirmed on a real P1S by `bambino-cli ack-probe` (issue #140) — a
 ///   `system`-wrapped reply echoing the `sequence_id` within 14ms.
+/// - `get_auto_nozzle_mapping`: BambuStudio's `DevNozzleMappingCtrl::ParseAutoNozzleMapping`
+///   (`DevMappingNozzle.cpp`) accepts a reply only when its `sequence_id` equals the request's
+///   `m_sequence_id`.
+/// - `refill`: BambuStudio's `publish_refill` (`DevFilaAutoRefillMgrCtrl.cpp`) builds a
+///   `DevCtrlToken` for the request's `sequence_id`, and `DevCtrlToken::MatchesReply`
+///   (`DevCtrlToken.cpp`) accepts a reply only by that echoed `sequence_id` (string or integer).
 ///
 /// - `skip_objects`/`project_file`/`ams_control`/`ams_get_rfid`/`ams_change_filament`/
 ///   `set_airduct`/`print_option`/`buzzer_ctrl`: confirmed on a real P1S (firmware 2025) by a
@@ -291,6 +297,8 @@ const ACK_CORRELATED_COMMANDS: &[&str] = {
         BuzzerRequest::COMMAND,
         GetAccessCodeRequest::COMMAND,
         IdleHeatingProtectionRequest::COMMAND,
+        AutoNozzleMappingRequest::COMMAND,
+        RefillRequest::COMMAND,
     ]
 };
 
