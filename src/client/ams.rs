@@ -957,8 +957,6 @@ where
         let info = VersionInfo::from_reply(&msg.payload).ok_or_else(|| {
             Error::ProtocolViolation("get_version reply did not read as a get_version reply".into())
         })??;
-        // `await_reply` consumed the message, so `classify_message` never sees it.
-        self.record_version(&info);
         Ok(info)
     }
 

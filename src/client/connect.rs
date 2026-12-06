@@ -262,11 +262,16 @@ where
 {
     /// Establishes the MQTT connection if not already connected.
     ///
-    /// Short-circuits when `self.mqtt` is already `Some`. Otherwise runs `dial_mqtt` (dial, TLS,
-    /// handshake) raced against the connect timeout.
+    /// Short-circuits when `self.mqtt` is `Some` and healthy. A poisoned session (a failed or
+    /// cancelled write, a malformed or oversized frame) can never recover, so it is
+    /// disconnected first and redialed. Otherwise runs `dial_mqtt` (dial, TLS, handshake) raced
+    /// against the connect timeout. On a [`from_mqtt()`](PrinterClient::from_mqtt)-built client
+    /// the redial fails with the `PreConnected` factory's dial error.
     pub(super) async fn ensure_mqtt(&mut self) -> Result<(), Error> {
-        if self.mqtt.is_some() {
-            return Ok(());
+        match &self.mqtt {
+            Some(client) if client.is_poisoned() => self.disconnect_mqtt().await,
+            Some(_) => return Ok(()),
+            None => {}
         }
         let mqtt_client = race_against_connect_timeout(
             &self.timer,
@@ -430,14 +435,15 @@ where
     /// the client is what releases the session's memory — on MbedTLS/embassy that is ~48 KB,
     /// freed in `Drop`, not in `close()`. Without this, a dead stream (a
     /// [`tick_zombie_check()`](crate::mqtt::MqttClient::tick_zombie_check)-detected
-    /// zombie, a transport error) left `self.mqtt` stuck `Some(...)` forever, since
-    /// `ensure_mqtt()`'s `is_some()` short-circuit kept handing back the same broken
-    /// connection with no supported redial path.
+    /// zombie) left `self.mqtt` stuck `Some(...)` forever, since `ensure_mqtt()` kept handing
+    /// back the same broken connection. `ensure_mqtt()` now calls this itself for a poisoned
+    /// session, so the next command redials; call it directly to drop a session that is dead
+    /// but not poisoned (a zombie, a transport error).
     ///
-    /// Idempotent. Reconnecting requires [`.attach_mqtt()`](Self::attach_mqtt) with a fresh
-    /// `MqttClient` for a [`from_mqtt()`](PrinterClient::from_mqtt)-built client — its
-    /// `PreConnected` factory's `dial()` always errors, so `ensure_mqtt()`'s lazy-dial fallback
-    /// only recovers a `new()`-built client, never one built via `from_mqtt()`.
+    /// Idempotent. A [`from_mqtt()`](PrinterClient::from_mqtt)-built client can't redial: its
+    /// `PreConnected` factory's `dial()` always errors, so `ensure_mqtt()`'s lazy dial only
+    /// recovers a `new()`-built client. Reconnecting there requires
+    /// [`.attach_mqtt()`](Self::attach_mqtt) with a fresh `MqttClient`.
     pub async fn disconnect_mqtt(&mut self) {
         self.close_mqtt_session().await;
         self.begin_connection();

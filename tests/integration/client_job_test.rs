@@ -5,18 +5,19 @@
 //! pushes naming the file in `gcode_file` and never carrying `plate_idx`.
 
 use bambino::client::{
-    DummyTimer, FileKind, FileTime, JobPlate, PlateSource, PrinterFile, StorageKind,
+    CommandOutcome, DummyTimer, FileKind, FileTime, JobPlate, PlateSource, PrinterFile, StorageKind,
 };
 use bambino::ftps::{FtpTimestamp, FtpsClient, TlsVersionCheck};
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
+use bambino::mqtt::PrintJobConfig;
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
 use crate::common::client::{SERIAL, test_identity, with_broker};
 use crate::common::io::{DataContainer, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_ftps::{self, Step};
-use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake};
+use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
 const FILE: &str = "632-multiplate-test_plate_2.gcode.3mf";
 
@@ -71,6 +72,47 @@ async fn test_job_plate_from_the_start_command_echo() {
             source: PlateSource::StartCommand,
         })
     );
+}
+
+/// `await_ack` consumes the start command's echo before `poll_telemetry()` classifies it, so it
+/// records the job start itself (#719).
+#[tokio::test]
+async fn test_await_ack_records_the_job_start() {
+    let (mut client, task) = with_broker(SERIAL, PrinterModel::P1S, |mut stream| async move {
+        let mut reports = ReportPublisher::new(SERIAL);
+        handle_mqtt_handshake(&mut stream).await;
+        let sent = read_publish_payload(&mut stream).await;
+        let seq = sent["print"]["sequence_id"].as_str().unwrap().to_owned();
+        let echo = format!(
+            r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"ftp://{FILE}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"{seq}","reason":"success","result":"success"}}}}"#
+        );
+        reports.publish(&mut stream, echo.as_bytes()).await;
+        reports.publish(&mut stream, &status("RUNNING", FILE)).await;
+    })
+    .await;
+
+    let config = PrintJobConfig::new(
+        FILE,
+        "Metadata/plate_2.gcode",
+        "632-multiplate-test_plate_2",
+        1718626458000,
+        "textured",
+    )
+    .model_unchecked();
+    let handle = client.start_print(&config).await.expect("start_print");
+    assert_eq!(
+        client.await_ack(&handle).await.expect("ack"),
+        CommandOutcome::Accepted
+    );
+    client.poll_telemetry().await.expect("status");
+    assert_eq!(
+        client.job_plate(),
+        Some(JobPlate {
+            plate: 2,
+            source: PlateSource::StartCommand,
+        })
+    );
+    task.await.expect("Broker task panicked");
 }
 
 #[tokio::test]

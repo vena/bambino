@@ -256,6 +256,73 @@ async fn test_disconnect_and_attach_mqtt_recovers_dead_session() {
 }
 
 #[tokio::test]
+async fn test_poisoned_mqtt_session_is_redialled_by_the_next_command() {
+    // A failed write poisons the MQTT session for good (#306). `ensure_mqtt()` used to hand
+    // the same session back, so every later command returned `ConnectionAborted` until the
+    // caller noticed and called `disconnect_mqtt()` (#713). It now drops and redials.
+    let (stream_a, broker_a) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        let pushall = read_publish_payload(&mut server_stream).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        // Dropping the stream makes the client's next write fail.
+    });
+    let (factory, container) = MockDataStreamFactory::with_stream(stream_a);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S));
+
+    client
+        .connect_all()
+        .await
+        .mqtt
+        .unwrap()
+        .expect("first dial");
+    broker_a.await.expect("first broker panicked");
+
+    let failed = client.pause_print().await;
+    assert!(failed.is_err(), "write to a dropped peer must fail");
+
+    // The second broker accepts the redial and sees the connect-time pushall, then the command.
+    let (stream_b, broker_b) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        let pushall = read_publish_payload(&mut server_stream).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        let pause = read_publish_payload(&mut server_stream).await;
+        assert_eq!(pause["print"]["command"], "pause");
+    });
+    *container.lock().await = Some(stream_b);
+
+    client
+        .pause_print()
+        .await
+        .expect("a poisoned session must be redialled, not handed back");
+    broker_b.await.expect("second broker panicked");
+}
+
+#[tokio::test]
+async fn test_poisoned_from_mqtt_session_fails_with_the_dial_error() {
+    // A `from_mqtt()` client can't redial: its `PreConnected` factory's `dial()` errors. A
+    // poisoned session there must surface that, not `ConnectionAborted` from the dead session.
+    let (mut client, broker) = connect_idle_client(PrinterModel::P1S).await;
+    drop(broker.await.expect("broker panicked"));
+
+    let failed = client.pause_print().await;
+    assert!(failed.is_err(), "write to a dropped peer must fail");
+
+    let result = client.pause_print().await;
+    assert!(
+        matches!(
+            result,
+            Err(Error::Network(bambino::io::SocketError::NotConnected))
+        ),
+        "expected the PreConnected dial error, got {result:?}"
+    );
+    assert!(
+        !client.is_mqtt_connected(),
+        "the poisoned session must have been dropped"
+    );
+}
+
+#[tokio::test]
 async fn test_ensure_ftps_retries_after_failed_dial() {
     // ensure_ftps() used to .take() ftps_config before attempting the dial, so a
     // failed attempt (including a connect_timeout_secs timeout on a slow LAN) permanently

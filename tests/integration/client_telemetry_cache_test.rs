@@ -1327,6 +1327,42 @@ async fn test_print_option_reply_feeds_getters_until_next_status_frame() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// `await_ack` consumes the reply before `poll_telemetry()` classifies it, so it applies the
+/// reply's cache updates itself: the getter follows an accepted `print_option` at once (#719).
+#[tokio::test]
+async fn test_await_ack_applies_print_option_reply_to_the_getter() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, full_report(0).as_bytes())
+                .await;
+            let sent = read_publish_payload(&mut server_stream).await;
+            let seq = sent["print"]["sequence_id"].as_str().unwrap().to_owned();
+            reports
+                .publish(
+                    &mut server_stream,
+                    format!(
+                        r#"{{"print":{{"command":"print_option","sequence_id":"{seq}","option":1,"auto_recovery":true,"result":"success","reason":"success"}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .await;
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("full report");
+    assert_eq!(client.auto_recovery_enabled(), Some(false));
+    let handle = client
+        .set_auto_recovery(true)
+        .await
+        .expect("auto-recovery send");
+    client.await_ack(&handle).await.expect("ack");
+    assert_eq!(client.auto_recovery_enabled(), Some(true));
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// Door-open check, idle heating protection and stored sent files read back from `cfg`, and
 /// their setters reach the wire under their own wrappers.
 #[tokio::test]

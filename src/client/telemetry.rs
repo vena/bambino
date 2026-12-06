@@ -28,8 +28,8 @@ use crate::types::{
 
 use super::PrinterClient;
 use super::command::{
-    AckExpectation, CommandHandle, CommandOutcome, CommandResolution, PUSH_STATUS_COMMAND,
-    decode_verdict, is_telemetry_command, parse_command_echo,
+    AckExpectation, CommandEcho, CommandHandle, CommandOutcome, CommandResolution,
+    PUSH_STATUS_COMMAND, decode_verdict, is_telemetry_command, parse_command_echo,
 };
 use super::print_options::ReplySettings;
 use super::types::{PrintProgress, TelemetryEvent};
@@ -296,11 +296,16 @@ where
         let result = self
             .poll_until_command_timeout(|msg| {
                 let echo = parse_command_echo(&msg.payload)?;
-                handle.is_answered_by(&echo).then(|| decode_verdict(&echo))
+                handle
+                    .is_answered_by(&echo)
+                    .then(|| (echo, msg.payload.clone()))
             })
             .await;
         match result {
-            Ok(outcome) => {
+            Ok((echo, payload)) => {
+                // The wait consumed the message, so `classify_message` never sees it.
+                let outcome = decode_verdict(&echo);
+                self.apply_echo_side_effects(&echo, &outcome, &payload);
                 self.core.commands.forget(handle);
                 Ok(outcome)
             }
@@ -351,11 +356,14 @@ where
         let result = self
             .poll_until_command_timeout(|msg| {
                 let echo = parse_command_echo(&msg.payload)?;
-                handle.is_answered_by(&echo).then(|| msg.clone())
+                handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
             })
             .await;
         match result {
-            Ok(msg) => {
+            Ok((echo, msg)) => {
+                // The wait consumed the message, so `classify_message` never sees it.
+                let outcome = decode_verdict(&echo);
+                self.apply_echo_side_effects(&echo, &outcome, &msg.payload);
                 self.core.commands.forget(handle);
                 Ok(msg)
             }
@@ -386,6 +394,33 @@ where
         Some(TelemetryEvent::Command(resolution, None))
     }
 
+    /// Applies the cache updates one command echo carries, whichever path read it.
+    ///
+    /// Shared by `classify_message` and the inline waits (`await_ack`, `await_reply`), which
+    /// consume the message before `classify_message` can see it. `print_option` and the job
+    /// start apply only on [`CommandOutcome::Accepted`]; a `get_version` reply applies whenever
+    /// it parses.
+    fn apply_echo_side_effects(
+        &mut self,
+        echo: &CommandEcho,
+        verdict: &CommandOutcome,
+        payload: &[u8],
+    ) {
+        let accepted = matches!(verdict, CommandOutcome::Accepted);
+        match echo.command() {
+            PromptSoundRequest::COMMAND if accepted => self.apply_print_option_reply(payload),
+            // Whichever client sent it: the printer echoes every start on the report topic.
+            ProjectFileRequest::COMMAND if accepted => self.record_job_start(payload),
+            // Whichever client asked: it describes the same printer.
+            GetVersionRequest::COMMAND => {
+                if let Some(Ok(info)) = VersionInfo::from_reply(payload) {
+                    self.record_version(&info);
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// Turns one wire message into the event it represents — see [`poll_telemetry()`](Self::poll_telemetry).
     fn classify_message(&mut self, msg: MqttMessage) -> TelemetryEvent {
         let report = serde_json::from_slice::<TelemetryReport>(&msg.payload).ok();
@@ -399,28 +434,13 @@ where
                 .is_some_and(is_telemetry_command)
         });
         if !is_push && let Some(echo) = parse_command_echo(&msg.payload) {
-            if echo.command() == PromptSoundRequest::COMMAND
-                && matches!(decode_verdict(&echo), CommandOutcome::Accepted)
-            {
-                self.apply_print_option_reply(&msg.payload);
-            }
-            // Whichever client sent it: the printer echoes every start on the report topic.
-            if echo.command() == ProjectFileRequest::COMMAND
-                && matches!(decode_verdict(&echo), CommandOutcome::Accepted)
-            {
-                self.record_job_start(&msg.payload);
-            }
-            // Whichever client asked: it describes the same printer.
-            if echo.command() == GetVersionRequest::COMMAND
-                && let Some(Ok(info)) = VersionInfo::from_reply(&msg.payload)
-            {
-                self.record_version(&info);
-            }
+            let verdict = decode_verdict(&echo);
+            self.apply_echo_side_effects(&echo, &verdict, &msg.payload);
             return match self.core.commands.take_answered(&echo) {
                 Some(handle) => {
                     let resolution = CommandResolution {
                         handle,
-                        outcome: decode_verdict(&echo),
+                        outcome: verdict,
                     };
                     self.core.commands.remember(&resolution);
                     TelemetryEvent::Command(resolution, Some(msg))

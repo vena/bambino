@@ -653,7 +653,9 @@ where
     /// [`tick_zombie_check()`](MqttClient::tick_zombie_check) by `KEEPALIVE_TICK_SECS`.
     ///
     /// An `Err` from either step means the connection is unusable — a failed write poisons
-    /// it, and a zombie is dead by definition — so reconnect rather than retry.
+    /// it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
+    /// dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
+    /// [`disconnect_mqtt()`](Self::disconnect_mqtt).
     pub async fn keepalive_tick(&mut self) -> Result<(), Error> {
         self.ensure_mqtt().await?;
         let mqtt = self.mqtt.as_mut().unwrap();
