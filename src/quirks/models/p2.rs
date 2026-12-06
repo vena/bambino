@@ -74,6 +74,7 @@ pub(crate) const P2S: ModelQuirks = ModelQuirks {
             bed_on_z: true,
             max_feedrate_xy: FEEDRATE_1000_MM_S,
             max_feedrate_z: FEEDRATE_20_MM_S,
+            max_feedrate_e: crate::quirks::FEEDRATE_30_MM_S,
         },
         CameraProtocol::Rtsps,
         AmsPoolComposition::Independent {

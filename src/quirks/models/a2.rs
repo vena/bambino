@@ -44,6 +44,7 @@ pub(crate) const A2L: ModelQuirks = ModelQuirks {
             bed_on_z: false,
             max_feedrate_xy: FEEDRATE_500_MM_S,
             max_feedrate_z: FEEDRATE_30_MM_S,
+            max_feedrate_e: FEEDRATE_30_MM_S,
         },
         CameraProtocol::BinaryJpeg,
         // A shared pool of 4 plus one AMS Lite at the same time (`MODEL_MATRIX.csv`).

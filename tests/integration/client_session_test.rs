@@ -74,7 +74,7 @@ async fn test_home_flag_cache_and_advisory_warnings() {
         .await
         .expect("move_relative should proceed despite unhomed Z");
     client
-        .extrude(5.0, 500)
+        .extrude(Some(5.0), Some(500))
         .await
         .expect("extrude should proceed despite unhomed axes");
 

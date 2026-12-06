@@ -358,8 +358,24 @@ pub(crate) const FEEDRATE_500_MM_S: u32 = 500 * 60;
 pub(crate) const FEEDRATE_1000_MM_S: u32 = 1000 * 60;
 /// 20 mm/s in mm/min: the normal-mode `machine_max_speed_z` of P1P, P1S, X1, X1 Carbon, X1E, P2S and X2D.
 pub(crate) const FEEDRATE_20_MM_S: u32 = 20 * 60;
-/// 30 mm/s in mm/min: the normal-mode `machine_max_speed_z` of A1, A1 mini, A2L, H2D, H2D Pro, H2C and H2S.
+/// 30 mm/s in mm/min: the normal-mode `machine_max_speed_z` of A1, A1 mini, A2L, H2D, H2D Pro, H2C and H2S, and the normal-mode `machine_max_speed_e` of every model but H2D, H2D Pro and H2C.
 pub(crate) const FEEDRATE_30_MM_S: u32 = 30 * 60;
+/// 50 mm/s in mm/min: the normal-mode `machine_max_speed_e` of H2D, H2D Pro and H2C.
+pub(crate) const FEEDRATE_50_MM_S: u32 = 50 * 60;
+
+/// Default length (mm) of a manual extrusion: BambuStudio's extrude button.
+///
+/// `StatusPanel::on_axis_ctrl_e_down_10` and `run_extrude`
+/// (`DeviceWeb/ViewModels/DevicePage/ControlPanel/ViewModelActions.cpp`) send
+/// `Ctrl_Axis("E", 1.0, 10.0, 900)`; the "up" button sends -10 (retract).
+pub(crate) const DEFAULT_EXTRUDE_LENGTH_MM: f32 = 10.0;
+/// Default feedrate (mm/min) of a manual extrusion: the `900` in BambuStudio's
+/// `Ctrl_Axis("E", 1.0, +-10.0, 900)` (`StatusPanel::on_axis_ctrl_e_down_10`).
+pub(crate) const DEFAULT_EXTRUDE_FEEDRATE: u32 = 900;
+/// Coldest nozzle (°C) BambuStudio lets a manual extrusion run on: `TEMP_THRESHOLD_ALLOW_E_CTRL`
+/// (`#define` in `StatusPanel.cpp`), refused with "Please heat the nozzle to above 170 degree
+/// before loading or unloading filament." The comparison is `>=`.
+pub(crate) const MIN_EXTRUDE_NOZZLE_TEMP: u16 = 170;
 
 /// A model's heated-bed ceiling, flat or dependent on mains voltage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,6 +402,8 @@ pub(crate) struct SafetyLimits {
     pub max_feedrate_xy: u32,
     /// Fastest Z move the model's motion system accepts, in mm/min.
     pub max_feedrate_z: u32,
+    /// Fastest extruder (E) move the model accepts, in mm/min.
+    pub max_feedrate_e: u32,
 }
 
 /// The printer type ids BambuStudio lists as mutually compatible across the X1 and P1 lines, which each of those five models accepts in `printer_model_id`.
@@ -414,6 +432,7 @@ pub struct ModelQuirks {
     bed_on_z: bool,
     max_feedrate_xy: u32,
     max_feedrate_z: u32,
+    max_feedrate_e: u32,
     camera: CameraProtocol,
     ams_pool: crate::ams::AmsPoolComposition,
     dry: DryRule,
@@ -460,6 +479,7 @@ impl ModelQuirks {
             bed_on_z: limits.bed_on_z,
             max_feedrate_xy: limits.max_feedrate_xy,
             max_feedrate_z: limits.max_feedrate_z,
+            max_feedrate_e: limits.max_feedrate_e,
             camera,
             ams_pool,
             dry,
@@ -576,6 +596,17 @@ impl ModelQuirks {
             Axis::X | Axis::Y => self.max_feedrate_xy,
             Axis::Z => self.max_feedrate_z,
         }
+    }
+
+    /// Returns the fastest extruder move this model accepts, in mm/min [REF-GCODE-EXTRUDE].
+    ///
+    /// The first element (normal mode; the second is silent mode) of `machine_max_speed_e` in
+    /// BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60: 30 mm/s on every
+    /// model but H2D, H2D Pro and H2C, which allow 50. `PrinterClient::extrude` refuses a faster
+    /// explicit feedrate. The fallback row for an unrecognized model uses the lowest value.
+    #[must_use]
+    pub fn max_extrude_feedrate(&self) -> u32 {
+        self.max_feedrate_e
     }
 
     /// Returns the camera streaming protocol used by this model's hardware [REF-NET-PORTS].
@@ -2190,6 +2221,33 @@ mod tests {
             PrinterModel::X1E.quirks().auto_recovery_support(&old),
             Support::Inferred(true)
         );
+    }
+
+    #[test]
+    fn test_max_extrude_feedrate_per_model() {
+        // `machine_max_speed_e`, first element, in mm/s times 60: 50 for the H2D, H2D Pro
+        // and H2C profiles, 30 for every other model and the fallback row.
+        for model in [PrinterModel::H2D, PrinterModel::H2DPro, PrinterModel::H2C] {
+            assert_eq!(model.quirks().max_extrude_feedrate(), 3000, "{model:?}");
+        }
+        for model in [
+            PrinterModel::A1,
+            PrinterModel::A1Mini,
+            PrinterModel::A2L,
+            PrinterModel::P1P,
+            PrinterModel::P1S,
+            PrinterModel::P2S,
+            PrinterModel::X1,
+            PrinterModel::X1C,
+            PrinterModel::X1E,
+            PrinterModel::X2D,
+            PrinterModel::H2S,
+            PrinterModel::H3C,
+            PrinterModel::P3C,
+            PrinterModel::Unknown,
+        ] {
+            assert_eq!(model.quirks().max_extrude_feedrate(), 1800, "{model:?}");
+        }
     }
 
     #[test]

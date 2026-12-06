@@ -70,6 +70,7 @@ pub(crate) const H3C: ModelQuirks = ModelQuirks {
             bed_on_z: true,
             max_feedrate_xy: FEEDRATE_1000_MM_S,
             max_feedrate_z: FEEDRATE_30_MM_S,
+            max_feedrate_e: FEEDRATE_30_MM_S,
         },
         CameraProtocol::Rtsps,
         // External AMS support on the H3C is unrecorded; the built-in AMS 3H (unit 32) is

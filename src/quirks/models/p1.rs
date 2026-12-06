@@ -44,6 +44,7 @@ const P1S_BASE: ModelQuirks = ModelQuirks::new(
         bed_on_z: true,
         max_feedrate_xy: FEEDRATE_500_MM_S,
         max_feedrate_z: FEEDRATE_20_MM_S,
+        max_feedrate_e: crate::quirks::FEEDRATE_30_MM_S,
     },
     CameraProtocol::BinaryJpeg,
     AmsPoolComposition::Shared {

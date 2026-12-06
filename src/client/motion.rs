@@ -5,7 +5,9 @@ use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::GCodeRequest;
 
-use crate::quirks::Axis;
+use crate::quirks::{
+    Axis, DEFAULT_EXTRUDE_FEEDRATE, DEFAULT_EXTRUDE_LENGTH_MM, MIN_EXTRUDE_NOZZLE_TEMP,
+};
 use crate::types::telemetry::bits;
 
 use super::{CommandHandle, PrinterClient, WaitBudget};
@@ -224,11 +226,103 @@ where
         self.send_gcode_raw(&gcode).await.map(Some)
     }
 
+    /// Returns the last-known actual temperature of the nozzle a manual extrusion would feed.
+    ///
+    /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
+    /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
+    /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
+    /// fields, whose per-nozzle routing is not reliable enough to gate on.
+    fn extruding_nozzle_temperature(&self) -> Option<u16> {
+        let temps = self.nozzle_temperatures();
+        let device = self.core.cache.last_device.as_ref();
+        let extruder = device.and_then(|d| d.extruder.as_ref());
+        let has_extruder_info = extruder
+            .and_then(|e| e.info.as_deref())
+            .is_some_and(|info| !info.is_empty());
+        if temps.len() > 1 && !has_extruder_info {
+            return None;
+        }
+        let active = extruder.map_or(0, |e| e.active_extruder_index());
+        temps
+            .iter()
+            .find(|t| t.id == active)
+            .or_else(|| temps.first())
+            .map(|t| t.actual)
+    }
+
     /// Dispatches a manual relative extrusion command sequence [REF-GCODE-EXTRUDE].
     ///
-    /// Configures the active extruder drive gear to relative mode (`M83`) and feeds
-    /// the specified length of filament (in mm) at the designated feedrate (in mm/min).
-    pub async fn extrude(&mut self, length: f32, feedrate: u32) -> Result<CommandHandle, Error> {
+    /// Configures the active extruder drive gear to relative mode (`M83`) and feeds `length` mm
+    /// of filament at `feedrate` mm/min (`M83\nG0 E<length> F<feedrate>`). A negative `length`
+    /// retracts.
+    ///
+    /// `None` takes BambuStudio's extrude button values: 10 mm at 900 mm/min. Studio's "down"
+    /// button sends `Ctrl_Axis("E", 1.0, 10.0, 900)` and its "up" button -10
+    /// (`StatusPanel::on_axis_ctrl_e_down_10` / `on_axis_ctrl_e_up_10`, and `run_extrude` in
+    /// `DeviceWeb/ViewModels/DevicePage/ControlPanel/ViewModelActions.cpp`), which
+    /// `DevAxis::Ctrl_Axis` (`DeviceCore/DevAxisCtrl.cpp`) formats as `M83 \nG0 E%0.1f F%d\n`.
+    /// There is no cap on the length's magnitude, as upstream has none. An explicit `feedrate` is
+    /// bounded by
+    /// [`max_extrude_feedrate()`](crate::quirks::ModelQuirks::max_extrude_feedrate), the model's
+    /// `machine_max_speed_e` times 60.
+    ///
+    /// Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
+    /// `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
+    /// temperature seen yet it logs a warning and proceeds, as it does for unhomed axes.
+    /// `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
+    /// does not.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when `length` is non-finite or exactly `0.0`, or when
+    /// `feedrate` is `Some(0)`.
+    ///
+    /// [`Error::ModelMismatch`] when an explicit `feedrate` exceeds the model's maximum, or when
+    /// the nozzle is below 170 °C.
+    ///
+    /// Nothing is published on any error.
+    pub async fn extrude(
+        &mut self,
+        length: Option<f32>,
+        feedrate: Option<u32>,
+    ) -> Result<CommandHandle, Error> {
+        let length = length.unwrap_or(DEFAULT_EXTRUDE_LENGTH_MM);
+        if !length.is_finite() || length == 0.0 {
+            return Err(Error::InvalidArgument(
+                "extrude length must be finite and nonzero".into(),
+            ));
+        }
+        let feedrate = match feedrate {
+            None => DEFAULT_EXTRUDE_FEEDRATE,
+            Some(0) => {
+                return Err(Error::InvalidArgument(
+                    "extrude feedrate must be nonzero".into(),
+                ));
+            }
+            Some(f) => {
+                let max = self.quirks().max_extrude_feedrate();
+                if f > max {
+                    return Err(Error::ModelMismatch(
+                        format!("extrude feedrate {f} exceeds model maximum {max} mm/min").into(),
+                    ));
+                }
+                f
+            }
+        };
+        match self.extruding_nozzle_temperature() {
+            Some(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
+                return Err(Error::ModelMismatch(
+                    format!(
+                        "nozzle is at {actual} °C; heat it to at least {MIN_EXTRUDE_NOZZLE_TEMP} °C before extruding or retracting"
+                    )
+                    .into(),
+                ));
+            }
+            Some(_) => {}
+            None => log::warn!(
+                "no nozzle temperature seen yet — extrude proceeding without the {MIN_EXTRUDE_NOZZLE_TEMP} °C check"
+            ),
+        }
         if self.is_all_axes_homed() == Some(false) {
             log::warn!("not all axes are homed (last-known state) — extrude proceeding anyway");
         }

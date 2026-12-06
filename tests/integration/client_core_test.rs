@@ -93,7 +93,10 @@ async fn test_kinematic_and_extrusion_moves() {
         .move_relative(bambino::client::Axis::X, -15.5, Some(6000))
         .await
         .expect("X move failed");
-    client.extrude(10.0, 900).await.expect("Extrusion failed");
+    client
+        .extrude(Some(10.0), Some(900))
+        .await
+        .expect("Extrusion failed");
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -641,6 +644,150 @@ async fn test_error_dialog_commands_reach_the_wire() {
         .await
         .expect("uiop");
     client.refresh_nozzle().await.expect("refresh_nozzle");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+// ============================================================================
+// extrude: defaults, argument checks, per-model feedrate cap, cold-nozzle gate
+// ============================================================================
+
+#[tokio::test]
+async fn test_extrude_defaults_and_retract() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            // No temperature has been seen, so the cold-nozzle gate must not refuse.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E10.00 F900\n"
+            );
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E-10.00 F900\n"
+            );
+        })
+        .await;
+
+    client.extrude(None, None).await.expect("default extrude");
+    client
+        .extrude(Some(-10.0), None)
+        .await
+        .expect("negative length retracts");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_rejects_bad_arguments_without_publishing() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            // The first packet is the valid call at the end: nothing before it was published.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E1.00 F900\n"
+            );
+        })
+        .await;
+
+    for length in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            matches!(
+                client.extrude(Some(length), None).await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "length {length}"
+        );
+    }
+    assert!(matches!(
+        client.extrude(Some(5.0), Some(0)).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    client
+        .extrude(Some(1.0), None)
+        .await
+        .expect("valid extrude");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_feedrate_cap_follows_model() {
+    // P1S: machine_max_speed_e 30 mm/s = 1800 mm/min.
+    let (mut p1s, p1s_broker) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E5.00 F1800\n"
+            );
+        })
+        .await;
+    assert!(matches!(
+        p1s.extrude(Some(5.0), Some(1801)).await,
+        Err(Error::ModelMismatch(_))
+    ));
+    p1s.extrude(Some(5.0), Some(1800))
+        .await
+        .expect("at the cap");
+    p1s_broker.await.expect("P1S broker task panicked");
+
+    // H2D: 50 mm/s = 3000 mm/min, so the value the P1S refused passes.
+    let (mut h2d, h2d_broker) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E5.00 F3000\n"
+            );
+        })
+        .await;
+    assert!(matches!(
+        h2d.extrude(Some(5.0), Some(3001)).await,
+        Err(Error::ModelMismatch(_))
+    ));
+    h2d.extrude(Some(5.0), Some(3000))
+        .await
+        .expect("at the cap");
+    h2d_broker.await.expect("H2D broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_refuses_cold_nozzle() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, br#"{"print":{"nozzle_temper":169.0}}"#)
+                .await;
+            reports
+                .publish(&mut server_stream, br#"{"print":{"nozzle_temper":170.0}}"#)
+                .await;
+            // The cold call before the second report published nothing.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E2.00 F900\n"
+            );
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("cold report");
+    assert!(matches!(
+        client.extrude(Some(2.0), None).await,
+        Err(Error::ModelMismatch(_))
+    ));
+    assert!(matches!(
+        client.extrude(Some(-2.0), None).await,
+        Err(Error::ModelMismatch(_))
+    ));
+
+    client.poll_telemetry().await.expect("hot report");
+    client
+        .extrude(Some(2.0), None)
+        .await
+        .expect("170 degrees is allowed");
 
     broker_task.await.expect("Broker task panicked");
 }

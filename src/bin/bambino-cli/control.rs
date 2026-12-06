@@ -428,11 +428,10 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             }
         }
         ControlAction::Extrude { length, feedrate } => {
-            let feedrate = feedrate.unwrap_or(900);
             dispatch(
                 "Dispatching relative extrusion manual feed sequence...",
                 "Extrusion command published successfully.",
-                client.extrude(length, feedrate),
+                client.extrude(Some(length), feedrate),
             )
             .await?;
         }

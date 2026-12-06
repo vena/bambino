@@ -48,6 +48,7 @@ const fn a1(side: f32, bed_max: u16, sliced_for: &'static [&'static str]) -> Mod
                 bed_on_z: false,
                 max_feedrate_xy: FEEDRATE_500_MM_S,
                 max_feedrate_z: FEEDRATE_30_MM_S,
+                max_feedrate_e: FEEDRATE_30_MM_S,
             },
             CameraProtocol::BinaryJpeg,
             // A shared pool of 4, or one AMS Lite instead (`MODEL_MATRIX.csv`).

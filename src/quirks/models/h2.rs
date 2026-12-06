@@ -15,8 +15,8 @@
 use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
-    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits,
+    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_50_MM_S,
+    FEEDRATE_1000_MM_S, ModelQuirks, NozzleLayout, SafetyLimits,
 };
 
 /// H2S build volume Z depth (mm) — single-nozzle-only platform, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -76,6 +76,7 @@ const fn h2(
     nozzles: NozzleLayout,
     min_dry_firmware: &'static str,
     sliced_for: &'static [&'static str],
+    max_feedrate_e: u32,
 ) -> ModelQuirks {
     ModelQuirks {
         sliced_for,
@@ -97,6 +98,7 @@ const fn h2(
                 bed_on_z: true,
                 max_feedrate_xy: FEEDRATE_1000_MM_S,
                 max_feedrate_z: FEEDRATE_30_MM_S,
+                max_feedrate_e,
             },
             CameraProtocol::Rtsps,
             AmsPoolComposition::Independent {
@@ -127,6 +129,7 @@ pub(crate) const H2S: ModelQuirks = h2(
     NozzleLayout::Single,
     H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
     &["O1S"],
+    FEEDRATE_30_MM_S,
 );
 /// H2D: dual-nozzle (IDEX) CoreXY.
 pub(crate) const H2D: ModelQuirks = h2(
@@ -134,6 +137,7 @@ pub(crate) const H2D: ModelQuirks = h2(
     NozzleLayout::Dual,
     H2D_MIN_REMOTE_DRY_FIRMWARE,
     &["O1D", "O1E"],
+    FEEDRATE_50_MM_S,
 );
 /// H2D Pro: same kinematics as H2D.
 pub(crate) const H2D_PRO: ModelQuirks = h2(
@@ -141,6 +145,7 @@ pub(crate) const H2D_PRO: ModelQuirks = h2(
     NozzleLayout::Dual,
     H2D_PRO_MIN_REMOTE_DRY_FIRMWARE,
     &["O1E", "O1D"],
+    FEEDRATE_50_MM_S,
 );
 /// H2C: Vortek tool-changer platform (6 rack nozzles + 1 fixed nozzle).
 pub(crate) const H2C: ModelQuirks = h2(
@@ -151,4 +156,5 @@ pub(crate) const H2C: ModelQuirks = h2(
     },
     H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
     &["O1C", "O1C2"],
+    FEEDRATE_50_MM_S,
 );

@@ -256,11 +256,16 @@ M211 R
 *   `G91` / `G90`: Switches to relative positioning for the move, then restores absolute mode.
 
 #### Manual Material Extrusion [REF-GCODE-EXTRUDE]
-Enables relative extruder positioning and commands the active extruder drive gear to feed 10.0mm of filament at a feedrate of 900mm/min:
+Enables relative extruder positioning and commands the active extruder drive gear to feed filament. With no arguments `PrinterClient::extrude` feeds 10.0mm at 900mm/min:
 ```gcode
 M83
 G0 E10.00 F900
 ```
+A negative length retracts (`G0 E-10.00 F900`).
+
+*   **Defaults** are BambuStudio's extrude button: `StatusPanel::on_axis_ctrl_e_down_10` / `on_axis_ctrl_e_up_10` (`StatusPanel.cpp`) and `run_extrude` (`DeviceWeb/ViewModels/DevicePage/ControlPanel/ViewModelActions.cpp`) send `Ctrl_Axis("E", 1.0, ±10.0, 900)` ("down" is +10 and extrudes, "up" is -10 and retracts), which `DevAxis::Ctrl_Axis` (`DeviceCore/DevAxisCtrl.cpp`) formats as `M83 \nG0 E%0.1f F%d\n`. bambino keeps two decimals and no space after `M83`. Studio sets no cap on the length, and neither does bambino. On "np" firmware Studio sends an MQTT `set_extrusion_length` instead; bambino always sends G-code.
+*   **Cold-nozzle gate.** Studio refuses unless the current extruder is at or above `TEMP_THRESHOLD_ALLOW_E_CTRL` (170 °C, a `#define` in `StatusPanel.cpp`): "Please heat the nozzle to above 170 degree before loading or unloading filament." The current extruder is `GetCurrentExtder()`; bambino uses the active index of `device.extruder.state`. `run_extrude` also lets a Bowden extruder with no filament loaded through; bambino does not. With no nozzle temperature seen yet, bambino warns and sends.
+*   **Per-model E speed cap.** An explicit feedrate above the model's `machine_max_speed_e` (first, normal-mode element, mm/s, times 60; `resources/profiles/BBL/machine/*.json`) is refused. It is 30 mm/s (1800 mm/min) for A1, A1 mini, A2L, P1P, P1S, X1, X1 Carbon, X1E, H2S, P2S, H3C, P3C and X2D, and 50 mm/s (3000 mm/min) for H2D, H2D Pro and H2C. An unrecognized model takes 30. bambino: `ModelQuirks::max_extrude_feedrate`.
 
 #### Active RFID Tag Scan [REF-GCODE-RFID]
 Instructs the physical AMS slot corresponding to the global tray index to execute an active feed and RFID identification scan:
