@@ -11,6 +11,7 @@ use crate::ams::ids::{
     is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id, normalize_ams_unit_id,
     wire_ams_id,
 };
+use crate::ams::{LoadExtruderRequirement, load_extruder_requirement};
 use crate::diagnostics::ExtrusionCaliGetResponse;
 use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
@@ -124,7 +125,11 @@ where
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for an address no unit answers to.
+    /// [`Error::InvalidArgument`] for an address no unit answers to, or for a load with
+    /// `extruder_id` `None` when [`load_extruder_requirement`](Self::load_extruder_requirement)
+    /// is [`Required`](LoadExtruderRequirement::Required). [`Error::InvalidState`] for any load
+    /// while it is [`SwitchNotSetUp`](LoadExtruderRequirement::SwitchNotSetUp). Nothing is
+    /// published in either case.
     ///
     /// **A load on the AMS 3P (unit `33`) is accepted, but the printer then asks for the filament
     /// to be fed in by hand.** BambuStudio's `devAmsTypeUtil::CanAutoFeed` is false for `ZMULTI_B`,
@@ -132,13 +137,16 @@ where
     /// unit's unload ends with a hand pull; see
     /// [`unload_rack_ams_slot`](Self::unload_rack_ams_slot).
     ///
-    /// `extruder_id` names the hotend to feed — `Some(0)` for right/main, `Some(1)` for
-    /// left/deputy. Pass `None` on any printer without a Filament Track Switch, where the
-    /// firmware derives the hotend from the AMS's own extruder binding and the payload is
-    /// byte-identical to the pre-FTS form. On a machine *with* a switch (an H2C, for example)
-    /// every AMS reports its extruder as "not fixed" (`0xE`) and can reach either hotend
-    /// through the switch, so a `None` here means the firmware has nothing to derive from and
-    /// **discards the command in silence** — load and unload simply do nothing.
+    /// `extruder_id` names the hotend a load feeds: `Some(0)` for right/main, `Some(1)` for
+    /// left/deputy. Ask [`load_extruder_requirement`](Self::load_extruder_requirement) which a
+    /// load needs. Without a Filament Track Switch, pass `None`: the firmware derives the
+    /// hotend from the AMS's own extruder binding, and the payload is byte-identical to the
+    /// pre-switch form. With a switch (an H2C, for example) every AMS can reach either hotend,
+    /// and the firmware **discards a load without `extruder_id` in silence**, so such a load is
+    /// refused here instead. A load while the requirement is still
+    /// [`Unknown`](LoadExtruderRequirement::Unknown) is published as given. An unload
+    /// (`slot_id` `255`) needs no `extruder_id`: neither BambuStudio nor bambuddy sends one,
+    /// with or without a switch.
     pub async fn change_filament(
         &mut self,
         ams_id: u8,
@@ -170,6 +178,27 @@ where
                 )
                 .into(),
             ));
+        }
+
+        if slot_id != SLOT_UNLOAD {
+            match self.load_extruder_requirement() {
+                LoadExtruderRequirement::Required if extruder_id.is_none() => {
+                    return Err(Error::InvalidArgument(
+                        "change_filament: a Filament Track Switch is installed, so a load must \
+                         name its hotend (extruder_id Some(0) or Some(1)); without one the \
+                         firmware discards it"
+                            .into(),
+                    ));
+                }
+                LoadExtruderRequirement::SwitchNotSetUp => {
+                    return Err(Error::InvalidState(
+                        "change_filament: the Filament Track Switch is not set up (an AMS is \
+                         not bound to one of its inlets); set it up on the printer"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
         }
 
         let ams_id = wire_ams_id(ams_id);
@@ -352,6 +381,23 @@ where
     #[must_use]
     pub fn supports_ams_remote_drying(&self) -> bool {
         self.capabilities().supports_ams_remote_drying()
+    }
+
+    /// Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
+    ///
+    /// One answer covers every load address, external spools included, since BambuStudio asks
+    /// for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
+    /// [`change_filament`](Self::change_filament) applies this before publishing a load. It is
+    /// read from `print.aux` bit 29 ([`filament_switch_installed`](Self::filament_switch_installed))
+    /// and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](crate::types::telemetry::AmsUnit::filament_switch_inlet)),
+    /// so poll telemetry first. Before either has been seen, the answer is
+    /// [`Unknown`](LoadExtruderRequirement::Unknown).
+    ///
+    /// **Unverified on hardware here.** The `aux` bit and the readiness rule follow
+    /// BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
+    /// was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
+    pub fn load_extruder_requirement(&self) -> LoadExtruderRequirement {
+        load_extruder_requirement(self.filament_switch_installed(), self.ams())
     }
 
     /// Looks up the cached [`AmsUnitModel`] for the unit at `ams_id`, if one has been observed.

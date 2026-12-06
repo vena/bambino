@@ -629,6 +629,18 @@ where
         )
     }
 
+    /// Returns whether a Filament Track Switch is installed, from the last-observed `print.aux` bit 29.
+    ///
+    /// `None` until a frame carrying `aux` has been seen, which is distinct from `Some(false)`,
+    /// a reported absence. Whether a load must name its hotend also depends on the AMS units'
+    /// inlet bindings; ask [`load_extruder_requirement()`](Self::load_extruder_requirement).
+    pub fn filament_switch_installed(&self) -> Option<bool> {
+        bits::hex_bit(
+            self.core.cache.last_aux.as_deref()?,
+            bits::AUX_FILAMENT_SWITCH_BIT,
+        )
+    }
+
     /// Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     ///
     /// Returns `None` on models without a door sensor (`ModelQuirks::door_sensor()` is

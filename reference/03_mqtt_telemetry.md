@@ -841,6 +841,9 @@ An accessory reporting through `print.aux` and `print.device.aps`, from BambuStu
 
 Wire framing not verified on hardware.
 
+##### Filament Track Switch
+`print.aux` (hex string) bit 29 reports the switch installed (BambuStudio `DevFilaSwitch::ParseFilaSwitchInfo`, `DevFilaSwitch.cpp`). What it changes for `ams_change_filament` is in `05_materials_ams.md` §5.3 (`extruder_id`). The switch's own `print.device.fila_switch` block is not modelled.
+
 ##### Setting the Clock (`sntp`)
 `{"system": {"command": "sntp", "second": u64, "us": u32, "tz": "UTC+HH:MM", "src": 1, "path": 2}}` (`MachineObject::command_set_sntp`). `tz` is the offset in effect now, formatted by `get_timezone_utc_hm` (`libslic3r/Utils.hpp`): `UTC+00:00`, `UTC-03:30`. `src` is `1` in BambuStudio, the only value documented. `path` is `1` internet, `2` LAN only, `3` USB wired. BambuStudio sends it on every connect and ignores an `err_code` in the reply (`MachineObject::parse_json`), so an unsupporting printer may answer with an error. Which firmware honours it is not recorded. The clock is the one behind `hms[].ts_unix` (`07_diagnostics_hms.md` §7.1). Wire framing not verified on hardware.
 

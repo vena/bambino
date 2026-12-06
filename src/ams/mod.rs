@@ -7,6 +7,7 @@
 //! cleanup. Supports standard AMS units, AMS-HT dry chambers, and virtual external spools.
 
 pub mod auto_map;
+mod fila_switch;
 pub(crate) mod ids;
 pub mod mapping;
 pub mod parser;
@@ -15,6 +16,8 @@ pub use auto_map::{
     AmsMappingResult, FilamentMatch, MappingNozzles, RackMapping, color_distance,
     derive_ams_mapping,
 };
+pub use fila_switch::LoadExtruderRequirement;
+pub(crate) use fila_switch::load_extruder_requirement;
 pub use ids::normalize_ams_unit_id;
 pub use mapping::{
     AmsEntryKind, AmsLiteSlot, AmsMapping2Entry, AmsPoolComposition, MaterialSource,

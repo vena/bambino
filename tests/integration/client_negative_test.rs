@@ -2,6 +2,7 @@
 //!
 //! Split from `client_test.rs` (see issue #35).
 
+use bambino::ams::LoadExtruderRequirement;
 use bambino::client::{CalibrationOption, PrintSpeed, PrintStatus, SEQUENCE_ID_FLOOR};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
@@ -829,6 +830,111 @@ async fn test_change_filament_routes_extruder_id_onto_the_wire() {
         .await
         .expect("change_filament with an explicit extruder_id failed");
 
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A report with `aux` bit 29 set (Filament Track Switch installed) and one AMS whose `info` is
+/// the given hex string.
+fn fila_switch_snapshot(unit_info: &str) -> Vec<u8> {
+    format!(
+        r#"{{"print":{{"aux":"20000000","ams":{{"ams":[{{"id":"0","info":"{unit_info}","tray":[]}}]}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// Issue #710: with a switch installed and every AMS on an inlet, a load without `extruder_id`
+/// is refused before publishing (the firmware would discard it), a load naming the hotend goes
+/// out, and an unload still needs none.
+#[tokio::test]
+async fn test_change_filament_requires_extruder_id_behind_a_filament_track_switch() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // Extruder 0xE, bind_switch_in 1 (In-A).
+            reports
+                .publish(&mut server_stream, &fila_switch_snapshot("1000E01"))
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["slot_id"], 1);
+            assert_eq!(json["print"]["extruder_id"], 1);
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["slot_id"], 255);
+            assert!(json["print"].get("extruder_id").is_none(), "{json}");
+        })
+        .await;
+
+    assert_eq!(
+        client.load_extruder_requirement(),
+        LoadExtruderRequirement::Unknown
+    );
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    assert_eq!(client.filament_switch_installed(), Some(true));
+    assert_eq!(
+        client.load_extruder_requirement(),
+        LoadExtruderRequirement::Required
+    );
+
+    let err = client
+        .change_filament(0, 1, -1, -1, None)
+        .await
+        .expect_err("a load without extruder_id must be refused");
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    let err = client
+        .change_filament(255, 254, -1, -1, None)
+        .await
+        .expect_err("an external-spool load without extruder_id must be refused too");
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+
+    client
+        .change_filament(0, 1, -1, -1, Some(1))
+        .await
+        .expect("a load naming its hotend must publish");
+    client
+        .change_filament(0, 255, -1, -1, None)
+        .await
+        .expect("an unload needs no extruder_id");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Issue #710: a switch installed with an AMS not bound to an inlet refuses every load, as
+/// BambuStudio's `DevFilaSwitch::IsReady` does, even one naming its hotend.
+#[tokio::test]
+async fn test_change_filament_refuses_loads_while_the_filament_track_switch_is_not_set_up() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // Extruder 0xE, bind_switch_in 0xF: not bound.
+            reports
+                .publish(&mut server_stream, &fila_switch_snapshot("F000E01"))
+                .await;
+            server_stream
+        })
+        .await;
+
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    assert_eq!(
+        client.load_extruder_requirement(),
+        LoadExtruderRequirement::SwitchNotSetUp
+    );
+    let err = client
+        .change_filament(0, 1, -1, -1, Some(0))
+        .await
+        .expect_err("no load while the switch is not set up");
+    assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
+
+    // Refused before any publish: the broker saw only the handshake and the report.
+    drop(client);
     broker_task.await.expect("Broker task panicked");
 }
 

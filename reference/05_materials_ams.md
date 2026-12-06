@@ -468,11 +468,18 @@ Filament loading and unloading sequences are triggered directly by publishing an
 
 **`extruder_id` (optional): `0` = right/main, `1` = left/deputy.** BambuStudio's `MachineObject::command_ams_change_filament` takes it as an optional field and omits it unless a **Filament Track Switch** is fitted, and the omission is correct on any printer without one: each AMS is wired to exactly one hotend, and the firmware derives the target from that binding.
 
-With an FTS fitted the situation inverts. Every AMS reports its extruder as "not fixed" (`0xE` in the `info` bitfield — see §5.1's `filament_switch_inlet` notes), each unit is plumbed into one of the switch's two inlets, and from there it can reach *either* hotend. The firmware then has nothing to derive from, and a load or unload command naming neither extruder is **discarded in silence** — on an H2C this presents as load and unload simply doing nothing, with no error and no HMS entry.
+With an FTS fitted the situation inverts. Every AMS reports its extruder as "not fixed" (`0xE` in the `info` bitfield — see §5.1's `filament_switch_inlet` notes), each unit is plumbed into one of the switch's two inlets, and from there it can reach *either* hotend. The firmware then has nothing to derive from, and a **load** naming neither extruder is **discarded in silence**. On an H2C this shows as the load doing nothing, with no error and no HMS entry.
 
-Omit the key entirely rather than sending a default when the target hotend is unknown; a wrong explicit value feeds the wrong nozzle. Consider refusing the operation up front when an AMS is unassigned to an inlet, mirroring BambuStudio's `DevFilaSwitch::IsReady`.
+**Unloads never carry `extruder_id`**, with or without a switch. BambuStudio's unload paths call `command_ams_change_filament(false, ams_id, "255")` with no extruder (`StatusPanel::on_ams_unload`, `command_unload` in `AmsControlWeb/ViewModelActions.cpp`), and bambuddy's `ams_unload_filament` sends none.
 
-**Verification source:** bambuddy commit `9500c046` ("Ask which nozzle to feed when a Filament Track Switch is fitted"), whose `ams_load_filament` attaches `extruder_id` only when the caller supplies one, verified on an H2C-1 with AMS-A slot 3 across all four load/unload combinations.
+**When a load must name its hotend.** BambuStudio's load paths (`StatusPanel::on_ams_load_curr`, `command_load`) ask for the hotend on every load, external spools included, whenever `DevFilaSwitch::IsInstalled()` is true. It refuses the load when `DevFilaSwitch::IsReady()` is false ("The Filament Track Switch has not been setup. Please setup on printer."):
+
+- **Installed** is `print.aux` bit 29 (`DevFilaSwitch::ParseFilaSwitchInfo`, `DevFilaSwitch.cpp`). bambuddy instead treats the presence of `print.device.fila_switch` as installed; BambuStudio is authoritative.
+- **Ready** means installed, and every AMS unit has a switcher position. `ParseAmsInfo` (`DevFilaSystem.cpp`) sets one only for a unit reporting extruder `0xE` with `bind_switch_in` `0` (In-B) or `1` (In-A). A unit with a fixed extruder or no `info` has none. An empty unit list is ready. bambuddy's `ready` (`api/routes/printers.py`, `printer_manager.py`) likewise requires an inlet binding for every AMS unit.
+
+Omit the key entirely rather than sending a default when the target hotend is unknown; a wrong explicit value feeds the wrong nozzle. bambino's `PrinterClient::load_extruder_requirement` applies the rule above, and `change_filament` refuses a load it would send without a needed `extruder_id`, or any load while the switch is not set up.
+
+**Verification source:** BambuStudio's `DevFilaSwitch.cpp`, `DevFilaSystem.cpp` and the load/unload call sites above. bambuddy commit `9500c046` ("Ask which nozzle to feed when a Filament Track Switch is fitted"), whose `ams_load_filament` attaches `extruder_id` only when the caller supplies one, verified on an H2C-1 with AMS-A slot 3 across all four load/unload combinations.
 
 ##### 1. Load Filament from standard AMS Slot
 Instructs the printer to heat the hotend and feed filament from the designated physical AMS tray to the toolhead.

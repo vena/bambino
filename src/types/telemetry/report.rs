@@ -805,6 +805,15 @@ impl PrinterTelemetry {
         bits::hex_bit(self.aux.as_deref()?, bits::AUX_AIR_PURIFIER_BIT)
     }
 
+    /// Whether this frame's `aux` bit 29 reports a Filament Track Switch installed (BambuStudio `DevFilaSwitch`).
+    ///
+    /// `None` when the frame carries no `aux` (or an empty one), as BambuStudio leaves its
+    /// installed flag untouched then. Distinct from `Some(false)`, a reported absence.
+    #[must_use]
+    pub fn filament_switch_installed(&self) -> Option<bool> {
+        bits::hex_bit(self.aux.as_deref()?, bits::AUX_FILAMENT_SWITCH_BIT)
+    }
+
     /// Reads door sensor state from bit 23 of the `home_flag` register [REF-NET-DOOR].
     ///
     /// Used by X1 series models where the door sensor is wired to the home_flag bitmask.
