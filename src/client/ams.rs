@@ -1052,6 +1052,48 @@ where
         .await
     }
 
+    /// Returns what to pass [`get_k_profiles()`](Self::get_k_profiles) and [`select_k_profile()`](Self::select_k_profile) for a slot, and how to filter the profiles it returns.
+    ///
+    /// Resolves the slot's filament id and the diameter string of the nozzle it feeds the way
+    /// BambuStudio's AMS material dialog does (`AMSMaterialsSetting::get_slot_nozzle`,
+    /// `slot_nozzle_diameter_str`); see [`KProfileScope`](crate::diagnostics::KProfileScope) and
+    /// the `kprofile_scope` module for the rules. Takes either spelling of an A2L-attached AMS
+    /// Lite. Does no I/O: it reads cached telemetry, so poll first.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when no tray answers to that address. [`Error::InvalidState`]
+    /// when a report the answer needs has not arrived, the slot is empty, the nozzle's diameter is
+    /// unknown, or the nozzle cannot be determined from the slot: a unit behind a Filament Track
+    /// Switch, a hotend rack that is not directly connected, a unit bound to no extruder.
+    /// BambuStudio asks the user in those cases.
+    pub fn k_profile_scope(
+        &self,
+        ams_id: u8,
+        slot_id: u8,
+    ) -> Result<crate::diagnostics::KProfileScope, Error> {
+        crate::diagnostics::kprofile::CaliSelAddress::new_for(self.quirks(), ams_id, slot_id)?;
+        let ams_id = normalize_ams_unit_id(ams_id);
+        let device = self.device();
+        let legacy = self.legacy_nozzle().0;
+        crate::diagnostics::kprofile_scope::resolve(
+            &crate::diagnostics::kprofile_scope::ScopeInputs {
+                ams_id,
+                external: self.quirks().is_external_spool_id(ams_id),
+                tray: self.cached_tray(ams_id, slot_id),
+                any_tray_report: self.ams().is_some()
+                    || self.vt_tray().is_some()
+                    || self.vir_slot().is_some(),
+                ams: self.ams(),
+                device,
+                legacy_diameter: legacy,
+                layout: self.quirks().nozzle_layout(),
+                rack_supported: self.nozzle_rack_supported(),
+                filament_switch: self.filament_switch_installed(),
+            },
+        )
+    }
+
     /// Controls whether `get_k_profiles()` sends an automatic priming request.
     ///
     /// Set to `true` to skip the firmware priming quirk — useful if you handle priming

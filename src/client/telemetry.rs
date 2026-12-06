@@ -734,6 +734,16 @@ where
         )
     }
 
+    /// Returns whether the printer reports a supported hotend rack, from the last-observed `print.fun` bit 60.
+    ///
+    /// `None` until a frame carrying `fun` has been seen.
+    pub fn nozzle_rack_supported(&self) -> Option<bool> {
+        bits::hex_bit(
+            self.core.cache.last_fun.as_deref()?,
+            bits::FUN_NOZZLE_RACK_BIT,
+        )
+    }
+
     /// Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     ///
     /// Returns `None` on models without a door sensor (`ModelQuirks::door_sensor()` is

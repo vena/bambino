@@ -10,6 +10,7 @@
 
 pub mod hms;
 pub mod kprofile;
+pub(crate) mod kprofile_scope;
 
 pub use hms::{
     DecodedHmsAlert, DecodedPrintError, HmsSeverity, decode_hms_alert, decode_print_error,
@@ -19,3 +20,4 @@ pub use kprofile::{
     ExtrusionCaliSetRequest, IdexCaliDelEntry, IdexCaliDelRequest, KProfileEntry,
     StandardCaliDelEntry, StandardCaliDelRequest, is_setting_id_valid,
 };
+pub use kprofile_scope::KProfileScope;

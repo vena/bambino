@@ -35,6 +35,7 @@ mod client_files_test;
 mod client_files_tunnel_test;
 mod client_gcode_test;
 mod client_job_test;
+mod client_k_profile_scope_test;
 mod client_multi_camera_test;
 mod client_negative_test;
 mod client_nozzle_mapping_test;

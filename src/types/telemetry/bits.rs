@@ -229,6 +229,8 @@ pub(crate) const FUN_TANGLE_DETECT_BIT: u32 = 9;
 pub(crate) const FUN_NOZZLE_BLOB_DETECT_BIT: u32 = 13;
 /// `fun` bit 12: door-open check supported (`DeviceManager.cpp`).
 pub(crate) const FUN_DOOR_OPEN_CHECK_BIT: u32 = 12;
+/// `fun` bit 60: the printer supports a hotend rack (BambuStudio `DevNozzleSystem::SetSupportNozzleRack`, `MachineObject::parse_new_info`, `DeviceManager.cpp`).
+pub(crate) const FUN_NOZZLE_RACK_BIT: u32 = 60;
 /// `fun` bit 62: idle heating protection supported (`DevPrintOptions.cpp`).
 pub(crate) const FUN_IDLE_HEATING_PROTECTION_BIT: u32 = 62;
 /// `fun` bit 31: the port-6000 file tunnel is served, BambuStudio's `is_support_brtc` ("support tcp and upload protocol", `DeviceManager.hpp`) [REF-FILESVC].
