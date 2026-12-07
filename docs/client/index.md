@@ -2839,6 +2839,20 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Nothing is published on any error.
 
+- <span id="superprinterclient-retract"></span>`async fn retract(&mut self, length: Option<f32>, feedrate: Option<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Retracts `length` mm of filament: [`extrude()`](#printerclient) with a negative length.
+
+  The sign of `length` is ignored: `Some(10.0)` and `Some(-10.0)` both send -10, so this
+  never extrudes. `None` takes BambuStudio's retract button values: 10 mm at 900 mm/min,
+  the "up" button's `Ctrl_Axis("E", 1.0, -10.0, 900)` (`StatusPanel::on_axis_ctrl_e_up_10`).
+  Everything else is `extrude`'s: the length and feedrate checks, the feedrate default and
+  bound, the cold-nozzle refusal, and `set_extrusion_length` on np firmware.
+
+  # Errors
+
+  Every error [`extrude()`](#printerclient) returns. Nothing is published on any error.
+
 - <span id="superprinterclient-wait-for-homing"></span>`async fn wait_for_homing(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
   Blocks until a `G28` homing cycle observed via telemetry has completed.
