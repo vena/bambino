@@ -14,15 +14,23 @@
 //! descriptor that follows it (its compressed size equals the distance walked, and a ZIP header
 //! follows). The front walk never inflates. See `reference/02_ftps.md` [REF-FTPS-3MF-FRONT].
 //!
-//! The one thing here that does inflate is [`read_plate_filaments`], which reads a plate's
-//! filament list from `Metadata/slice_info.config`: that member sits near the end of the file,
-//! deflated, so it is found through the ZIP's central directory (see the `slice_info` module) from
-//! a file the caller holds, not from the front prefix.
+//! What does inflate is [`read_plate_filaments`], which reads a plate's filament list from
+//! `Metadata/slice_info.config`: that member sits near the end of the file, deflated, so it is
+//! found through the ZIP's central directory (see the `slice_info` module) from a file the
+//! caller holds, not from the front prefix. From a printer, [`ProjectReadOptions`] and
+//! [`ProjectRead`] describe one pass over the whole file that returns the G-code plates,
+//! `slice_info.config`, the bed types and plate images together
+//! ([`PrinterClient::read_project`](crate::client::PrinterClient::read_project)).
 
+mod read;
 mod slice_info;
 
+pub(crate) use read::ProjectParts;
+pub use read::{ImageKind, ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions};
 pub(crate) use slice_info::{
-    CappedVec, FixedOutput, MemberOutput, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, SliceInfoStream,
+    MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
+    PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, ProjectStream, SLICE_INFO_MAX_BYTES,
+    SLICE_INFO_MEMBER, no_slice_info,
 };
 pub use slice_info::{
     PlateFilament, PlateFilaments, SlicedNozzle, parse_filament_sequence, parse_slice_info,

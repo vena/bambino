@@ -240,10 +240,9 @@ async fn test_read_plate_images_is_none_for_a_timelapse_without_a_request() {
         .expect("list")
         .files
         .remove(0);
-    let mut buf = [0u8; 64];
     let images = fx
         .client
-        .read_plate_images(&video, Some(1), &mut buf)
+        .read_plate_images(&video, Some(1))
         .await
         .expect("read");
     assert_eq!(images.plate, None);
@@ -268,12 +267,7 @@ async fn test_read_gcode_plates_is_empty_for_a_timelapse_without_a_request() {
         .expect("list")
         .files
         .remove(0);
-    let mut buf = [0u8; 64];
-    let plates = fx
-        .client
-        .read_gcode_plates(&video, &mut buf)
-        .await
-        .expect("read");
+    let plates = fx.client.read_gcode_plates(&video).await.expect("read");
     assert!(plates.is_empty());
     server.await.expect("FTPS mock panicked");
 }

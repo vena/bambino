@@ -991,6 +991,15 @@ pub enum Step {
     /// resets the data channel (#629): the session ends here. The write may fail: a client that
     /// stops reading early, as a front-of-file read does, leaves the rest unsent.
     RetrStopped(String, Vec<u8>),
+    /// [`Step::RetrStopped`] that writes the file in 1 KiB pieces and adds each piece that was
+    /// accepted to the counter, so a test can see how far into the file the client read before it
+    /// reset the data channel. The counter runs ahead of the client by what the channel buffers
+    /// (4 KiB) and one piece.
+    RetrCounted(
+        String,
+        Vec<u8>,
+        std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ),
     /// Accepts `STOR path` of exactly this many bytes, answering `226`.
     Stor(String, usize),
     /// Answers `RETR path` with `550`, as for a file that isn't there.
@@ -1046,6 +1055,21 @@ pub async fn run_script(
                 )
                 .await;
                 let _ = server_data.write_all(&data).await;
+                return;
+            }
+            Step::RetrCounted(path, data, written) => {
+                let mut server_data = ctl.pasv().await;
+                ctl.expect(
+                    &format!("RETR {path}\r\n"),
+                    b"150 Opening data connection.\r\n",
+                )
+                .await;
+                for piece in data.chunks(1024) {
+                    if server_data.write_all(piece).await.is_err() {
+                        break;
+                    }
+                    written.fetch_add(piece.len(), std::sync::atomic::Ordering::SeqCst);
+                }
                 return;
             }
             Step::StorAbandoned(path) => {

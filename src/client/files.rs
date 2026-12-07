@@ -21,17 +21,19 @@ use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
+use alloc::vec;
+#[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
-
-use core::ops::Range;
 
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
 use crate::ftps::client::PrinterClockProbe;
 use crate::ftps::parser::{FTP_MAX_LISTING_ENTRIES, advance_timestamp};
 use crate::ftps::project::{
-    FixedOutput, GcodeWalk, JobPrefix, MemberOutput, SLICE_INFO_MEMBER, SliceInfoStream,
-    front_members, read_sliced_for, walk_gcode_plates,
+    GcodeWalk, ImageKind, ImageKinds, JobPrefix, MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER,
+    PROJECT_IMAGE_MAX_BYTES, PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, PlateSelection,
+    ProjectParts, ProjectRead, ProjectReadOptions, ProjectStream, SLICE_INFO_MAX_BYTES,
+    SLICE_INFO_MEMBER, no_slice_info, read_sliced_for, walk_gcode_plates,
 };
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
@@ -39,7 +41,6 @@ use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::upload::UploadSource;
 
 use super::PrinterClient;
-use super::job::plate_member_names;
 use super::print::refuse_unaccepted_model;
 use super::transfer_keepalive::MqttService;
 
@@ -68,6 +69,16 @@ const TUNNEL_THUMBNAIL_MEMBER: &str = "thumbnail";
 /// A larger raw reply gets no answer and stalls the session for about 12 s
 /// (`reference/08_file_service.md` §8.4, `SUB_FILE`).
 pub(crate) const TUNNEL_SUB_FILE_MAX_BYTES: usize = 262_144;
+/// How much of a tunnel `.3mf`'s start is read to find its G-code plate list and its front-section images.
+///
+/// Both sit in the first 30 to 55 KB of the files measured (`reference/02_ftps.md`
+/// [REF-FTPS-3MF-FRONT]); 128 KiB leaves room for larger plate images and bounds what a file can
+/// make the read allocate. A file whose front is longer is [`Error::InvalidArgument`].
+const TUNNEL_FRONT_BYTES: usize = 128 * 1024;
+/// The images [`PrinterClient::read_plate_images`] reads for a plate.
+const PLATE_IMAGE_KINDS: ImageKinds = ImageKinds::PLATE
+    .union(ImageKinds::SMALL)
+    .union(ImageKinds::PICK);
 
 /// Directories FTPS keeps timelapses in [REF-FTPS-OPS].
 const TIMELAPSE_DIRS: &[&str] = &["/timelapse"];
@@ -353,31 +364,31 @@ impl PrinterClockReading {
 
 /// A plate's images from the front of a print file's `.3mf`, from [`PrinterClient::read_plate_images`].
 #[derive(Debug)]
-pub struct PlateImages<'b> {
+pub struct PlateImages {
     /// The 1-based plate read, or `None` when none could be told, and then every image is `None`.
     pub plate: Option<u32>,
     /// `true` when `plate` came from the file's own G-code list rather than the argument.
     pub from_file: bool,
     /// `Metadata/plate_<N>.png`, or `None` when the file has none for this plate.
-    pub plate_image: Option<&'b [u8]>,
+    pub plate_image: Option<Vec<u8>>,
     /// `Metadata/plate_<N>_small.png`, the 128×128 thumbnail a file browser shows, or `None`
     /// when the file has none for this plate.
-    pub small_image: Option<&'b [u8]>,
+    pub small_image: Option<Vec<u8>>,
     /// `Metadata/pick_<N>.png`, or `None` when the file has none for this plate. Decode its
     /// pixels with [`pick_identify_id`](crate::ftps::project::pick_identify_id).
-    pub pick_image: Option<&'b [u8]>,
+    pub pick_image: Option<Vec<u8>>,
     /// The plates the file holds G-code for, in archive order, or `None` when the call didn't
     /// read the list (it was given a plate, or the file isn't a [`FileKind::Model`]).
     ///
     /// `Some` on every call made with `plate: None`, including when the list holds no plate or
     /// several and so `plate` and the images are `None`. A print-start screen can call
-    /// [`read_plate_images(file, None, buf)`](PrinterClient::read_plate_images) once: one plate
+    /// [`read_plate_images(file, None)`](PrinterClient::read_plate_images) once: one plate
     /// gives its images, several give this list to offer, and a second call with `Some(n)`
     /// reads that plate's images.
     pub gcode_plates: Option<Vec<u32>>,
 }
 
-impl PlateImages<'_> {
+impl PlateImages {
     /// No plate and no images, and no list read.
     const NONE: Self = Self {
         plate: None,
@@ -462,11 +473,78 @@ async fn tunnel_job_prefix<'b, S: AsyncIo, T: TimerProvider>(
         )),
         GcodeWalk::NeedMore => Err(Error::InvalidArgument(
             format!(
-                "a {capacity}-byte buffer ends before the .3mf's list of plate G-code does; pass a larger one"
+                "the .3mf's list of plate G-code doesn't end within its first {capacity} bytes"
             )
             .into(),
         )),
     }
+}
+
+/// Reads the parts `options` asks for of the tunnel `.3mf` `file`, over a connected tunnel.
+///
+/// The G-code plate list and the images of every plate come from the file's front, downloaded
+/// until its list of plate G-code is complete (`tunnel_job_prefix`; `SUB_FILE` has no source
+/// for them) and read by the same [`ProjectStream`] that reads an FTPS download. Named
+/// images and each config member are one `SUB_FILE` request each: never one multi-entry
+/// request, because a failing entry ends it. A member the file lacks is absent, except
+/// `slice_info.config` when it was asked for.
+pub(super) async fn project_over_tunnel<S: AsyncIo, T: TimerProvider>(
+    tunnel: &mut FileTunnel<'_, S, T>,
+    file: &TunnelFile,
+    options: &ProjectReadOptions,
+) -> Result<ProjectRead, Error> {
+    let mut parts = ProjectParts::new(options);
+    let all_images =
+        matches!(&options.images, Some((PlateSelection::All, kinds)) if *kinds != ImageKinds::NONE);
+    if options.gcode_plates || all_images {
+        let mut buf = vec![0u8; TUNNEL_FRONT_BYTES];
+        let prefix = tunnel_job_prefix(tunnel, file, &mut buf).await?;
+        if options.gcode_plates {
+            parts.gcode_plates = Some(prefix.gcode_plates);
+        }
+        if all_images {
+            let front = ProjectReadOptions {
+                images: options.images.clone(),
+                ..ProjectReadOptions::default()
+            };
+            let mut stream = ProjectStream::new(&front);
+            stream.feed(prefix.bytes)?;
+            parts.images = stream.finish()?.images;
+        }
+    }
+    if let Some((PlateSelection::Only(plates), kinds)) = &options.images {
+        let max = PROJECT_IMAGE_MAX_BYTES.min(TUNNEL_SUB_FILE_MAX_BYTES);
+        for &plate in plates {
+            for kind in kinds.iter() {
+                if parts.image(plate, kind).is_some() {
+                    continue;
+                }
+                if let Some(bytes) = tunnel
+                    .read_file_member(file, &kind.member(plate), max)
+                    .await?
+                {
+                    parts.images.push((plate, kind, bytes));
+                }
+            }
+        }
+    }
+    if options.slice_info {
+        parts.slice_info = Some(
+            tunnel
+                .read_file_member(file, SLICE_INFO_MEMBER, SLICE_INFO_MAX_BYTES)
+                .await?
+                .ok_or_else(no_slice_info)?,
+        );
+    }
+    if options.bed_types {
+        parts.model_settings = tunnel
+            .read_file_member(file, MODEL_SETTINGS_MEMBER, MODEL_SETTINGS_MAX_BYTES)
+            .await?;
+        parts.project_settings = tunnel
+            .read_file_member(file, PROJECT_SETTINGS_MEMBER, PROJECT_SETTINGS_MAX_BYTES)
+            .await?;
+    }
+    ProjectRead::from_parts(options, parts)
 }
 
 /// The FTPS path of a timelapse's cover: `<dir>/thumbnail/<name without extension>.jpg`.
@@ -1150,212 +1228,166 @@ where
         }
     }
 
-    /// Lists the plates a print file's `.3mf` holds G-code for, read from its front into `buf`.
+    /// Reads a print file's `.3mf` once and returns the parts `options` asks for.
     ///
-    /// The plates are in archive order; an empty list means the file holds no G-code, and a
-    /// non-[`FileKind::Model`] file returns an empty list without a request, as
-    /// [`read_plate_images`](Self::read_plate_images) returns no images. To get a plate's images
-    /// from the same read, call `read_plate_images` with `None` instead: it carries this list.
+    /// One call replaces the separate reads a print dialog would make: the plates that hold
+    /// G-code, each plate's filaments and the model the file was sliced for
+    /// ([`ProjectRead::plate_filaments`], [`ProjectRead::sliced_for`]), each plate's bed type
+    /// ([`ProjectRead::bed_type`]) and plate images ([`ProjectRead::image`]). See
+    /// [`ProjectReadOptions`] and [`read_print_dialog`](Self::read_print_dialog). Only a
+    /// [`FileKind::Model`] file has them; any other kind is [`Error::InvalidArgument`], and
+    /// options that ask for nothing return an empty result without a request.
     ///
-    /// One FTPS read, which usually ends the session: see [`FtpsClient::download_prefix`]. `buf`
-    /// needs room for the file's front section and the list of plate G-code after it: about
-    /// 30–55 KB on the files measured.
+    /// **Over FTPS the file is read once, from the front, and the transfer stops as soon as the
+    /// last wanted part is settled** (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A read of
+    /// plates and images alone stops in the file's front section, about 50 KB. Anything from
+    /// `slice_info.config` or the bed types costs about a whole download of a file that is
+    /// mostly G-code, because the slicers write those members after it and FTPS has no `REST`.
+    /// The bytes are parsed as they arrive and only the wanted members are kept, each under its
+    /// own cap. The MQTT session stays alive meanwhile, as in
+    /// [`download_file`](Self::download_file) (`.claude/rules/transfer-keepalive.md`). **Once the
+    /// last wanted part is in, the transfer is stopped, which ends the FTPS session** (see
+    /// [`FtpsClient::download_file_each`]); the next FTPS call reconnects. A read that runs to
+    /// the end of the file keeps the session.
     ///
-    /// Over the file tunnel no request names just that list, so the file is downloaded from
-    /// the start until the list is complete or `buf` is full, and the rest is cancelled
-    /// (`TASK_CANCEL`), which leaves the tunnel session working. The list is parsed as over FTPS.
+    /// **Over the file tunnel** each member is read alone with `SUB_FILE`, one request per
+    /// member (a failing entry ends a multi-entry request), so it is quick. The list of plates
+    /// with G-code, and images of every plate, have no `SUB_FILE` source: the file is
+    /// downloaded from the start until its front section is complete or
+    /// `TUNNEL_FRONT_BYTES` (128 KiB) are in, and the rest is cancelled (`TASK_CANCEL`),
+    /// which leaves the session working. The file must carry the `path` its listing gave. The
+    /// session is settled as for other tunnel calls. **The tunnel routes are unverified on
+    /// hardware (#637).**
     ///
     /// # Errors
     ///
-    /// As [`FtpsClient::read_job_prefix`], plus whatever connecting FTPS returns. Over the
-    /// tunnel, the same parse errors, and the tunnel's.
-    pub async fn read_gcode_plates(
+    /// - [`Error::InvalidArgument`] for a file that isn't a [`FileKind::Model`], a member over
+    ///   its cap (the message names it and its size when the header gives one), or an archive
+    ///   with no `slice_info.config` when it was asked for: not a sliced file.
+    /// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows, a
+    ///   member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
+    /// - Whatever connecting FTPS returns, and the transfer's own errors.
+    pub async fn read_project(
         &mut self,
         file: &PrinterFile,
-        buf: &mut [u8],
-    ) -> Result<Vec<u32>, Error> {
+        options: &ProjectReadOptions,
+    ) -> Result<ProjectRead, Error> {
+        if file.kind != FileKind::Model {
+            return Err(Error::InvalidArgument(
+                "read_project reads a print file (FileKind::Model)".into(),
+            ));
+        }
+        if options.is_empty() {
+            return Ok(ProjectRead::empty());
+        }
+        match &file.address {
+            FileAddress::Ftps { path } => self.read_project_over_ftps(path, options).await,
+            FileAddress::Tunnel { file: tunnel_file } => {
+                self.read_project_through_tunnel(tunnel_file, options).await
+            }
+        }
+    }
+
+    /// Reads what a print dialog needs from a print file's `.3mf` in one pass: [`read_project`](Self::read_project) with [`ProjectReadOptions::print_dialog`].
+    ///
+    /// The plates with G-code, `slice_info.config` (per-plate filaments and the model the file
+    /// was sliced for), each plate's bed type, and every plate's `plate_<N>.png`. This costs
+    /// about a whole download over FTPS, which has no tunnel to ask for one member.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_project`](Self::read_project).
+    pub async fn read_print_dialog(&mut self, file: &PrinterFile) -> Result<ProjectRead, Error> {
+        self.read_project(file, &ProjectReadOptions::print_dialog())
+            .await
+    }
+
+    /// Lists the plates a print file's `.3mf` holds G-code for.
+    ///
+    /// [`read_project`](Self::read_project) of the G-code plates alone: the plates are in
+    /// archive order, an empty list means the file holds no G-code, and a non-[`FileKind::Model`]
+    /// file returns an empty list without a request. To get a plate's images from the same read,
+    /// call [`read_plate_images`](Self::read_plate_images) with `None` instead: it carries this
+    /// list.
+    ///
+    /// One FTPS read, which stops in the file's front section (about 50 KB) and so ends the
+    /// session; see [`read_project`](Self::read_project).
+    ///
+    /// # Errors
+    ///
+    /// As [`read_project`](Self::read_project).
+    pub async fn read_gcode_plates(&mut self, file: &PrinterFile) -> Result<Vec<u32>, Error> {
         if file.kind != FileKind::Model {
             return Ok(Vec::new());
         }
-        match &file.address {
-            FileAddress::Ftps { path } => Ok(self
-                .ftps()
-                .await?
-                .read_job_prefix(path, buf)
-                .await?
-                .gcode_plates),
-            FileAddress::Tunnel { file } => {
-                Ok(self.tunnel_job_prefix(file, buf).await?.gcode_plates)
-            }
-        }
+        let read = self
+            .read_project(file, &ProjectReadOptions::default().gcode_plates())
+            .await?;
+        Ok(read.gcode_plates.unwrap_or_default())
     }
 
-    /// Reads a print file's `Metadata/slice_info.config`, inflated, into `buf`, and returns it as text.
+    /// Reads a print file's `Metadata/slice_info.config`, inflated, and returns it as text.
     ///
-    /// The text is what [`parse_sliced_for`](crate::ftps::project::parse_sliced_for) and
-    /// [`parse_slice_info`](crate::ftps::project::parse_slice_info) take: the printer type id a
-    /// file was sliced for, and each plate's filaments. The caller owns `buf` and so decides how
-    /// much memory the read costs; the file itself is never held.
-    ///
-    /// **Over FTPS this reads the file from the front until the member has passed**, because
-    /// FTPS has no `REST` and the slicers write the member after the G-code, near the end. So
-    /// it takes about as long as downloading the file up to that point, at FTPS throughput:
-    /// nearly all of a file that is mostly G-code. The bytes are parsed as they arrive (ZIP
-    /// local headers, skipping every other member, inflating this one) and only the member is
-    /// kept. The MQTT session stays alive meanwhile, as in [`download_file`](Self::download_file)
-    /// (`.claude/rules/transfer-keepalive.md`). **Once the member is complete the transfer is
-    /// stopped, which ends the FTPS session** (see [`FtpsClient::download_file_each`]); the
-    /// next FTPS call reconnects. A read that runs to the end of the file keeps the session.
-    ///
-    /// Over the file tunnel the member is read alone with `SUB_FILE`, so it is quick, and the
-    /// session is settled as for other tunnel calls. The file must carry the `path` its
-    /// listing gave.
+    /// [`read_project`](Self::read_project) of `slice_info.config` alone; see it for the cost
+    /// over FTPS (about a whole download) and the file tunnel. The text is what
+    /// [`parse_sliced_for`](crate::ftps::project::parse_sliced_for) and
+    /// [`parse_slice_info`](crate::ftps::project::parse_slice_info) take, or ask the
+    /// [`ProjectRead`] of a read that wants more than this.
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] for an empty `buf` (nothing is sent), a file that isn't a
-    ///   [`FileKind::Model`], a member larger than `buf` (the message names the size when the
-    ///   file's header gives one), or an archive with no `slice_info.config`: not a sliced file.
-    /// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows, a
-    ///   member that fails its size or CRC-32, or text that isn't UTF-8.
-    /// - Whatever connecting FTPS returns, and the transfer's own errors.
-    pub async fn read_slice_info<'b>(
-        &mut self,
-        file: &PrinterFile,
-        buf: &'b mut [u8],
-    ) -> Result<&'b str, Error> {
-        if buf.is_empty() {
-            return Err(Error::InvalidArgument(
-                "read_slice_info needs a non-empty buffer".into(),
-            ));
-        }
-        if file.kind != FileKind::Model {
-            return Err(Error::InvalidArgument(
-                "read_slice_info reads a print file (FileKind::Model)".into(),
-            ));
-        }
-        let len = match &file.address {
-            FileAddress::Ftps { path } => {
-                let (_, len) = self
-                    .read_slice_info_over_ftps(path, FixedOutput::new(&mut *buf))
-                    .await?;
-                len
-            }
-            FileAddress::Tunnel { file: tunnel_file } => {
-                let read = match self.file_tunnel().await {
-                    Ok(mut tunnel) => {
-                        tunnel
-                            .read_file_member(tunnel_file, SLICE_INFO_MEMBER, buf.len())
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                self.settle_file_tunnel(&read).await;
-                let bytes = read?.ok_or_else(|| {
-                    Error::InvalidArgument(
-                        format!("the .3mf has no {SLICE_INFO_MEMBER}: not a sliced file").into(),
-                    )
-                })?;
-                let Some(room) = buf.get_mut(..bytes.len()) else {
-                    return Err(Error::InvalidArgument(
-                        format!(
-                            "{SLICE_INFO_MEMBER} is {} bytes, but the buffer holds {}",
-                            bytes.len(),
-                            buf.len()
-                        )
-                        .into(),
-                    ));
-                };
-                room.copy_from_slice(&bytes);
-                bytes.len()
-            }
-        };
-        core::str::from_utf8(&buf[..len])
-            .map_err(|_| Error::ProtocolViolation("slice_info.config is not valid UTF-8".into()))
+    /// As [`read_project`](Self::read_project): a file that isn't a [`FileKind::Model`] or has
+    /// no `slice_info.config` is [`Error::InvalidArgument`].
+    pub async fn read_slice_info(&mut self, file: &PrinterFile) -> Result<String, Error> {
+        let mut read = self
+            .read_project(file, &ProjectReadOptions::default().slice_info())
+            .await?;
+        read.take_slice_info().ok_or_else(no_slice_info)
     }
 
-    /// Streams the file at `path` over FTPS into `out` until its `slice_info.config` is complete, then stops the transfer.
+    /// Streams the file at `path` over FTPS until every part `options` asks for is settled, then stops the transfer.
     ///
-    /// Returns the output and the member's length. The stop ends the FTPS session
-    /// (`src/ftps/CLAUDE.md`); a file that ends first keeps it. The MQTT session is serviced
-    /// between reads.
-    pub(super) async fn read_slice_info_over_ftps<O: MemberOutput>(
+    /// The stop ends the FTPS session (`src/ftps/CLAUDE.md`); a file that ends first keeps it.
+    /// The MQTT session is serviced between reads (`.claude/rules/transfer-keepalive.md`).
+    pub(super) async fn read_project_over_ftps(
         &mut self,
         path: &str,
-        out: O,
-    ) -> Result<(O, usize), Error> {
+        options: &ProjectReadOptions,
+    ) -> Result<ProjectRead, Error> {
         self.ensure_ftps().await?;
         let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
         let ftps = self
             .ftps
             .as_mut()
             .expect("ensure_ftps() just verified self.ftps is Some");
-        let mut stream = SliceInfoStream::new(out);
+        let mut stream = ProjectStream::new(options);
         let read = ftps
             .download_file_each_with(path, |chunk| stream.sink(chunk), &mut hook)
             .await;
         match read {
             Ok(_) => {}
-            // The sink's stop once the member is complete is the success path, not a failure.
+            // The sink's stop once everything wanted is in is the success path, not a failure.
             Err(_) if stream.is_complete() => {}
             Err(e) => return Err(e),
         }
-        stream.finish()
+        ProjectRead::from_parts(options, stream.finish()?)
     }
 
-    /// Reads a tunnel `.3mf`'s front into `buf` until its plate G-code list is complete, closing the session on a failure.
-    async fn tunnel_job_prefix<'b>(
+    /// Reads the parts `options` asks for of a tunnel `.3mf`, closing the session on a failure.
+    async fn read_project_through_tunnel(
         &mut self,
         file: &TunnelFile,
-        buf: &'b mut [u8],
-    ) -> Result<JobPrefix<'b>, Error> {
-        let prefix = match self.file_tunnel().await {
-            Ok(mut tunnel) => tunnel_job_prefix(&mut tunnel, file, buf).await,
+        options: &ProjectReadOptions,
+    ) -> Result<ProjectRead, Error> {
+        let read = match self.file_tunnel().await {
+            Ok(mut tunnel) => project_over_tunnel(&mut tunnel, file, options).await,
             Err(e) => Err(e),
         };
-        self.settle_file_tunnel(&prefix).await;
-        prefix
+        self.settle_file_tunnel(&read).await;
+        read
     }
 
-    /// Reads plate `plate`'s three images of a tunnel `.3mf` into `buf` with one `SUB_FILE` request each, returning where each landed.
-    ///
-    /// Never one request for all three: a failing entry ends a multi-entry request. A member the
-    /// file lacks is `None`; one that doesn't fit what is left of `buf` is an error.
-    async fn tunnel_plate_members(
-        &mut self,
-        file: &TunnelFile,
-        plate: u32,
-        buf: &mut [u8],
-    ) -> Result<[Option<Range<usize>>; 3], Error> {
-        let names = plate_member_names(plate);
-        let mut ranges = [None, None, None];
-        let result = match self.file_tunnel().await {
-            Ok(mut tunnel) => {
-                let mut used = 0;
-                let mut outcome = Ok(());
-                for (slot, name) in ranges.iter_mut().zip(names.iter()) {
-                    match tunnel.read_file_member(file, name, buf.len() - used).await {
-                        Ok(Some(bytes)) => {
-                            buf[used..used + bytes.len()].copy_from_slice(&bytes);
-                            *slot = Some(used..used + bytes.len());
-                            used += bytes.len();
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            outcome = Err(e);
-                            break;
-                        }
-                    }
-                }
-                outcome
-            }
-            Err(e) => Err(e),
-        };
-        self.settle_file_tunnel(&result).await;
-        result.map(|()| ranges)
-    }
-
-    /// Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf`, into `buf`.
+    /// Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf`.
     ///
     /// `Some(n)` reads plate `n`'s images. `None` takes the plate from the file's own list of
     /// plate G-code when it holds G-code for exactly one plate, and otherwise returns no plate
@@ -1367,80 +1399,67 @@ where
     /// Only a [`FileKind::Model`] file has plate images; any other kind returns none without a
     /// request.
     ///
-    /// One FTPS read, which usually ends the session: see
-    /// [`FtpsClient::download_prefix`]. `buf` needs room for the file's front section and, when
-    /// the plate isn't given, its list of plate G-code after it: about 30–55 KB on the files
-    /// measured.
-    ///
-    /// **Over the file tunnel**, `Some(n)` makes three `SUB_FILE` requests (one per image, the
-    /// path being `<file path>#Metadata/plate_<N>.png` and so on), each member copied after the
-    /// last into `buf`; the three images must fit together in `buf`, and a file with no
-    /// listed `path` (one [`upload_file`](Self::upload_file) returned addressed by name) can't be
-    /// read this way. `None` has no `SUB_FILE` source for the G-code plate list, so the file is
-    /// downloaded from the start until the list is complete or `buf` is full, the rest is
-    /// cancelled (`TASK_CANCEL`, which leaves the session working), and the front is parsed as
-    /// over FTPS; `buf` needs the same room.
+    /// A thin wrapper over [`read_project`](Self::read_project): `Some(n)` asks for plate `n`'s
+    /// three images, `None` for the G-code plates and the three images of every plate, and
+    /// keeps the one plate's. One FTPS read, which stops in the file's front section (about
+    /// 50 KB) and so ends the session. Over the file tunnel `Some(n)` makes three `SUB_FILE`
+    /// requests (one per image, the path being `<file path>#Metadata/plate_<N>.png` and so
+    /// on), and a file with no listed `path` (one [`upload_file`](Self::upload_file) returned
+    /// addressed by name) can't be read this way. `None` has no `SUB_FILE` source for the
+    /// G-code plate list, so the file's front is downloaded and the rest cancelled
+    /// (`TASK_CANCEL`, which leaves the session working).
     ///
     /// # Errors
     ///
-    /// As [`FtpsClient::read_front_members`] and [`FtpsClient::read_job_prefix`], plus whatever
-    /// connecting FTPS returns. Over the tunnel, the same parse errors, and the tunnel's.
-    pub async fn read_plate_images<'b>(
+    /// As [`read_project`](Self::read_project).
+    pub async fn read_plate_images(
         &mut self,
         file: &PrinterFile,
         plate: Option<u32>,
-        buf: &'b mut [u8],
-    ) -> Result<PlateImages<'b>, Error> {
+    ) -> Result<PlateImages, Error> {
         if file.kind != FileKind::Model {
             return Ok(PlateImages::NONE);
         }
-        if let Some(plate) = plate {
-            let [plate_image, small_image, pick_image] = match &file.address {
-                FileAddress::Ftps { path } => {
-                    let names = plate_member_names(plate);
-                    self.ftps()
-                        .await?
-                        .read_front_members(path, buf, names.each_ref().map(String::as_str))
-                        .await?
-                }
-                FileAddress::Tunnel { file } => {
-                    let ranges = self.tunnel_plate_members(file, plate, buf).await?;
-                    let buf: &'b [u8] = buf;
-                    ranges.map(|range| range.map(|range| &buf[range]))
-                }
+        let Some(plate) = plate else {
+            let mut read = self
+                .read_project(
+                    file,
+                    &ProjectReadOptions::default()
+                        .gcode_plates()
+                        .images(PlateSelection::All, PLATE_IMAGE_KINDS),
+                )
+                .await?;
+            let gcode_plates = read.gcode_plates.take().unwrap_or_default();
+            let [plate] = gcode_plates.as_slice() else {
+                return Ok(PlateImages {
+                    gcode_plates: Some(gcode_plates),
+                    ..PlateImages::NONE
+                });
             };
+            let plate = *plate;
             return Ok(PlateImages {
                 plate: Some(plate),
-                from_file: false,
-                plate_image,
-                small_image,
-                pick_image,
-                gcode_plates: None,
-            });
-        }
-        let prefix = match &file.address {
-            FileAddress::Ftps { path } => self.ftps().await?.read_job_prefix(path, buf).await?,
-            FileAddress::Tunnel { file } => self.tunnel_job_prefix(file, buf).await?,
-        };
-        let bytes = prefix.bytes;
-        let gcode_plates = prefix.gcode_plates;
-        let [plate] = gcode_plates.as_slice() else {
-            return Ok(PlateImages {
+                from_file: true,
+                plate_image: read.take_image(plate, ImageKind::Plate),
+                small_image: read.take_image(plate, ImageKind::Small),
+                pick_image: read.take_image(plate, ImageKind::Pick),
                 gcode_plates: Some(gcode_plates),
-                ..PlateImages::NONE
             });
         };
-        let plate = *plate;
-        let names = plate_member_names(plate);
-        let [plate_image, small_image, pick_image] =
-            front_members(bytes, names.each_ref().map(String::as_str))?;
+        let mut read = self
+            .read_project(
+                file,
+                &ProjectReadOptions::default()
+                    .images(PlateSelection::Only(vec![plate]), PLATE_IMAGE_KINDS),
+            )
+            .await?;
         Ok(PlateImages {
             plate: Some(plate),
-            from_file: true,
-            plate_image,
-            small_image,
-            pick_image,
-            gcode_plates: Some(gcode_plates),
+            from_file: false,
+            plate_image: read.take_image(plate, ImageKind::Plate),
+            small_image: read.take_image(plate, ImageKind::Small),
+            pick_image: read.take_image(plate, ImageKind::Pick),
+            gcode_plates: None,
         })
     }
 

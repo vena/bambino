@@ -12,8 +12,10 @@
 //!
 //! Only the file the caller holds locally is read this way. From the printer, the file tunnel
 //! can read the member alone (`FileTunnel::read_file_member`), and over FTPS (which has no
-//! `REST`) the `stream` module reads the member while the file downloads, keeping nothing else;
-//! `PrinterClient::read_slice_info` returns its text for [`parse_slice_info`].
+//! `REST`) the `stream` module reads the member while the file downloads, keeping only the
+//! members a read asked for; `PrinterClient::read_project` returns them, and
+//! [`ProjectRead::plate_filaments`](super::ProjectRead::plate_filaments) applies
+//! [`parse_slice_info`].
 //!
 //! Zip64 is refused, not parsed: a `.3mf` under 4 GiB never needs it, and the printer's own
 //! upload limit is far below that.
@@ -37,7 +39,7 @@ use crate::upload::{UploadSource, read_next};
 
 mod stream;
 
-pub(crate) use stream::{CappedVec, FixedOutput, MemberOutput, SliceInfoStream};
+pub(crate) use stream::ProjectStream;
 
 /// The member that lists each plate's filaments.
 pub(crate) const SLICE_INFO_MEMBER: &str = "Metadata/slice_info.config";
@@ -48,6 +50,36 @@ pub(crate) const SLICE_INFO_MEMBER: &str = "Metadata/slice_info.config";
 /// per plate (the objects, filaments and warnings of each), so 2 MiB leaves room for a project
 /// with 100 plates while bounding the allocation an embedded consumer makes for a hostile file.
 pub(crate) const SLICE_INFO_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+/// The member that holds each plate's own settings, and so a plate's bed type when it overrides the project's.
+pub(crate) const MODEL_SETTINGS_MEMBER: &str = "Metadata/model_settings.config";
+
+/// The member that holds the project's settings, and so its `curr_bed_type`.
+pub(crate) const PROJECT_SETTINGS_MEMBER: &str = "Metadata/project_settings.config";
+
+/// Largest `model_settings.config` read, inflated, in bytes.
+///
+/// It holds a few lines per object and plate, so a project with hundreds of objects stays in the
+/// tens of KB; 1 MiB bounds the allocation an embedded consumer makes for a hostile file.
+pub(crate) const MODEL_SETTINGS_MAX_BYTES: usize = 1024 * 1024;
+
+/// Largest `project_settings.config` read, inflated, in bytes.
+///
+/// A real one is about 64 KB inflated (about 10 KB deflated), written once per project; 1 MiB
+/// leaves room for the keys a dual-nozzle project adds while bounding a hostile file.
+pub(crate) const PROJECT_SETTINGS_MAX_BYTES: usize = 1024 * 1024;
+
+/// Largest single plate image kept, in bytes.
+///
+/// The slicers store each image uncompressed; the ones measured are 2 to 40 KB
+/// (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]), and a dual-nozzle printer's larger plate
+/// renders stay well under 1 MiB, which bounds what a file can make the reader allocate per image.
+pub(crate) const PROJECT_IMAGE_MAX_BYTES: usize = 1024 * 1024;
+
+/// The error for a `.3mf` with no `slice_info.config`: it was never sliced.
+pub(crate) fn no_slice_info() -> Error {
+    Error::InvalidArgument(format!("the .3mf has no {SLICE_INFO_MEMBER}: not a sliced file").into())
+}
 
 /// ZIP end of central directory signature (`PK\x05\x06`).
 const ZIP_EOCD_SIG: [u8; 4] = *b"PK\x05\x06";
@@ -362,6 +394,69 @@ pub fn parse_sliced_for(text: &str) -> Result<Option<String>, Error> {
         ));
     }
     Ok(first.printer_model_id)
+}
+
+/// Reads each `<plate>`'s `plater_id` and its `bed_type`, when it has one, out of an inflated `model_settings.config`.
+///
+/// BambuStudio's `_add_model_config_file_to_archive` (`bbs_3mf.cpp`) writes
+/// `<metadata key="plater_id" value="N"/>` for every plate, and `<metadata key="bed_type"
+/// value="Textured PEI Plate"/>` only when the plate overrides the project's bed type. The value
+/// is returned as written, unescaped. A `<plate>` with no valid `plater_id` is left out.
+///
+/// # Errors
+///
+/// [`Error::ProtocolViolation`] for markup it can't scan.
+pub(super) fn parse_plate_bed_overrides(text: &str) -> Result<Vec<(u32, Option<String>)>, Error> {
+    let mut plates = Vec::new();
+    let mut open: Option<(Option<u32>, Option<String>)> = None;
+    let mut rest = text;
+    while let Some(at) = rest.find('<') {
+        rest = &rest[at..];
+        if let Some(after) = rest.strip_prefix("<!--") {
+            let end = after
+                .find("-->")
+                .ok_or_else(|| violation("unterminated XML comment in model_settings.config"))?;
+            rest = &after[end + 3..];
+            continue;
+        }
+        let end = tag_end(rest)
+            .ok_or_else(|| violation("unterminated XML tag in model_settings.config"))?;
+        let tag = &rest[1..end];
+        rest = &rest[end + 1..];
+        if tag.starts_with('?') || tag.starts_with('!') {
+            continue;
+        }
+        if let Some(name) = tag.strip_prefix('/') {
+            if name.trim() == "plate"
+                && let Some((Some(id), bed)) = open.take()
+            {
+                plates.push((id, bed));
+            }
+            continue;
+        }
+        let self_closing = tag.ends_with('/');
+        let tag = tag.strip_suffix('/').unwrap_or(tag);
+        let name_end = tag
+            .find(|c: char| c.is_ascii_whitespace())
+            .unwrap_or(tag.len());
+        let (name, attrs) = tag.split_at(name_end);
+        match name {
+            "plate" if !self_closing => open = Some((None, None)),
+            "metadata" if open.is_some() => {
+                let attrs = Attributes::new(attrs)?;
+                let (id, bed) = open.as_mut().expect("checked by the match guard");
+                match attrs.get("key").as_deref() {
+                    Some("plater_id") => {
+                        *id = attrs.get("value").and_then(|v| v.trim().parse().ok());
+                    }
+                    Some("bed_type") => *bed = attrs.get("value"),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(plates)
 }
 
 /// The error for a `slice_info.config` with no plate `plate`, given the plates it does list.

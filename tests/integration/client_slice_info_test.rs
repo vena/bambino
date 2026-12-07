@@ -1,22 +1,27 @@
-//! # `read_slice_info` and `start_print`'s model lookup over FTPS (#717)
+//! # `read_project`, `read_slice_info` and `start_print`'s model lookup over FTPS (#717, #724)
 //!
 //! A printer without the file tunnel (P1, A1) has its file's `slice_info.config` read from a
-//! stream of the whole file, keeping only the member. These tests drive that against a scripted
-//! FTPS session: the archive is built with the slicers' flag bit 3 on every entry and the member
-//! after the G-code, and the mock sends the file as a P1S does once the client resets the data
-//! channel (`Step::RetrStopped`).
+//! stream of the whole file, keeping only the members asked for. These tests drive that against a
+//! scripted FTPS session: the archive is built with the slicers' flag bit 3 on every entry and
+//! the members after the G-code, and the mock sends the file as a P1S does once the client resets
+//! the data channel (`Step::RetrStopped`, or `Step::RetrCounted` where the test needs to see how
+//! far the client read). A script holds one `RETR`: a second read would find the session over.
 //!
 //! **What this cannot show:** how long the read takes on a printer, or that the printer ends the
 //! session as it did in #629 for this read. Both are hardware checks.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
 use bambino::client::{DummyTimer, FileKind, PrinterClient};
 use bambino::error::Error;
+use bambino::ftps::project::{ImageKind, ImageKinds, PlateSelection, ProjectReadOptions};
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
-use bambino::mqtt::PrintJobConfig;
+use bambino::mqtt::{BedType, PrintJobConfig};
 
 use crate::client_negative_test::{assert_nothing_published, publish_ready_report};
 use crate::common::client::{SERIAL, spawn_broker, test_identity};
@@ -196,14 +201,13 @@ async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
     let read = ftps.session(list_then_stopped_retr(&file)).await;
     let listed = listed_file!(client);
 
-    let mut buf = [0u8; 512];
     let text = client
-        .read_slice_info(&listed, &mut buf)
+        .read_slice_info(&listed)
         .await
         .expect("read_slice_info");
     assert_eq!(text, xml);
     assert_eq!(
-        bambino::ftps::project::parse_sliced_for(text)
+        bambino::ftps::project::parse_sliced_for(&text)
             .unwrap()
             .as_deref(),
         Some(P1S_ID)
@@ -231,27 +235,37 @@ async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
 }
 
 #[tokio::test]
-async fn test_read_slice_info_refuses_a_small_or_empty_buffer() {
-    let file = three_mf(&slice_info(P1S_ID));
+async fn test_read_slice_info_refuses_a_member_over_its_cap() {
+    // Past the 2 MiB cap; it deflates to a few KB, so the file stays small.
+    let big = format!("<config>{}</config>", " ".repeat(2 * 1024 * 1024 + 1));
+    let file = three_mf(&big);
     let mut ftps = FtpsSide::new();
     let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
     let read = ftps.session(list_then_stopped_retr(&file)).await;
     let listed = listed_file!(client);
 
-    // An empty buffer is refused before anything is sent: the script's RETR is still waiting.
-    let result = client.read_slice_info(&listed, &mut []).await;
+    let result = client.read_slice_info(&listed).await;
     assert!(
-        matches!(result, Err(Error::InvalidArgument(_))),
-        "{result:?}"
-    );
-
-    let mut small = [0u8; 40];
-    let result = client.read_slice_info(&listed, &mut small).await;
-    assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("40")),
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/slice_info.config") && m.contains("2097152")),
         "{result:?}"
     );
     read.await.expect("read session");
+}
+
+#[tokio::test]
+async fn test_read_project_with_nothing_asked_sends_nothing() {
+    let file = three_mf(&slice_info(P1S_ID));
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    // The script's RETR is never taken.
+    let read = ftps.session(list_then_stopped_retr(&file)).await;
+    let listed = listed_file!(client);
+    let result = client
+        .read_project(&listed, &ProjectReadOptions::default())
+        .await
+        .expect("empty read");
+    assert_eq!(result.gcode_plates, None);
+    read.abort();
 }
 
 #[tokio::test]
@@ -274,8 +288,7 @@ async fn test_read_slice_info_of_a_file_without_the_member_keeps_the_session() {
         .await;
     let listed = listed_file!(client);
 
-    let mut buf = [0u8; 512];
-    let result = client.read_slice_info(&listed, &mut buf).await;
+    let result = client.read_slice_info(&listed).await;
     assert!(
         matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
         "{result:?}"
@@ -392,4 +405,243 @@ async fn test_start_print_from_internal_storage_without_a_tunnel_is_refused() {
         matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("internal storage") && m.contains("model_unchecked")),
         "{result:?}"
     );
+}
+
+// ---- One read for a print dialog (#724) ----
+
+const PROJECT_JSON: &str = r#"{"curr_bed_type": "Textured PEI Plate", "layer_height": "0.2"}"#;
+const MODEL_SETTINGS: &str = "<config>\n  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n  </plate>\n  \
+    <plate>\n    <metadata key=\"plater_id\" value=\"2\"/>\n    \
+    <metadata key=\"bed_type\" value=\"Cool Plate\"/>\n  </plate>\n</config>\n";
+
+/// A `slice_info.config` of two plates sliced for a P1S: plate 1 prints PLA, plate 2 PETG and PLA.
+fn dialog_slice_info() -> String {
+    "<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    \
+     <metadata key=\"printer_model_id\" value=\"C12\"/>\n    \
+     <filament id=\"1\" tray_info_idx=\"GFA00\" type=\"PLA\" color=\"#FF0000\"/>\n  </plate>\n  \
+     <plate>\n    <metadata key=\"index\" value=\"2\"/>\n    \
+     <metadata key=\"printer_model_id\" value=\"C12\"/>\n    \
+     <filament id=\"1\" tray_info_idx=\"GFG00\" type=\"PETG\" color=\"#00FF00\"/>\n    \
+     <filament id=\"2\" tray_info_idx=\"GFA00\" type=\"PLA\" color=\"#0000FF\"/>\n  </plate>\n</config>\n"
+        .to_owned()
+}
+
+/// A two-plate `.3mf` in BambuStudio's order, and the bytes of the images it holds.
+struct DialogFile {
+    bytes: Vec<u8>,
+    plate_1: Vec<u8>,
+    plate_2: Vec<u8>,
+}
+
+/// Plate images, project settings and the G-code list in front; the G-code, then `model_settings` and `slice_info`.
+///
+/// `with_settings` false leaves out both bed-type members.
+fn dialog_3mf(with_settings: bool) -> DialogFile {
+    let (plate_1, small_1, plate_2, small_2) = (noise(3000), noise(500), noise(2000), noise(400));
+    let mut out = Vec::new();
+    entry(&mut out, "[Content_Types].xml", true, b"<Types/>");
+    entry(&mut out, "Metadata/plate_1.png", false, &plate_1);
+    entry(&mut out, "Metadata/plate_1_small.png", false, &small_1);
+    entry(&mut out, "Metadata/plate_2.png", false, &plate_2);
+    entry(&mut out, "Metadata/plate_2_small.png", false, &small_2);
+    entry(&mut out, "Metadata/plate_1.json", true, b"{}");
+    entry(&mut out, "3D/3dmodel.model", true, b"<model/>");
+    if with_settings {
+        entry(
+            &mut out,
+            "Metadata/project_settings.config",
+            true,
+            PROJECT_JSON.as_bytes(),
+        );
+    }
+    entry(
+        &mut out,
+        "Metadata/plate_1.gcode.md5",
+        false,
+        b"0123456789abcdef",
+    );
+    entry(
+        &mut out,
+        "Metadata/plate_2.gcode.md5",
+        false,
+        b"fedcba9876543210",
+    );
+    entry(&mut out, "Metadata/plate_1.gcode", true, &noise(60_000));
+    entry(&mut out, "Metadata/plate_2.gcode", true, &noise(60_000));
+    if with_settings {
+        entry(
+            &mut out,
+            "Metadata/model_settings.config",
+            true,
+            MODEL_SETTINGS.as_bytes(),
+        );
+    }
+    entry(
+        &mut out,
+        "Metadata/slice_info.config",
+        true,
+        dialog_slice_info().as_bytes(),
+    );
+    // Something after the last wanted member, which a stopped read never takes.
+    entry(
+        &mut out,
+        "Metadata/filament_sequence.json",
+        true,
+        &noise(30_000),
+    );
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&[0; 42]);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 18]);
+    DialogFile {
+        bytes: out,
+        plate_1,
+        plate_2,
+    }
+}
+
+/// A P1S client and a session that lists `dialog.3mf` as `job.3mf` and serves one counted `RETR` of it.
+async fn dialog_session(ftps: &FtpsSide, file: &[u8]) -> (JoinHandle<()>, Arc<AtomicUsize>) {
+    let written = Arc::new(AtomicUsize::new(0));
+    let session = ftps
+        .session(vec![
+            Step::List("/cache".into(), Vec::new()),
+            Step::List("/".into(), listing_line(file.len())),
+            Step::RetrCounted("/job.3mf".into(), file.to_vec(), written.clone()),
+        ])
+        .await;
+    (session, written)
+}
+
+#[tokio::test]
+async fn test_read_print_dialog_reads_everything_in_one_retr() {
+    let dialog = dialog_3mf(true);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+
+    let read = client.read_print_dialog(&listed).await.expect("dialog");
+
+    // The script holds one RETR and ends there: it finished, so the call made exactly one.
+    session.await.expect("one RETR");
+    assert_eq!(read.gcode_plates, Some(vec![1, 2]));
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some(P1S_ID));
+    let one = read.plate_filaments(1).unwrap();
+    assert_eq!(
+        one.filaments
+            .iter()
+            .map(|f| f.filament_type.as_str())
+            .collect::<Vec<_>>(),
+        ["PLA"]
+    );
+    let two = read.plate_filaments(2).unwrap();
+    assert_eq!(
+        two.filaments
+            .iter()
+            .map(|f| f.filament_type.as_str())
+            .collect::<Vec<_>>(),
+        ["PETG", "PLA"]
+    );
+    // Plate 1 follows the project; plate 2 overrides it.
+    assert_eq!(read.bed_type(1), Some(BedType::TexturedPeiPlate));
+    assert_eq!(read.bed_type(2), Some(BedType::CoolPlate));
+    assert_eq!(
+        read.image(1, ImageKind::Plate),
+        Some(dialog.plate_1.as_slice())
+    );
+    assert_eq!(
+        read.image(2, ImageKind::Plate),
+        Some(dialog.plate_2.as_slice())
+    );
+    assert_eq!(read.image(1, ImageKind::Small), None, "not asked for");
+    // The transfer stopped after `slice_info.config`: the 30 KB member behind it wasn't taken.
+    assert!(
+        written.load(Ordering::SeqCst) < dialog.bytes.len() - 20_000,
+        "{} of {}",
+        written.load(Ordering::SeqCst),
+        dialog.bytes.len()
+    );
+    assert!(!client.is_ftps_connected(), "the stop ends the session");
+}
+
+#[tokio::test]
+async fn test_read_project_for_plates_and_images_stops_in_the_front() {
+    let dialog = dialog_3mf(true);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+
+    let options = ProjectReadOptions::default()
+        .gcode_plates()
+        .images(PlateSelection::All, ImageKinds::PLATE | ImageKinds::SMALL);
+    let read = client.read_project(&listed, &options).await.expect("read");
+
+    session.await.expect("one RETR");
+    assert_eq!(read.gcode_plates, Some(vec![1, 2]));
+    assert_eq!(
+        read.image(2, ImageKind::Plate),
+        Some(dialog.plate_2.as_slice())
+    );
+    assert!(read.image(1, ImageKind::Small).is_some());
+    assert_eq!(read.slice_info_text(), None);
+    // Both G-code members (120 KB) lie behind the front: the read stops before them.
+    assert!(
+        written.load(Ordering::SeqCst) < 40_000,
+        "{}",
+        written.load(Ordering::SeqCst)
+    );
+    assert!(!client.is_ftps_connected());
+}
+
+#[tokio::test]
+async fn test_read_project_for_slice_info_stops_after_it() {
+    let dialog = dialog_3mf(true);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+
+    let read = client
+        .read_project(&listed, &ProjectReadOptions::default().slice_info())
+        .await
+        .expect("read");
+
+    session.await.expect("one RETR");
+    assert_eq!(read.slice_info_text(), Some(dialog_slice_info().as_str()));
+    assert_eq!(read.gcode_plates, None);
+    assert_eq!(read.bed_type(1), None, "not asked for");
+    assert!(
+        written.load(Ordering::SeqCst) < dialog.bytes.len() - 20_000,
+        "{}",
+        written.load(Ordering::SeqCst)
+    );
+}
+
+#[tokio::test]
+async fn test_read_print_dialog_without_the_bed_members_has_no_bed_type() {
+    let dialog = dialog_3mf(false);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    // Neither bed-type member exists, so only the central directory settles them: the read
+    // runs to the end of the file, which keeps the session.
+    let session = ftps
+        .session(vec![
+            Step::List("/cache".into(), Vec::new()),
+            Step::List("/".into(), listing_line(dialog.bytes.len())),
+            Step::Retr("/job.3mf".into(), dialog.bytes.clone()),
+            Step::expect("SIZE /job.3mf", &format!("213 {}", dialog.bytes.len())),
+        ])
+        .await;
+    let listed = listed_file!(client);
+
+    let read = client.read_print_dialog(&listed).await.expect("dialog");
+
+    session.await.expect("session");
+    assert_eq!(read.bed_type(1), None);
+    assert_eq!(read.bed_type(2), None);
+    assert_eq!(read.gcode_plates, Some(vec![1, 2]));
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some(P1S_ID));
+    assert!(client.is_ftps_connected());
 }

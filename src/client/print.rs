@@ -5,7 +5,7 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use super::files::INTERNAL_STORAGE_LABEL;
+use super::files::{INTERNAL_STORAGE_LABEL, project_over_tunnel};
 use super::{CommandHandle, PrinterClient};
 use crate::ams::AmsMappingResult;
 use crate::ams::ids::normalize_ams_unit_id;
@@ -13,7 +13,7 @@ use crate::ams::mapping::AmsMapping2Entry;
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
 use crate::ftps::project::PlateFilaments;
-use crate::ftps::project::{CappedVec, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, parse_sliced_for};
+use crate::ftps::project::{ProjectRead, ProjectReadOptions};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
@@ -84,12 +84,11 @@ fn find_listed_model(files: Vec<TunnelFile>, job_filename: &str) -> Result<Tunne
     Ok(first)
 }
 
-/// Reads the `printer_model_id` out of the `slice_info.config` bytes `SUB_FILE` returned, or says why they can't be read.
-fn sliced_for_of_member(member: Option<Vec<u8>>) -> Result<Option<String>, String> {
-    let bytes = member.ok_or("the file has no Metadata/slice_info.config")?;
-    let text = core::str::from_utf8(&bytes)
-        .map_err(|_| String::from("Metadata/slice_info.config is not UTF-8"))?;
-    parse_sliced_for(text).map_err(|e| format!("Metadata/slice_info.config can't be read: {e}"))
+/// Reads the `printer_model_id` out of a `slice_info.config` read, or says why it can't be read.
+fn sliced_for_of_read(read: Result<ProjectRead, Error>) -> Result<Option<String>, String> {
+    let read = read.map_err(|e| format!("{e}"))?;
+    read.sliced_for()
+        .map_err(|e| format!("Metadata/slice_info.config can't be read: {e}"))
 }
 
 /// What a refusal of an unchecked file tells the caller to do.
@@ -516,7 +515,7 @@ where
     /// G-code, so this streams the file from the front until the member has passed, which takes
     /// about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
     /// throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
-    /// [`read_slice_info`](Self::read_slice_info)), so it suits an embedded caller, and the
+    /// [`read_project`](Self::read_project)), so it suits an embedded caller, and the
     /// transfer is stopped once the member is complete, which ends the FTPS session; the next
     /// FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
     /// [`sliced_for`](PrintJobConfig::sliced_for) to skip the read.** Its timing on a printer is
@@ -773,13 +772,10 @@ where
             ));
         }
         let path = format!("/{}", config.job_filename.trim_start_matches('/'));
-        let (out, len) = self
-            .read_slice_info_over_ftps(&path, CappedVec::new(SLICE_INFO_MAX_BYTES))
-            .await
-            .map_err(|e| format!("{e}"))?;
-        let mut bytes = out.into_vec();
-        bytes.truncate(len);
-        sliced_for_of_member(Some(bytes))
+        let read = self
+            .read_project_over_ftps(&path, &ProjectReadOptions::default().slice_info())
+            .await;
+        sliced_for_of_read(read)
     }
 
     /// Refuses a mapping the cached telemetry can't confirm: no AMS report yet, or a mapped entry naming a unit and slot (or external spool) the printer doesn't report.
@@ -863,10 +859,12 @@ where
             .await
             .map_err(|e| format!("listing the models failed: {e}"))?;
         let file = find_listed_model(files, &config.job_filename)?;
-        let member = tunnel
-            .read_file_member(&file, SLICE_INFO_MEMBER, SLICE_INFO_MAX_BYTES)
-            .await
-            .map_err(|e| format!("reading {SLICE_INFO_MEMBER} failed: {e}"))?;
-        sliced_for_of_member(member)
+        let read = project_over_tunnel(
+            &mut tunnel,
+            &file,
+            &ProjectReadOptions::default().slice_info(),
+        )
+        .await;
+        sliced_for_of_read(read)
     }
 }

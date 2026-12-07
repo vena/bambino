@@ -1,15 +1,26 @@
-//! # Reading `Metadata/slice_info.config` from a `.3mf` as it downloads
+//! # Reading members of a `.3mf` as it downloads
 //!
 //! A printer without the file tunnel (P1 and A1) can't serve one archive member, and FTPS has no
-//! `REST`, so the only way to its `slice_info.config` is to read the file from the front. The
-//! slicers write that member after the G-code, near the end of a file that can be tens of MB, so
-//! [`SliceInfoStream`] takes the download chunk by chunk and never holds the file: it parses ZIP
-//! **local** file headers as they pass (the central directory sits after the member and isn't
-//! needed), skips every member's data, and inflates `slice_info.config` alone, with
-//! `miniz_oxide`'s non-wrapping core, into the output the caller supplies ([`MemberOutput`]).
+//! `REST`, so the only way to a member near the end of the file, such as `slice_info.config`, is
+//! to read the file from the front. The slicers write those members after the G-code, in a file
+//! that can be tens of MB, so [`ProjectStream`] takes the download chunk by chunk and never holds
+//! the file: it parses ZIP **local** file headers as they pass (the central directory sits after
+//! the members and isn't needed), skips every member's data except the ones a
+//! [`ProjectReadOptions`] asks for, and keeps those (a stored member copied, a deflated one
+//! inflated with `miniz_oxide`'s non-wrapping core) each in its own capped buffer.
 //!
-//! Peak memory is the caller's chunk, the parser's fixed state (a header, 64 bytes of extra field,
-//! a 28-byte scan window and a descriptor), the inflater, and the member's inflated bytes.
+//! One pass serves every part of a read: the plates that hold G-code (from the names of the
+//! `Metadata/plate_<N>.gcode.md5` entries as they pass, complete at the first
+//! `Metadata/plate_<N>.gcode`), `slice_info.config`, the two bed-type members, and plate images.
+//! The stream is [`Flow::Done`] once every wanted part is **settled**: captured, or known
+//! absent. Items in the file's front (the images, the G-code list) are known absent when the
+//! first G-code entry starts, because the slicers write them before it; every other part is
+//! known absent only at the central directory.
+//!
+//! Peak memory is the caller's chunk, the parser's fixed state (a header, a bounded entry name,
+//! 64 bytes of extra field, a 28-byte scan window and a descriptor), the inflater, and the
+//! member being kept. An entry whose name is longer than [`NAME_KEEP`] is skipped: nothing wanted
+//! has a name that long.
 //!
 //! **Skipping a member.** Both slicers set general-purpose flag bit 3 on every entry
 //! (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]), so a local header carries
@@ -33,16 +44,24 @@ use alloc::vec::Vec;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
-use super::{SLICE_INFO_MEMBER, ZIP_EOCD_SIG, member_violation};
+use super::{
+    MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
+    PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER,
+    ZIP_EOCD_SIG, member_violation, no_slice_info,
+};
 use crate::error::Error;
 use crate::ftps::project::{
-    ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG, ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED,
-    ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG, ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED,
-    ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, find_extra, le_u16, le_u32, le_u64, violation,
+    ImageKind, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX, PlateSelection, ProjectParts,
+    ProjectReadOptions, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG, ZIP_FLAG_DATA_DESCRIPTOR,
+    ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG, ZIP_METHOD_DEFLATE,
+    ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, find_extra, le_u16, le_u32,
+    le_u64, plate_of, violation,
 };
 
 /// How much of a local header's extra field is kept, to find the Zip64 record in.
 const EXTRA_KEEP: usize = 64;
+/// How much of an entry's name is kept to classify it; the longest wanted name is about 32 bytes.
+const NAME_KEEP: usize = 64;
 /// Longest data descriptor: signature, CRC-32, and two 8-byte Zip64 sizes.
 const DESCRIPTOR_MAX: usize = 24;
 /// Bytes a scan holds back so a descriptor and the header after it are seen whole.
@@ -53,79 +72,52 @@ const SCAN_HOLD: usize = DESCRIPTOR_MAX + 4;
 /// How far a [`CappedVec`] grows when the member's size isn't known up front.
 const OUTPUT_GROW_STEP: usize = 4096;
 
-/// The output has no room for more of the member.
-pub(crate) struct OutputFull;
-
-/// Where [`SliceInfoStream`] puts the inflated member.
-///
-/// The inflater uses the output as its own history, so the member must stay contiguous in it.
-pub(crate) trait MemberOutput {
-    /// The most bytes this output can ever hold.
-    fn capacity(&self) -> usize;
-    /// Prepares for a member that declares it inflates to exactly `len` bytes.
-    fn expect_len(&mut self, len: usize);
-    /// Makes [`bytes_mut`](Self::bytes_mut) at least `end` bytes long, or says it can't.
-    fn room(&mut self, end: usize) -> Result<(), OutputFull>;
-    /// The buffer the member is written into.
-    fn bytes_mut(&mut self) -> &mut [u8];
+/// The most each kind of kept member may inflate to.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MemberCaps {
+    pub(crate) slice_info: usize,
+    pub(crate) model_settings: usize,
+    pub(crate) project_settings: usize,
+    pub(crate) image: usize,
 }
 
-/// An output that is a slice the caller owns.
-pub(crate) struct FixedOutput<'b>(&'b mut [u8]);
-
-impl<'b> FixedOutput<'b> {
-    /// Wraps `buf`; a member that inflates to more than `buf.len()` is refused.
-    pub(crate) fn new(buf: &'b mut [u8]) -> Self {
-        Self(buf)
-    }
-}
-
-impl MemberOutput for FixedOutput<'_> {
-    fn capacity(&self) -> usize {
-        self.0.len()
-    }
-
-    fn expect_len(&mut self, _len: usize) {}
-
-    fn room(&mut self, end: usize) -> Result<(), OutputFull> {
-        if end <= self.0.len() {
-            Ok(())
-        } else {
-            Err(OutputFull)
+impl Default for MemberCaps {
+    fn default() -> Self {
+        Self {
+            slice_info: SLICE_INFO_MAX_BYTES,
+            model_settings: MODEL_SETTINGS_MAX_BYTES,
+            project_settings: PROJECT_SETTINGS_MAX_BYTES,
+            image: PROJECT_IMAGE_MAX_BYTES,
         }
     }
-
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        self.0
-    }
 }
 
+/// The output has no room for more of the member.
+struct OutputFull;
+
 /// An output that grows to the member's real size, up to a cap.
-pub(crate) struct CappedVec {
+///
+/// The inflater uses the output as its own history, so the member stays contiguous in it.
+struct CappedVec {
     vec: Vec<u8>,
     cap: usize,
 }
 
 impl CappedVec {
     /// An empty output that refuses a member larger than `cap` bytes.
-    pub(crate) fn new(cap: usize) -> Self {
+    fn new(cap: usize) -> Self {
         Self {
             vec: Vec::new(),
             cap,
         }
     }
 
-    /// Gives the buffer back, whose length is at least what was written.
-    pub(crate) fn into_vec(self) -> Vec<u8> {
-        self.vec
-    }
-}
-
-impl MemberOutput for CappedVec {
+    /// The most bytes this output can ever hold.
     fn capacity(&self) -> usize {
         self.cap
     }
 
+    /// Prepares for a member that declares it inflates to exactly `len` bytes.
     fn expect_len(&mut self, len: usize) {
         if self.vec.len() < len {
             self.vec.reserve_exact(len - self.vec.len());
@@ -133,6 +125,7 @@ impl MemberOutput for CappedVec {
         }
     }
 
+    /// Makes [`bytes_mut`](Self::bytes_mut) at least `end` bytes long, or says it can't.
     fn room(&mut self, end: usize) -> Result<(), OutputFull> {
         if end > self.cap {
             return Err(OutputFull);
@@ -145,18 +138,33 @@ impl MemberOutput for CappedVec {
         Ok(())
     }
 
+    /// The buffer the member is written into.
     fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.vec
+    }
+
+    /// Gives the buffer back, whose length is at least what was written.
+    fn into_vec(self) -> Vec<u8> {
+        self.vec
     }
 }
 
 /// What a chunk did to the stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flow {
-    /// The member isn't complete; feed the next chunk.
+    /// A wanted part isn't settled; feed the next chunk.
     More,
-    /// The member is complete and checked; the rest of the file isn't needed.
+    /// Every wanted part is settled; the rest of the file isn't needed.
     Done,
+}
+
+/// A part the read keeps while it passes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    SliceInfo,
+    ModelSettings,
+    ProjectSettings,
+    Image(ImageKind, u32),
 }
 
 /// Parts of the local header being read, and the member it describes.
@@ -169,7 +177,9 @@ struct Entry {
     uncompressed_size: u64,
     descriptor: bool,
     zip64: bool,
-    target: bool,
+    /// The part this entry is, when the read keeps it.
+    slot: Option<Slot>,
+    name_len: usize,
     extra_len: usize,
 }
 
@@ -178,23 +188,23 @@ struct Entry {
 enum State {
     /// Collecting the fixed 30 bytes of a local header; `have` are in.
     Fixed { have: usize },
-    /// Reading the name, comparing it with the target as it passes.
+    /// Reading the name into the name buffer.
     Name { left: usize, at: usize },
     /// Reading the extra field.
     Extra { left: usize },
     /// Skipping data whose length the header gave.
     Skip { left: u64 },
-    /// Copying a stored target whose length the header gave.
+    /// Copying a stored kept member whose length the header gave.
     Stored { left: u64 },
     /// Looking for the data descriptor that ends an entry with bit 3 set.
     Scan,
-    /// Inflating the target.
+    /// Inflating a kept member.
     Inflate,
-    /// Reading the data descriptor after an inflated target.
+    /// Reading the data descriptor after an inflated kept member.
     Descriptor { have: usize },
-    /// The target is complete and checked.
+    /// Every wanted part is settled.
     Done,
-    /// The central directory came first: the archive has no such member.
+    /// The central directory came: no part that hasn't been seen is in the archive.
     Absent,
 }
 
@@ -205,17 +215,20 @@ struct Scan {
     before: u64,
 }
 
-/// Reads `Metadata/slice_info.config` out of a `.3mf` fed to it in chunks, keeping only that member.
+/// Reads the members a [`ProjectReadOptions`] asks for out of a `.3mf` fed to it in chunks, keeping only those.
 ///
 /// Feed every chunk to [`feed`](Self::feed) (or [`sink`](Self::sink) for a download's callback)
 /// until it says [`Flow::Done`]; if the transfer ends first, call [`finish`](Self::finish) for
 /// the verdict.
-pub(crate) struct SliceInfoStream<O> {
-    out: O,
+pub(crate) struct ProjectStream {
+    options: ProjectReadOptions,
+    caps: MemberCaps,
+    out: CappedVec,
     out_pos: usize,
     out_crc: u32,
     state: State,
     hdr: [u8; ZIP_LOCAL_HEADER_LEN],
+    name: [u8; NAME_KEEP],
     extra: [u8; EXTRA_KEEP],
     extra_kept: usize,
     entry: Entry,
@@ -223,17 +236,28 @@ pub(crate) struct SliceInfoStream<O> {
     in_total: u64,
     scan: Scan,
     desc: [u8; DESCRIPTOR_MAX],
+    /// Whether the first `Metadata/plate_<N>.gcode` has started: the front section is over.
+    front_ended: bool,
+    parts: ProjectParts,
 }
 
-impl<O: MemberOutput> SliceInfoStream<O> {
-    /// A stream that writes the member into `out`.
-    pub(crate) fn new(out: O) -> Self {
-        Self {
-            out,
+impl ProjectStream {
+    /// A stream that keeps what `options` asks for, each kind of member up to its default cap.
+    pub(crate) fn new(options: &ProjectReadOptions) -> Self {
+        Self::with_caps(options, MemberCaps::default())
+    }
+
+    /// A stream with its own member caps.
+    pub(crate) fn with_caps(options: &ProjectReadOptions, caps: MemberCaps) -> Self {
+        let mut stream = Self {
+            options: options.clone(),
+            caps,
+            out: CappedVec::new(0),
             out_pos: 0,
             out_crc: 0,
             state: State::Fixed { have: 0 },
             hdr: [0; ZIP_LOCAL_HEADER_LEN],
+            name: [0; NAME_KEEP],
             extra: [0; EXTRA_KEEP],
             extra_kept: 0,
             entry: Entry::default(),
@@ -245,27 +269,35 @@ impl<O: MemberOutput> SliceInfoStream<O> {
                 before: 0,
             },
             desc: [0; DESCRIPTOR_MAX],
+            front_ended: false,
+            parts: ProjectParts::new(options),
+        };
+        if stream.settled() {
+            stream.state = State::Done;
         }
+        stream
     }
 
-    /// Whether the member has been read whole and checked.
+    /// Whether every wanted part is settled.
     pub(crate) fn is_complete(&self) -> bool {
         matches!(self.state, State::Done)
     }
 
-    /// Ends the stream after a transfer that ran to its end, giving the output and the member's length.
+    /// Ends the stream after a transfer that ran to its end, giving what it kept.
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] when the archive reached its central directory without the
-    ///   member.
-    /// - [`Error::ProtocolViolation`] when the bytes stopped inside an entry.
-    pub(crate) fn finish(self) -> Result<(O, usize), Error> {
+    /// - [`Error::InvalidArgument`] when the archive reached its central directory without a
+    ///   `slice_info.config` the read asked for.
+    /// - [`Error::ProtocolViolation`] when the bytes stopped inside an entry, or before the
+    ///   central directory.
+    pub(crate) fn finish(self) -> Result<ProjectParts, Error> {
         match self.state {
-            State::Done => Ok((self.out, self.out_pos)),
-            State::Absent => Err(Error::InvalidArgument(
-                format!("the .3mf has no {SLICE_INFO_MEMBER}: not a sliced file").into(),
-            )),
+            State::Done => Ok(self.parts),
+            State::Absent if self.options.slice_info && self.parts.slice_info.is_none() => {
+                Err(no_slice_info())
+            }
+            State::Absent => Ok(self.parts),
             _ => Err(violation(
                 "the .3mf ended before its central directory: truncated or not a ZIP archive",
             )),
@@ -279,18 +311,37 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         match self.feed(chunk)? {
             Flow::More => Ok(()),
             Flow::Done => Err(Error::InvalidArgument(
-                "slice_info.config read: stop the transfer".into(),
+                "project read: stop the transfer".into(),
             )),
         }
+    }
+
+    /// Whether every part the read asked for is captured, or known absent so far.
+    fn settled(&self) -> bool {
+        let options = &self.options;
+        let parts = &self.parts;
+        (!options.gcode_plates || self.front_ended)
+            && (!options.slice_info || parts.slice_info.is_some())
+            && (!options.bed_types
+                || (parts.model_settings.is_some() && parts.project_settings.is_some()))
+            && options.images.as_ref().is_none_or(|(plates, kinds)| {
+                self.front_ended
+                    || match plates {
+                        PlateSelection::All => false,
+                        PlateSelection::Only(only) => only.iter().all(|&plate| {
+                            kinds.iter().all(|kind| parts.image(plate, kind).is_some())
+                        }),
+                    }
+            })
     }
 
     /// Takes the next bytes of the file.
     ///
     /// # Errors
     ///
-    /// [`Error::ProtocolViolation`] for an archive this reader can't follow or a member that
-    /// fails its size or CRC-32, and [`Error::InvalidArgument`] when the member inflates to more
-    /// than the output holds.
+    /// [`Error::ProtocolViolation`] for an archive this reader can't follow or a kept member
+    /// that fails its size or CRC-32, and [`Error::InvalidArgument`] when a kept member inflates
+    /// to more than its cap.
     pub(crate) fn feed(&mut self, mut data: &[u8]) -> Result<Flow, Error> {
         loop {
             self.settle()?;
@@ -310,15 +361,9 @@ impl<O: MemberOutput> SliceInfoStream<O> {
                 }
                 State::Name { left, at } => {
                     let take = left.min(data.len());
-                    if self.entry.target {
-                        let member = SLICE_INFO_MEMBER.as_bytes();
-                        for (i, byte) in data[..take].iter().enumerate() {
-                            // `target` stays set only while the name is as long as the member's.
-                            if !byte.eq_ignore_ascii_case(&member[at + i]) {
-                                self.entry.target = false;
-                                break;
-                            }
-                        }
+                    let keep = take.min(NAME_KEEP.saturating_sub(at));
+                    if keep > 0 {
+                        self.name[at..at + keep].copy_from_slice(&data[..keep]);
                     }
                     data = &data[take..];
                     self.state = State::Name {
@@ -359,7 +404,9 @@ impl<O: MemberOutput> SliceInfoStream<O> {
                     }
                 }
                 State::Descriptor { have } => {
-                    let take = (DESCRIPTOR_MAX - have).min(data.len());
+                    // Take only the descriptor itself: the next entry's header follows it.
+                    let want = self.descriptor_len(have).unwrap_or(4);
+                    let take = want.saturating_sub(have).min(data.len());
                     self.desc[have..have + take].copy_from_slice(&data[..take]);
                     data = &data[take..];
                     self.state = State::Descriptor { have: have + take };
@@ -381,6 +428,10 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             match self.state {
                 State::Fixed { have } if have == ZIP_LOCAL_HEADER_LEN => self.parse_fixed(),
                 State::Name { left: 0, .. } => {
+                    self.classify();
+                    if self.is_complete() {
+                        return Ok(());
+                    }
                     self.state = State::Extra {
                         left: self.entry.extra_len,
                     };
@@ -421,7 +472,8 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             uncompressed_size: u64::from(le_u32(h, 22)),
             descriptor: flags & ZIP_FLAG_DATA_DESCRIPTOR != 0,
             zip64: false,
-            target: name_len == SLICE_INFO_MEMBER.len(),
+            slot: None,
+            name_len,
             extra_len: usize::from(le_u16(h, 28)),
         };
         self.extra_kept = 0;
@@ -429,6 +481,72 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             left: name_len,
             at: 0,
         };
+    }
+
+    /// The name is whole: note a plate G-code entry, and decide whether the read keeps the entry.
+    ///
+    /// The G-code list is the `.gcode.md5` names before the first `.gcode` (both slicers write
+    /// them in one loop before any G-code, `_save_model_to_file`), as `walk_gcode_plates` reads
+    /// it. The first `.gcode` ends the front section, which settles the list and the images.
+    fn classify(&mut self) {
+        self.entry.slot = None;
+        if self.entry.name_len > NAME_KEEP {
+            return;
+        }
+        let name_buf = self.name;
+        let name = &name_buf[..self.entry.name_len];
+        if !self.front_ended {
+            if let Some(plate) = plate_of(name, PLATE_GCODE_MD5_SUFFIX) {
+                if let Some(plates) = self.parts.gcode_plates.as_mut() {
+                    plates.push(plate);
+                }
+            } else if plate_of(name, PLATE_GCODE_SUFFIX).is_some() {
+                self.front_ended = true;
+                if self.settled() {
+                    self.state = State::Done;
+                    return;
+                }
+            }
+        }
+        self.entry.slot = self.slot_for(name);
+    }
+
+    /// The part a member named `name` is, when the read wants it and hasn't got it.
+    fn slot_for(&self, name: &[u8]) -> Option<Slot> {
+        let options = &self.options;
+        let parts = &self.parts;
+        let is = |member: &str| name.eq_ignore_ascii_case(member.as_bytes());
+        if options.slice_info && parts.slice_info.is_none() && is(SLICE_INFO_MEMBER) {
+            return Some(Slot::SliceInfo);
+        }
+        if options.bed_types {
+            if parts.model_settings.is_none() && is(MODEL_SETTINGS_MEMBER) {
+                return Some(Slot::ModelSettings);
+            }
+            if parts.project_settings.is_none() && is(PROJECT_SETTINGS_MEMBER) {
+                return Some(Slot::ProjectSettings);
+            }
+        }
+        let (plates, kinds) = options.images.as_ref()?;
+        let (kind, plate) = ImageKind::of(name)?;
+        (kinds.contains(kind) && plates.includes(plate) && parts.image(plate, kind).is_none())
+            .then_some(Slot::Image(kind, plate))
+    }
+
+    /// The most the kept member may inflate to.
+    fn cap_of(&self, slot: Slot) -> usize {
+        match slot {
+            Slot::SliceInfo => self.caps.slice_info,
+            Slot::ModelSettings => self.caps.model_settings,
+            Slot::ProjectSettings => self.caps.project_settings,
+            Slot::Image(..) => self.caps.image,
+        }
+    }
+
+    /// The name of the entry being read, for an error message.
+    fn member(&self) -> &str {
+        core::str::from_utf8(&self.name[..self.entry.name_len.min(NAME_KEEP)])
+            .unwrap_or("a member of the .3mf")
     }
 
     /// The header is whole: decide what to do with the entry's data.
@@ -458,7 +576,7 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         }
         entry.uncompressed_size = uncompressed;
         entry.compressed_size = compressed;
-        if !entry.target {
+        let Some(slot) = entry.slot else {
             self.state = if entry.descriptor {
                 self.scan.held_len = 0;
                 self.scan.before = 0;
@@ -469,23 +587,29 @@ impl<O: MemberOutput> SliceInfoStream<O> {
                 }
             };
             return Ok(());
-        }
+        };
         if entry.flags & ZIP_FLAG_ENCRYPTED != 0 {
-            return Err(member_violation(SLICE_INFO_MEMBER, "is encrypted"));
+            return Err(member_violation(self.member(), "is encrypted"));
         }
-        if !entry.descriptor {
-            let size = entry.uncompressed_size;
+        self.out = CappedVec::new(self.cap_of(slot));
+        self.out_pos = 0;
+        self.out_crc = 0;
+        self.in_total = 0;
+        self.inflater = None;
+        if !self.entry.descriptor {
+            let size = self.entry.uncompressed_size;
             if usize::try_from(size).map_or(true, |s| s > self.out.capacity()) {
-                return Err(too_large(self.out.capacity(), Some(size)));
+                return Err(too_large(self.member(), self.out.capacity(), Some(size)));
             }
             self.out.expect_len(size as usize);
         }
+        let entry = &self.entry;
         match entry.method {
             ZIP_METHOD_DEFLATE => self.state = State::Inflate,
             ZIP_METHOD_STORED if !entry.descriptor => {
                 if entry.compressed_size != entry.uncompressed_size {
                     return Err(member_violation(
-                        SLICE_INFO_MEMBER,
+                        self.member(),
                         "is stored with two different sizes",
                     ));
                 }
@@ -500,7 +624,7 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             }
             _ => {
                 return Err(member_violation(
-                    SLICE_INFO_MEMBER,
+                    self.member(),
                     "uses a compression method other than stored or deflate",
                 ));
             }
@@ -508,15 +632,15 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         Ok(())
     }
 
-    /// Writes stored target bytes to the output.
+    /// Writes stored kept-member bytes to the output.
     fn append_output(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());
         }
         let end = self.out_pos + bytes.len();
-        self.out
-            .room(end)
-            .map_err(|OutputFull| too_large(self.out.capacity(), self.known_size()))?;
+        self.out.room(end).map_err(|OutputFull| {
+            too_large(self.member(), self.out.capacity(), self.known_size())
+        })?;
         self.out.bytes_mut()[self.out_pos..end].copy_from_slice(bytes);
         self.out_pos = end;
         Ok(())
@@ -527,12 +651,32 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         (!self.entry.descriptor).then_some(self.entry.uncompressed_size)
     }
 
-    /// Checks a stored target of known size once all of it has passed.
+    /// The kept member is complete and checked: file it, and go on to the next entry unless every wanted part is settled.
+    fn member_done(&mut self) {
+        let out = core::mem::replace(&mut self.out, CappedVec::new(0));
+        let mut bytes = out.into_vec();
+        bytes.truncate(self.out_pos);
+        self.out_pos = 0;
+        match self.entry.slot.take() {
+            Some(Slot::SliceInfo) => self.parts.slice_info = Some(bytes),
+            Some(Slot::ModelSettings) => self.parts.model_settings = Some(bytes),
+            Some(Slot::ProjectSettings) => self.parts.project_settings = Some(bytes),
+            Some(Slot::Image(kind, plate)) => self.parts.images.push((plate, kind, bytes)),
+            None => {}
+        }
+        self.state = if self.settled() {
+            State::Done
+        } else {
+            State::Fixed { have: 0 }
+        };
+    }
+
+    /// Checks a stored kept member of known size once all of it has passed.
     fn stored_done(&mut self) -> Result<(), Error> {
         if crc32(&self.out.bytes_mut()[..self.out_pos]) != self.entry.crc {
-            return Err(member_violation(SLICE_INFO_MEMBER, "fails its CRC-32"));
+            return Err(member_violation(self.member(), "fails its CRC-32"));
         }
-        self.state = State::Done;
+        self.member_done();
         Ok(())
     }
 
@@ -569,10 +713,14 @@ impl<O: MemberOutput> SliceInfoStream<O> {
                             self.inflater = Some(inflater);
                             return Ok((used_total, false));
                         }
-                        return Err(too_large(self.out.capacity(), self.known_size()));
+                        return Err(too_large(
+                            self.member(),
+                            self.out.capacity(),
+                            self.known_size(),
+                        ));
                     }
                 }
-                _ => return Err(member_violation(SLICE_INFO_MEMBER, "fails to inflate")),
+                _ => return Err(member_violation(self.member(), "fails to inflate")),
             }
         }
     }
@@ -588,13 +736,26 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             || self.in_total != self.entry.compressed_size
             || self.out_crc != self.entry.crc
         {
-            return Err(member_violation(
-                SLICE_INFO_MEMBER,
-                "fails its size or CRC-32",
-            ));
+            return Err(member_violation(self.member(), "fails its size or CRC-32"));
         }
-        self.state = State::Done;
+        self.member_done();
         Ok(())
+    }
+
+    /// Whether the data descriptor opens with its optional signature, once its first four bytes are in.
+    ///
+    /// The CRC-32 is known, which tells the signature apart from a CRC equal to it.
+    fn descriptor_signed(&self) -> bool {
+        self.desc[..4] == ZIP_DESCRIPTOR_SIG && le_u32(&self.desc, 0) != self.out_crc
+    }
+
+    /// How long the data descriptor is, once its first four bytes are in (`have`), or `None` before.
+    fn descriptor_len(&self, have: usize) -> Option<usize> {
+        if have < 4 {
+            return None;
+        }
+        let width = if self.entry.zip64 { 8 } else { 4 };
+        Some(if self.descriptor_signed() { 4 } else { 0 } + 4 + 2 * width)
     }
 
     /// Checks the data descriptor once it is whole.
@@ -602,16 +763,14 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         let State::Descriptor { have } = self.state else {
             return Ok(());
         };
-        if have < 4 {
+        let Some(len) = self.descriptor_len(have) else {
+            return Ok(());
+        };
+        if have < len {
             return Ok(());
         }
-        // The CRC-32 is known, which tells the optional signature apart from a CRC equal to it.
-        let signed = self.desc[..4] == ZIP_DESCRIPTOR_SIG && le_u32(&self.desc, 0) != self.out_crc;
-        let at = if signed { 4 } else { 0 };
+        let at = if self.descriptor_signed() { 4 } else { 0 };
         let width = if self.entry.zip64 { 8 } else { 4 };
-        if have < at + 4 + 2 * width {
-            return Ok(());
-        }
         let size = |off: usize| {
             if width == 8 {
                 le_u64(&self.desc, off)
@@ -624,17 +783,17 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             || size(at + 4 + width) != self.out_pos as u64
         {
             return Err(member_violation(
-                SLICE_INFO_MEMBER,
+                self.member(),
                 "disagrees with its data descriptor (CRC-32 or size)",
             ));
         }
-        self.state = State::Done;
+        self.member_done();
         Ok(())
     }
 
     /// Looks through `data` for the descriptor that ends the current entry, and returns what is left after it.
     ///
-    /// The entry's bytes before the descriptor go to the output when it is the target. Up to
+    /// The entry's bytes before the descriptor go to the output when it is a kept member. Up to
     /// `SCAN_HOLD - 1` bytes are held back for the next call, because a descriptor and the
     /// header after it must be seen whole.
     fn scan<'d>(&mut self, data: &'d [u8]) -> Result<&'d [u8], Error> {
@@ -662,7 +821,8 @@ impl<O: MemberOutput> SliceInfoStream<O> {
         }
 
         // Everything before `p` is the entry's data.
-        if self.entry.target {
+        let kept = self.entry.slot.is_some();
+        if kept {
             if p <= held_len {
                 self.append_output(&held[..p])?;
             } else {
@@ -684,23 +844,23 @@ impl<O: MemberOutput> SliceInfoStream<O> {
             return Ok(&[]);
         };
 
-        if self.entry.target {
+        if kept {
             let crc =
                 u32::from_le_bytes([at(crc_at), at(crc_at + 1), at(crc_at + 2), at(crc_at + 3)]);
             if crc32(&self.out.bytes_mut()[..self.out_pos]) != crc {
                 return Err(member_violation(
-                    SLICE_INFO_MEMBER,
+                    self.member(),
                     "disagrees with its data descriptor (CRC-32 or size)",
                 ));
             }
-            self.state = State::Done;
-            return Ok(&[]);
+            self.member_done();
+        } else {
+            self.state = State::Fixed { have: 0 };
         }
 
         // The next header starts right after the descriptor, partly in the held bytes perhaps.
         let end = p + desc_len;
-        self.state = State::Fixed { have: 0 };
-        if end < held_len {
+        if matches!(self.state, State::Fixed { .. }) && end < held_len {
             let mut replay = [0u8; SCAN_HOLD];
             let n = held_len - end;
             replay[..n].copy_from_slice(&held[end..held_len]);
@@ -747,18 +907,14 @@ fn descriptor_at(
     None
 }
 
-/// The error for a member that doesn't fit the output.
-fn too_large(capacity: usize, needed: Option<u64>) -> Error {
+/// The error for a member that doesn't fit its cap.
+fn too_large(member: &str, capacity: usize, needed: Option<u64>) -> Error {
     match needed {
         Some(needed) => Error::InvalidArgument(
-            format!(
-                "{SLICE_INFO_MEMBER} inflates to {needed} bytes, but the output holds {capacity}"
-            )
-            .into(),
+            format!("{member} inflates to {needed} bytes, but the output holds {capacity}").into(),
         ),
         None => Error::InvalidArgument(
-            format!("{SLICE_INFO_MEMBER} inflates to more than the output's {capacity} bytes")
-                .into(),
+            format!("{member} inflates to more than the output's {capacity} bytes").into(),
         ),
     }
 }

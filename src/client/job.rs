@@ -42,14 +42,13 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use core::ops::Range;
-
 use serde::Deserialize;
 
 use crate::error::Error;
 use crate::file_tunnel::FileKind;
 use crate::ftps::project::{
-    pick_image_member, plate_image_member, plate_of_gcode_param, plate_small_image_member,
+    PROJECT_IMAGE_MAX_BYTES, pick_image_member, plate_image_member, plate_of_gcode_param,
+    plate_small_image_member,
 };
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
@@ -82,7 +81,7 @@ pub struct JobPlate {
 
 /// A running job's plate and its images, from [`PrinterClient::read_running_job_images`].
 #[derive(Debug)]
-pub struct JobImages<'b> {
+pub struct JobImages {
     /// The plate the images belong to; `None` when no source could tell, and then every image
     /// is `None` too.
     pub plate: Option<JobPlate>,
@@ -91,13 +90,13 @@ pub struct JobImages<'b> {
     /// no file was found.
     pub file: Option<PrinterFile>,
     /// `Metadata/plate_<N>.png`, or `None` when the file has none for this plate.
-    pub plate_image: Option<&'b [u8]>,
+    pub plate_image: Option<Vec<u8>>,
     /// `Metadata/plate_<N>_small.png`, the 128×128 thumbnail, or `None` when the file has none
     /// for this plate.
-    pub small_image: Option<&'b [u8]>,
+    pub small_image: Option<Vec<u8>>,
     /// `Metadata/pick_<N>.png`, or `None` when the file has none for this plate. Decode its
     /// pixels with [`pick_identify_id`](crate::ftps::project::pick_identify_id).
-    pub pick_image: Option<&'b [u8]>,
+    pub pick_image: Option<Vec<u8>>,
 }
 
 /// A `project_file` start command the printer echoed, kept for the job it started.
@@ -303,7 +302,7 @@ where
         )))
     }
 
-    /// Reads the running job's plate images into `buf`, through the file tunnel where the printer serves it and over FTPS otherwise.
+    /// Reads the running job's plate images, through the file tunnel where the printer serves it and over FTPS otherwise.
     ///
     /// The tunnel route asks the printer for `Metadata/plate_<N>.png`,
     /// `Metadata/plate_<N>_small.png` and `Metadata/pick_<N>.png` of the running job by name
@@ -331,18 +330,14 @@ where
     /// # Errors
     ///
     /// Those of the FTPS route, when it runs.
-    pub async fn read_running_job_images<'b>(
-        &mut self,
-        buf: &'b mut [u8],
-    ) -> Result<JobImages<'b>, Error> {
+    pub async fn read_running_job_images(&mut self) -> Result<JobImages, Error> {
         let plate = self.job_plate();
         if let Some(plate) = plate
             && self.file_tunnel_worth_trying()
-            && let Some(ranges) = self.read_tunnel_job_images(plate.plate, buf).await
-            && ranges.iter().any(Option::is_some)
+            && let Some(images) = self.read_tunnel_job_images(plate.plate).await
+            && images.iter().any(Option::is_some)
         {
-            let buf: &'b [u8] = buf;
-            let [plate_image, small_image, pick_image] = ranges.map(|r| r.map(|r| &buf[r]));
+            let [plate_image, small_image, pick_image] = images;
             return Ok(JobImages {
                 plate: Some(plate),
                 file: None,
@@ -361,7 +356,7 @@ where
             });
         };
         let images = self
-            .read_plate_images(&file, plate.map(|p| p.plate), buf)
+            .read_plate_images(&file, plate.map(|p| p.plate))
             .await?;
         let plate = if images.from_file {
             images.plate.map(|plate| JobPlate {
@@ -410,7 +405,7 @@ where
             && self.core.file_tunnel_failed_generation != Some(self.core.connection_generation)
     }
 
-    /// Reads plate `plate`'s images through the file tunnel into `buf`, returning where each landed, or `None` when the tunnel couldn't be used.
+    /// Reads plate `plate`'s images through the file tunnel, or `None` when the tunnel couldn't be used.
     ///
     /// A member the printer refuses is `None` in the result: Studio treats every refusal of this
     /// read as "no such file". The client cancels the refused stream; if that fails the session
@@ -419,15 +414,10 @@ where
     /// Studio is only known to ask `mem:/16` for `pick_<N>.png` (`reference/08_file_service.md`);
     /// asking for `plate_<N>.png` and `plate_<N>_small.png` the same way is inferred, so a refusal
     /// of either is an ordinary `None`.
-    async fn read_tunnel_job_images(
-        &mut self,
-        plate: u32,
-        buf: &mut [u8],
-    ) -> Option<[Option<Range<usize>>; 3]> {
+    async fn read_tunnel_job_images(&mut self, plate: u32) -> Option<[Option<Vec<u8>>; 3]> {
         let names = plate_member_names(plate);
-        let mut ranges = [None, None, None];
-        let mut used = 0;
-        for (slot, name) in ranges.iter_mut().zip(names.iter()) {
+        let mut images = [None, None, None];
+        for (slot, name) in images.iter_mut().zip(names.iter()) {
             if let Err(e) = self.ensure_file_tunnel().await {
                 log::debug!("file tunnel unavailable, using FTPS: {e}");
                 self.core.file_tunnel_failed_generation = Some(self.core.connection_generation);
@@ -439,13 +429,10 @@ where
                 .as_mut()
                 .expect("ensure_file_tunnel() just connected the file tunnel");
             match tunnel
-                .read_running_job_member_into(&self.timer, name, &mut buf[used..])
+                .read_running_job_member(&self.timer, name, PROJECT_IMAGE_MAX_BYTES)
                 .await
             {
-                Ok(len) => {
-                    *slot = Some(used..used + len);
-                    used += len;
-                }
+                Ok(bytes) => *slot = Some(bytes),
                 Err(Error::TunnelReply { result, .. }) => {
                     log::debug!("file tunnel has no {name} for the running job (result {result})");
                 }
@@ -457,7 +444,7 @@ where
             }
         }
         self.disconnect_file_tunnel().await;
-        Some(ranges)
+        Some(images)
     }
 
     /// Records an accepted `project_file` echo as the start of the job it names.

@@ -1,4 +1,6 @@
 #[cfg(not(feature = "std"))]
+use alloc::format;
+#[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec;
@@ -7,6 +9,7 @@ use alloc::vec::Vec;
 
 use super::super::parse_sliced_for;
 use super::*;
+use crate::ftps::project::ImageKinds;
 
 const XML: &str = "<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    \
                    <metadata key=\"printer_model_id\" value=\"N7\"/>\n  </plate>\n</config>\n";
@@ -119,17 +122,33 @@ fn noise(len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// Feeds `bytes` in `chunk`-sized pieces, as a download would, into a buffer of `cap` bytes.
+/// Every kind of member capped at `cap` bytes.
+fn caps(cap: usize) -> MemberCaps {
+    MemberCaps {
+        slice_info: cap,
+        model_settings: cap,
+        project_settings: cap,
+        image: cap,
+    }
+}
+
+/// A read of `slice_info.config` alone.
+fn slice_options() -> ProjectReadOptions {
+    ProjectReadOptions::default().slice_info()
+}
+
+/// Feeds `bytes` in `chunk`-sized pieces, as a download would, into a stream whose members hold `cap` bytes.
 fn read(bytes: &[u8], chunk: usize, cap: usize) -> Result<Vec<u8>, Error> {
-    let mut buf = vec![0u8; cap];
-    let mut stream = SliceInfoStream::new(FixedOutput::new(&mut buf));
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(cap));
     for piece in bytes.chunks(chunk) {
         if stream.feed(piece)? == Flow::Done {
             break;
         }
     }
-    let (_, len) = stream.finish()?;
-    Ok(buf[..len].to_vec())
+    Ok(stream
+        .finish()?
+        .slice_info
+        .expect("slice_info was asked for"))
 }
 
 /// The chunk sizes every read test runs at: a byte, a header split mid-way, a page, and everything.
@@ -161,8 +180,7 @@ fn test_stream_finds_a_deflated_member_after_other_members() {
 #[test]
 fn test_stream_finds_the_first_member_and_stops_without_the_rest() {
     let bytes = archive(&[M::target(ZIP_METHOD_DEFLATE)]);
-    let mut buf = vec![0u8; 4096];
-    let mut stream = SliceInfoStream::new(FixedOutput::new(&mut buf));
+    let mut stream = ProjectStream::new(&slice_options());
     // The descriptor is the last thing the stream needs: it is done before the central directory.
     let end = bytes.len() - (4 + 42 + 4 + 18);
     assert_eq!(stream.feed(&bytes[..end - 1]).unwrap(), Flow::More);
@@ -378,24 +396,21 @@ fn test_capped_vec_grows_to_the_members_real_size() {
     let mut target = M::target(ZIP_METHOD_DEFLATE);
     target.bit3 = false;
     let bytes = archive(&[target]);
-    let mut stream = SliceInfoStream::new(CappedVec::new(1 << 20));
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1 << 20));
     assert_eq!(stream.feed(&bytes).unwrap(), Flow::Done);
-    let (out, len) = stream.finish().unwrap();
     // The header's size sized it exactly: nothing was reserved past what the member needed.
-    let vec = out.into_vec();
-    assert_eq!(len, XML.len());
+    let vec = stream.finish().unwrap().slice_info.unwrap();
     assert_eq!(vec.len(), XML.len());
+    assert_eq!(vec.capacity(), XML.len());
     assert_eq!(vec, XML.as_bytes());
 
-    // Without a size in the header it grows in steps and is cut to length by the caller.
-    let mut stream = SliceInfoStream::new(CappedVec::new(1 << 20));
+    // Without a size in the header it grows in steps and is cut to its length.
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1 << 20));
     for piece in archive(&[M::target(ZIP_METHOD_DEFLATE)]).chunks(9) {
         stream.feed(piece).unwrap();
     }
-    let (out, len) = stream.finish().unwrap();
-    let mut vec = out.into_vec();
-    assert!(vec.len() < 2 * OUTPUT_GROW_STEP);
-    vec.truncate(len);
+    let vec = stream.finish().unwrap().slice_info.unwrap();
+    assert!(vec.capacity() < 2 * OUTPUT_GROW_STEP);
     assert_eq!(vec, XML.as_bytes());
 
     // Past the cap.
@@ -405,7 +420,7 @@ fn test_capped_vec_grows_to_the_members_real_size() {
         ZIP_METHOD_DEFLATE,
         big.as_bytes(),
     )]);
-    let mut stream = SliceInfoStream::new(CappedVec::new(1000));
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1000));
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),
@@ -416,10 +431,277 @@ fn test_capped_vec_grows_to_the_members_real_size() {
 #[test]
 fn test_sink_reports_completion_as_a_stop() {
     let bytes = archive(&[M::target(ZIP_METHOD_DEFLATE)]);
-    let mut buf = vec![0u8; 4096];
-    let mut stream = SliceInfoStream::new(FixedOutput::new(&mut buf));
+    let mut stream = ProjectStream::new(&slice_options());
     let result = stream.sink(&bytes);
     assert!(result.is_err() && stream.is_complete(), "{result:?}");
-    let text: String = String::from_utf8(buf[..XML.len()].to_vec()).unwrap();
+    let text: String = String::from_utf8(stream.finish().unwrap().slice_info.unwrap()).unwrap();
     assert_eq!(text, XML);
+}
+
+// ---- Several parts in one pass ----
+
+const MODEL_SETTINGS_XML: &str = "<config>\n  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n  </plate>\n  \
+                                  <plate>\n    <metadata key=\"plater_id\" value=\"2\"/>\n    \
+                                  <metadata key=\"bed_type\" value=\"Cool Plate\"/>\n  </plate>\n</config>\n";
+const PROJECT_SETTINGS_JSON: &str = r#"{"curr_bed_type": "Textured PEI Plate"}"#;
+
+/// A two-plate file in BambuStudio's order, and offsets the early-stop tests compare against.
+struct Dialog {
+    bytes: Vec<u8>,
+    /// Offset just after the name of `Metadata/plate_1.gcode`.
+    gcode_name_end: usize,
+    /// Offset just after the descriptor of `Metadata/slice_info.config`.
+    slice_info_end: usize,
+}
+
+fn dialog_archive() -> Dialog {
+    let png = |seed: u8| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend_from_slice(&noise(300 + usize::from(seed)));
+        bytes
+    };
+    let (p1, p1s, p1k, p2, p2s) = (png(1), png(2), png(3), png(4), png(5));
+    let gcode = noise(5000);
+    let front: Vec<M> = vec![
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &p1),
+        M::new("Metadata/plate_1_small.png", ZIP_METHOD_STORED, &p1s),
+        M::new("Metadata/pick_1.png", ZIP_METHOD_STORED, &p1k),
+        M::new("Metadata/plate_2.png", ZIP_METHOD_STORED, &p2),
+        M::new("Metadata/plate_2_small.png", ZIP_METHOD_STORED, &p2s),
+        M::new("Metadata/plate_1.json", ZIP_METHOD_DEFLATE, b"{}"),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new(
+            "Metadata/project_settings.config",
+            ZIP_METHOD_DEFLATE,
+            PROJECT_SETTINGS_JSON.as_bytes(),
+        ),
+        M::new(
+            "Metadata/plate_1.gcode.md5",
+            ZIP_METHOD_STORED,
+            b"0123456789abcdef",
+        ),
+        M::new(
+            "Metadata/plate_2.gcode.md5",
+            ZIP_METHOD_STORED,
+            b"fedcba9876543210",
+        ),
+    ];
+    let mut bytes = Vec::new();
+    for m in &front {
+        entry(&mut bytes, m);
+    }
+    let gcode_name_end = bytes.len() + 30 + "Metadata/plate_1.gcode".len();
+    let rest: Vec<M> = vec![
+        M::new("Metadata/plate_1.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new("Metadata/plate_2.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new(
+            "Metadata/model_settings.config",
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::target(ZIP_METHOD_DEFLATE),
+    ];
+    for m in &rest {
+        entry(&mut bytes, m);
+    }
+    let slice_info_end = bytes.len();
+    entry(
+        &mut bytes,
+        &M::new("Metadata/filament_sequence.json", ZIP_METHOD_DEFLATE, b"{}"),
+    );
+    bytes.extend_from_slice(b"PK\x01\x02");
+    bytes.extend_from_slice(&[0; 42]);
+    bytes.extend_from_slice(b"PK\x05\x06");
+    bytes.extend_from_slice(&[0; 18]);
+    Dialog {
+        bytes,
+        gcode_name_end,
+        slice_info_end,
+    }
+}
+
+/// Feeds `bytes` in `chunk`-sized pieces until the stream says done; returns the bytes given by then, and the stream.
+fn run(options: &ProjectReadOptions, bytes: &[u8], chunk: usize) -> (usize, ProjectStream) {
+    let mut stream = ProjectStream::new(options);
+    let mut fed = 0;
+    for piece in bytes.chunks(chunk) {
+        fed += piece.len();
+        if stream.feed(piece).unwrap() == Flow::Done {
+            return (fed, stream);
+        }
+    }
+    (fed, stream)
+}
+
+#[test]
+fn test_stream_reads_a_whole_print_dialog_in_one_pass() {
+    let dialog = dialog_archive();
+    for chunk in [1, 7, 33, 4096, usize::MAX] {
+        let (fed, stream) = run(
+            &ProjectReadOptions::print_dialog(),
+            &dialog.bytes,
+            chunk.min(dialog.bytes.len()),
+        );
+        assert!(stream.is_complete(), "chunk {chunk}");
+        // It is done when the last wanted part, `slice_info.config`, is whole: with a chunk of
+        // one byte exactly there; a larger chunk may carry some of what follows.
+        assert!(fed >= dialog.slice_info_end, "chunk {chunk}: {fed}");
+        if chunk == 1 {
+            assert_eq!(fed, dialog.slice_info_end);
+        }
+        let parts = stream.finish().unwrap();
+        assert_eq!(parts.gcode_plates, Some(vec![1, 2]));
+        assert_eq!(parts.slice_info.as_deref(), Some(XML.as_bytes()));
+        assert_eq!(
+            parts.model_settings.as_deref(),
+            Some(MODEL_SETTINGS_XML.as_bytes())
+        );
+        assert_eq!(
+            parts.project_settings.as_deref(),
+            Some(PROJECT_SETTINGS_JSON.as_bytes())
+        );
+        let kinds: Vec<_> = parts.images.iter().map(|(p, k, _)| (*p, *k)).collect();
+        assert_eq!(
+            kinds,
+            vec![(1, ImageKind::Plate), (2, ImageKind::Plate)],
+            "print_dialog keeps plate_<N>.png only"
+        );
+    }
+}
+
+#[test]
+fn test_stream_stops_in_the_front_for_plates_and_images() {
+    let dialog = dialog_archive();
+    let options = ProjectReadOptions::default()
+        .gcode_plates()
+        .images(PlateSelection::All, ImageKinds::PLATE | ImageKinds::PICK);
+    for chunk in [1, 7, 4096] {
+        let (fed, stream) = run(&options, &dialog.bytes, chunk);
+        // The first G-code entry's name is the first thing that proves the front is over.
+        if chunk == 1 {
+            assert_eq!(fed, dialog.gcode_name_end);
+        }
+        assert!(fed < dialog.gcode_name_end + chunk, "chunk {chunk}: {fed}");
+        let parts = stream.finish().unwrap();
+        assert_eq!(parts.gcode_plates, Some(vec![1, 2]));
+        assert!(parts.image(1, ImageKind::Pick).is_some());
+        assert!(parts.image(1, ImageKind::Plate).is_some());
+        assert!(parts.image(2, ImageKind::Plate).is_some());
+        assert_eq!(parts.images.len(), 3);
+        assert!(parts.slice_info.is_none());
+    }
+}
+
+#[test]
+fn test_stream_stops_once_the_named_images_are_in() {
+    let dialog = dialog_archive();
+    let options = ProjectReadOptions::default().images(
+        PlateSelection::Only(vec![1]),
+        ImageKinds::PLATE | ImageKinds::SMALL,
+    );
+    let (fed, stream) = run(&options, &dialog.bytes, 1);
+    // Before plate 2's images and well before the G-code: both asked-for images are in.
+    let name = b"Metadata/plate_1_small.png";
+    let small = dialog
+        .bytes
+        .windows(name.len())
+        .position(|w| w == name)
+        .unwrap();
+    assert!(fed > small && fed < small + 400, "{fed}");
+    let parts = stream.finish().unwrap();
+    assert_eq!(parts.images.len(), 2);
+    assert_eq!(
+        parts.image(1, ImageKind::Plate).map(<[u8]>::len),
+        Some(308 + 1)
+    );
+    assert_eq!(
+        parts.image(1, ImageKind::Small).map(<[u8]>::len),
+        Some(308 + 2)
+    );
+}
+
+#[test]
+fn test_stream_reads_only_the_gcode_list_at_the_first_gcode() {
+    let dialog = dialog_archive();
+    let (fed, stream) = run(
+        &ProjectReadOptions::default().gcode_plates(),
+        &dialog.bytes,
+        1,
+    );
+    assert_eq!(fed, dialog.gcode_name_end);
+    assert_eq!(stream.finish().unwrap().gcode_plates, Some(vec![1, 2]));
+}
+
+#[test]
+fn test_stream_settles_absent_parts_at_the_central_directory() {
+    // No model_settings or project_settings: the bed types read as absent, not as an error.
+    let bytes = archive(&[
+        M::new(
+            "Metadata/plate_1.gcode.md5",
+            ZIP_METHOD_STORED,
+            b"0123456789abcdef",
+        ),
+        M::new("Metadata/plate_1.gcode", ZIP_METHOD_DEFLATE, &noise(900)),
+        M::target(ZIP_METHOD_DEFLATE),
+    ]);
+    let options = ProjectReadOptions::print_dialog();
+    for chunk in [1, 4096] {
+        let (_, stream) = run(&options, &bytes, chunk);
+        let parts = stream.finish().unwrap();
+        assert_eq!(parts.gcode_plates, Some(vec![1]));
+        assert!(parts.model_settings.is_none() && parts.project_settings.is_none());
+        assert!(parts.slice_info.is_some());
+        assert!(parts.images.is_empty());
+    }
+    // A missing slice_info.config is an error only when it was asked for.
+    let none = archive(&[M::new("a.bin", ZIP_METHOD_DEFLATE, b"x")]);
+    let (_, stream) = run(&options, &none, 4096);
+    assert!(matches!(
+        stream.finish(),
+        Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")
+    ));
+    let (_, stream) = run(&ProjectReadOptions::default().gcode_plates(), &none, 4096);
+    assert_eq!(stream.finish().unwrap().gcode_plates, Some(Vec::new()));
+}
+
+#[test]
+fn test_stream_ignores_a_name_longer_than_it_keeps_and_a_duplicate() {
+    let long = format!("Metadata/{}slice_info.config", "x".repeat(80));
+    let bytes = archive(&[
+        M::new(&long, ZIP_METHOD_DEFLATE, b"decoy"),
+        M::target(ZIP_METHOD_DEFLATE),
+        // A second copy under the same name is skipped, not read over the first.
+        M::new(SLICE_INFO_MEMBER, ZIP_METHOD_DEFLATE, b"<config/>"),
+    ]);
+    for chunk in [1, 5, 4096] {
+        assert_eq!(
+            read(&bytes, chunk, 4096).unwrap(),
+            XML.as_bytes(),
+            "{chunk}"
+        );
+    }
+}
+
+#[test]
+fn test_stream_with_nothing_wanted_is_done_at_once() {
+    let mut stream = ProjectStream::new(&ProjectReadOptions::default());
+    assert_eq!(stream.feed(b"anything").unwrap(), Flow::Done);
+    assert!(stream.finish().is_ok());
+}
+
+#[test]
+fn test_stream_refuses_an_image_over_its_cap() {
+    let bytes = archive(&[M::new(
+        "Metadata/plate_1.png",
+        ZIP_METHOD_STORED,
+        &noise(900),
+    )]);
+    let options = ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE);
+    let mut stream = ProjectStream::with_caps(&options, caps(500));
+    let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/plate_1.png") && m.contains("500")),
+        "{result:?}"
+    );
 }

@@ -142,7 +142,7 @@ pub enum FilesAction {
     /// printer's clock first (an upload, MDTM and delete of /bambino_clock_probe.txt), so a year
     /// the listing leaves out is rebuilt against the printer's clock rather than the host's.
     #[command(
-        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> [--probe-clock]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> get <NAME> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> rm <NAME>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog timelapse thumb <NAME> <LOCAL_PATH>"
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> [--probe-clock]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> get <NAME> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> rm <NAME>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog timelapse thumb <NAME> <LOCAL_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog model dialog <NAME> [--out-dir <DIR>]"
     )]
     Catalog {
         kind: CatalogKind,
@@ -237,6 +237,19 @@ pub enum CatalogOp {
         /// The timelapse's name or path, as the listing shows it
         name: String,
         local_path: String,
+    },
+    /// Read a listed print file once for a print dialog: plates, filaments, model, bed types, plate images
+    ///
+    /// PrinterClient::read_print_dialog. Prints the plates with G-code, the printer type id the
+    /// file was sliced for, and per plate its bed type and filaments; --out-dir also writes each
+    /// plate_<N>.png there. Only for `catalog model`. Over FTPS this reads about the whole file,
+    /// then stops the transfer, which ends the FTPS session.
+    Dialog {
+        /// The file's name or path, as the listing shows it
+        name: String,
+        /// Write each plate's plate_<N>.png into this directory
+        #[arg(long, value_name = "DIR")]
+        out_dir: Option<String>,
     },
     /// Delete a listed file
     Rm {
@@ -728,10 +741,66 @@ async fn run_catalog(
                 outcome => report_download(outcome, &local_path, !printer.is_ftps_connected()),
             }
         }
+        Some(CatalogOp::Dialog { name, out_dir }) => {
+            if kind != FileKind::Model {
+                return Err(CliError::InvalidArgs(
+                    "dialog reads a print file: use `catalog model`".into(),
+                ));
+            }
+            let file = find(&name)?.clone();
+            println!("Reading '{name}' for a print dialog...");
+            let started = Instant::now();
+            let read = printer.read_print_dialog(&file).await?;
+            print_transfer_time("read_print_dialog", started);
+            print_dialog(&read, out_dir.as_deref())?;
+            if !printer.is_ftps_connected() {
+                println!("Transfer stopped early; the printer has closed this FTPS session.");
+            }
+        }
         Some(CatalogOp::Rm { name }) => {
             let file = find(&name)?.clone();
             printer.delete_file(&file).await?;
             println!("Success: '{name}' deleted.");
+        }
+    }
+    Ok(())
+}
+
+/// Prints what `read_print_dialog` returned, and writes each plate's image into `out_dir` when given.
+fn print_dialog(
+    read: &bambino::ftps::project::ProjectRead,
+    out_dir: Option<&str>,
+) -> Result<(), CliError> {
+    let plates = read.gcode_plates.clone().unwrap_or_default();
+    println!("Plates with G-code: {plates:?}");
+    match read.sliced_for() {
+        Ok(id) => println!(
+            "Sliced for printer type id: {}",
+            id.as_deref().unwrap_or("(none)")
+        ),
+        Err(e) => println!("Sliced for: unreadable ({e})"),
+    }
+    for plate in &plates {
+        println!("Plate {plate}:");
+        println!("  bed type: {:?}", read.bed_type(*plate));
+        match read.plate_filaments(*plate) {
+            Ok(filaments) => {
+                for f in &filaments.filaments {
+                    println!(
+                        "  filament {}: {} {} {}",
+                        f.id, f.filament_type, f.color, f.tray_info_idx
+                    );
+                }
+            }
+            Err(e) => println!("  filaments: unreadable ({e})"),
+        }
+    }
+    for (plate, kind, bytes) in read.images() {
+        println!("Image {}: {} bytes", kind.member(plate), bytes.len());
+        if let Some(dir) = out_dir {
+            let local = Path::new(dir).join(kind.member(plate).trim_start_matches("Metadata/"));
+            fs::write(&local, bytes)?;
+            println!("  written to '{}'", local.display());
         }
     }
     Ok(())

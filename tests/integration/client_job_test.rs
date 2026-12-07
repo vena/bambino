@@ -342,16 +342,11 @@ async fn read_listed(
         panic!("expected one file, got {files:?}");
     };
 
-    let mut buf = vec![0u8; 64 * 1024];
-    let images = client
-        .read_plate_images(listed, plate, &mut buf)
-        .await
-        .expect("read");
+    let images = client.read_plate_images(listed, plate).await.expect("read");
     let result = (
         images.plate,
         images.from_file,
-        [images.plate_image, images.small_image, images.pick_image]
-            .map(|image| image.map(<[u8]>::to_vec)),
+        [images.plate_image, images.small_image, images.pick_image],
     );
     server.await.expect("FTPS mock panicked");
     result
@@ -387,20 +382,13 @@ async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option
     let [listed] = files.as_slice() else {
         panic!("expected one file, got {files:?}");
     };
-    let mut buf = vec![0u8; 64 * 1024];
     let result = match ask {
         Ask::Plates => {
-            let plates = client
-                .read_gcode_plates(listed, &mut buf)
-                .await
-                .expect("read");
+            let plates = client.read_gcode_plates(listed).await.expect("read");
             (Some(plates), None, false)
         }
         Ask::Images(plate) => {
-            let images = client
-                .read_plate_images(listed, plate, &mut buf)
-                .await
-                .expect("read");
+            let images = client.read_plate_images(listed, plate).await.expect("read");
             (
                 images.gcode_plates,
                 images.plate,
@@ -489,16 +477,11 @@ async fn read_running(
     ])
     .await;
     let mut client = client_after(frames).await.with_attached_ftps(ftps);
-    let mut buf = vec![0u8; 64 * 1024];
-    let images = client
-        .read_running_job_images(&mut buf)
-        .await
-        .expect("read");
+    let images = client.read_running_job_images().await.expect("read");
     let result = (
         images.plate,
         images.file,
-        [images.plate_image, images.small_image, images.pick_image]
-            .map(|image| image.map(<[u8]>::to_vec)),
+        [images.plate_image, images.small_image, images.pick_image],
     );
     server.await.expect("FTPS mock panicked");
     result

@@ -434,9 +434,12 @@ pub struct PrintJobConfig {
     /// What BambuStudio sends for a file already on the printer is the bed type of the plate
     /// open in its own project (`PrintJob::process`, `curr_plate->get_bed_type(true)` when
     /// `plate_data.is_valid` is false), not the file's, so `Auto` is the default. A caller that
-    /// wants the file's plate type reads it from the file: it records it in
-    /// `Metadata/model_settings.config` per plate (`bed_type`, only when the plate overrides) or
-    /// `Metadata/project_settings.config` (`curr_bed_type`), BambuStudio
+    /// wants the file's plate type reads it from the file with
+    /// [`ProjectRead::bed_type`](crate::ftps::project::ProjectRead::bed_type) (from
+    /// [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) or
+    /// [`read_print_dialog`](crate::client::PrinterClient::read_print_dialog)). The file records
+    /// it in `Metadata/model_settings.config` per plate (`bed_type`, only when the plate
+    /// overrides) or `Metadata/project_settings.config` (`curr_bed_type`), BambuStudio
     /// `_add_model_config_file_to_archive` (`bbs_3mf.cpp`); [`BedType::from_slicer_name`] parses
     /// the spelling. **What the firmware does with each value is not verified on hardware.**
     pub bed_type: BedType,

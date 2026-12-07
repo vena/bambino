@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use serde_json::Value;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
 use bambino::client::{
@@ -22,9 +22,7 @@ use crate::common::client::{SERIAL, spawn_broker, test_identity};
 use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_ftps::{self, Step as FtpStep};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
-use crate::file_tunnel_test::{
-    MAGIC_CTRL, MAGIC_CTRL_REPLY, accept_session, read_frame, write_frame,
-};
+use crate::file_tunnel_test::{MAGIC_CTRL, MAGIC_CTRL_REPLY, accept_session, read_frame};
 
 /// The `result` a file tunnel reply carries for a storage that isn't there.
 const STORAGE_UNAVAILABLE: i64 = 17;
@@ -121,13 +119,23 @@ async fn run_steps(mut server: DuplexStream, steps: Vec<Step>) -> Vec<Value> {
         let request: Value = serde_json::from_slice(&payload[..json_end]).unwrap();
         let sequence = request["sequence"].as_u64().unwrap().to_string();
         seen.push(request);
+        // A client that cancels and closes a long download leaves the rest of the frames
+        // unread: stop writing then, but still read what it sent before it went.
+        let mut writable = true;
         for (json, data) in step.frames {
+            if !writable {
+                break;
+            }
             let mut frame = json.replace("@SEQ@", &sequence).into_bytes();
             if let Some(data) = data {
                 frame.extend_from_slice(b"\n\n");
                 frame.extend_from_slice(&data);
             }
-            write_frame(&mut server, MAGIC_CTRL_REPLY, &frame).await;
+            let mut header = [0u8; 16];
+            header[0..4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+            header[4..8].copy_from_slice(&MAGIC_CTRL_REPLY.to_le_bytes());
+            writable =
+                server.write_all(&header).await.is_ok() && server.write_all(&frame).await.is_ok();
         }
     }
     seen
@@ -465,17 +473,16 @@ async fn test_tunnel_plate_images_are_three_sub_file_requests() {
         ]
     );
 
-    let mut buf = vec![0u8; 4096];
     let images = printer
-        .read_plate_images(&file, Some(2), &mut buf)
+        .read_plate_images(&file, Some(2))
         .await
         .expect("tunnel plate images");
 
     assert_eq!(images.plate, Some(2));
     assert!(!images.from_file);
-    assert_eq!(images.plate_image, Some(plate.as_slice()));
+    assert_eq!(images.plate_image, Some(plate));
     assert_eq!(images.small_image, None);
-    assert_eq!(images.pick_image, Some(pick.as_slice()));
+    assert_eq!(images.pick_image, Some(pick));
     assert_eq!(images.gcode_plates, None);
     let seen = requests(server).await;
     let paths: Vec<_> = seen[2..]
@@ -501,15 +508,12 @@ async fn test_tunnel_plate_images_are_three_sub_file_requests() {
 }
 
 #[tokio::test]
-async fn test_tunnel_plate_images_too_small_a_buffer_is_an_error() {
-    let plate = mock_ftps::test_png(b"plate 2");
+async fn test_tunnel_plate_images_over_the_member_cap_is_an_error() {
+    // One byte more than a `SUB_FILE` reply may carry (the cap the image read is held to).
+    let plate = vec![0u8; 262_144 + 1];
     listed_job!(printer, file, server, [Step::member(&plate)]);
 
-    let mut buf = vec![0u8; plate.len() - 1];
-    let result = printer
-        .read_plate_images(&file, Some(2), &mut buf)
-        .await
-        .map(|_| ());
+    let result = printer.read_plate_images(&file, Some(2)).await.map(|_| ());
 
     assert!(result.is_err(), "{result:?}");
     drop(server);
@@ -548,9 +552,8 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
         [Step::download(&file_bytes, 600), Step::silent()]
     );
 
-    let mut buf = vec![0u8; 8192];
     let images = printer
-        .read_plate_images(&file, None, &mut buf)
+        .read_plate_images(&file, None)
         .await
         .expect("prefix read");
 
@@ -558,9 +561,9 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
     assert!(images.from_file);
     assert_eq!(images.gcode_plates, Some(vec![2]));
     let expected = |name: &str| mock_ftps::test_png(name.as_bytes());
-    assert_eq!(images.plate_image, Some(expected("plate 2").as_slice()));
-    assert_eq!(images.small_image, Some(expected("small 2").as_slice()));
-    assert_eq!(images.pick_image, Some(expected("pick 2").as_slice()));
+    assert_eq!(images.plate_image, Some(expected("plate 2")));
+    assert_eq!(images.small_image, Some(expected("small 2")));
+    assert_eq!(images.pick_image, Some(expected("pick 2")));
     assert!(
         printer.is_file_tunnel_connected(),
         "a cancelled stream leaves the session working"
@@ -572,18 +575,22 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
 }
 
 #[tokio::test]
-async fn test_tunnel_gcode_plates_with_a_full_buffer_is_refused_and_cancelled() {
-    let file_bytes = plate_2_file();
+async fn test_tunnel_gcode_plates_past_the_front_read_are_refused_and_cancelled() {
+    // A front section longer than the 128 KiB the tunnel read takes never reaches its list.
+    let mut file_bytes = Vec::new();
+    mock_ftps::zip_entry(&mut file_bytes, "[Content_Types].xml", 8, b"\x8d\x8eK");
+    let image = mock_ftps::test_png(&vec![7u8; 140_000]);
+    mock_ftps::stored_entry(&mut file_bytes, "Metadata/plate_1.png", &image);
+    mock_ftps::zip_entry(&mut file_bytes, "Metadata/plate_2.gcode.md5", 8, b"md5");
+    mock_ftps::zip_entry(&mut file_bytes, "Metadata/plate_2.gcode", 8, &[b';'; 100]);
     listed_job!(
         printer,
         file,
         server,
-        [Step::download(&file_bytes, 600), Step::silent()]
+        [Step::download(&file_bytes, 4096), Step::silent()]
     );
 
-    // Too small to reach the end of the plate G-code list, as over FTPS.
-    let mut buf = vec![0u8; 300];
-    let result = printer.read_gcode_plates(&file, &mut buf).await;
+    let result = printer.read_gcode_plates(&file).await;
 
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),
@@ -591,6 +598,89 @@ async fn test_tunnel_gcode_plates_with_a_full_buffer_is_refused_and_cancelled() 
     );
     let seen = requests(server).await;
     assert_eq!(seen[3]["cmdtype"], TASK_CANCEL);
+}
+
+#[tokio::test]
+async fn test_tunnel_print_dialog_is_a_front_read_and_one_sub_file_per_member() {
+    let file_bytes = plate_2_file();
+    let slice_info = "<config>\n  <plate>\n    <metadata key=\"index\" value=\"2\"/>\n    \
+        <metadata key=\"printer_model_id\" value=\"C12\"/>\n    \
+        <filament id=\"1\" tray_info_idx=\"GFA00\" type=\"PLA\" color=\"#FF0000\"/>\n  </plate>\n</config>\n";
+    let model_settings = "<config>\n  <plate>\n    <metadata key=\"plater_id\" value=\"2\"/>\n    \
+        <metadata key=\"bed_type\" value=\"Default Plate\"/>\n  </plate>\n</config>\n";
+    let project_settings = r#"{"curr_bed_type": "Supertack Plate"}"#;
+    listed_job!(
+        printer,
+        file,
+        server,
+        [
+            Step::download(&file_bytes, 600),
+            Step::silent(),
+            Step::member(slice_info.as_bytes()),
+            Step::member(model_settings.as_bytes()),
+            Step::member(project_settings.as_bytes()),
+        ]
+    );
+
+    let read = printer.read_print_dialog(&file).await.expect("dialog");
+
+    assert_eq!(read.gcode_plates, Some(vec![2]));
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some("C12"));
+    assert_eq!(read.plate_filaments(2).unwrap().filaments.len(), 1);
+    // "Default Plate" follows the project's.
+    assert_eq!(
+        read.bed_type(2),
+        Some(bambino::mqtt::BedType::SupertackPlate)
+    );
+    let png = |name: &str| mock_ftps::test_png(name.as_bytes());
+    assert_eq!(
+        read.image(1, bambino::ftps::project::ImageKind::Plate),
+        Some(png("plate 1").as_slice())
+    );
+    assert_eq!(
+        read.image(2, bambino::ftps::project::ImageKind::Plate),
+        Some(png("plate 2").as_slice())
+    );
+    assert!(printer.is_file_tunnel_connected());
+    let seen = requests(server).await;
+    // The front is downloaded once and cancelled, then one SUB_FILE per member.
+    assert_eq!(seen[2]["cmdtype"], 4);
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL);
+    let members: Vec<_> = seen[4..]
+        .iter()
+        .map(|r| {
+            assert_eq!(r["cmdtype"], 2);
+            assert_eq!(r["req"]["paths"].as_array().unwrap().len(), 1);
+            r["req"]["paths"][0].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        members,
+        [
+            "/media/usb0/job.3mf#Metadata/slice_info.config",
+            "/media/usb0/job.3mf#Metadata/model_settings.config",
+            "/media/usb0/job.3mf#Metadata/project_settings.config",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_tunnel_read_project_without_slice_info_is_not_a_sliced_file() {
+    listed_job!(printer, file, server, [Step::member(b"")]);
+
+    let result = printer
+        .read_project(
+            &file,
+            &bambino::ftps::project::ProjectReadOptions::default().slice_info(),
+        )
+        .await
+        .map(|_| ());
+
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
+        "{result:?}"
+    );
+    drop(server);
 }
 
 /// A broker that reports `job.gcode.3mf` running with no plate, as a P1/A1-style push does.
