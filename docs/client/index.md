@@ -2787,6 +2787,28 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   of filament at `feedrate` mm/min (`M83\nG0 E<length> F<feedrate>`). A negative `length`
   retracts.
 
+  **Two commands, chosen by firmware payload format**, as BambuStudio does
+  (`StatusPanel::on_axis_ctrl_e_down_10`, `run_extrude`): a printer whose telemetry shows
+  `is_enable_np` (`PrinterTelemetry::reports_np_payload`:
+  `cfg`, `fun`, `aux` and `stat` all present) gets the MQTT `set_extrusion_length`
+  (`MachineObject::command_extruder_control`, `DeviceManager.cpp`), anything else the
+  G-code above. bambuddy sends the G-code to every model; where the two disagree
+  BambuStudio is the authority. The np path is unverified on hardware.
+
+  The selector is `is_enable_np` alone, not
+  `reports_np_format` as for
+  [`scan_rfid`](#printerclient), because Studio's extrude branch does not read
+  `is_enable_ams_np`. It also defaults the other way while unknown: Studio's `is_enable_np`
+  is false until a report sets it, so before any `push_status` has been seen (or when one
+  lacked the probe) this sends G-code, where `scan_rfid` sends `ams_get_rfid`. Call
+  [`poll_telemetry()`](#printerclient) first on np firmware.
+
+  On the np path `set_extrusion_length` carries whole millimetres (`(int)val` in Studio),
+  so a fractional `length` is truncated toward zero, and a `length` under 1 mm in magnitude
+  is refused. It carries no feedrate: an explicit `feedrate` is still validated but not
+  sent, and the firmware picks the speed. `extruder_index` is the active extruder, or 0
+  when no extruder state is cached.
+
   `None` takes BambuStudio's extrude button values: 10 mm at 900 mm/min. Studio's "down"
   button sends `Ctrl_Axis("E", 1.0, 10.0, 900)` and its "up" button -10
   (`StatusPanel::on_axis_ctrl_e_down_10` / `on_axis_ctrl_e_up_10`, and `run_extrude` in
@@ -2806,7 +2828,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   [`Error::InvalidArgument`](../error/index.md#error) when `length` is non-finite or exactly `0.0`, or when
-  `feedrate` is `Some(0)`.
+  `feedrate` is `Some(0)`, or, on the np path, when `length` truncates to 0 mm.
 
   [`Error::ModelMismatch`](../error/index.md#error) when an explicit `feedrate` exceeds the model's maximum, or when
   the nozzle is below 170 °C.

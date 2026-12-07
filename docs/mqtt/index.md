@@ -1280,6 +1280,19 @@ type PushAllRequest = super::Pushing<PushAllPayload>;
 
 Requests a full state dump from the printer (all telemetry fields at once).
 
+### `SetExtrusionLengthRequest`
+
+```rust
+type SetExtrusionLengthRequest = super::Print<SetExtrusionLengthPayload>;
+```
+
+Feeds or retracts filament on the "np" firmware format (`set_extrusion_length`).
+
+BambuStudio's `MachineObject::command_extruder_control` (`DeviceManager.cpp`) sends it
+instead of G-code when `is_enable_np` is set. Single-source, never probed on hardware, and
+Studio parses no reply, so the command is not ack-correlated and the handle settles on
+publish.
+
 ### `SkipObjectsRequest`
 
 ```rust

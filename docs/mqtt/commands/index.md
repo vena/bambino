@@ -2117,6 +2117,12 @@ The `print` namespace envelope a command payload is published in.
 
 - <span id="print-const-command"></span>`const COMMAND: &'static str`
 
+- <span id="print-new"></span>`fn new(extruder_index: i32, length: i32, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
+
+  Builds a `set_extrusion_length` request.
+
+- <span id="print-const-command"></span>`const COMMAND: &'static str`
+
 - <span id="print-new"></span>`fn new(gcode_line: &str, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`ClampedTaskId`](#clampedtaskid)
 
   Creates a request envelope wrapping a raw G-code payload.
@@ -3773,6 +3779,19 @@ type PrintSpeedRequest = super::Print<PrintSpeedPayload>;
 ```
 
 Changes the active print speed profile (silent, standard, sport, ludicrous).
+
+### `SetExtrusionLengthRequest`
+
+```rust
+type SetExtrusionLengthRequest = super::Print<SetExtrusionLengthPayload>;
+```
+
+Feeds or retracts filament on the "np" firmware format (`set_extrusion_length`).
+
+BambuStudio's `MachineObject::command_extruder_control` (`DeviceManager.cpp`) sends it
+instead of G-code when `is_enable_np` is set. Single-source, never probed on hardware, and
+Studio parses no reply, so the command is not ack-correlated and the handle settles on
+publish.
 
 ### `SkipObjectsRequest`
 

@@ -14,6 +14,7 @@ Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration)
   - [`HmsActionPayload`](#hmsactionpayload)
   - [`IdleIgnorePayload`](#idleignorepayload)
   - [`PrintSpeedPayload`](#printspeedpayload)
+  - [`SetExtrusionLengthPayload`](#setextrusionlengthpayload)
   - [`SkipObjectsPayload`](#skipobjectspayload)
   - [`StandardControlPayload`](#standardcontrolpayload)
   - [`UiopPayload`](#uioppayload)
@@ -24,6 +25,7 @@ Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration)
   - [`HmsActionRequest`](#hmsactionrequest)
   - [`IdleIgnoreRequest`](#idleignorerequest)
   - [`PrintSpeedRequest`](#printspeedrequest)
+  - [`SetExtrusionLengthRequest`](#setextrusionlengthrequest)
   - [`SkipObjectsRequest`](#skipobjectsrequest)
   - [`StandardControlRequest`](#standardcontrolrequest)
   - [`UiopRequest`](#uioprequest)
@@ -37,6 +39,7 @@ Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration)
 | [`HmsActionPayload`](#hmsactionpayload) | struct | Error-dialog action carrying the fault it answers [REF-MQTT-LIFECYCLE]. |
 | [`IdleIgnorePayload`](#idleignorepayload) | struct | Dismisses a warning without resuming anything [REF-MQTT-LIFECYCLE]. |
 | [`PrintSpeedPayload`](#printspeedpayload) | struct | Dynamically scales maximum movement velocity and acceleration limits. |
+| [`SetExtrusionLengthPayload`](#setextrusionlengthpayload) | struct | Payload of [`SetExtrusionLengthRequest`](#setextrusionlengthrequest). |
 | [`SkipObjectsPayload`](#skipobjectspayload) | struct | Instructs the printer to bypass rendering specific objects within active multi-model jobs. |
 | [`StandardControlPayload`](#standardcontrolpayload) | struct | General control payload used for pause, resume, stop and the other name-only commands. |
 | [`UiopPayload`](#uioppayload) | struct | Closes the printer's on-screen `print_error` dialog [REF-MQTT-LIFECYCLE]. |
@@ -47,6 +50,7 @@ Print lifecycle commands (pause, resume, stop, speed, skip objects, calibration)
 | [`HmsActionRequest`](#hmsactionrequest) | type | Answers a paused print's error dialog: ignore the fault and resume, or resume/stop naming it. |
 | [`IdleIgnoreRequest`](#idleignorerequest) | type | Dismisses a non-pausing warning, once or permanently (BambuStudio `command_hms_idle_ignore`). |
 | [`PrintSpeedRequest`](#printspeedrequest) | type | Changes the active print speed profile (silent, standard, sport, ludicrous). |
+| [`SetExtrusionLengthRequest`](#setextrusionlengthrequest) | type | Feeds or retracts filament on the "np" firmware format (`set_extrusion_length`). |
 | [`SkipObjectsRequest`](#skipobjectsrequest) | type | Tells the printer to skip specific objects in a multi-object print. |
 | [`StandardControlRequest`](#standardcontrolrequest) | type | Sends a name-only print lifecycle command (pause, resume, stop, ...) to the printer. |
 | [`UiopRequest`](#uioprequest) | type | Closes the error dialog on the printer's screen (BambuStudio `command_clean_print_error_uiop`). |
@@ -271,6 +275,51 @@ Dynamically scales maximum movement velocity and acceleration limits.
 ##### `impl Serialize for PrintSpeedPayload`
 
 - <span id="printspeedpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
+### `SetExtrusionLengthPayload`
+
+```rust
+struct SetExtrusionLengthPayload {
+    pub command: &'static str,
+    pub sequence_id: super::ClampedTaskId,
+    pub extruder_index: i32,
+    pub length: i32,
+}
+```
+
+Payload of [`SetExtrusionLengthRequest`](#setextrusionlengthrequest).
+
+#### Fields
+
+- **`command`**: `&'static str`
+
+  Wire command name, always `"set_extrusion_length"`.
+
+- **`sequence_id`**: `super::ClampedTaskId`
+
+  Request sequence ID, serialized as a string on the wire.
+
+- **`extruder_index`**: `i32`
+
+  Index of the extruder to feed, as BambuStudio's `GetCurrentExtder()->GetExtId()`.
+
+- **`length`**: `i32`
+
+  Whole millimetres of filament; negative retracts. There is no feedrate field.
+
+#### Trait Implementations
+
+##### `impl Clone for SetExtrusionLengthPayload`
+
+- <span id="setextrusionlengthpayload-clone"></span>`fn clone(&self) -> SetExtrusionLengthPayload` — [`SetExtrusionLengthPayload`](#setextrusionlengthpayload)
+
+##### `impl Debug for SetExtrusionLengthPayload`
+
+- <span id="setextrusionlengthpayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Serialize for SetExtrusionLengthPayload`
+
+- <span id="setextrusionlengthpayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
 ### `SkipObjectsPayload`
 
@@ -558,6 +607,19 @@ type PrintSpeedRequest = super::Print<PrintSpeedPayload>;
 ```
 
 Changes the active print speed profile (silent, standard, sport, ludicrous).
+
+### `SetExtrusionLengthRequest`
+
+```rust
+type SetExtrusionLengthRequest = super::Print<SetExtrusionLengthPayload>;
+```
+
+Feeds or retracts filament on the "np" firmware format (`set_extrusion_length`).
+
+BambuStudio's `MachineObject::command_extruder_control` (`DeviceManager.cpp`) sends it
+instead of G-code when `is_enable_np` is set. Single-source, never probed on hardware, and
+Studio parses no reply, so the command is not ack-correlated and the handle settles on
+publish.
 
 ### `SkipObjectsRequest`
 

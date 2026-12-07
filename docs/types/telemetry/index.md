@@ -3809,6 +3809,17 @@ raw field and re-implementing the decode:
   (`DeviceManager.cpp`). `false` means this frame didn't show it, which on a partial
   frame is not proof the firmware lacks it.
 
+- <span id="printertelemetry-reports-np-payload"></span>`fn reports_np_payload(&self) -> bool`
+
+  Returns true if this frame carries BambuStudio's `is_enable_np` probe alone.
+
+  That is `cfg`, `fun`, `aux` and `stat` all present (`check_enable_np`,
+  `DeviceManager.cpp`). Unlike [`Self::reports_np_format`](report/index.md#printertelemetry) it leaves out `flag3` bit 9
+  (`is_enable_ams_np`, the RFID selector). Studio's extrusion commands branch on
+  `is_enable_np` only (`StatusPanel::on_axis_ctrl_e_up_10`, `run_extrude`), so
+  `PrinterClient::extrude` selects on this one. `false` on a partial frame is not proof
+  the firmware lacks it.
+
 - <span id="printertelemetry-current-stage"></span>`fn current_stage(&self) -> Option<PrintStage>` — [`PrintStage`](stage/index.md#printstage)
 
   Returns the stage currently executing, decoded, or `None` when it cannot be trusted.
