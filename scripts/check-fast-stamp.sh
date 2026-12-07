@@ -8,6 +8,9 @@
 #   commit      last step of check-fast: promote the pending file to the stamp.
 #               A failed or interrupted run never reaches it, so it leaves no stamp.
 #   matches T   exit 0 only if the stamp names tree T and the current toolchain.
+#   tree        print the stamped tree if the stamp names the current toolchain, else
+#               exit 1. pre-push diffs it against a pushed tree to skip the gate when
+#               only inert paths changed since it passed.
 #
 # The stamp lives under the git dir (`git rev-parse --git-path`, so worktrees work),
 # is never committed, and is per-clone. Its contents: the tree hash, then
@@ -15,7 +18,9 @@
 #
 # The tree hash covers untracked, non-ignored files, which the gate compiled (cargo
 # picks up a new tests/*.rs while it is still untracked). It is computed through a
-# throwaway index so the real one is never touched.
+# throwaway index so the real one is never touched. `git write-tree` stores the tree
+# object, so `tree` can hand pre-push a diffable tree; nothing references it, so gc can
+# eventually prune it, and pre-push then runs the gate.
 set -euo pipefail
 cd "$(git rev-parse --show-toplevel)"
 
@@ -51,8 +56,14 @@ case "${1:-}" in
         [ -f "$stamp" ] || exit 1
         [ "$(cat "$stamp")" = "$(stamp_contents "$tree")" ]
         ;;
+    tree)
+        [ -f "$stamp" ] || exit 1
+        stamped="$(head -n 1 "$stamp")"
+        [ "$(cat "$stamp")" = "$(stamp_contents "$stamped")" ] || exit 1
+        printf '%s\n' "$stamped"
+        ;;
     *)
-        echo "usage: check-fast-stamp.sh begin | commit | matches <tree>" >&2
+        echo "usage: check-fast-stamp.sh begin | commit | matches <tree> | tree" >&2
         exit 2
         ;;
 esac

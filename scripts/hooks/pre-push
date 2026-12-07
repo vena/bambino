@@ -24,7 +24,8 @@
 # Skips the gate when nothing is pushed, the pushed range changes no files, the
 # range is docs-only (scripts/check-inert-paths.sh), or every pushed tip's tree is
 # the one `make check-fast` last passed on with the same toolchain (the stamp
-# written by scripts/check-fast-stamp.sh, #694). Everything else runs the gate.
+# written by scripts/check-fast-stamp.sh, #694) or differs from it only in inert
+# paths. Everything else runs the gate.
 #
 # .git/hooks/ isn't tracked by git, so scripts/install-hooks.sh is what makes
 # this survive a fresh clone. GitHub CI remains the backstop after the push.
@@ -97,29 +98,45 @@ if [ "$force_gate" -eq 0 ]; then
     fi
 fi
 
-# Skip when every pushed tip's tree is exactly the one check-fast last passed on,
-# with the same toolchain (#694). This checks only the pushed tips' trees, which
-# is all the gate below verifies anyway. Any doubt -- no stamp, an unreadable
-# one, a mismatch, a tip we can't resolve -- falls through to the gate. A commit
-# added after the gate passed (a docs regen, say) changes the tip tree, so that
-# push runs the gate again; that is intended.
+# Skip when every pushed tip's tree is the one check-fast last passed on, with the
+# same toolchain (#694), or differs from it only in inert paths -- the same
+# allowlist as the docs-only skip above, applied to the delta since the gate passed
+# rather than to the pushed range. So a docs regen committed after the gate passed
+# doesn't buy a second run. This checks only the pushed tips' trees, which is all
+# the gate below verifies anyway. Any doubt -- no stamp, an unreadable one, a
+# stamped tree gc has pruned, a non-inert difference, a tip we can't resolve --
+# falls through to the gate.
 #
 # This reads pushed_oids, which the loop above can leave incomplete when it
 # breaks early on force_gate; a ref it never reached would go unchecked, so a
 # forced gate is never skipped here.
 if [ "$force_gate" -eq 0 ] && [ -n "$pushed_oids" ]; then
-    stamped_tree=''
+    stamped_tree="$(scripts/check-fast-stamp.sh tree 2>/dev/null || true)"
     all_match=1
+    inert_delta=0
     for oid in $pushed_oids; do
-        if ! tree="$(git rev-parse --verify --quiet "$oid^{tree}")" \
-            || ! scripts/check-fast-stamp.sh matches "$tree"; then
+        if [ -z "$stamped_tree" ] \
+            || ! tree="$(git rev-parse --verify --quiet "$oid^{tree}")"; then
             all_match=0
             break
         fi
-        stamped_tree="$tree"
+        [ "$tree" = "$stamped_tree" ] && continue
+        if git cat-file -e "$stamped_tree^{tree}" 2>/dev/null \
+            && delta="$(git diff --name-only "$stamped_tree" "$tree" 2>/dev/null)" \
+            && printf '%s' "$delta" | scripts/check-inert-paths.sh; then
+            inert_delta=1
+            continue
+        fi
+        all_match=0
+        break
     done
     if [ "$all_match" -eq 1 ]; then
-        echo "pre-push: tree $stamped_tree already passed 'make check-fast' with this toolchain — skipping it."
+        if [ "$inert_delta" -eq 1 ]; then
+            scripts/check-doc-latex.sh
+            echo "pre-push: tree $stamped_tree passed 'make check-fast' with this toolchain and the push changes only inert paths since — skipping it."
+        else
+            echo "pre-push: tree $stamped_tree already passed 'make check-fast' with this toolchain — skipping it."
+        fi
         echo "pre-push: running 'make check-docs'…"
         exec make check-docs
     fi
