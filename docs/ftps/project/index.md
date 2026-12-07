@@ -20,10 +20,13 @@ finds a stored PNG's end after its `IEND` chunk, and a deflated entry's end by t
 descriptor that follows it (its compressed size equals the distance walked, and a ZIP header
 follows). The front walk never inflates. See `reference/02_ftps.md` [REF-FTPS-3MF-FRONT].
 
-The one thing here that does inflate is [`read_plate_filaments`](#read-plate-filaments), which reads a plate's
-filament list from `Metadata/slice_info.config`: that member sits near the end of the file,
-deflated, so it is found through the ZIP's central directory (see the `slice_info` module) from
-a file the caller holds, not from the front prefix.
+What does inflate is [`read_plate_filaments`](#read-plate-filaments), which reads a plate's filament list from
+`Metadata/slice_info.config`: that member sits near the end of the file, deflated, so it is
+found through the ZIP's central directory (see the `slice_info` module) from a file the
+caller holds, not from the front prefix. From a printer, [`ProjectReadOptions`](#projectreadoptions) and
+[`ProjectRead`](#projectread) describe one pass over the whole file that returns the G-code plates,
+`slice_info.config`, the bed types and plate images together
+([`PrinterClient::read_project`](../../client/index.md#printerclient)).
 
 ## Quick Reference
 
@@ -38,6 +41,230 @@ a file the caller holds, not from the front prefix.
 | [`plate_small_image_member`](#plate-small-image-member) | fn | Name of plate `plate`'s 128×128 thumbnail: `Metadata/plate_<plate>_small.png`. |
 
 ## Types
+
+### `ImageKinds`
+
+```rust
+struct ImageKinds();
+```
+
+A set of [`ImageKind`](#imagekind)s, combined with `|`.
+
+#### Implementations
+
+- <span id="imagekinds-const-none"></span>`const NONE: Self`
+
+- <span id="imagekinds-const-plate"></span>`const PLATE: Self`
+
+- <span id="imagekinds-const-small"></span>`const SMALL: Self`
+
+- <span id="imagekinds-const-no-light"></span>`const NO_LIGHT: Self`
+
+- <span id="imagekinds-const-top"></span>`const TOP: Self`
+
+- <span id="imagekinds-const-pick"></span>`const PICK: Self`
+
+- <span id="imagekinds-const-all"></span>`const ALL: Self`
+
+- <span id="imagekinds-contains"></span>`const fn contains(self, kind: ImageKind) -> bool` — [`ImageKind`](#imagekind)
+
+  Whether `kind` is in the set.
+
+- <span id="imagekinds-union"></span>`const fn union(self, other: Self) -> Self`
+
+  The kinds in either set, usable in a `const`; `a | b` is the same.
+
+- <span id="imagekinds-iter"></span>`fn iter(self) -> impl Iterator<Item = ImageKind>` — [`ImageKind`](#imagekind)
+
+  The kinds in the set, in [`ImageKind::ALL`](read/index.md#imagekind) order.
+
+#### Trait Implementations
+
+##### `impl BitOr for ImageKinds`
+
+- <span id="imagekinds-bitor-type-output"></span>`type Output = ImageKinds`
+
+- <span id="imagekinds-bitor"></span>`fn bitor(self, rhs: Self) -> Self`
+
+##### `impl Clone for ImageKinds`
+
+- <span id="imagekinds-clone"></span>`fn clone(&self) -> ImageKinds` — [`ImageKinds`](#imagekinds)
+
+##### `impl Copy for ImageKinds`
+
+##### `impl Debug for ImageKinds`
+
+- <span id="imagekinds-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for ImageKinds`
+
+- <span id="imagekinds-default"></span>`fn default() -> ImageKinds` — [`ImageKinds`](#imagekinds)
+
+##### `impl Eq for ImageKinds`
+
+##### `impl Hash for ImageKinds`
+
+- <span id="imagekinds-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for ImageKinds`
+
+- <span id="imagekinds-partialeq-eq"></span>`fn eq(&self, other: &ImageKinds) -> bool` — [`ImageKinds`](#imagekinds)
+
+### `ProjectRead`
+
+```rust
+struct ProjectRead {
+    pub gcode_plates: Option<Vec<u32>>,
+    // [REDACTED: Private Fields]
+}
+```
+
+What one read of a `.3mf` returned: the parts [`ProjectReadOptions`](#projectreadoptions) asked for.
+
+Owned, so it outlives the read. A part that wasn't asked for is simply absent (`None`, or
+an error from the method that needs it).
+
+#### Fields
+
+- **`gcode_plates`**: `Option<Vec<u32>>`
+
+  The plates the file holds G-code for, in archive order; `Some` when
+  [`gcode_plates`](read/index.md#projectreadoptions) was asked for, and then possibly empty.
+  
+  Exactly one plate is the plate a print of this file runs; with several the file can't say
+  which (`.claude/rules/job-plate-resolution.md`).
+
+#### Implementations
+
+- <span id="projectread-slice-info-text"></span>`fn slice_info_text(&self) -> Option<&str>`
+
+  The text of `Metadata/slice_info.config`, or `None` when [`slice_info`](read/index.md#projectreadoptions) wasn't asked for.
+
+  What [`parse_slice_info`](#parse-slice-info) and [`parse_sliced_for`](#parse-sliced-for) take.
+
+- <span id="projectread-plate-filaments"></span>`fn plate_filaments(&self, plate: u32) -> Result<PlateFilaments, Error>` — [`PlateFilaments`](#platefilaments), [`Error`](../../error/index.md#error)
+
+  Plate `plate`'s filaments, from `slice_info.config` ([`parse_slice_info`](#parse-slice-info)).
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
+  asked for, or the file has no plate `plate`; [`Error::ProtocolViolation`](../../error/index.md#error) for markup
+  [`parse_slice_info`](#parse-slice-info) can't read.
+
+- <span id="projectread-sliced-for"></span>`fn sliced_for(&self) -> Result<Option<String>, Error>` — [`Error`](../../error/index.md#error)
+
+  The printer type id the file was sliced for, from `slice_info.config` ([`parse_sliced_for`](#parse-sliced-for)).
+
+  Pass it to [`PrintJobConfig::sliced_for`](../../mqtt/index.md).
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
+  asked for, or the file lists no sliced plate; [`Error::ProtocolViolation`](../../error/index.md#error) when two
+  plates name different ids.
+
+- <span id="projectread-bed-type"></span>`fn bed_type(&self, plate: u32) -> Option<BedType>` — [`BedType`](../../mqtt/commands/print_job/index.md#bedtype)
+
+  The bed type the file records for `plate`, or `None`.
+
+  `None` when [`bed_types`](read/index.md#projectreadoptions) wasn't asked for, and when the
+  file says nothing known about the plate: neither a plate override nor a project value
+  that [`BedType::from_slicer_name`](../../mqtt/commands/print_job/index.md#bedtype) knows. A plate's own override
+  (`Metadata/model_settings.config`) wins, unless it is `"Default Plate"`, which follows
+  the project's (`Metadata/project_settings.config`, `curr_bed_type`). An override this
+  crate doesn't know is `None`, not the project's. **What the firmware does with each
+  value is not verified on hardware**; see [`PrintJobConfig::bed_type`](../../mqtt/index.md).
+
+- <span id="projectread-image"></span>`fn image(&self, plate: u32, kind: ImageKind) -> Option<&[u8]>` — [`ImageKind`](#imagekind)
+
+  The image of `kind` for `plate`, or `None` when it wasn't asked for or the file has none.
+
+- <span id="projectread-images"></span>`fn images(&self) -> impl Iterator<Item = (u32, ImageKind, &[u8])>` — [`ImageKind`](#imagekind)
+
+  Every image kept, as `(plate, kind, bytes)`, in the order the file holds them.
+
+#### Trait Implementations
+
+##### `impl Clone for ProjectRead`
+
+- <span id="projectread-clone"></span>`fn clone(&self) -> ProjectRead` — [`ProjectRead`](#projectread)
+
+##### `impl Debug for ProjectRead`
+
+- <span id="projectread-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for ProjectRead`
+
+- <span id="projectread-default"></span>`fn default() -> ProjectRead` — [`ProjectRead`](#projectread)
+
+##### `impl PartialEq for ProjectRead`
+
+- <span id="projectread-partialeq-eq"></span>`fn eq(&self, other: &ProjectRead) -> bool` — [`ProjectRead`](#projectread)
+
+### `ProjectReadOptions`
+
+```rust
+struct ProjectReadOptions {
+    // [REDACTED: Private Fields]
+}
+```
+
+What [`PrinterClient::read_project`](../../client/index.md#printerclient) reads of a `.3mf`; the default asks for nothing.
+
+Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
+[`print_dialog`](read/index.md#projectreadoptions) is what a print dialog needs.
+
+#### Implementations
+
+- <span id="projectreadoptions-gcode-plates"></span>`fn gcode_plates(self) -> Self`
+
+  Wants the plates the file holds G-code for ([`gcode_plates`](#gcode-plates)).
+
+- <span id="projectreadoptions-slice-info"></span>`fn slice_info(self) -> Self`
+
+  Wants `Metadata/slice_info.config`: per-plate filaments and the printer model the file was sliced for.
+
+  A file without it is an error: not a sliced file.
+
+- <span id="projectreadoptions-bed-types"></span>`fn bed_types(self) -> Self`
+
+  Wants what the file records of each plate's bed type ([`ProjectRead::bed_type`](read/index.md#projectread)).
+
+  Reads `Metadata/model_settings.config` and `Metadata/project_settings.config`. A file
+  lacking either is not an error: the plates it can't say anything about have no bed type.
+
+- <span id="projectreadoptions-images"></span>`fn images(self, plates: PlateSelection, kinds: ImageKinds) -> Self` — [`PlateSelection`](#plateselection), [`ImageKinds`](#imagekinds)
+
+  Wants the front-section images of `kinds` for the selected plates, replacing an earlier call.
+
+- <span id="projectreadoptions-print-dialog"></span>`fn print_dialog() -> Self`
+
+  What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>.png`.
+
+- <span id="projectreadoptions-is-empty"></span>`fn is_empty(&self) -> bool`
+
+  Whether the options ask for nothing, so a read has nothing to do.
+
+#### Trait Implementations
+
+##### `impl Clone for ProjectReadOptions`
+
+- <span id="projectreadoptions-clone"></span>`fn clone(&self) -> ProjectReadOptions` — [`ProjectReadOptions`](#projectreadoptions)
+
+##### `impl Debug for ProjectReadOptions`
+
+- <span id="projectreadoptions-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for ProjectReadOptions`
+
+- <span id="projectreadoptions-default"></span>`fn default() -> ProjectReadOptions` — [`ProjectReadOptions`](#projectreadoptions)
+
+##### `impl Eq for ProjectReadOptions`
+
+##### `impl PartialEq for ProjectReadOptions`
+
+- <span id="projectreadoptions-partialeq-eq"></span>`fn eq(&self, other: &ProjectReadOptions) -> bool` — [`ProjectReadOptions`](#projectreadoptions)
 
 ### `PlateFilament`
 
@@ -284,6 +511,112 @@ The start of a job's `.3mf` and the plates it holds G-code for, from [`FtpsClien
 ##### `impl Debug for JobPrefix<'a>`
 
 - <span id="jobprefix-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+### `ImageKind`
+
+```rust
+enum ImageKind {
+    Plate,
+    Small,
+    NoLight,
+    Top,
+    Pick,
+}
+```
+
+One of the images a sliced `.3mf` stores at its front for each plate.
+
+All five are written stored (uncompressed) before the G-code
+(`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]).
+
+#### Variants
+
+- **`Plate`**
+
+  `Metadata/plate_<N>.png`.
+
+- **`Small`**
+
+  `Metadata/plate_<N>_small.png`, the 128×128 thumbnail.
+
+- **`NoLight`**
+
+  `Metadata/plate_no_light_<N>.png`.
+
+- **`Top`**
+
+  `Metadata/top_<N>.png`.
+
+- **`Pick`**
+
+  `Metadata/pick_<N>.png`; decode its pixels with [`pick_identify_id`](#pick-identify-id).
+
+#### Implementations
+
+- <span id="imagekind-const-all"></span>`const ALL: [Self; 5]`
+
+- <span id="imagekind-member"></span>`fn member(self, plate: u32) -> String`
+
+  The archive member holding this kind of image for `plate`.
+
+#### Trait Implementations
+
+##### `impl Clone for ImageKind`
+
+- <span id="imagekind-clone"></span>`fn clone(&self) -> ImageKind` — [`ImageKind`](#imagekind)
+
+##### `impl Copy for ImageKind`
+
+##### `impl Debug for ImageKind`
+
+- <span id="imagekind-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for ImageKind`
+
+##### `impl Hash for ImageKind`
+
+- <span id="imagekind-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for ImageKind`
+
+- <span id="imagekind-partialeq-eq"></span>`fn eq(&self, other: &ImageKind) -> bool` — [`ImageKind`](#imagekind)
+
+### `PlateSelection`
+
+```rust
+enum PlateSelection {
+    All,
+    Only(Vec<u32>),
+}
+```
+
+Which plates' images a read keeps.
+
+#### Variants
+
+- **`All`**
+
+  Every plate the file has images for.
+
+- **`Only`**
+
+  Only these plates, 1-based.
+
+#### Trait Implementations
+
+##### `impl Clone for PlateSelection`
+
+- <span id="plateselection-clone"></span>`fn clone(&self) -> PlateSelection` — [`PlateSelection`](#plateselection)
+
+##### `impl Debug for PlateSelection`
+
+- <span id="plateselection-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for PlateSelection`
+
+##### `impl PartialEq for PlateSelection`
+
+- <span id="plateselection-partialeq-eq"></span>`fn eq(&self, other: &PlateSelection) -> bool` — [`PlateSelection`](#plateselection)
 
 
 ---

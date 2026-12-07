@@ -35,8 +35,8 @@ cleanup. Supports standard AMS units, AMS-HT dry chambers, and virtual external 
 
 ```rust
 struct AmsMappingResult {
-    pub mapping2: Vec<super::mapping::AmsMapping2Entry>,
     pub matches: Vec<FilamentMatch>,
+    // [REDACTED: Private Fields]
 }
 ```
 
@@ -44,26 +44,25 @@ The mapping [`derive_ams_mapping`](auto_map/index.md#derive-ams-mapping) found a
 
 #### Fields
 
-- **`mapping2`**: `Vec<super::mapping::AmsMapping2Entry>`
-
-  The `ams_mapping2` array: one entry per project filament index up to the highest the
-  plate uses, [`AmsMapping2Entry::UNMAPPED`](mapping/index.md#amsmapping2entry) for an index the plate doesn't use and for a
-  filament nothing matched. Pass it to
-  [`PrintJobConfig::with_ams_mapping2`](../mqtt/index.md).
-
 - **`matches`**: `Vec<FilamentMatch>`
 
   One record per filament given, in the order given.
 
 #### Implementations
 
+- <span id="amsmappingresult-mapping2"></span>`fn mapping2(&self) -> &[AmsMapping2Entry]` — [`AmsMapping2Entry`](mapping/index.md#amsmapping2entry)
+
+  The `ams_mapping2` array, for display or serialising; send it with
+  [`PrintJobConfig::with_ams_mapping_result`](../mqtt/index.md).
+
 - <span id="amsmappingresult-unmatched"></span>`fn unmatched(&self) -> impl Iterator<Item = &FilamentMatch>` — [`FilamentMatch`](auto_map/index.md#filamentmatch)
 
   The filaments nothing loaded matched.
 
-  Sending `mapping2` with one of these does not fail safe: see the module doc's "Using the
-  result" (with none matched on a single-nozzle printer, the job prints from the external
-  spool). Report it, ask the user for a mapping, or stop: the crate does not choose.
+  [`start_print`](../client/index.md#printerclient) refuses a job built with
+  [`with_ams_mapping_result`](../mqtt/index.md) while
+  this is non-empty, with no override: see the module doc's "Using the result". Report
+  them, or ask the user for a mapping of their own.
 
 - <span id="amsmappingresult-is-complete"></span>`fn is_complete(&self) -> bool`
 

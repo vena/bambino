@@ -439,8 +439,8 @@ struct PrintJobConfig {
     pub job_filename: String,
     pub plate_gcode_path: String,
     pub subtask_name: String,
-    pub raw_subtask_id: u64,
-    pub bed_type: String,
+    pub raw_subtask_id: Option<u64>,
+    pub bed_type: BedType,
     pub bed_leveling: CalibrationMode,
     pub run_flow_calibration: CalibrationMode,
     pub run_vibration_compensation: CalibrationMode,
@@ -452,6 +452,7 @@ struct PrintJobConfig {
     pub pa_profile_shared_by_type: Option<bool>,
     pub file_location: JobFileLocation,
     pub sliced_for: SlicedFor,
+    // [REDACTED: Private Fields]
 }
 ```
 
@@ -473,17 +474,33 @@ defaults for calibration flags.
 - **`subtask_name`**: `String`
 
   User-friendly label for the print queue task.
-
-- **`raw_subtask_id`**: `u64`
-
-  Unique 32-bit tracking identifier before clamping (see `ClampedTaskId`).
-
-- **`bed_type`**: `String`
-
-  Bed plate type, as BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`) spells it.
   
-  `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"`,
-  `"supertack_plate"` or `"3d_effect_plate"`; bambuddy sends `"auto"`.
+  [`PrintJobConfig::new`](commands/print_job/index.md#printjobconfig) derives it from `job_filename`; set it with
+  [`subtask_name`](commands/print_job/index.md#printjobconfig).
+
+- **`raw_subtask_id`**: `Option<u64>`
+
+  The tracking identifier shared by `subtask_id`, `project_id` and `task_id`, before clamping (see `ClampedTaskId`).
+  
+  `None` (the default) uses the start request's own sequence id, which is fresh per
+  submission. Set it with [`subtask_id`](commands/print_job/index.md#printjobconfig). It stays an unclamped `u64`
+  until `ProjectFileRequest::from_config` converts it.
+
+- **`bed_type`**: `BedType`
+
+  The bed plate type sent as `bed_type`; [`BedType::Auto`](commands/print_job/index.md#bedtype) by default.
+  
+  What BambuStudio sends for a file already on the printer is the bed type of the plate
+  open in its own project (`PrintJob::process`, `curr_plate->get_bed_type(true)` when
+  `plate_data.is_valid` is false), not the file's, so `Auto` is the default. A caller that
+  wants the file's plate type reads it from the file with
+  [`ProjectRead::bed_type`](../ftps/project/index.md) (from
+  [`PrinterClient::read_project`](../client/index.md#printerclient) or
+  [`read_print_dialog`](../client/index.md#printerclient)). The file records
+  it in `Metadata/model_settings.config` per plate (`bed_type`, only when the plate
+  overrides) or `Metadata/project_settings.config` (`curr_bed_type`), BambuStudio
+  `_add_model_config_file_to_archive` (`bbs_3mf.cpp`); [`BedType::from_slicer_name`](commands/print_job/index.md#bedtype) parses
+  the spelling. **What the firmware does with each value is not verified on hardware.**
 
 - **`bed_leveling`**: `CalibrationMode`
 
@@ -515,7 +532,11 @@ defaults for calibration flags.
 
 - **`ams`**: `Option<AmsSource>`
 
-  AMS routing; `None` prints from the external spool (`use_ams: false`).
+  AMS routing, set by [`with_ams`](commands/print_job/index.md#printjobconfig), [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig) or [`with_ams_mapping_result`](commands/print_job/index.md#printjobconfig).
+  
+  `None` is a job with no mapping, which `start_print` refuses unless
+  [`external_spool`](commands/print_job/index.md#printjobconfig) chose the external spool: that job is sent with
+  `use_ams: false`.
 
 - **`nozzle_routing`**: `Option<NozzleRouting>`
 
@@ -550,22 +571,70 @@ defaults for calibration flags.
 
 #### Implementations
 
-- <span id="printjobconfig-new"></span>`fn new(job_filename: &str, plate_gcode_path: &str, subtask_name: &str, raw_subtask_id: u64, bed_type: &str) -> Self`
+- <span id="printjobconfig-new"></span>`fn new(job_filename: &str, plate_gcode_path: &str) -> Self`
 
   Builds a job config with these defaults: bed leveling and flow calibration on,
-  **timelapse recording and first-layer inspection on**, vibration compensation off, AMS
-  disabled, and the model's own nozzle-offset-calibration default.
+  **timelapse recording and first-layer inspection on**, vibration compensation off, no AMS
+  mapping, and the model's own nozzle-offset-calibration default.
 
-  **AMS disabled means the external spool.** A job sliced for AMS slots and started with
-  this default prints from the external spool. No sender leaves the mapping out:
-  BambuStudio derives one from the file's filaments and the loaded trays before every
-  send, and bambuddy computes one when a job has none. Pass the mapping through
-  [`with_ams`](commands/print_job/index.md#printjobconfig) or [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig). A caller
-  that doesn't ask the user can derive one: read the plate's filaments with
-  [`read_plate_filaments`](../ftps/project/index.md) from a file it holds,
-  then [`PrinterClient::derive_ams_mapping`](../client/index.md#printerclient),
-  and check the result for unmatched filaments before sending. See
+  For a file already on the printer, the three values a job needs besides its name and
+  plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
+  on the printer"):
+
+  - `subtask_name` is `job_filename` without a trailing `.gcode.3mf`, else without a
+    trailing `.3mf`, as BambuStudio derives it. Override with
+    [`subtask_name`](commands/print_job/index.md#printjobconfig).
+  - the task id is the start request's own sequence id. Override with
+    [`subtask_id`](commands/print_job/index.md#printjobconfig).
+  - `bed_type` is [`BedType::Auto`](commands/print_job/index.md#bedtype). Override with [`bed_type`](commands/print_job/index.md#printjobconfig).
+
+  **A config with no mapping is refused by `start_print`.** A job sliced for AMS slots and
+  sent with `use_ams: false` prints from the external spool, and BambuStudio keeps Send
+  disabled until a mapping is valid. Pass the mapping through
+  [`with_ams_mapping_result`](commands/print_job/index.md#printjobconfig) (a
+  [`derive_ams_mapping`](../client/index.md#printerclient) result),
+  [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig) or [`with_ams`](commands/print_job/index.md#printjobconfig), or choose
+  the external spool explicitly with [`external_spool`](commands/print_job/index.md#printjobconfig). Read the
+  plate's filaments for a derived mapping with
+  [`read_plate_filaments`](../ftps/project/index.md). See
   `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
+
+- <span id="printjobconfig-subtask-name"></span>`fn subtask_name(self, name: &str) -> Self`
+
+  Sets the print queue task's label, replacing the one [`new`](commands/print_job/index.md#printjobconfig) derived from the file name.
+
+- <span id="printjobconfig-subtask-id"></span>`fn subtask_id(self, id: u64) -> Self`
+
+  Sets the identifier shared by the job's `subtask_id`, `project_id` and `task_id`, instead of the request's own sequence id.
+
+  It must be fresh per submission: bambuddy mints one per start and reuses it for all three
+  because the firmware continues a task whose id repeats (bambuddy #1042/#1011). Clamped to
+  the 32-bit signed range when the request is built.
+
+- <span id="printjobconfig-bed-type"></span>`fn bed_type(self, bed_type: BedType) -> Self` — [`BedType`](commands/print_job/index.md#bedtype)
+
+  Sets the bed plate type the job sends; see [`bed_type`](commands/print_job/index.md#printjobconfig) for what the default is and why.
+
+- <span id="printjobconfig-external-spool"></span>`fn external_spool(self) -> Self`
+
+  Chooses to print from the external spool, with no AMS mapping (`use_ams: false`).
+
+  The explicit opt-in [`start_print`](../client/index.md#printerclient) requires
+  when a job has no mapping. BambuStudio on a printer without an AMS maps each filament to
+  the external spool explicitly. Replaces any mapping set before it.
+
+- <span id="printjobconfig-with-ams-mapping-result"></span>`fn with_ams_mapping_result(self, result: AmsMappingResult) -> Self` — [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult)
+
+  Takes the mapping of a [`derive_ams_mapping`](../client/index.md#printerclient) result and remembers which filaments it left unmatched.
+
+  Sends what [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig) would send for the same
+  `mapping2`. [`start_print`](../client/index.md#printerclient) refuses the job
+  while any filament is unmatched, with no override: BambuStudio's send refuses a mapping
+  that doesn't place every filament on a tray the printer reports
+  (`DevMappingUtil::is_valid_mapping_result`, `DeviceCore/DevMapping.cpp`). A mapping the
+  user chose by hand goes through [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig).
+
+  Replaces any other mapping, and any [`external_spool`](commands/print_job/index.md#printjobconfig) choice.
 
 - <span id="printjobconfig-sliced-for"></span>`fn sliced_for(self, printer_model_id: Option<String>) -> Self`
 
@@ -623,6 +692,11 @@ defaults for calibration flags.
 
   Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
   derived from them.
+
+  This is the hand-picked path: [`start_print`](../client/index.md#printerclient)
+  still refuses a mapping with nothing mapped, or one naming a tray the printer doesn't
+  report. For a [`derive_ams_mapping`](../client/index.md#printerclient)
+  result use [`with_ams_mapping_result`](commands/print_job/index.md#printjobconfig).
 
   Replaces any mapping set by [`with_ams`](commands/print_job/index.md#printjobconfig).
 
@@ -930,6 +1004,98 @@ Where a print job's AMS routing comes from: one mapping form or the other, never
 ##### `impl PartialEq for AmsSource`
 
 - <span id="amssource-partialeq-eq"></span>`fn eq(&self, other: &AmsSource) -> bool` — [`AmsSource`](commands/print_job/index.md#amssource)
+
+### `BedType`
+
+```rust
+enum BedType {
+    Auto,
+    CoolPlate,
+    EngineeringPlate,
+    HighTempPlate,
+    TexturedPeiPlate,
+    SupertackPlate,
+    Effect3dPlate,
+}
+```
+
+The bed plate type a job sends as `bed_type`.
+
+The wire strings are BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`).
+[`Auto`](commands/print_job/index.md#bedtype) is what bambuddy's `start_print` and ha-bambulab's `PRINT_PROJECT_FILE`
+(`pybambu/commands.py`) send to every model. What the firmware does with each value is not
+verified on hardware.
+
+#### Variants
+
+- **`Auto`**
+
+  `"auto"`: the printer uses the plate it has.
+
+- **`CoolPlate`**
+
+  `"cool_plate"`.
+
+- **`EngineeringPlate`**
+
+  `"eng_plate"`.
+
+- **`HighTempPlate`**
+
+  `"hot_plate"`, the smooth PEI plate.
+
+- **`TexturedPeiPlate`**
+
+  `"textured_plate"`.
+
+- **`SupertackPlate`**
+
+  `"supertack_plate"`.
+
+- **`Effect3dPlate`**
+
+  `"3d_effect_plate"`.
+
+#### Implementations
+
+- <span id="bedtype-as-wire"></span>`const fn as_wire(self) -> &'static str`
+
+  The string the `project_file` command carries as `bed_type`.
+
+- <span id="bedtype-from-slicer-name"></span>`fn from_slicer_name(name: &str) -> Option<Self>`
+
+  Parses the slicer's config spelling of a bed type, as a `.3mf` records it.
+
+  The names are BambuStudio's `s_keys_map_BedType` (`PrintConfig.cpp`): `"Cool Plate"`,
+  `"Engineering Plate"`, `"High Temp Plate"`, `"Textured PEI Plate"`,
+  `"Supertack Plate"` and `"3D Effect Plate"`. `"Default Plate"` and any other name is
+  `None`.
+
+#### Trait Implementations
+
+##### `impl Clone for BedType`
+
+- <span id="bedtype-clone"></span>`fn clone(&self) -> BedType` — [`BedType`](commands/print_job/index.md#bedtype)
+
+##### `impl Copy for BedType`
+
+##### `impl Debug for BedType`
+
+- <span id="bedtype-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for BedType`
+
+- <span id="bedtype-default"></span>`fn default() -> BedType` — [`BedType`](commands/print_job/index.md#bedtype)
+
+##### `impl Eq for BedType`
+
+##### `impl Hash for BedType`
+
+- <span id="bedtype-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for BedType`
+
+- <span id="bedtype-partialeq-eq"></span>`fn eq(&self, other: &BedType) -> bool` — [`BedType`](commands/print_job/index.md#bedtype)
 
 ### `CalibrationMode`
 

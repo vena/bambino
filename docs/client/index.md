@@ -908,15 +908,15 @@ storage in `unavailable` isn't empty, it isn't there: the printer answered the f
 
 - <span id="filelisting-partialeq-eq"></span>`fn eq(&self, other: &FileListing) -> bool` — [`FileListing`](#filelisting)
 
-### `PlateImages<'b>`
+### `PlateImages`
 
 ```rust
-struct PlateImages<'b> {
+struct PlateImages {
     pub plate: Option<u32>,
     pub from_file: bool,
-    pub plate_image: Option<&'b [u8]>,
-    pub small_image: Option<&'b [u8]>,
-    pub pick_image: Option<&'b [u8]>,
+    pub plate_image: Option<Vec<u8>>,
+    pub small_image: Option<Vec<u8>>,
+    pub pick_image: Option<Vec<u8>>,
     pub gcode_plates: Option<Vec<u32>>,
 }
 ```
@@ -933,16 +933,16 @@ A plate's images from the front of a print file's `.3mf`, from [`PrinterClient::
 
   `true` when `plate` came from the file's own G-code list rather than the argument.
 
-- **`plate_image`**: `Option<&'b [u8]>`
+- **`plate_image`**: `Option<Vec<u8>>`
 
   `Metadata/plate_<N>.png`, or `None` when the file has none for this plate.
 
-- **`small_image`**: `Option<&'b [u8]>`
+- **`small_image`**: `Option<Vec<u8>>`
 
   `Metadata/plate_<N>_small.png`, the 128×128 thumbnail a file browser shows, or `None`
   when the file has none for this plate.
 
-- **`pick_image`**: `Option<&'b [u8]>`
+- **`pick_image`**: `Option<Vec<u8>>`
 
   `Metadata/pick_<N>.png`, or `None` when the file has none for this plate. Decode its
   pixels with [`pick_identify_id`](../ftps/project/index.md#pick-identify-id).
@@ -954,13 +954,13 @@ A plate's images from the front of a print file's `.3mf`, from [`PrinterClient::
   
   `Some` on every call made with `plate: None`, including when the list holds no plate or
   several and so `plate` and the images are `None`. A print-start screen can call
-  [`read_plate_images(file, None, buf)`](#printerclient) once: one plate
+  [`read_plate_images(file, None)`](#printerclient) once: one plate
   gives its images, several give this list to offer, and a second call with `Some(n)`
   reads that plate's images.
 
 #### Trait Implementations
 
-##### `impl Debug for PlateImages<'b>`
+##### `impl Debug for PlateImages`
 
 - <span id="plateimages-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
@@ -1101,15 +1101,15 @@ public, so a file is always reached the way it was found.
 
 - <span id="printerfile-partialeq-eq"></span>`fn eq(&self, other: &PrinterFile) -> bool` — [`PrinterFile`](#printerfile)
 
-### `JobImages<'b>`
+### `JobImages`
 
 ```rust
-struct JobImages<'b> {
+struct JobImages {
     pub plate: Option<JobPlate>,
     pub file: Option<super::files::PrinterFile>,
-    pub plate_image: Option<&'b [u8]>,
-    pub small_image: Option<&'b [u8]>,
-    pub pick_image: Option<&'b [u8]>,
+    pub plate_image: Option<Vec<u8>>,
+    pub small_image: Option<Vec<u8>>,
+    pub pick_image: Option<Vec<u8>>,
 }
 ```
 
@@ -1128,23 +1128,23 @@ A running job's plate and its images, from [`PrinterClient::read_running_job_ima
   tunnel route, which reads the running job's members without learning its file, and when
   no file was found.
 
-- **`plate_image`**: `Option<&'b [u8]>`
+- **`plate_image`**: `Option<Vec<u8>>`
 
   `Metadata/plate_<N>.png`, or `None` when the file has none for this plate.
 
-- **`small_image`**: `Option<&'b [u8]>`
+- **`small_image`**: `Option<Vec<u8>>`
 
   `Metadata/plate_<N>_small.png`, the 128×128 thumbnail, or `None` when the file has none
   for this plate.
 
-- **`pick_image`**: `Option<&'b [u8]>`
+- **`pick_image`**: `Option<Vec<u8>>`
 
   `Metadata/pick_<N>.png`, or `None` when the file has none for this plate. Decode its
   pixels with [`pick_identify_id`](../ftps/project/index.md#pick-identify-id).
 
 #### Trait Implementations
 
-##### `impl Debug for JobImages<'b>`
+##### `impl Debug for JobImages`
 
 - <span id="jobimages-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
@@ -1475,8 +1475,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `filaments` is the plate's filament list, from
   [`read_plate_filaments`](../ftps/project/index.md) on a file the caller
   holds, or built by the caller. The result's
-  `mapping2` goes to
-  [`PrintJobConfig::with_ams_mapping2`](../mqtt/index.md).
+  whole result goes to
+  [`PrintJobConfig::with_ams_mapping_result`](../mqtt/index.md).
   `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
   model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
   an H3C or P3C, `device().nozzle` (which slots each rack hotend reaches) are what it matches
@@ -1484,11 +1484,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   every filament is unmatched, which is not an error. The rack path is single-source
   (BambuStudio) and unverified on hardware.
 
-  **Check `unmatched` before starting the job.**
-  A filament nothing loaded matched is an unmapped entry, and sending one does not fail
-  safe: on a single-nozzle printer with nothing matched, [`start_print`](#printerclient)
-  sends `use_ams: false` and the job prints from the external spool. Whether to send anyway,
-  ask the user or stop is the caller's decision.
+  **[`start_print`](#printerclient) refuses a result with an
+  `unmatched` filament**, with no override, as
+  BambuStudio's send does (`DevMappingUtil::is_valid_mapping_result`, `DevMapping.cpp`).
+  Check it first to say which filament is missing; the user's own mapping goes through
+  [`with_ams_mapping2`](../mqtt/index.md), and printing from
+  the external spool is chosen with
+  [`external_spool`](../mqtt/index.md).
   `derive_ams_mapping` has the match rules and where they
   differ from BambuStudio.
 
@@ -2427,63 +2429,95 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   missing member is `None`, and an error from `sink` is returned with the session left
   working.
 
-- <span id="superprinterclient-read-gcode-plates"></span>`async fn read_gcode_plates(&mut self, file: &PrinterFile, buf: &mut [u8]) -> Result<Vec<u32>, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-read-project"></span>`async fn read_project(&mut self, file: &PrinterFile, options: &ProjectReadOptions) -> Result<ProjectRead, Error>` — [`PrinterFile`](#printerfile), [`ProjectReadOptions`](../ftps/project/index.md#projectreadoptions), [`ProjectRead`](../ftps/project/index.md#projectread), [`Error`](../error/index.md#error)
 
-  Lists the plates a print file's `.3mf` holds G-code for, read from its front into `buf`.
+  Reads a print file's `.3mf` once and returns the parts `options` asks for.
 
-  The plates are in archive order; an empty list means the file holds no G-code, and a
-  non-[`FileKind::Model`](../file_tunnel/index.md#filekind) file returns an empty list without a request, as
-  [`read_plate_images`](#printerclient) returns no images. To get a plate's images
-  from the same read, call `read_plate_images` with `None` instead: it carries this list.
+  One call replaces the separate reads a print dialog would make: the plates that hold
+  G-code, each plate's filaments and the model the file was sliced for
+  ([`ProjectRead::plate_filaments`](../ftps/project/read/index.md#projectread), [`ProjectRead::sliced_for`](../ftps/project/read/index.md#projectread)), each plate's bed type
+  ([`ProjectRead::bed_type`](../ftps/project/read/index.md#projectread)) and plate images ([`ProjectRead::image`](../ftps/project/read/index.md#projectread)). See
+  [`ProjectReadOptions`](../ftps/project/index.md#projectreadoptions) and [`read_print_dialog`](#printerclient). Only a
+  [`FileKind::Model`](../file_tunnel/index.md#filekind) file has them; any other kind is [`Error::InvalidArgument`](../error/index.md#error), and
+  options that ask for nothing return an empty result without a request.
 
-  One FTPS read, which usually ends the session: see [`FtpsClient::download_prefix`](../ftps/client/index.md#ftpsclient). `buf`
-  needs room for the file's front section and the list of plate G-code after it: about
-  30–55 KB on the files measured.
+  **Over FTPS the file is read once, from the front, and the transfer stops as soon as the
+  last wanted part is settled** (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A read of
+  plates and images alone stops in the file's front section, about 50 KB. Anything from
+  `slice_info.config` or the bed types costs about a whole download of a file that is
+  mostly G-code, because the slicers write those members after it and FTPS has no `REST`.
+  The bytes are parsed as they arrive and only the wanted members are kept, each under its
+  own cap. The MQTT session stays alive meanwhile, as in
+  [`download_file`](#printerclient) (`.claude/rules/transfer-keepalive.md`). **Once the
+  last wanted part is in, the transfer is stopped, which ends the FTPS session** (see
+  [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the next FTPS call reconnects. A read that runs to
+  the end of the file keeps the session.
 
-  Over the file tunnel no request names just that list, so the file is downloaded from
-  the start until the list is complete or `buf` is full, and the rest is cancelled
-  (`TASK_CANCEL`), which leaves the tunnel session working. The list is parsed as over FTPS.
-
-  # Errors
-
-  As [`FtpsClient::read_job_prefix`](../ftps/client/index.md#ftpsclient), plus whatever connecting FTPS returns. Over the
-  tunnel, the same parse errors, and the tunnel's.
-
-- <span id="superprinterclient-read-slice-info"></span>`async fn read_slice_info<'b>(&mut self, file: &PrinterFile, buf: &'b mut [u8]) -> Result<&'b str, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
-
-  Reads a print file's `Metadata/slice_info.config`, inflated, into `buf`, and returns it as text.
-
-  The text is what [`parse_sliced_for`](../ftps/project/index.md) and
-  [`parse_slice_info`](../ftps/project/index.md) take: the printer type id a
-  file was sliced for, and each plate's filaments. The caller owns `buf` and so decides how
-  much memory the read costs; the file itself is never held.
-
-  **Over FTPS this reads the file from the front until the member has passed**, because
-  FTPS has no `REST` and the slicers write the member after the G-code, near the end. So
-  it takes about as long as downloading the file up to that point, at FTPS throughput:
-  nearly all of a file that is mostly G-code. The bytes are parsed as they arrive (ZIP
-  local headers, skipping every other member, inflating this one) and only the member is
-  kept. The MQTT session stays alive meanwhile, as in [`download_file`](#printerclient)
-  (`.claude/rules/transfer-keepalive.md`). **Once the member is complete the transfer is
-  stopped, which ends the FTPS session** (see [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the
-  next FTPS call reconnects. A read that runs to the end of the file keeps the session.
-
-  Over the file tunnel the member is read alone with `SUB_FILE`, so it is quick, and the
-  session is settled as for other tunnel calls. The file must carry the `path` its
-  listing gave.
+  **Over the file tunnel** each member is read alone with `SUB_FILE`, one request per
+  member (a failing entry ends a multi-entry request), so it is quick. The list of plates
+  with G-code, and images of every plate, have no `SUB_FILE` source: the file is
+  downloaded from the start until its front section is complete or
+  `TUNNEL_FRONT_BYTES` (128 KiB) are in, and the rest is cancelled (`TASK_CANCEL`),
+  which leaves the session working. The file must carry the `path` its listing gave. The
+  session is settled as for other tunnel calls. **The tunnel routes are unverified on
+  hardware (#637).**
 
   # Errors
 
-  - [`Error::InvalidArgument`](../error/index.md#error) for an empty `buf` (nothing is sent), a file that isn't a
-    [`FileKind::Model`](../file_tunnel/index.md#filekind), a member larger than `buf` (the message names the size when the
-    file's header gives one), or an archive with no `slice_info.config`: not a sliced file.
+  - [`Error::InvalidArgument`](../error/index.md#error) for a file that isn't a [`FileKind::Model`](../file_tunnel/index.md#filekind), a member over
+    its cap (the message names it and its size when the header gives one), or an archive
+    with no `slice_info.config` when it was asked for: not a sliced file.
   - [`Error::ProtocolViolation`](../error/index.md#error) for bytes that aren't a `.3mf` this reader follows, a
-    member that fails its size or CRC-32, or text that isn't UTF-8.
+    member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
   - Whatever connecting FTPS returns, and the transfer's own errors.
 
-- <span id="superprinterclient-read-plate-images"></span>`async fn read_plate_images<'b>(&mut self, file: &PrinterFile, plate: Option<u32>, buf: &'b mut [u8]) -> Result<PlateImages<'b>, Error>` — [`PrinterFile`](#printerfile), [`PlateImages`](#plateimages), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-read-print-dialog"></span>`async fn read_print_dialog(&mut self, file: &PrinterFile) -> Result<ProjectRead, Error>` — [`PrinterFile`](#printerfile), [`ProjectRead`](../ftps/project/index.md#projectread), [`Error`](../error/index.md#error)
 
-  Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf`, into `buf`.
+  Reads what a print dialog needs from a print file's `.3mf` in one pass: [`read_project`](#printerclient) with [`ProjectReadOptions::print_dialog`](../ftps/project/read/index.md#projectreadoptions).
+
+  The plates with G-code, `slice_info.config` (per-plate filaments and the model the file
+  was sliced for), each plate's bed type, and every plate's `plate_<N>.png`. This costs
+  about a whole download over FTPS, which has no tunnel to ask for one member.
+
+  # Errors
+
+  As [`read_project`](#printerclient).
+
+- <span id="superprinterclient-read-gcode-plates"></span>`async fn read_gcode_plates(&mut self, file: &PrinterFile) -> Result<Vec<u32>, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+
+  Lists the plates a print file's `.3mf` holds G-code for.
+
+  [`read_project`](#printerclient) of the G-code plates alone: the plates are in
+  archive order, an empty list means the file holds no G-code, and a non-[`FileKind::Model`](../file_tunnel/index.md#filekind)
+  file returns an empty list without a request. To get a plate's images from the same read,
+  call [`read_plate_images`](#printerclient) with `None` instead: it carries this
+  list.
+
+  One FTPS read, which stops in the file's front section (about 50 KB) and so ends the
+  session; see [`read_project`](#printerclient).
+
+  # Errors
+
+  As [`read_project`](#printerclient).
+
+- <span id="superprinterclient-read-slice-info"></span>`async fn read_slice_info(&mut self, file: &PrinterFile) -> Result<String, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+
+  Reads a print file's `Metadata/slice_info.config`, inflated, and returns it as text.
+
+  [`read_project`](#printerclient) of `slice_info.config` alone; see it for the cost
+  over FTPS (about a whole download) and the file tunnel. The text is what
+  [`parse_sliced_for`](../ftps/project/index.md) and
+  [`parse_slice_info`](../ftps/project/index.md) take, or ask the
+  [`ProjectRead`](../ftps/project/index.md#projectread) of a read that wants more than this.
+
+  # Errors
+
+  As [`read_project`](#printerclient): a file that isn't a [`FileKind::Model`](../file_tunnel/index.md#filekind) or has
+  no `slice_info.config` is [`Error::InvalidArgument`](../error/index.md#error).
+
+- <span id="superprinterclient-read-plate-images"></span>`async fn read_plate_images(&mut self, file: &PrinterFile, plate: Option<u32>) -> Result<PlateImages, Error>` — [`PrinterFile`](#printerfile), [`PlateImages`](#plateimages), [`Error`](../error/index.md#error)
+
+  Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf`.
 
   `Some(n)` reads plate `n`'s images. `None` takes the plate from the file's own list of
   plate G-code when it holds G-code for exactly one plate, and otherwise returns no plate
@@ -2495,24 +2529,19 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Only a [`FileKind::Model`](../file_tunnel/index.md#filekind) file has plate images; any other kind returns none without a
   request.
 
-  One FTPS read, which usually ends the session: see
-  [`FtpsClient::download_prefix`](../ftps/client/index.md#ftpsclient). `buf` needs room for the file's front section and, when
-  the plate isn't given, its list of plate G-code after it: about 30–55 KB on the files
-  measured.
-
-  **Over the file tunnel**, `Some(n)` makes three `SUB_FILE` requests (one per image, the
-  path being `<file path>#Metadata/plate_<N>.png` and so on), each member copied after the
-  last into `buf`; the three images must fit together in `buf`, and a file with no
-  listed `path` (one [`upload_file`](#printerclient) returned addressed by name) can't be
-  read this way. `None` has no `SUB_FILE` source for the G-code plate list, so the file is
-  downloaded from the start until the list is complete or `buf` is full, the rest is
-  cancelled (`TASK_CANCEL`, which leaves the session working), and the front is parsed as
-  over FTPS; `buf` needs the same room.
+  A thin wrapper over [`read_project`](#printerclient): `Some(n)` asks for plate `n`'s
+  three images, `None` for the G-code plates and the three images of every plate, and
+  keeps the one plate's. One FTPS read, which stops in the file's front section (about
+  50 KB) and so ends the session. Over the file tunnel `Some(n)` makes three `SUB_FILE`
+  requests (one per image, the path being `<file path>#Metadata/plate_<N>.png` and so
+  on), and a file with no listed `path` (one [`upload_file`](#printerclient) returned
+  addressed by name) can't be read this way. `None` has no `SUB_FILE` source for the
+  G-code plate list, so the file's front is downloaded and the rest cancelled
+  (`TASK_CANCEL`, which leaves the session working).
 
   # Errors
 
-  As [`FtpsClient::read_front_members`](../ftps/client/index.md#ftpsclient) and [`FtpsClient::read_job_prefix`](../ftps/client/index.md#ftpsclient), plus whatever
-  connecting FTPS returns. Over the tunnel, the same parse errors, and the tunnel's.
+  As [`read_project`](#printerclient).
 
 - <span id="superprinterclient-printer-clock-reading"></span>`fn printer_clock_reading(&self) -> Option<PrinterClockReading>` — [`PrinterClockReading`](#printerclockreading)
 
@@ -2656,9 +2685,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Whatever connecting FTPS or the `SIZE` and `MDTM` requests return, except the `550` of a
   missing file from `SIZE`.
 
-- <span id="superprinterclient-read-running-job-images"></span>`async fn read_running_job_images<'b>(&mut self, buf: &'b mut [u8]) -> Result<JobImages<'b>, Error>` — [`JobImages`](#jobimages), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-read-running-job-images"></span>`async fn read_running_job_images(&mut self) -> Result<JobImages, Error>` — [`JobImages`](#jobimages), [`Error`](../error/index.md#error)
 
-  Reads the running job's plate images into `buf`, through the file tunnel where the printer serves it and over FTPS otherwise.
+  Reads the running job's plate images, through the file tunnel where the printer serves it and over FTPS otherwise.
 
   The tunnel route asks the printer for `Metadata/plate_<N>.png`,
   `Metadata/plate_<N>_small.png` and `Metadata/pick_<N>.png` of the running job by name
@@ -3097,7 +3126,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   G-code, so this streams the file from the front until the member has passed, which takes
   about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
   throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
-  [`read_slice_info`](#printerclient)), so it suits an embedded caller, and the
+  [`read_project`](#printerclient)), so it suits an embedded caller, and the
   transfer is stopped once the member is complete, which ends the FTPS session; the next
   FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
   [`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) to skip the read.** Its timing on a printer is
@@ -3108,6 +3137,33 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::ModelMismatch`](../error/index.md#error) naming the cause and both ways forward
   ([`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) and
   [`model_unchecked`](../mqtt/commands/print_job/index.md#printjobconfig)), and nothing is published.
+
+  [`Error::InvalidArgument`](../error/index.md#error), before anything is read, when the job's AMS routing is
+  unsafe to send. Nothing is published. BambuStudio keeps Send disabled until the mapping
+  is valid (`SelectMachineDialog::update_show_status`; `DevMappingUtil::is_valid_mapping_result`,
+  `DevMapping.cpp`: every filament must map to a tray the printer reports, an empty
+  result is invalid, and there is no override), and bambino refuses where Studio blocks:
+
+  - the config has no mapping and did not choose [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig);
+  - a [`with_ams_mapping_result`](../mqtt/commands/print_job/index.md#printjobconfig) mapping left a
+    filament unmatched (no override: a mapping the user chose goes through
+    [`with_ams_mapping2`](../mqtt/commands/print_job/index.md#printjobconfig));
+  - a mapping, from any source, maps nothing (every entry unmapped, or empty). The external
+    spool is chosen with [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig).
+
+  [`Error::InvalidState`](../error/index.md#error), also before anything is read, when telemetry can't confirm the
+  routing. Poll telemetry (or `request_pushall`) first:
+
+  - no AMS report has been received (a printer without an AMS still reports an empty one);
+  - a mapped `ams_mapping2` entry names a unit and slot the report doesn't have, or an
+    external spool the printer hasn't reported (`vt_tray` on a single-nozzle printer,
+    `vir_slot` otherwise). The slot needn't hold filament, as in Studio's send;
+  - [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig) was chosen and the printer reports
+    no external spool.
+
+  A flat [`with_ams`](../mqtt/commands/print_job/index.md#printjobconfig) mapping gets the first and the "nothing
+  mapped" check only: a flat channel is a bare local slot with no unit, so it can't be
+  matched to a reported tray.
 
 - <span id="superprinterclient-get-auto-nozzle-mapping"></span>`async fn get_auto_nozzle_mapping(&mut self, job: &PrintJobConfig, plate: &PlateFilaments, filament_sequence: &[u32], ams: &AmsMappingResult) -> Result<Option<Vec<i32>>, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult), [`Error`](../error/index.md#error)
 

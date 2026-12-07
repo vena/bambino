@@ -80,15 +80,16 @@ The H2C's rack has a fixed hotend and maps as [`MappingNozzles::Dual`](#mappingn
 
 # Using the result
 
-A filament with no match is [`AmsMapping2Entry::UNMAPPED`](../mapping/index.md#amsmapping2entry) in the array, and sending it does
-not fail safe. **On a single-nozzle printer a mapping with nothing matched goes out with
-`use_ams: false`** ([`is_external_spool_safety_valid`](../mapping/index.md)),
-so the job prints from the external spool. With some filaments matched, or on a dual-nozzle
-printer, `use_ams` stays `true`; bambuddy reports the firmware rejecting an unresolved
-mapping with an AMS mapping error (`PrintScheduler._ensure_ams_mapping`,
-`print_scheduler.py`), but a partly unresolved one has not been checked. Check
-[`AmsMappingResult::unmatched`](#amsmappingresult) before sending: whether to send anyway, ask the user, or stop
-is the caller's decision.
+A filament with no match is [`AmsMapping2Entry::UNMAPPED`](../mapping/index.md#amsmapping2entry) in the array. Pass the whole result
+to [`PrintJobConfig::with_ams_mapping_result`](../../mqtt/index.md):
+[`start_print`](../../client/index.md#printerclient) then **refuses a job with any
+unmatched filament**, and a mapping with nothing mapped, publishing nothing. There is no
+override, as in BambuStudio, whose send refuses a mapping that doesn't place every filament on a
+tray the printer reports (`DevMappingUtil::is_valid_mapping_result`, `DevMapping.cpp`;
+`s_is_ams_mapping_result_valid`, `SelectMachine.cpp`). A caller that wants to go ahead
+anyway reports the unmatched filaments, asks the user for a mapping of their own and sends it
+with [`with_ams_mapping2`](../../mqtt/index.md), or chooses the
+external spool with [`external_spool`](../../mqtt/index.md).
 
 ## Quick Reference
 
@@ -107,8 +108,8 @@ is the caller's decision.
 
 ```rust
 struct AmsMappingResult {
-    pub mapping2: Vec<super::mapping::AmsMapping2Entry>,
     pub matches: Vec<FilamentMatch>,
+    // [REDACTED: Private Fields]
 }
 ```
 
@@ -116,26 +117,25 @@ The mapping [`derive_ams_mapping`](#derive-ams-mapping) found and what each fila
 
 #### Fields
 
-- **`mapping2`**: `Vec<super::mapping::AmsMapping2Entry>`
-
-  The `ams_mapping2` array: one entry per project filament index up to the highest the
-  plate uses, [`AmsMapping2Entry::UNMAPPED`](../mapping/index.md#amsmapping2entry) for an index the plate doesn't use and for a
-  filament nothing matched. Pass it to
-  [`PrintJobConfig::with_ams_mapping2`](../../mqtt/index.md).
-
 - **`matches`**: `Vec<FilamentMatch>`
 
   One record per filament given, in the order given.
 
 #### Implementations
 
+- <span id="amsmappingresult-mapping2"></span>`fn mapping2(&self) -> &[AmsMapping2Entry]` — [`AmsMapping2Entry`](../mapping/index.md#amsmapping2entry)
+
+  The `ams_mapping2` array, for display or serialising; send it with
+  [`PrintJobConfig::with_ams_mapping_result`](../../mqtt/index.md).
+
 - <span id="amsmappingresult-unmatched"></span>`fn unmatched(&self) -> impl Iterator<Item = &FilamentMatch>` — [`FilamentMatch`](#filamentmatch)
 
   The filaments nothing loaded matched.
 
-  Sending `mapping2` with one of these does not fail safe: see the module doc's "Using the
-  result" (with none matched on a single-nozzle printer, the job prints from the external
-  spool). Report it, ask the user for a mapping, or stop: the crate does not choose.
+  [`start_print`](../../client/index.md#printerclient) refuses a job built with
+  [`with_ams_mapping_result`](../../mqtt/index.md) while
+  this is non-empty, with no override: see the module doc's "Using the result". Report
+  them, or ask the user for a mapping of their own.
 
 - <span id="amsmappingresult-is-complete"></span>`fn is_complete(&self) -> bool`
 
