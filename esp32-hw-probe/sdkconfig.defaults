@@ -68,6 +68,12 @@ CONFIG_MBEDTLS_DEBUG=n
 #
 # Unrelated to CONFIG_MBEDTLS_DEBUG above: that one prints from inside the region being
 # measured and distorts it. This one only widens what the Rust log facade will emit.
+#
+# Rust `trace` doesn't need VERBOSE here. The ceiling only seeds the `log` crate's max level
+# (`EspIdfLogFilter::initialize`), so main() can raise that with `log::set_max_level` and a
+# per-tag `esp_log_level_set`, which v5.5.5 doesn't clamp to this ceiling (`log_level_set` in
+# `tag_log_level.c`). VERBOSE compiles ESP-IDF's own verbose calls in and pushed the #716
+# image to 1.9 MB, past the 1.5 MB factory partition.
 CONFIG_LOG_MAXIMUM_LEVEL_DEBUG=y
 
 # THE POINT OF THIS ROUND. mbedTLS ranks x25519 first among supported groups, so a stock

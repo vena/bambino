@@ -1,0 +1,7 @@
+# The #716 probe (a full PrinterClient with MQTT and FTPS) is ~1.9 MB, past the 1.5 MB factory
+# partition of CONFIG_PARTITION_TABLE_SINGLE_APP_LARGE. Pass this file to espflash
+# (`--partition-table partitions.csv`): the app gets the rest of the C6's 4 MB flash.
+# Name,    Type, SubType, Offset,  Size
+nvs,       data, nvs,     0x9000,  0x6000
+phy_init,  data, phy,     0xf000,  0x1000
+factory,   app,  factory, 0x10000, 0x3F0000
