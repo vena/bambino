@@ -2311,7 +2311,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   delivered by later `poll_telemetry()` calls, in order. It needs a real clock
   ([`.with_timer()`](#printerclient)) and an MQTT session that is already connected (it
   never dials one). A failure of that servicing is logged and does not fail the transfer; a
-  session it broke is redialed by the next command. **Not yet verified on hardware.**
+  session it broke is redialed by the next command. Verified over FTPS from an ESP32-C6
+  against a P1S (#716): a 100 s download kept its session at the control's throughput. The
+  tunnel route is unverified (#637).
 
 - <span id="superprinterclient-delete-file"></span>`async fn delete_file(&mut self, file: &PrinterFile) -> Result<(), Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
@@ -2352,7 +2354,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `size` is the source's length, its `modified` is [`FileTime::Unknown`](files/index.md#filetime), and
   [`read_plate_images`](#printerclient) of it fails (`SUB_FILE` needs a path).
 
-  **Not yet run against a printer.**
+  The FTPS route (external storage) has run against a P1S (#716); the tunnel route (internal
+  storage) has not (#637).
 
   **The MQTT session stays alive during the transfer.** Between chunks this sends the MQTT
   keep-alive when one is due and reads the frames already waiting into the buffer
@@ -2361,8 +2364,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   ([`.with_timer()`](#printerclient)) and an MQTT session that is already connected (it
   never dials one). A failure of that servicing is logged and does not fail the transfer; a
   session it broke is redialed by the next command. The printer's wait for the final reply
-  after the last chunk is not serviced, and neither is the transfer's own setup.
-  **Not yet verified on hardware.**
+  after the last chunk is not serviced, and neither is the transfer's own setup; on a P1S
+  that wait took under 2 s. Verified over FTPS from an ESP32-C6 (#716): a 100 s upload kept
+  its session at the control's throughput. The tunnel route is unverified (#637).
 
   `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
   because the returned file is a [`FileKind::Model`](../file_tunnel/index.md#filekind), which is what
