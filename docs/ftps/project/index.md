@@ -110,10 +110,10 @@ A set of [`ImageKind`](#imagekind)s, combined with `|`.
 
 - <span id="imagekinds-partialeq-eq"></span>`fn eq(&self, other: &ImageKinds) -> bool` — [`ImageKinds`](#imagekinds)
 
-### `ProjectRead`
+### `ProjectRead<'b>`
 
 ```rust
-struct ProjectRead {
+struct ProjectRead<'b> {
     pub gcode_plates: Option<Vec<u32>>,
     // [REDACTED: Private Fields]
 }
@@ -121,20 +121,30 @@ struct ProjectRead {
 
 What one read of a `.3mf` returned: the parts [`ProjectReadOptions`](#projectreadoptions) asked for.
 
-Owned, so it outlives the read. A part that wasn't asked for is simply absent (`None`, or
-an error from the method that needs it).
+Borrows the buffer the read was given, which holds every member the read kept
+(`slice_info.config`, the bed-type configs and the images, one after another); a part that
+wasn't asked for is simply absent (`None`, or an error from the method that needs it).
+[`into_owned`](read/index.md#projectread) copies what is kept out of the buffer so the result outlives it.
 
 #### Fields
 
 - **`gcode_plates`**: `Option<Vec<u32>>`
 
-  The plates the file holds G-code for, in archive order; `Some` when
-  [`gcode_plates`](read/index.md#projectreadoptions) was asked for, and then possibly empty.
+  The plates the file holds G-code for, in archive order.
+  
+  `Some` when [`gcode_plates`](read/index.md#projectreadoptions) was asked for, and then
+  possibly empty.
   
   Exactly one plate is the plate a print of this file runs; with several the file can't say
   which (`.claude/rules/job-plate-resolution.md`).
 
 #### Implementations
+
+- <span id="projectread-into-owned"></span>`fn into_owned(self) -> ProjectRead<'static>` — [`ProjectRead`](#projectread)
+
+  The same result with what it kept copied out of the buffer, for a caller that keeps it past the buffer's life.
+
+  Copies every member the read kept, the bed-type configs included.
 
 - <span id="projectread-slice-info-text"></span>`fn slice_info_text(&self) -> Option<&str>`
 
@@ -186,21 +196,21 @@ an error from the method that needs it).
 
 #### Trait Implementations
 
-##### `impl Clone for ProjectRead`
+##### `impl Clone for ProjectRead<'b>`
 
-- <span id="projectread-clone"></span>`fn clone(&self) -> ProjectRead` — [`ProjectRead`](#projectread)
+- <span id="projectread-clone"></span>`fn clone(&self) -> ProjectRead<'b>` — [`ProjectRead`](#projectread)
 
-##### `impl Debug for ProjectRead`
+##### `impl Debug for ProjectRead<'b>`
 
 - <span id="projectread-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
-##### `impl Default for ProjectRead`
+##### `impl Default for ProjectRead<'b>`
 
-- <span id="projectread-default"></span>`fn default() -> ProjectRead` — [`ProjectRead`](#projectread)
+- <span id="projectread-default"></span>`fn default() -> ProjectRead<'b>` — [`ProjectRead`](#projectread)
 
-##### `impl PartialEq for ProjectRead`
+##### `impl PartialEq for ProjectRead<'b>`
 
-- <span id="projectread-partialeq-eq"></span>`fn eq(&self, other: &ProjectRead) -> bool` — [`ProjectRead`](#projectread)
+- <span id="projectread-partialeq-eq"></span>`fn eq(&self, other: &ProjectRead<'b>) -> bool` — [`ProjectRead`](#projectread)
 
 ### `ProjectReadOptions`
 

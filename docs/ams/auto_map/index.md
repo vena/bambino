@@ -125,7 +125,9 @@ The mapping [`derive_ams_mapping`](#derive-ams-mapping) found and what each fila
 
 - <span id="amsmappingresult-mapping2"></span>`fn mapping2(&self) -> &[AmsMapping2Entry]` — [`AmsMapping2Entry`](../mapping/index.md#amsmapping2entry)
 
-  The `ams_mapping2` array, for display or serialising; send it with
+  The `ams_mapping2` array, for display or serialising.
+
+  To send it, pass the whole result to
   [`PrintJobConfig::with_ams_mapping_result`](../../mqtt/index.md).
 
 - <span id="amsmappingresult-unmatched"></span>`fn unmatched(&self) -> impl Iterator<Item = &FilamentMatch>` — [`FilamentMatch`](#filamentmatch)

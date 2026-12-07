@@ -573,9 +573,11 @@ defaults for calibration flags.
 
 - <span id="printjobconfig-new"></span>`fn new(job_filename: &str, plate_gcode_path: &str) -> Self`
 
-  Builds a job config with these defaults: bed leveling and flow calibration on,
-  **timelapse recording and first-layer inspection on**, vibration compensation off, no AMS
-  mapping, and the model's own nozzle-offset-calibration default.
+  Builds a job config for a file and plate, with the defaults below.
+
+  Bed leveling and flow calibration are on, **timelapse recording and first-layer
+  inspection are on**, vibration compensation is off, there is no AMS mapping, and the
+  nozzle-offset calibration is the model's own default.
 
   For a file already on the printer, the three values a job needs besides its name and
   plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
@@ -693,10 +695,14 @@ defaults for calibration flags.
   Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
   derived from them.
 
-  This is the hand-picked path: [`start_print`](../client/index.md#printerclient)
-  still refuses a mapping with nothing mapped, or one naming a tray the printer doesn't
-  report. For a [`derive_ams_mapping`](../client/index.md#printerclient)
-  result use [`with_ams_mapping_result`](commands/print_job/index.md#printjobconfig).
+  This is the hand-picked path, and it gets only two checks:
+  [`start_print`](../client/index.md#printerclient) refuses a mapping with nothing
+  mapped, or one naming a tray the printer doesn't report. **An entry left
+  [`UNMAPPED`](../ams/mapping/index.md#amsmapping2entry) is sent**: it can't be told from a filament index
+  the plate doesn't use, so you are responsible for mapping every filament the plate uses.
+  For a [`derive_ams_mapping`](../client/index.md#printerclient) result use
+  [`with_ams_mapping_result`](commands/print_job/index.md#printjobconfig), which is refused while any
+  filament is unmatched.
 
   Replaces any mapping set by [`with_ams`](commands/print_job/index.md#printjobconfig).
 
