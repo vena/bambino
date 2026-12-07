@@ -676,6 +676,23 @@ std::thread::Builder::new()
     .spawn(|| { /* build the client and connect here */ })?;
 ```
 
+**Set your firmware's release profile for size.** Cargo applies only the final binary's `[profile]`, so bambino can't do this for you. Measured on an ESP32-C6 app holding one `PrinterClient` with MQTT and FTPS, plus Wi-Fi (ESP-IDF v5.5.5):
+
+| `[profile.release]` | Image |
+|---|---|
+| `opt-level = "s"` | 1,901,360 B |
+| `opt-level = "s"`, `lto = "fat"`, `codegen-units = 1` | 1,726,368 B |
+| `opt-level = "z"`, `lto = "fat"`, `codegen-units = 1` | 1,639,392 B |
+
+Most of the saving is in ESP-IDF's Rust bindings, `core`/`std` and `serde_json`, not in bambino. Even the smallest image is larger than the 1.5 MB app partition of ESP-IDF's `partitions_singleapp_large.csv`, so use a custom partition table with a larger app partition. On 4 MB of flash, this gives the app everything after the defaults' `nvs` and `phy_init`:
+
+```
+# Name,    Type, SubType, Offset,  Size
+nvs,       data, nvs,     0x9000,  0x6000
+phy_init,  data, phy,     0xf000,  0x1000
+factory,   app,  factory, 0x10000, 0x3F0000
+```
+
 **ESP-IDF TLS version query:** `EspIdfTlsConnector::negotiated_version` reads the real negotiated version via `esp_tls_get_ssl_context()` + mbedTLS's `mbedtls_ssl_get_version()`. Assumes the default mbedTLS backend (`CONFIG_ESP_TLS_USING_MBEDTLS=y`); wolfSSL builds aren't supported yet.
 
 **ESP-IDF FTPS/MQTT:** `EspIdfTlsConnector` wraps an already-connected raw stream (via `esp_idf_svc::tls::EspTls::adopt()`), used for FTPS's control/data channels and MQTT's lazy connect alike, paired with `EspIdfRawStreamFactory` for the raw dial. Models where `model.quirks().uses_plaintext_ftps_data_channel()` is true skip TLS on the FTPS data channel entirely:
