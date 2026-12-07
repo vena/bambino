@@ -125,6 +125,10 @@ pub(crate) struct TelemetryCache {
     // `Some(true)` is sticky: a partial frame lacking the probe fields must not downgrade it.
     // `Some(false)` is set only from a `push_status` frame while nothing better is known.
     pub(crate) last_np_format: Option<bool>,
+    // Whether the firmware sends the `cfg`/`fun`/`aux`/`stat` probe alone (BambuStudio's
+    // `is_enable_np`, `PrinterTelemetry::reports_np_payload`), without `flag3` bit 9. Same sticky
+    // rules as `last_np_format`. Selects `extrude`'s command.
+    pub(crate) last_np_payload: Option<bool>,
     // `print.support_flow_calibration` and `print.cali_version`, cached like `fun2` for
     // `quirk_context()`: neither is on every incremental frame.
     pub(crate) last_support_flow_calibration: Option<bool>,
@@ -573,12 +577,16 @@ where
             &mut self.core.cache.last_support_filament_remain_edit_rfid,
             &print.support_filament_remain_edit_rfid,
         );
+        let is_push_status = print.command.as_deref() == Some(PUSH_STATUS_COMMAND);
         if print.reports_np_format() {
             self.core.cache.last_np_format = Some(true);
-        } else if self.core.cache.last_np_format.is_none()
-            && print.command.as_deref() == Some(PUSH_STATUS_COMMAND)
-        {
+        } else if self.core.cache.last_np_format.is_none() && is_push_status {
             self.core.cache.last_np_format = Some(false);
+        }
+        if print.reports_np_payload() {
+            self.core.cache.last_np_payload = Some(true);
+        } else if self.core.cache.last_np_payload.is_none() && is_push_status {
+            self.core.cache.last_np_payload = Some(false);
         }
     }
 

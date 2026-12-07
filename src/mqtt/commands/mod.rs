@@ -34,8 +34,8 @@ pub use ams::{
 pub use camera::{CameraRecordRequest, SwitchLiveviewCameraRequest};
 pub use control::{
     CalibrationRequest, CleanPrintErrorRequest, HmsActionRequest, IdleIgnoreRequest,
-    IdleIgnoreScope, PrintSpeedRequest, SkipObjectsRequest, StandardCommand,
-    StandardControlRequest, UiopRequest,
+    IdleIgnoreScope, PrintSpeedRequest, SetExtrusionLengthRequest, SkipObjectsRequest,
+    StandardCommand, StandardControlRequest, UiopRequest,
 };
 pub use gcode::GCodeRequest;
 pub use hardware::{

@@ -256,6 +256,28 @@ where
     /// of filament at `feedrate` mm/min (`M83\nG0 E<length> F<feedrate>`). A negative `length`
     /// retracts.
     ///
+    /// **Two commands, chosen by firmware payload format**, as BambuStudio does
+    /// (`StatusPanel::on_axis_ctrl_e_down_10`, `run_extrude`): a printer whose telemetry shows
+    /// `is_enable_np` ([`PrinterTelemetry::reports_np_payload`](crate::types::PrinterTelemetry::reports_np_payload):
+    /// `cfg`, `fun`, `aux` and `stat` all present) gets the MQTT `set_extrusion_length`
+    /// (`MachineObject::command_extruder_control`, `DeviceManager.cpp`), anything else the
+    /// G-code above. bambuddy sends the G-code to every model; where the two disagree
+    /// BambuStudio is the authority. The np path is unverified on hardware.
+    ///
+    /// The selector is `is_enable_np` alone, not
+    /// [`reports_np_format`](crate::types::PrinterTelemetry::reports_np_format) as for
+    /// [`scan_rfid`](Self::scan_rfid), because Studio's extrude branch does not read
+    /// `is_enable_ams_np`. It also defaults the other way while unknown: Studio's `is_enable_np`
+    /// is false until a report sets it, so before any `push_status` has been seen (or when one
+    /// lacked the probe) this sends G-code, where `scan_rfid` sends `ams_get_rfid`. Call
+    /// [`poll_telemetry()`](Self::poll_telemetry) first on np firmware.
+    ///
+    /// On the np path `set_extrusion_length` carries whole millimetres (`(int)val` in Studio),
+    /// so a fractional `length` is truncated toward zero, and a `length` under 1 mm in magnitude
+    /// is refused. It carries no feedrate: an explicit `feedrate` is still validated but not
+    /// sent, and the firmware picks the speed. `extruder_index` is the active extruder, or 0
+    /// when no extruder state is cached.
+    ///
     /// `None` takes BambuStudio's extrude button values: 10 mm at 900 mm/min. Studio's "down"
     /// button sends `Ctrl_Axis("E", 1.0, 10.0, 900)` and its "up" button -10
     /// (`StatusPanel::on_axis_ctrl_e_down_10` / `on_axis_ctrl_e_up_10`, and `run_extrude` in
@@ -275,7 +297,7 @@ where
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when `length` is non-finite or exactly `0.0`, or when
-    /// `feedrate` is `Some(0)`.
+    /// `feedrate` is `Some(0)`, or, on the np path, when `length` truncates to 0 mm.
     ///
     /// [`Error::ModelMismatch`] when an explicit `feedrate` exceeds the model's maximum, or when
     /// the nozzle is below 170 °C.
@@ -292,6 +314,7 @@ where
                 "extrude length must be finite and nonzero".into(),
             ));
         }
+        let explicit_feedrate = feedrate.is_some();
         let feedrate = match feedrate {
             None => DEFAULT_EXTRUDE_FEEDRATE,
             Some(0) => {
@@ -325,6 +348,35 @@ where
         }
         if self.is_all_axes_homed() == Some(false) {
             log::warn!("not all axes are homed (last-known state) — extrude proceeding anyway");
+        }
+        if self.core.cache.last_np_payload == Some(true) {
+            // Studio's `(int)val`: truncation toward zero (saturating for out-of-range values).
+            let whole_mm = length as i32;
+            if whole_mm == 0 {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "extrude length {length} mm truncates to 0 on np firmware, which takes whole millimetres"
+                    )
+                    .into(),
+                ));
+            }
+            if explicit_feedrate {
+                log::debug!(
+                    "extrude: np firmware takes no feedrate, so the explicit {feedrate} mm/min is not sent"
+                );
+            }
+            let extruder_index = self
+                .core
+                .cache
+                .last_device
+                .as_ref()
+                .and_then(|d| d.extruder.as_ref())
+                .map_or(0, |e| i32::from(e.active_extruder_index()));
+            return self
+                .dispatch(|seq| {
+                    crate::mqtt::SetExtrusionLengthRequest::new(extruder_index, whole_mm, seq)
+                })
+                .await;
         }
         let gcode = format!("M83\nG0 E{:.2} F{}", length, feedrate);
         self.send_gcode_raw(&gcode).await

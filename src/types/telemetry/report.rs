@@ -651,12 +651,23 @@ impl PrinterTelemetry {
     /// frame is not proof the firmware lacks it.
     #[must_use]
     pub fn reports_np_format(&self) -> bool {
-        let probe =
-            self.cfg.is_some() && self.fun.is_some() && self.aux.is_some() && self.stat.is_some();
-        probe
+        self.reports_np_payload()
             || self
                 .flag3
                 .is_some_and(|f| f & bits::FLAG3_AMS_NEW_PROTOCOL != 0)
+    }
+
+    /// Returns true if this frame carries BambuStudio's `is_enable_np` probe alone.
+    ///
+    /// That is `cfg`, `fun`, `aux` and `stat` all present (`check_enable_np`,
+    /// `DeviceManager.cpp`). Unlike [`Self::reports_np_format`] it leaves out `flag3` bit 9
+    /// (`is_enable_ams_np`, the RFID selector). Studio's extrusion commands branch on
+    /// `is_enable_np` only (`StatusPanel::on_axis_ctrl_e_up_10`, `run_extrude`), so
+    /// `PrinterClient::extrude` selects on this one. `false` on a partial frame is not proof
+    /// the firmware lacks it.
+    #[must_use]
+    pub fn reports_np_payload(&self) -> bool {
+        self.cfg.is_some() && self.fun.is_some() && self.aux.is_some() && self.stat.is_some()
     }
 
     /// Returns the stage currently executing, decoded, or `None` when it cannot be trusted.

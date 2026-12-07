@@ -30,6 +30,7 @@ pub use commands::{
     CleanPrintErrorRequest, DryingParams, GCodeRequest, GetAccessCodeRequest, GetVersionRequest,
     HmsActionRequest, IdleIgnoreRequest, JobFileLocation, LedCtrlRequest,
     MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, NozzleRack, PrintJobConfig,
-    PrintSpeedRequest, ProjectFileRequest, PromptSoundRequest, PushAllRequest, SkipObjectsRequest,
-    SlicedFor, StandardControlRequest, UiopRequest, resolve_rack_nozzle_mapping,
+    PrintSpeedRequest, ProjectFileRequest, PromptSoundRequest, PushAllRequest,
+    SetExtrusionLengthRequest, SkipObjectsRequest, SlicedFor, StandardControlRequest, UiopRequest,
+    resolve_rack_nozzle_mapping,
 };

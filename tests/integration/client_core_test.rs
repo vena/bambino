@@ -791,3 +791,214 @@ async fn test_extrude_refuses_cold_nozzle() {
 
     broker_task.await.expect("Broker task panicked");
 }
+
+// ============================================================================
+// extrude on "np" firmware: set_extrusion_length selected by `is_enable_np` alone
+// ============================================================================
+
+const NP_PROBE_FRAME: &[u8] =
+    br#"{"print":{"command":"push_status","cfg":"0","fun":"0","aux":"0","stat":"0"}}"#;
+
+#[tokio::test]
+async fn test_extrude_np_sends_set_extrusion_length() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports.publish(&mut server_stream, NP_PROBE_FRAME).await;
+            let default = read_publish_payload(&mut server_stream).await;
+            assert_eq!(default["print"]["command"], "set_extrusion_length");
+            assert_eq!(default["print"]["extruder_index"], 0);
+            assert_eq!(default["print"]["length"], 10);
+            assert!(default["print"]["sequence_id"].is_string());
+            assert!(default["print"].get("param").is_none());
+            let retract = read_publish_payload(&mut server_stream).await;
+            assert_eq!(retract["print"]["command"], "set_extrusion_length");
+            assert_eq!(retract["print"]["length"], -10);
+            // Truncation toward zero; the feedrate is validated but not sent.
+            let fractional = read_publish_payload(&mut server_stream).await;
+            assert_eq!(fractional["print"]["length"], 10);
+            assert!(fractional["print"].get("feedrate").is_none());
+            let negative = read_publish_payload(&mut server_stream).await;
+            assert_eq!(negative["print"]["length"], -1);
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("np report");
+    client.extrude(None, None).await.expect("default extrude");
+    client
+        .extrude(Some(-10.0), Some(900))
+        .await
+        .expect("retract");
+    client
+        .extrude(Some(10.7), Some(600))
+        .await
+        .expect("fractional length");
+    // A feedrate above the model cap is still refused on the np path.
+    assert!(matches!(
+        client.extrude(Some(5.0), Some(1801)).await,
+        Err(Error::ModelMismatch(_))
+    ));
+    client
+        .extrude(Some(-1.9), None)
+        .await
+        .expect("truncates to -1");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_np_refuses_sub_millimetre_length() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports.publish(&mut server_stream, NP_PROBE_FRAME).await;
+            // The first publish is the valid call: the refused ones published nothing.
+            let sent = read_publish_payload(&mut server_stream).await;
+            assert_eq!(sent["print"]["command"], "set_extrusion_length");
+            assert_eq!(sent["print"]["length"], 1);
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("np report");
+    for length in [0.5, -0.5, 0.99] {
+        assert!(
+            matches!(
+                client.extrude(Some(length), None).await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "length {length}"
+        );
+    }
+    client.extrude(Some(1.0), None).await.expect("1 mm");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_np_addresses_the_active_extruder() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports.publish(&mut server_stream, NP_PROBE_FRAME).await;
+            // `state` 530 = 0x212: two extruders, active index 1.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"device":{"extruder":{"state":530}}}"#,
+                )
+                .await;
+            let sent = read_publish_payload(&mut server_stream).await;
+            assert_eq!(sent["print"]["command"], "set_extrusion_length");
+            assert_eq!(sent["print"]["extruder_index"], 1);
+            assert_eq!(sent["print"]["length"], 10);
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("np report");
+    client.poll_telemetry().await.expect("extruder report");
+    client.extrude(None, None).await.expect("extrude");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_np_refuses_cold_nozzle() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","cfg":"0","fun":"0","aux":"0","stat":"0","nozzle_temper":169.0}}"#,
+                )
+                .await;
+            reports
+                .publish(&mut server_stream, br#"{"print":{"nozzle_temper":170.0}}"#)
+                .await;
+            let sent = read_publish_payload(&mut server_stream).await;
+            assert_eq!(sent["print"]["command"], "set_extrusion_length");
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("cold np report");
+    assert!(matches!(
+        client.extrude(Some(2.0), None).await,
+        Err(Error::ModelMismatch(_))
+    ));
+    client.poll_telemetry().await.expect("hot report");
+    client.extrude(Some(2.0), None).await.expect("170 degrees");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_without_np_probe_sends_gcode() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // A push_status frame without the probe.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","nozzle_temper":200.0}}"#,
+                )
+                .await;
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E10.00 F900\n"
+            );
+            // `flag3` bit 9 is `is_enable_ams_np`, which selects RFID scanning but not extrusion.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","flag3":512}}"#,
+                )
+                .await;
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E-0.50 F900\n"
+            );
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("push_status");
+    client.extrude(None, None).await.expect("gcode extrude");
+    client.poll_telemetry().await.expect("flag3 report");
+    // The fractional length is not truncated on the G-code path.
+    client
+        .extrude(Some(-0.5), None)
+        .await
+        .expect("gcode extrude");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+#[tokio::test]
+async fn test_extrude_np_stays_sticky_across_partial_frames() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports.publish(&mut server_stream, NP_PROBE_FRAME).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"command":"push_status","nozzle_temper":200.0}}"#,
+                )
+                .await;
+            let sent = read_publish_payload(&mut server_stream).await;
+            assert_eq!(sent["print"]["command"], "set_extrusion_length");
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("np report");
+    client.poll_telemetry().await.expect("partial push_status");
+    client.extrude(None, None).await.expect("extrude");
+
+    broker_task.await.expect("Broker task panicked");
+}

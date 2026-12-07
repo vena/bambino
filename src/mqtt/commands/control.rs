@@ -373,3 +373,55 @@ impl PrintSpeedRequest {
         }
     }
 }
+
+/// Payload of [`SetExtrusionLengthRequest`].
+#[derive(Debug, Clone, Serialize)]
+pub struct SetExtrusionLengthPayload {
+    /// Wire command name, always `"set_extrusion_length"`.
+    pub command: &'static str,
+    /// Request sequence ID, serialized as a string on the wire.
+    pub sequence_id: ClampedTaskId,
+    /// Index of the extruder to feed, as BambuStudio's `GetCurrentExtder()->GetExtId()`.
+    pub extruder_index: i32,
+    /// Whole millimetres of filament; negative retracts. There is no feedrate field.
+    pub length: i32,
+}
+
+/// Feeds or retracts filament on the "np" firmware format (`set_extrusion_length`).
+///
+/// BambuStudio's `MachineObject::command_extruder_control` (`DeviceManager.cpp`) sends it
+/// instead of G-code when `is_enable_np` is set. Single-source, never probed on hardware, and
+/// Studio parses no reply, so the command is not ack-correlated and the handle settles on
+/// publish.
+pub type SetExtrusionLengthRequest = super::Print<SetExtrusionLengthPayload>;
+
+impl SetExtrusionLengthRequest {
+    /// Wire command name.
+    pub const COMMAND: &'static str = "set_extrusion_length";
+
+    /// Builds a `set_extrusion_length` request.
+    pub fn new(extruder_index: i32, length: i32, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        Self {
+            print: SetExtrusionLengthPayload {
+                command: Self::COMMAND,
+                sequence_id: sequence_id.into(),
+                extruder_index,
+                length,
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_set_extrusion_length_json() {
+        let json = serde_json::to_vec(&SetExtrusionLengthRequest::new(1, -10, 7_u64)).unwrap();
+        assert_eq!(
+            core::str::from_utf8(&json).unwrap(),
+            r#"{"print":{"command":"set_extrusion_length","sequence_id":"7","extruder_index":1,"length":-10}}"#
+        );
+    }
+}
