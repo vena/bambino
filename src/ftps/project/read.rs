@@ -15,14 +15,20 @@
 //! maps the spelling, and a plate the file doesn't say anything known about has no bed type.
 
 #[cfg(not(feature = "std"))]
+use alloc::borrow::Cow;
+#[cfg(not(feature = "std"))]
 use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::ops::Range;
+#[cfg(feature = "std")]
+use std::borrow::Cow;
 
 use serde::Deserialize;
 
+use super::arena::Arena;
 use super::slice_info::parse_plate_bed_overrides;
 use super::{PlateFilaments, parse_slice_info, parse_sliced_for, violation};
 use crate::error::Error;
@@ -247,19 +253,24 @@ impl ProjectReadOptions {
     }
 }
 
-/// The raw members one read kept, before they are parsed.
+/// Where a kept member sits in the read's arena.
+pub(crate) type Span = Range<usize>;
+
+/// The members one read kept, as places in its arena, before they are parsed.
 #[derive(Debug, Default)]
 pub(crate) struct ProjectParts {
     /// The plates with G-code in archive order; `Some` when the read wanted them.
     pub(crate) gcode_plates: Option<Vec<u32>>,
     /// `Metadata/slice_info.config`, inflated.
-    pub(crate) slice_info: Option<Vec<u8>>,
+    pub(crate) slice_info: Option<Span>,
     /// `Metadata/model_settings.config`, inflated.
-    pub(crate) model_settings: Option<Vec<u8>>,
+    pub(crate) model_settings: Option<Span>,
     /// `Metadata/project_settings.config`, inflated.
-    pub(crate) project_settings: Option<Vec<u8>>,
+    pub(crate) project_settings: Option<Span>,
     /// The images kept.
-    pub(crate) images: Vec<(u32, ImageKind, Vec<u8>)>,
+    pub(crate) images: Vec<(u32, ImageKind, Span)>,
+    /// How many bytes of the arena the kept members fill; the next member starts here.
+    pub(crate) used: usize,
 }
 
 impl ProjectParts {
@@ -271,12 +282,40 @@ impl ProjectParts {
         }
     }
 
-    /// The image of `kind` for `plate`, if it was kept.
-    pub(crate) fn image(&self, plate: u32, kind: ImageKind) -> Option<&[u8]> {
+    /// Where the image of `kind` for `plate` was kept, if it was.
+    pub(crate) fn image(&self, plate: u32, kind: ImageKind) -> Option<&Span> {
         self.images
             .iter()
             .find(|(p, k, _)| *p == plate && *k == kind)
-            .map(|(_, _, bytes)| bytes.as_slice())
+            .map(|(_, _, span)| span)
+    }
+
+    /// Copies `bytes`, a member that arrived whole, into `arena` after what is kept, and returns where it landed.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] naming `member` and its size when the arena has no room left.
+    pub(crate) fn keep<'b, A: Arena<'b>>(
+        &mut self,
+        arena: &mut A,
+        member: &str,
+        bytes: &[u8],
+    ) -> Result<Span, Error> {
+        let start = self.used;
+        let end = start.saturating_add(bytes.len());
+        arena.ensure(end, end).map_err(|_| {
+            Error::InvalidArgument(
+                format!(
+                    "{member} is {} bytes, but only {} bytes of the buffer are left",
+                    bytes.len(),
+                    arena.limit().saturating_sub(start)
+                )
+                .into(),
+            )
+        })?;
+        arena.bytes_mut()[start..end].copy_from_slice(bytes);
+        self.used = end;
+        Ok(start..end)
     }
 }
 
@@ -297,47 +336,54 @@ struct ProjectSettings {
 
 /// What one read of a `.3mf` returned: the parts [`ProjectReadOptions`] asked for.
 ///
-/// Owned, so it outlives the read. A part that wasn't asked for is simply absent (`None`, or
-/// an error from the method that needs it).
+/// Borrows the buffer the read was given, which holds every member the read kept
+/// (`slice_info.config`, the bed-type configs and the images, one after another); a part that
+/// wasn't asked for is simply absent (`None`, or an error from the method that needs it).
+/// [`into_owned`](Self::into_owned) copies what is kept out of the buffer so the result outlives it.
 #[derive(Debug, Clone, Default, PartialEq)]
-pub struct ProjectRead {
-    /// The plates the file holds G-code for, in archive order; `Some` when
-    /// [`gcode_plates`](ProjectReadOptions::gcode_plates) was asked for, and then possibly empty.
+pub struct ProjectRead<'b> {
+    /// The plates the file holds G-code for, in archive order.
+    ///
+    /// `Some` when [`gcode_plates`](ProjectReadOptions::gcode_plates) was asked for, and then
+    /// possibly empty.
     ///
     /// Exactly one plate is the plate a print of this file runs; with several the file can't say
     /// which (`.claude/rules/job-plate-resolution.md`).
     pub gcode_plates: Option<Vec<u32>>,
-    slice_info: Option<String>,
+    data: Cow<'b, [u8]>,
+    slice_info: Option<Span>,
     beds: Option<BedTypes>,
-    images: Vec<(u32, ImageKind, Vec<u8>)>,
+    images: Vec<(u32, ImageKind, Span)>,
 }
 
-impl ProjectRead {
-    /// Builds the result from what the read kept.
+impl<'b> ProjectRead<'b> {
+    /// Builds the result from what the read kept in `arena`.
     ///
     /// # Errors
     ///
     /// [`Error::ProtocolViolation`] for a `slice_info.config` that isn't UTF-8.
-    pub(crate) fn from_parts(
+    pub(crate) fn from_parts<A: Arena<'b>>(
         options: &ProjectReadOptions,
         parts: ProjectParts,
+        arena: A,
     ) -> Result<Self, Error> {
-        let slice_info = parts
-            .slice_info
-            .map(String::from_utf8)
-            .transpose()
-            .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
+        let data = arena.into_bytes(parts.used);
+        if let Some(span) = &parts.slice_info {
+            core::str::from_utf8(&data[span.clone()])
+                .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
+        }
         let beds = options.bed_types.then(|| {
             resolve_bed_types(
-                parts.model_settings.as_deref(),
-                parts.project_settings.as_deref(),
+                parts.model_settings.map(|span| &data[span]),
+                parts.project_settings.map(|span| &data[span]),
             )
         });
         Ok(Self {
             gcode_plates: parts.gcode_plates,
-            slice_info,
+            slice_info: parts.slice_info,
             beds,
             images: parts.images,
+            data,
         })
     }
 
@@ -346,12 +392,28 @@ impl ProjectRead {
         Self::default()
     }
 
+    /// The same result with what it kept copied out of the buffer, for a caller that keeps it past the buffer's life.
+    ///
+    /// Copies every member the read kept, the bed-type configs included.
+    #[must_use]
+    pub fn into_owned(self) -> ProjectRead<'static> {
+        ProjectRead {
+            gcode_plates: self.gcode_plates,
+            data: Cow::Owned(self.data.into_owned()),
+            slice_info: self.slice_info,
+            beds: self.beds,
+            images: self.images,
+        }
+    }
+
     /// The text of `Metadata/slice_info.config`, or `None` when [`slice_info`](ProjectReadOptions::slice_info) wasn't asked for.
     ///
     /// What [`parse_slice_info`] and [`parse_sliced_for`] take.
     #[must_use]
     pub fn slice_info_text(&self) -> Option<&str> {
-        self.slice_info.as_deref()
+        let span = self.slice_info.clone()?;
+        // Checked as UTF-8 when the result was built.
+        core::str::from_utf8(&self.data[span]).ok()
     }
 
     /// Plate `plate`'s filaments, from `slice_info.config` ([`parse_slice_info`]).
@@ -379,7 +441,7 @@ impl ProjectRead {
     }
 
     fn slice_info_asked(&self) -> Result<&str, Error> {
-        self.slice_info.as_deref().ok_or_else(|| {
+        self.slice_info_text().ok_or_else(|| {
             Error::InvalidArgument(
                 "slice_info.config was not part of this read: ask for it with \
                  ProjectReadOptions::slice_info"
@@ -412,28 +474,38 @@ impl ProjectRead {
         self.images
             .iter()
             .find(|(p, k, _)| *p == plate && *k == kind)
-            .map(|(_, _, bytes)| bytes.as_slice())
+            .map(|(_, _, span)| &self.data[span.clone()])
     }
 
     /// Every image kept, as `(plate, kind, bytes)`, in the order the file holds them.
     pub fn images(&self) -> impl Iterator<Item = (u32, ImageKind, &[u8])> {
         self.images
             .iter()
-            .map(|(plate, kind, bytes)| (*plate, *kind, bytes.as_slice()))
+            .map(|(plate, kind, span)| (*plate, *kind, &self.data[span.clone()]))
     }
 
-    /// Takes the `slice_info.config` text out of the result.
-    pub(crate) fn take_slice_info(&mut self) -> Option<String> {
-        self.slice_info.take()
+    /// The `slice_info.config` text, borrowed from the caller's buffer for the buffer's whole lifetime.
+    ///
+    /// `None` when it wasn't asked for, or the result owns its data.
+    pub(crate) fn borrowed_slice_info(&self) -> Option<&'b str> {
+        let Cow::Borrowed(data) = &self.data else {
+            return None;
+        };
+        core::str::from_utf8(&data[self.slice_info.clone()?]).ok()
     }
 
-    /// Takes the image of `kind` for `plate` out of the result.
-    pub(crate) fn take_image(&mut self, plate: u32, kind: ImageKind) -> Option<Vec<u8>> {
-        let at = self
+    /// The image of `kind` for `plate`, borrowed from the caller's buffer for the buffer's whole lifetime.
+    ///
+    /// `None` when there is no such image, or the result owns its data.
+    pub(crate) fn borrowed_image(&self, plate: u32, kind: ImageKind) -> Option<&'b [u8]> {
+        let Cow::Borrowed(data) = &self.data else {
+            return None;
+        };
+        let (_, _, span) = self
             .images
             .iter()
-            .position(|(p, k, _)| *p == plate && *k == kind)?;
-        Some(self.images.swap_remove(at).2)
+            .find(|(p, k, _)| *p == plate && *k == kind)?;
+        Some(&data[span.clone()])
     }
 }
 
@@ -494,6 +566,7 @@ mod tests {
     #[cfg(not(feature = "std"))]
     use alloc::vec::Vec;
 
+    use super::super::arena::VecArena;
     use super::*;
 
     const MODEL_SETTINGS: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n  \
@@ -509,14 +582,15 @@ mod tests {
         <metadata key=\"bed_type\" value=\"Mystery Plate\"/>\n  </plate>\n</config>\n";
     const PROJECT_SETTINGS: &str = r#"{"curr_bed_type": "Cool Plate", "other": [1, {"x": 2}]}"#;
 
-    fn beds(model: Option<&str>, project: Option<&str>) -> ProjectRead {
+    fn beds(model: Option<&str>, project: Option<&str>) -> ProjectRead<'static> {
         let options = ProjectReadOptions::default().bed_types();
-        let parts = ProjectParts {
-            model_settings: model.map(|m| m.as_bytes().to_vec()),
-            project_settings: project.map(|p| p.as_bytes().to_vec()),
-            ..ProjectParts::new(&options)
-        };
-        ProjectRead::from_parts(&options, parts).unwrap()
+        let mut parts = ProjectParts::new(&options);
+        let mut arena = VecArena::unbounded();
+        parts.model_settings =
+            model.map(|m| parts.keep(&mut arena, "model", m.as_bytes()).unwrap());
+        parts.project_settings =
+            project.map(|p| parts.keep(&mut arena, "project", p.as_bytes()).unwrap());
+        ProjectRead::from_parts(&options, parts, arena).unwrap()
     }
 
     #[test]
@@ -559,7 +633,9 @@ mod tests {
     #[test]
     fn test_bed_type_without_asking_is_none() {
         let options = ProjectReadOptions::default().gcode_plates();
-        let read = ProjectRead::from_parts(&options, ProjectParts::new(&options)).unwrap();
+        let read =
+            ProjectRead::from_parts(&options, ProjectParts::new(&options), VecArena::unbounded())
+                .unwrap();
         assert_eq!(read.bed_type(1), None);
         assert!(matches!(read.sliced_for(), Err(Error::InvalidArgument(_))));
         assert_eq!(read.gcode_plates, Some(Vec::new()));

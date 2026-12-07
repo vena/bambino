@@ -160,9 +160,11 @@ pub struct FilamentMatch {
 /// The mapping [`derive_ams_mapping`] found and what each filament matched.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AmsMappingResult {
-    /// The `ams_mapping2` array: one entry per project filament index up to the highest the
-    /// plate uses, [`AmsMapping2Entry::UNMAPPED`] for an index the plate doesn't use and for a
-    /// filament nothing matched. Read it with [`mapping2`](Self::mapping2); send the result with
+    /// The `ams_mapping2` array, one entry per project filament index.
+    ///
+    /// It runs up to the highest index the plate uses, and holds [`AmsMapping2Entry::UNMAPPED`]
+    /// for an index the plate doesn't use and for a filament nothing matched. Read it with
+    /// [`mapping2`](Self::mapping2); send the result with
     /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
     mapping2: Vec<AmsMapping2Entry>,
     /// One record per filament given, in the order given.
@@ -170,7 +172,9 @@ pub struct AmsMappingResult {
 }
 
 impl AmsMappingResult {
-    /// The `ams_mapping2` array, for display or serialising; send it with
+    /// The `ams_mapping2` array, for display or serialising.
+    ///
+    /// To send it, pass the whole result to
     /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
     #[must_use]
     pub fn mapping2(&self) -> &[AmsMapping2Entry] {

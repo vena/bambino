@@ -22,9 +22,11 @@
 //! `slice_info.config`, the bed types and plate images together
 //! ([`PrinterClient::read_project`](crate::client::PrinterClient::read_project)).
 
+mod arena;
 mod read;
 mod slice_info;
 
+pub(crate) use arena::{Arena, OutputFull, SliceArena, VecArena};
 pub(crate) use read::ProjectParts;
 pub use read::{ImageKind, ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions};
 pub(crate) use slice_info::{

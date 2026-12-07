@@ -7,20 +7,30 @@
 //! the file: it parses ZIP **local** file headers as they pass (the central directory sits after
 //! the members and isn't needed), skips every member's data except the ones a
 //! [`ProjectReadOptions`] asks for, and keeps those (a stored member copied, a deflated one
-//! inflated with `miniz_oxide`'s non-wrapping core) each in its own capped buffer.
+//! inflated with `miniz_oxide`'s non-wrapping core) one after another into an [`Arena`]: a slice
+//! the caller owns, or a `Vec` that grows to what the members need.
 //!
 //! One pass serves every part of a read: the plates that hold G-code (from the names of the
-//! `Metadata/plate_<N>.gcode.md5` entries as they pass, complete at the first
-//! `Metadata/plate_<N>.gcode`), `slice_info.config`, the two bed-type members, and plate images.
-//! The stream is [`Flow::Done`] once every wanted part is **settled**: captured, or known
-//! absent. Items in the file's front (the images, the G-code list) are known absent when the
-//! first G-code entry starts, because the slicers write them before it; every other part is
-//! known absent only at the central directory.
+//! `Metadata/plate_<N>.gcode.md5` entries as they pass), `slice_info.config`, the two bed-type
+//! members, and plate images. The stream is [`Flow::Done`] once every wanted part is
+//! **settled**: captured, or known absent. The slicers write the front of the file in a fixed
+//! order (`[Content_Types].xml`, the images, `plate_<N>.json`, then the model or G-code), so
+//! the parts in the front are known absent early:
+//!
+//! - **Images** at the first entry that is neither in `Metadata/` nor the leading
+//!   `[Content_Types].xml` (`3D/3dmodel.model`, in an unsliced project), at the first plate
+//!   G-code, or at the central directory. An image-only read of a project with no G-code stops
+//!   before its meshes, which can be tens of MB.
+//! - **The G-code list** at the first `Metadata/plate_<N>.gcode` or the central directory. A
+//!   file with no G-code never settles it before the end, so a read of that list alone runs to
+//!   the end of such a file.
+//!
+//! Every other part is known absent only at the central directory.
 //!
 //! Peak memory is the caller's chunk, the parser's fixed state (a header, a bounded entry name,
 //! 64 bytes of extra field, a 28-byte scan window and a descriptor), the inflater, and the
-//! member being kept. An entry whose name is longer than [`NAME_KEEP`] is skipped: nothing wanted
-//! has a name that long.
+//! arena. An entry whose name is longer than [`NAME_KEEP`] is skipped: nothing wanted has a name
+//! that long.
 //!
 //! **Skipping a member.** Both slicers set general-purpose flag bit 3 on every entry
 //! (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]), so a local header carries
@@ -38,8 +48,6 @@
 use alloc::boxed::Box;
 #[cfg(not(feature = "std"))]
 use alloc::format;
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
 
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
@@ -51,11 +59,11 @@ use super::{
 };
 use crate::error::Error;
 use crate::ftps::project::{
-    ImageKind, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX, PlateSelection, ProjectParts,
-    ProjectReadOptions, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG, ZIP_FLAG_DATA_DESCRIPTOR,
-    ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG, ZIP_METHOD_DEFLATE,
-    ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, find_extra, le_u16, le_u32,
-    le_u64, plate_of, violation,
+    Arena, ImageKind, OutputFull, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX, PlateSelection,
+    ProjectParts, ProjectReadOptions, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
+    ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG,
+    ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, find_extra,
+    le_u16, le_u32, le_u64, plate_of, violation,
 };
 
 /// How much of a local header's extra field is kept, to find the Zip64 record in.
@@ -69,8 +77,10 @@ const DESCRIPTOR_MAX: usize = 24;
 /// The longest descriptor with its signature (24) plus the next header's signature (4), less the
 /// one byte a candidate needs to exist.
 const SCAN_HOLD: usize = DESCRIPTOR_MAX + 4;
-/// How far a [`CappedVec`] grows when the member's size isn't known up front.
-const OUTPUT_GROW_STEP: usize = 4096;
+/// The directory the slicers keep a front section's members in.
+const METADATA_PREFIX: &[u8] = b"Metadata/";
+/// The member the slicers write first.
+const CONTENT_TYPES_NAME: &[u8] = b"[Content_Types].xml";
 
 /// The most each kind of kept member may inflate to.
 #[derive(Debug, Clone, Copy)]
@@ -89,63 +99,6 @@ impl Default for MemberCaps {
             project_settings: PROJECT_SETTINGS_MAX_BYTES,
             image: PROJECT_IMAGE_MAX_BYTES,
         }
-    }
-}
-
-/// The output has no room for more of the member.
-struct OutputFull;
-
-/// An output that grows to the member's real size, up to a cap.
-///
-/// The inflater uses the output as its own history, so the member stays contiguous in it.
-struct CappedVec {
-    vec: Vec<u8>,
-    cap: usize,
-}
-
-impl CappedVec {
-    /// An empty output that refuses a member larger than `cap` bytes.
-    fn new(cap: usize) -> Self {
-        Self {
-            vec: Vec::new(),
-            cap,
-        }
-    }
-
-    /// The most bytes this output can ever hold.
-    fn capacity(&self) -> usize {
-        self.cap
-    }
-
-    /// Prepares for a member that declares it inflates to exactly `len` bytes.
-    fn expect_len(&mut self, len: usize) {
-        if self.vec.len() < len {
-            self.vec.reserve_exact(len - self.vec.len());
-            self.vec.resize(len, 0);
-        }
-    }
-
-    /// Makes [`bytes_mut`](Self::bytes_mut) at least `end` bytes long, or says it can't.
-    fn room(&mut self, end: usize) -> Result<(), OutputFull> {
-        if end > self.cap {
-            return Err(OutputFull);
-        }
-        if self.vec.len() < end {
-            let len = end.max(self.vec.len() + OUTPUT_GROW_STEP).min(self.cap);
-            self.vec.reserve_exact(len - self.vec.len());
-            self.vec.resize(len, 0);
-        }
-        Ok(())
-    }
-
-    /// The buffer the member is written into.
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        &mut self.vec
-    }
-
-    /// Gives the buffer back, whose length is at least what was written.
-    fn into_vec(self) -> Vec<u8> {
-        self.vec
     }
 }
 
@@ -220,10 +173,13 @@ struct Scan {
 /// Feed every chunk to [`feed`](Self::feed) (or [`sink`](Self::sink) for a download's callback)
 /// until it says [`Flow::Done`]; if the transfer ends first, call [`finish`](Self::finish) for
 /// the verdict.
-pub(crate) struct ProjectStream {
+pub(crate) struct ProjectStream<A> {
     options: ProjectReadOptions,
     caps: MemberCaps,
-    out: CappedVec,
+    arena: A,
+    /// The most the member being kept may inflate to, by its kind.
+    member_cap: usize,
+    /// How much of the member being kept is written, counted from where it starts (`parts.used`).
     out_pos: usize,
     out_crc: u32,
     state: State,
@@ -236,23 +192,28 @@ pub(crate) struct ProjectStream {
     in_total: u64,
     scan: Scan,
     desc: [u8; DESCRIPTOR_MAX],
-    /// Whether the first `Metadata/plate_<N>.gcode` has started: the front section is over.
+    /// Whether the first `Metadata/plate_<N>.gcode` has started: the G-code list is complete.
     front_ended: bool,
+    /// Whether the images are settled: the front section's images are all behind us.
+    images_settled: bool,
+    /// Whether the next entry is the archive's first.
+    first_entry: bool,
     parts: ProjectParts,
 }
 
-impl ProjectStream {
-    /// A stream that keeps what `options` asks for, each kind of member up to its default cap.
-    pub(crate) fn new(options: &ProjectReadOptions) -> Self {
-        Self::with_caps(options, MemberCaps::default())
+impl<'b, A: Arena<'b>> ProjectStream<A> {
+    /// A stream that keeps what `options` asks for in `arena`, each kind of member up to its default cap.
+    pub(crate) fn new(options: &ProjectReadOptions, arena: A) -> Self {
+        Self::with_caps(options, MemberCaps::default(), arena)
     }
 
     /// A stream with its own member caps.
-    pub(crate) fn with_caps(options: &ProjectReadOptions, caps: MemberCaps) -> Self {
+    pub(crate) fn with_caps(options: &ProjectReadOptions, caps: MemberCaps, arena: A) -> Self {
         let mut stream = Self {
             options: options.clone(),
             caps,
-            out: CappedVec::new(0),
+            arena,
+            member_cap: 0,
             out_pos: 0,
             out_crc: 0,
             state: State::Fixed { have: 0 },
@@ -270,6 +231,8 @@ impl ProjectStream {
             },
             desc: [0; DESCRIPTOR_MAX],
             front_ended: false,
+            images_settled: false,
+            first_entry: true,
             parts: ProjectParts::new(options),
         };
         if stream.settled() {
@@ -283,7 +246,7 @@ impl ProjectStream {
         matches!(self.state, State::Done)
     }
 
-    /// Ends the stream after a transfer that ran to its end, giving what it kept.
+    /// Ends the stream after a transfer that ran to its end or was stopped, giving what it kept and the arena it kept it in.
     ///
     /// # Errors
     ///
@@ -291,13 +254,13 @@ impl ProjectStream {
     ///   `slice_info.config` the read asked for.
     /// - [`Error::ProtocolViolation`] when the bytes stopped inside an entry, or before the
     ///   central directory.
-    pub(crate) fn finish(self) -> Result<ProjectParts, Error> {
+    pub(crate) fn finish(self) -> Result<(ProjectParts, A), Error> {
         match self.state {
-            State::Done => Ok(self.parts),
+            State::Done => Ok((self.parts, self.arena)),
             State::Absent if self.options.slice_info && self.parts.slice_info.is_none() => {
                 Err(no_slice_info())
             }
-            State::Absent => Ok(self.parts),
+            State::Absent => Ok((self.parts, self.arena)),
             _ => Err(violation(
                 "the .3mf ended before its central directory: truncated or not a ZIP archive",
             )),
@@ -325,7 +288,7 @@ impl ProjectStream {
             && (!options.bed_types
                 || (parts.model_settings.is_some() && parts.project_settings.is_some()))
             && options.images.as_ref().is_none_or(|(plates, kinds)| {
-                self.front_ended
+                self.images_settled
                     || match plates {
                         PlateSelection::All => false,
                         PlateSelection::Only(only) => only.iter().all(|&plate| {
@@ -483,18 +446,35 @@ impl ProjectStream {
         };
     }
 
-    /// The name is whole: note a plate G-code entry, and decide whether the read keeps the entry.
+    /// The name is whole: note what it settles, and decide whether the read keeps the entry.
     ///
     /// The G-code list is the `.gcode.md5` names before the first `.gcode` (both slicers write
     /// them in one loop before any G-code, `_save_model_to_file`), as `walk_gcode_plates` reads
-    /// it. The first `.gcode` ends the front section, which settles the list and the images.
+    /// it. The first `.gcode` completes the list and settles the images too. The images are also
+    /// settled by the first entry outside the front section: neither in `Metadata/` nor the
+    /// leading `[Content_Types].xml`, as `walk_front` ends it.
     fn classify(&mut self) {
         self.entry.slot = None;
+        let first = core::mem::replace(&mut self.first_entry, false);
+        let name_buf = self.name;
+        let seen = &name_buf[..self.entry.name_len.min(NAME_KEEP)];
+        if !self.images_settled {
+            let in_front = seen.starts_with(METADATA_PREFIX)
+                || (first
+                    && self.entry.name_len == CONTENT_TYPES_NAME.len()
+                    && seen == CONTENT_TYPES_NAME);
+            if !in_front {
+                self.images_settled = true;
+                if self.settled() {
+                    self.state = State::Done;
+                    return;
+                }
+            }
+        }
         if self.entry.name_len > NAME_KEEP {
             return;
         }
-        let name_buf = self.name;
-        let name = &name_buf[..self.entry.name_len];
+        let name = seen;
         if !self.front_ended {
             if let Some(plate) = plate_of(name, PLATE_GCODE_MD5_SUFFIX) {
                 if let Some(plates) = self.parts.gcode_plates.as_mut() {
@@ -502,6 +482,7 @@ impl ProjectStream {
                 }
             } else if plate_of(name, PLATE_GCODE_SUFFIX).is_some() {
                 self.front_ended = true;
+                self.images_settled = true;
                 if self.settled() {
                     self.state = State::Done;
                     return;
@@ -591,17 +572,21 @@ impl ProjectStream {
         if entry.flags & ZIP_FLAG_ENCRYPTED != 0 {
             return Err(member_violation(self.member(), "is encrypted"));
         }
-        self.out = CappedVec::new(self.cap_of(slot));
+        self.member_cap = self.cap_of(slot);
         self.out_pos = 0;
         self.out_crc = 0;
         self.in_total = 0;
         self.inflater = None;
         if !self.entry.descriptor {
             let size = self.entry.uncompressed_size;
-            if usize::try_from(size).map_or(true, |s| s > self.out.capacity()) {
-                return Err(too_large(self.member(), self.out.capacity(), Some(size)));
+            if usize::try_from(size).map_or(true, |s| s > self.out_capacity()) {
+                return Err(too_large(self.member(), self.out_capacity(), Some(size)));
             }
-            self.out.expect_len(size as usize);
+            let end = self.parts.used + size as usize;
+            // Within `out_capacity`, so the arena has the room.
+            self.arena
+                .ensure(end, end)
+                .map_err(|OutputFull| too_large(self.member(), self.out_capacity(), Some(size)))?;
         }
         let entry = &self.entry;
         match entry.method {
@@ -638,12 +623,38 @@ impl ProjectStream {
             return Ok(());
         }
         let end = self.out_pos + bytes.len();
-        self.out.room(end).map_err(|OutputFull| {
-            too_large(self.member(), self.out.capacity(), self.known_size())
+        self.room(end).map_err(|OutputFull| {
+            too_large(self.member(), self.out_capacity(), self.known_size())
         })?;
-        self.out.bytes_mut()[self.out_pos..end].copy_from_slice(bytes);
+        let pos = self.out_pos;
+        self.out_bytes()[pos..end].copy_from_slice(bytes);
         self.out_pos = end;
         Ok(())
+    }
+
+    /// The most the member being kept can hold: its cap, or what is left of the arena.
+    fn out_capacity(&self) -> usize {
+        self.member_cap
+            .min(self.arena.limit().saturating_sub(self.parts.used))
+    }
+
+    /// Makes the member's output at least `end` bytes long, or says it can't be.
+    fn room(&mut self, end: usize) -> Result<(), OutputFull> {
+        if end > self.member_cap {
+            return Err(OutputFull);
+        }
+        let start = self.parts.used;
+        self.arena.ensure(start + end, start + self.member_cap)
+    }
+
+    /// The member being kept's output: the arena after the members kept so far, up to its cap.
+    ///
+    /// The inflater uses it as its own history, so the member stays contiguous.
+    fn out_bytes(&mut self) -> &mut [u8] {
+        let (start, cap) = (self.parts.used, self.member_cap);
+        let bytes = &mut self.arena.bytes_mut()[start..];
+        let len = bytes.len().min(cap);
+        &mut bytes[..len]
     }
 
     /// The member's inflated size when its header gave one.
@@ -653,15 +664,14 @@ impl ProjectStream {
 
     /// The kept member is complete and checked: file it, and go on to the next entry unless every wanted part is settled.
     fn member_done(&mut self) {
-        let out = core::mem::replace(&mut self.out, CappedVec::new(0));
-        let mut bytes = out.into_vec();
-        bytes.truncate(self.out_pos);
+        let span = self.parts.used..self.parts.used + self.out_pos;
+        self.parts.used = span.end;
         self.out_pos = 0;
         match self.entry.slot.take() {
-            Some(Slot::SliceInfo) => self.parts.slice_info = Some(bytes),
-            Some(Slot::ModelSettings) => self.parts.model_settings = Some(bytes),
-            Some(Slot::ProjectSettings) => self.parts.project_settings = Some(bytes),
-            Some(Slot::Image(kind, plate)) => self.parts.images.push((plate, kind, bytes)),
+            Some(Slot::SliceInfo) => self.parts.slice_info = Some(span),
+            Some(Slot::ModelSettings) => self.parts.model_settings = Some(span),
+            Some(Slot::ProjectSettings) => self.parts.project_settings = Some(span),
+            Some(Slot::Image(kind, plate)) => self.parts.images.push((plate, kind, span)),
             None => {}
         }
         self.state = if self.settled() {
@@ -673,7 +683,8 @@ impl ProjectStream {
 
     /// Checks a stored kept member of known size once all of it has passed.
     fn stored_done(&mut self) -> Result<(), Error> {
-        if crc32(&self.out.bytes_mut()[..self.out_pos]) != self.entry.crc {
+        let pos = self.out_pos;
+        if crc32(&self.out_bytes()[..pos]) != self.entry.crc {
             return Err(member_violation(self.member(), "fails its CRC-32"));
         }
         self.member_done();
@@ -687,11 +698,12 @@ impl ProjectStream {
         let mut inflater = self.inflater.take().unwrap_or_default();
         let mut used_total = 0;
         loop {
+            let out_pos = self.out_pos;
             let (status, used, wrote) = decompress(
                 &mut inflater,
                 &data[used_total..],
-                self.out.bytes_mut(),
-                self.out_pos,
+                self.out_bytes(),
+                out_pos,
                 FLAGS,
             );
             used_total += used;
@@ -708,14 +720,14 @@ impl ProjectStream {
                 // exactly fits: with no input left that case waits for the next chunk, and
                 // anything still pending shows as unconsumed input then.
                 TINFLStatus::HasMoreOutput => {
-                    if self.out.room(self.out_pos + 1).is_err() {
+                    if self.room(self.out_pos + 1).is_err() {
                         if used_total == data.len() {
                             self.inflater = Some(inflater);
                             return Ok((used_total, false));
                         }
                         return Err(too_large(
                             self.member(),
-                            self.out.capacity(),
+                            self.out_capacity(),
                             self.known_size(),
                         ));
                     }
@@ -727,7 +739,8 @@ impl ProjectStream {
 
     /// The deflate stream ended: check it against the header, or wait for the descriptor.
     fn inflate_done(&mut self) -> Result<(), Error> {
-        self.out_crc = crc32(&self.out.bytes_mut()[..self.out_pos]);
+        let pos = self.out_pos;
+        self.out_crc = crc32(&self.out_bytes()[..pos]);
         if self.entry.descriptor {
             self.state = State::Descriptor { have: 0 };
             return Ok(());
@@ -847,7 +860,8 @@ impl ProjectStream {
         if kept {
             let crc =
                 u32::from_le_bytes([at(crc_at), at(crc_at + 1), at(crc_at + 2), at(crc_at + 3)]);
-            if crc32(&self.out.bytes_mut()[..self.out_pos]) != crc {
+            let pos = self.out_pos;
+            if crc32(&self.out_bytes()[..pos]) != crc {
                 return Err(member_violation(
                     self.member(),
                     "disagrees with its data descriptor (CRC-32 or size)",
@@ -907,7 +921,7 @@ fn descriptor_at(
     None
 }
 
-/// The error for a member that doesn't fit its cap.
+/// The error for a member that doesn't fit its cap or what is left of the arena.
 fn too_large(member: &str, capacity: usize, needed: Option<u64>) -> Error {
     match needed {
         Some(needed) => Error::InvalidArgument(

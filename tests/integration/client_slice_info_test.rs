@@ -32,6 +32,8 @@ use crate::common::mock_mqtt::{handle_mqtt_handshake, read_publish_payload};
 /// A P1S's own type id, and the A1's (the file of #657).
 const P1S_ID: &str = "C12";
 const A1_ID: &str = "N2S";
+/// The caller's buffer for a read: room for every member of the files below.
+const READ_BUFFER_BYTES: usize = 256 * 1024;
 
 fn slice_info(printer_model_id: &str) -> String {
     format!(
@@ -201,8 +203,9 @@ async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
     let read = ftps.session(list_then_stopped_retr(&file)).await;
     let listed = listed_file!(client);
 
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
     let text = client
-        .read_slice_info(&listed)
+        .read_slice_info(&listed, &mut buf)
         .await
         .expect("read_slice_info");
     assert_eq!(text, xml);
@@ -244,7 +247,9 @@ async fn test_read_slice_info_refuses_a_member_over_its_cap() {
     let read = ftps.session(list_then_stopped_retr(&file)).await;
     let listed = listed_file!(client);
 
-    let result = client.read_slice_info(&listed).await;
+    // Room for more than the cap, so it is the cap that refuses.
+    let mut buf = vec![0u8; 3 * 1024 * 1024];
+    let result = client.read_slice_info(&listed, &mut buf).await;
     assert!(
         matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/slice_info.config") && m.contains("2097152")),
         "{result:?}"
@@ -261,7 +266,7 @@ async fn test_read_project_with_nothing_asked_sends_nothing() {
     let read = ftps.session(list_then_stopped_retr(&file)).await;
     let listed = listed_file!(client);
     let result = client
-        .read_project(&listed, &ProjectReadOptions::default())
+        .read_project(&listed, &ProjectReadOptions::default(), &mut [])
         .await
         .expect("empty read");
     assert_eq!(result.gcode_plates, None);
@@ -288,7 +293,8 @@ async fn test_read_slice_info_of_a_file_without_the_member_keeps_the_session() {
         .await;
     let listed = listed_file!(client);
 
-    let result = client.read_slice_info(&listed).await;
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let result = client.read_slice_info(&listed, &mut buf).await;
     assert!(
         matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
         "{result:?}"
@@ -521,7 +527,11 @@ async fn test_read_print_dialog_reads_everything_in_one_retr() {
     let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
     let listed = listed_file!(client);
 
-    let read = client.read_print_dialog(&listed).await.expect("dialog");
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let read = client
+        .read_print_dialog(&listed, &mut buf)
+        .await
+        .expect("dialog");
 
     // The script holds one RETR and ends there: it finished, so the call made exactly one.
     session.await.expect("one RETR");
@@ -576,7 +586,11 @@ async fn test_read_project_for_plates_and_images_stops_in_the_front() {
     let options = ProjectReadOptions::default()
         .gcode_plates()
         .images(PlateSelection::All, ImageKinds::PLATE | ImageKinds::SMALL);
-    let read = client.read_project(&listed, &options).await.expect("read");
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let read = client
+        .read_project(&listed, &options, &mut buf)
+        .await
+        .expect("read");
 
     session.await.expect("one RETR");
     assert_eq!(read.gcode_plates, Some(vec![1, 2]));
@@ -603,8 +617,13 @@ async fn test_read_project_for_slice_info_stops_after_it() {
     let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
     let listed = listed_file!(client);
 
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
     let read = client
-        .read_project(&listed, &ProjectReadOptions::default().slice_info())
+        .read_project(
+            &listed,
+            &ProjectReadOptions::default().slice_info(),
+            &mut buf,
+        )
         .await
         .expect("read");
 
@@ -636,7 +655,11 @@ async fn test_read_print_dialog_without_the_bed_members_has_no_bed_type() {
         .await;
     let listed = listed_file!(client);
 
-    let read = client.read_print_dialog(&listed).await.expect("dialog");
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let read = client
+        .read_print_dialog(&listed, &mut buf)
+        .await
+        .expect("dialog");
 
     session.await.expect("session");
     assert_eq!(read.bed_type(1), None);
@@ -644,4 +667,90 @@ async fn test_read_print_dialog_without_the_bed_members_has_no_bed_type() {
     assert_eq!(read.gcode_plates, Some(vec![1, 2]));
     assert_eq!(read.sliced_for().unwrap().as_deref(), Some(P1S_ID));
     assert!(client.is_ftps_connected());
+}
+
+#[tokio::test]
+async fn test_read_project_images_of_a_file_with_no_gcode_stop_before_the_meshes() {
+    // An unsliced project: the front, the model, then a large mesh member and no G-code.
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &noise(500)].concat();
+    let mut file = Vec::new();
+    entry(&mut file, "[Content_Types].xml", true, b"<Types/>");
+    entry(&mut file, "Metadata/plate_1.png", false, &png);
+    entry(&mut file, "Metadata/plate_1.json", true, b"{}");
+    entry(&mut file, "3D/3dmodel.model", true, b"<model/>");
+    entry(
+        &mut file,
+        "3D/Objects/object_1.model",
+        false,
+        &noise(300_000),
+    );
+    file.extend_from_slice(b"PK\x01\x02");
+    file.extend_from_slice(&[0; 42]);
+    file.extend_from_slice(b"PK\x05\x06");
+    file.extend_from_slice(&[0; 18]);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, written) = dialog_session(&ftps, &file).await;
+    let listed = listed_file!(client);
+
+    let options = ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE);
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let read = client
+        .read_project(&listed, &options, &mut buf)
+        .await
+        .expect("read");
+
+    session.await.expect("one RETR");
+    assert_eq!(read.image(1, ImageKind::Plate), Some(png.as_slice()));
+    // The mesh is 300 KB: the read was cut at the model, long before it.
+    assert!(
+        written.load(Ordering::SeqCst) < 40_000,
+        "{}",
+        written.load(Ordering::SeqCst)
+    );
+    assert!(!client.is_ftps_connected());
+}
+
+#[tokio::test]
+async fn test_read_project_into_a_buffer_too_small_names_the_part_and_into_owned_outlives_it() {
+    let dialog = dialog_3mf(true);
+    // A buffer that holds the project settings (a few dozen bytes) but not plate 1's image.
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, _) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+    let mut small = vec![0u8; 1000];
+    let result = client
+        .read_project(
+            &listed,
+            &ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE),
+            &mut small,
+        )
+        .await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/plate_1.png")),
+        "{:?}",
+        result.map(|_| ())
+    );
+    drop(session);
+
+    // The same read into a big enough buffer, copied out of it.
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, _) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+    let owned = {
+        let mut buf = vec![0u8; READ_BUFFER_BYTES];
+        client
+            .read_print_dialog(&listed, &mut buf)
+            .await
+            .expect("dialog")
+            .into_owned()
+    };
+    session.await.expect("one RETR");
+    assert_eq!(
+        owned.image(2, ImageKind::Plate),
+        Some(dialog.plate_2.as_slice())
+    );
+    assert_eq!(owned.bed_type(2), Some(BedType::CoolPlate));
 }

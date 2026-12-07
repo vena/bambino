@@ -472,10 +472,17 @@ pub struct PrintJobConfig {
     pub(crate) external_spool_chosen: bool,
     /// The filament ids a [`with_ams_mapping_result`](Self::with_ams_mapping_result) mapping left unmatched.
     ///
-    /// `start_print` refuses a job while this is non-empty. Cleared by [`with_ams`](Self::with_ams),
-    /// [`with_ams_mapping2`](Self::with_ams_mapping2) and [`external_spool`](Self::external_spool),
-    /// which are the caller's own choice.
+    /// `start_print` refuses a job while this is non-empty and [`ams`](Self::ams) is still
+    /// the mapping in [`unmatched_mapping`](Self::unmatched_mapping). Cleared by
+    /// [`with_ams`](Self::with_ams), [`with_ams_mapping2`](Self::with_ams_mapping2) and
+    /// [`external_spool`](Self::external_spool), which are the caller's own choice.
     pub(crate) unmatched_filaments: Vec<u32>,
+    /// The mapping `unmatched_filaments` belongs to.
+    ///
+    /// `ams` is a public field, so a caller can replace the mapping after
+    /// `with_ams_mapping_result` without clearing `unmatched_filaments`; the unmatched refusal
+    /// applies only while `ams` is still `Structured` with exactly this mapping.
+    pub(crate) unmatched_mapping: Vec<AmsMapping2Entry>,
     /// Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`] or [`PrintJobConfig::with_nozzle_mapping`].
     ///
     /// Only consulted on a model whose quirks report [`has_nozzle_rack`].
@@ -504,9 +511,11 @@ pub struct PrintJobConfig {
 }
 
 impl PrintJobConfig {
-    /// Builds a job config with these defaults: bed leveling and flow calibration on,
-    /// **timelapse recording and first-layer inspection on**, vibration compensation off, no AMS
-    /// mapping, and the model's own nozzle-offset-calibration default.
+    /// Builds a job config for a file and plate, with the defaults below.
+    ///
+    /// Bed leveling and flow calibration are on, **timelapse recording and first-layer
+    /// inspection are on**, vibration compensation is off, there is no AMS mapping, and the
+    /// nozzle-offset calibration is the model's own default.
     ///
     /// For a file already on the printer, the three values a job needs besides its name and
     /// plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
@@ -545,6 +554,7 @@ impl PrintJobConfig {
             ams: None,
             external_spool_chosen: false,
             unmatched_filaments: Vec::new(),
+            unmatched_mapping: Vec::new(),
             nozzle_routing: None,
             pa_profile_shared_by_type: None,
             file_location: JobFileLocation::Card,
@@ -586,6 +596,7 @@ impl PrintJobConfig {
     pub fn external_spool(mut self) -> Self {
         self.ams = None;
         self.unmatched_filaments.clear();
+        self.unmatched_mapping.clear();
         self.external_spool_chosen = true;
         self
     }
@@ -603,6 +614,7 @@ impl PrintJobConfig {
     #[must_use]
     pub fn with_ams_mapping_result(mut self, result: AmsMappingResult) -> Self {
         self.unmatched_filaments = result.unmatched().map(|m| m.filament_id).collect();
+        self.unmatched_mapping = result.mapping2().to_vec();
         self.ams = Some(AmsSource::Structured(result.mapping2().to_vec()));
         self.external_spool_chosen = false;
         self
@@ -674,6 +686,7 @@ impl PrintJobConfig {
             |_| true,
         )));
         self.unmatched_filaments.clear();
+        self.unmatched_mapping.clear();
         self.external_spool_chosen = false;
         self
     }
@@ -681,16 +694,21 @@ impl PrintJobConfig {
     /// Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
     /// derived from them.
     ///
-    /// This is the hand-picked path: [`start_print`](crate::client::PrinterClient::start_print)
-    /// still refuses a mapping with nothing mapped, or one naming a tray the printer doesn't
-    /// report. For a [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping)
-    /// result use [`with_ams_mapping_result`](Self::with_ams_mapping_result).
+    /// This is the hand-picked path, and it gets only two checks:
+    /// [`start_print`](crate::client::PrinterClient::start_print) refuses a mapping with nothing
+    /// mapped, or one naming a tray the printer doesn't report. **An entry left
+    /// [`UNMAPPED`](AmsMapping2Entry::UNMAPPED) is sent**: it can't be told from a filament index
+    /// the plate doesn't use, so you are responsible for mapping every filament the plate uses.
+    /// For a [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) result use
+    /// [`with_ams_mapping_result`](Self::with_ams_mapping_result), which is refused while any
+    /// filament is unmatched.
     ///
     /// Replaces any mapping set by [`with_ams`](Self::with_ams).
     #[must_use]
     pub fn with_ams_mapping2(mut self, mapping2: Vec<AmsMapping2Entry>) -> Self {
         self.ams = Some(AmsSource::Structured(mapping2));
         self.unmatched_filaments.clear();
+        self.unmatched_mapping.clear();
         self.external_spool_chosen = false;
         self
     }

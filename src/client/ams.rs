@@ -419,8 +419,7 @@ where
     ///
     /// `filaments` is the plate's filament list, from
     /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) on a file the caller
-    /// holds, or built by the caller. The result's
-    /// whole result goes to
+    /// holds, or built by the caller. The whole result goes to
     /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
     /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
     /// model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on

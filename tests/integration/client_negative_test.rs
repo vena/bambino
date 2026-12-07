@@ -3275,8 +3275,10 @@ const NO_AMS_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id"
 /// A dual-nozzle printer's report: unit 0 and the deputy external spool only.
 const DUAL_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0"}]}]},"vir_slot":[{"id":"254"}]}}"#;
 
-/// Polls `report` on a `model` client, runs `start_print(config)`, and returns its outcome with the
-/// `project_file` the broker saw (`None` when the client published nothing).
+/// Runs `start_print(config)` after polling `report` on a `model` client.
+///
+/// Returns its outcome with the `project_file` the broker saw (`None` when the client
+/// published nothing).
 async fn start_after_report(
     model: PrinterModel,
     report: &'static [u8],
@@ -3393,6 +3395,34 @@ async fn test_start_print_refuses_a_result_with_an_unmatched_filament() {
         json["print"]["ams_mapping2"],
         serde_json::json!([{"ams_id": 0, "slot_id": 1}])
     );
+}
+
+#[tokio::test]
+async fn test_start_print_unmatched_applies_only_while_ams_is_the_derived_mapping() {
+    // `ams` is a public field: assigning the caller's own mapping after the derived result
+    // leaves the unmatched list behind, which no longer describes the mapping.
+    let mut config = routing_job().with_ams_mapping_result(derived(None));
+    config.ams = Some(bambino::mqtt::AmsSource::Structured(vec![entry(0, 1)]));
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    result.expect("the caller's own mapping replaced the derived one");
+    assert!(sent.is_some());
+
+    // Still the derived mapping: refused.
+    let config = routing_job().with_ams_mapping_result(derived(None));
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("[1]")),
+        "{result:?}"
+    );
+    assert!(sent.is_none());
+
+    // A hand-picked mapping with an entry left unmapped is sent: it can't be told from an
+    // index the plate doesn't use.
+    let config = routing_job()
+        .with_ams_mapping2(vec![entry(0, 1), bambino::ams::AmsMapping2Entry::UNMAPPED]);
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    result.expect("a partly unmapped hand-picked mapping");
+    assert!(sent.is_some());
 }
 
 #[tokio::test]

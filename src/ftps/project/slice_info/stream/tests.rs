@@ -9,7 +9,44 @@ use alloc::vec::Vec;
 
 use super::super::parse_sliced_for;
 use super::*;
-use crate::ftps::project::ImageKinds;
+#[cfg(not(feature = "std"))]
+use alloc::borrow::Cow;
+#[cfg(feature = "std")]
+use std::borrow::Cow;
+
+use crate::ftps::project::arena::OUTPUT_GROW_STEP;
+use crate::ftps::project::{ImageKinds, VecArena};
+
+/// What a finished stream kept, with the bytes of its arena.
+struct Kept {
+    parts: ProjectParts,
+    bytes: Vec<u8>,
+}
+
+impl Kept {
+    fn of(&self, span: &Option<crate::ftps::project::read::Span>) -> Option<&[u8]> {
+        span.clone().map(|span| &self.bytes[span])
+    }
+
+    fn slice_info(&self) -> Option<&[u8]> {
+        self.of(&self.parts.slice_info)
+    }
+
+    fn model_settings(&self) -> Option<&[u8]> {
+        self.of(&self.parts.model_settings)
+    }
+
+    fn project_settings(&self) -> Option<&[u8]> {
+        self.of(&self.parts.project_settings)
+    }
+}
+
+/// Finishes `stream` and copies what it kept out of its arena.
+fn finish(stream: ProjectStream<VecArena>) -> Result<Kept, Error> {
+    let (parts, arena) = stream.finish()?;
+    let bytes = arena.into_bytes(parts.used).into_owned();
+    Ok(Kept { parts, bytes })
+}
 
 const XML: &str = "<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    \
                    <metadata key=\"printer_model_id\" value=\"N7\"/>\n  </plate>\n</config>\n";
@@ -139,16 +176,16 @@ fn slice_options() -> ProjectReadOptions {
 
 /// Feeds `bytes` in `chunk`-sized pieces, as a download would, into a stream whose members hold `cap` bytes.
 fn read(bytes: &[u8], chunk: usize, cap: usize) -> Result<Vec<u8>, Error> {
-    let mut stream = ProjectStream::with_caps(&slice_options(), caps(cap));
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(cap), VecArena::unbounded());
     for piece in bytes.chunks(chunk) {
         if stream.feed(piece)? == Flow::Done {
             break;
         }
     }
-    Ok(stream
-        .finish()?
-        .slice_info
-        .expect("slice_info was asked for"))
+    Ok(finish(stream)?
+        .slice_info()
+        .expect("slice_info was asked for")
+        .to_vec())
 }
 
 /// The chunk sizes every read test runs at: a byte, a header split mid-way, a page, and everything.
@@ -180,7 +217,7 @@ fn test_stream_finds_a_deflated_member_after_other_members() {
 #[test]
 fn test_stream_finds_the_first_member_and_stops_without_the_rest() {
     let bytes = archive(&[M::target(ZIP_METHOD_DEFLATE)]);
-    let mut stream = ProjectStream::new(&slice_options());
+    let mut stream = ProjectStream::new(&slice_options(), VecArena::unbounded());
     // The descriptor is the last thing the stream needs: it is done before the central directory.
     let end = bytes.len() - (4 + 42 + 4 + 18);
     assert_eq!(stream.feed(&bytes[..end - 1]).unwrap(), Flow::More);
@@ -391,25 +428,36 @@ fn test_stream_refuses_what_it_cannot_follow() {
     }
 }
 
+/// The arena's `Vec` after a single-member read, cut to the bytes written.
+fn owned_vec(stream: ProjectStream<VecArena>) -> Vec<u8> {
+    let (parts, arena) = stream.finish().unwrap();
+    match arena.into_bytes(parts.used) {
+        Cow::Owned(vec) => vec,
+        Cow::Borrowed(_) => unreachable!("a VecArena owns its bytes"),
+    }
+}
+
 #[test]
-fn test_capped_vec_grows_to_the_members_real_size() {
+fn test_vec_arena_grows_to_the_members_real_size() {
     let mut target = M::target(ZIP_METHOD_DEFLATE);
     target.bit3 = false;
     let bytes = archive(&[target]);
-    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1 << 20));
+    let mut stream =
+        ProjectStream::with_caps(&slice_options(), caps(1 << 20), VecArena::unbounded());
     assert_eq!(stream.feed(&bytes).unwrap(), Flow::Done);
     // The header's size sized it exactly: nothing was reserved past what the member needed.
-    let vec = stream.finish().unwrap().slice_info.unwrap();
+    let vec = owned_vec(stream);
     assert_eq!(vec.len(), XML.len());
     assert_eq!(vec.capacity(), XML.len());
     assert_eq!(vec, XML.as_bytes());
 
     // Without a size in the header it grows in steps and is cut to its length.
-    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1 << 20));
+    let mut stream =
+        ProjectStream::with_caps(&slice_options(), caps(1 << 20), VecArena::unbounded());
     for piece in archive(&[M::target(ZIP_METHOD_DEFLATE)]).chunks(9) {
         stream.feed(piece).unwrap();
     }
-    let vec = stream.finish().unwrap().slice_info.unwrap();
+    let vec = owned_vec(stream);
     assert!(vec.capacity() < 2 * OUTPUT_GROW_STEP);
     assert_eq!(vec, XML.as_bytes());
 
@@ -420,7 +468,7 @@ fn test_capped_vec_grows_to_the_members_real_size() {
         ZIP_METHOD_DEFLATE,
         big.as_bytes(),
     )]);
-    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1000));
+    let mut stream = ProjectStream::with_caps(&slice_options(), caps(1000), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),
@@ -431,10 +479,11 @@ fn test_capped_vec_grows_to_the_members_real_size() {
 #[test]
 fn test_sink_reports_completion_as_a_stop() {
     let bytes = archive(&[M::target(ZIP_METHOD_DEFLATE)]);
-    let mut stream = ProjectStream::new(&slice_options());
+    let mut stream = ProjectStream::new(&slice_options(), VecArena::unbounded());
     let result = stream.sink(&bytes);
     assert!(result.is_err() && stream.is_complete(), "{result:?}");
-    let text: String = String::from_utf8(stream.finish().unwrap().slice_info.unwrap()).unwrap();
+    let text: String =
+        String::from_utf8(finish(stream).unwrap().slice_info().unwrap().to_vec()).unwrap();
     assert_eq!(text, XML);
 }
 
@@ -522,8 +571,12 @@ fn dialog_archive() -> Dialog {
 }
 
 /// Feeds `bytes` in `chunk`-sized pieces until the stream says done; returns the bytes given by then, and the stream.
-fn run(options: &ProjectReadOptions, bytes: &[u8], chunk: usize) -> (usize, ProjectStream) {
-    let mut stream = ProjectStream::new(options);
+fn run(
+    options: &ProjectReadOptions,
+    bytes: &[u8],
+    chunk: usize,
+) -> (usize, ProjectStream<VecArena>) {
+    let mut stream = ProjectStream::new(options, VecArena::unbounded());
     let mut fed = 0;
     for piece in bytes.chunks(chunk) {
         fed += piece.len();
@@ -550,15 +603,13 @@ fn test_stream_reads_a_whole_print_dialog_in_one_pass() {
         if chunk == 1 {
             assert_eq!(fed, dialog.slice_info_end);
         }
-        let parts = stream.finish().unwrap();
+        let kept = finish(stream).unwrap();
+        let parts = &kept.parts;
         assert_eq!(parts.gcode_plates, Some(vec![1, 2]));
-        assert_eq!(parts.slice_info.as_deref(), Some(XML.as_bytes()));
+        assert_eq!(kept.slice_info(), Some(XML.as_bytes()));
+        assert_eq!(kept.model_settings(), Some(MODEL_SETTINGS_XML.as_bytes()));
         assert_eq!(
-            parts.model_settings.as_deref(),
-            Some(MODEL_SETTINGS_XML.as_bytes())
-        );
-        assert_eq!(
-            parts.project_settings.as_deref(),
+            kept.project_settings(),
             Some(PROJECT_SETTINGS_JSON.as_bytes())
         );
         let kinds: Vec<_> = parts.images.iter().map(|(p, k, _)| (*p, *k)).collect();
@@ -583,7 +634,7 @@ fn test_stream_stops_in_the_front_for_plates_and_images() {
             assert_eq!(fed, dialog.gcode_name_end);
         }
         assert!(fed < dialog.gcode_name_end + chunk, "chunk {chunk}: {fed}");
-        let parts = stream.finish().unwrap();
+        let (parts, _) = stream.finish().unwrap();
         assert_eq!(parts.gcode_plates, Some(vec![1, 2]));
         assert!(parts.image(1, ImageKind::Pick).is_some());
         assert!(parts.image(1, ImageKind::Plate).is_some());
@@ -609,14 +660,14 @@ fn test_stream_stops_once_the_named_images_are_in() {
         .position(|w| w == name)
         .unwrap();
     assert!(fed > small && fed < small + 400, "{fed}");
-    let parts = stream.finish().unwrap();
+    let (parts, _) = stream.finish().unwrap();
     assert_eq!(parts.images.len(), 2);
     assert_eq!(
-        parts.image(1, ImageKind::Plate).map(<[u8]>::len),
+        parts.image(1, ImageKind::Plate).map(ExactSizeIterator::len),
         Some(308 + 1)
     );
     assert_eq!(
-        parts.image(1, ImageKind::Small).map(<[u8]>::len),
+        parts.image(1, ImageKind::Small).map(ExactSizeIterator::len),
         Some(308 + 2)
     );
 }
@@ -630,7 +681,7 @@ fn test_stream_reads_only_the_gcode_list_at_the_first_gcode() {
         1,
     );
     assert_eq!(fed, dialog.gcode_name_end);
-    assert_eq!(stream.finish().unwrap().gcode_plates, Some(vec![1, 2]));
+    assert_eq!(stream.finish().unwrap().0.gcode_plates, Some(vec![1, 2]));
 }
 
 #[test]
@@ -648,7 +699,7 @@ fn test_stream_settles_absent_parts_at_the_central_directory() {
     let options = ProjectReadOptions::print_dialog();
     for chunk in [1, 4096] {
         let (_, stream) = run(&options, &bytes, chunk);
-        let parts = stream.finish().unwrap();
+        let (parts, _) = stream.finish().unwrap();
         assert_eq!(parts.gcode_plates, Some(vec![1]));
         assert!(parts.model_settings.is_none() && parts.project_settings.is_none());
         assert!(parts.slice_info.is_some());
@@ -662,7 +713,7 @@ fn test_stream_settles_absent_parts_at_the_central_directory() {
         Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")
     ));
     let (_, stream) = run(&ProjectReadOptions::default().gcode_plates(), &none, 4096);
-    assert_eq!(stream.finish().unwrap().gcode_plates, Some(Vec::new()));
+    assert_eq!(stream.finish().unwrap().0.gcode_plates, Some(Vec::new()));
 }
 
 #[test]
@@ -685,7 +736,7 @@ fn test_stream_ignores_a_name_longer_than_it_keeps_and_a_duplicate() {
 
 #[test]
 fn test_stream_with_nothing_wanted_is_done_at_once() {
-    let mut stream = ProjectStream::new(&ProjectReadOptions::default());
+    let mut stream = ProjectStream::new(&ProjectReadOptions::default(), VecArena::unbounded());
     assert_eq!(stream.feed(b"anything").unwrap(), Flow::Done);
     assert!(stream.finish().is_ok());
 }
@@ -698,10 +749,55 @@ fn test_stream_refuses_an_image_over_its_cap() {
         &noise(900),
     )]);
     let options = ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE);
-    let mut stream = ProjectStream::with_caps(&options, caps(500));
+    let mut stream = ProjectStream::with_caps(&options, caps(500), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
         matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/plate_1.png") && m.contains("500")),
         "{result:?}"
+    );
+}
+
+#[test]
+fn test_stream_settles_images_at_the_first_entry_past_the_front() {
+    // An unsliced project: images, `plate_<N>.json`, the model, then meshes, and no G-code.
+    let png = [b"\x89PNG\r\n\x1a\n".as_slice(), &noise(300)].concat();
+    let meshes = noise(20_000);
+    let bytes = archive(&[
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &png),
+        M::new("Metadata/plate_1.json", ZIP_METHOD_DEFLATE, b"{}"),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new("3D/Objects/object_1.model", ZIP_METHOD_DEFLATE, &meshes),
+    ]);
+    let name = b"3D/3dmodel.model";
+    let model_name_end = bytes.windows(name.len()).position(|w| w == name).unwrap() + name.len();
+    let images = ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE);
+    for chunk in [1, 7] {
+        let (fed, stream) = run(&images, &bytes, chunk);
+        assert!(stream.is_complete(), "chunk {chunk}");
+        assert!(fed >= model_name_end, "chunk {chunk}: {fed}");
+        assert!(fed < model_name_end + chunk, "chunk {chunk}: {fed}");
+        let (parts, _) = stream.finish().unwrap();
+        assert!(parts.image(1, ImageKind::Plate).is_some());
+    }
+    // The G-code list is settled only by a G-code entry or the central directory: the same
+    // file is read to its end.
+    let (fed, stream) = run(&ProjectReadOptions::default().gcode_plates(), &bytes, 7);
+    assert!(!stream.is_complete() || fed == bytes.len());
+    assert_eq!(stream.finish().unwrap().0.gcode_plates, Some(Vec::new()));
+    // An image after a non-front entry is not looked for: the read has settled by then.
+    let late = archive(&[
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &png),
+    ]);
+    let (_, stream) = run(&images, &late, 4096);
+    assert!(
+        stream
+            .finish()
+            .unwrap()
+            .0
+            .image(1, ImageKind::Plate)
+            .is_none()
     );
 }

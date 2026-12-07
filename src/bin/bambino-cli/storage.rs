@@ -36,6 +36,8 @@ use crate::trust::build_cli_tls_connector;
 const BYTES_PER_KIB: u64 = 1024;
 const BYTES_PER_MIB: u64 = 1024 * BYTES_PER_KIB;
 const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
+/// The buffer `catalog model dialog` reads into: room for every member of a file with many plates.
+const DIALOG_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Subcommand, Debug)]
 pub enum FilesAction {
@@ -165,12 +167,17 @@ pub enum FilesAction {
     /// tray (as Bambu Studio does; load matching filament), and if the mapping names a tray the
     /// printer's last report lacks.
     ///
+    /// --external-spool (with --print) is the explicit opt-in for a printer with no AMS: the
+    /// job prints from the external spool, the derived mapping is ignored (it is never sent, not
+    /// even in part), and filaments that matched no tray no longer stop the print. The printer
+    /// must report an external spool, or the print is refused.
+    ///
     /// The table is headed by the printer type id the file was sliced for and the printer's own
     /// model. With --print it also refuses a file sliced for a model the printer doesn't accept,
     /// or that records none, unless --allow-other-model is given: an A1 file's start G-code
     /// commands moves past a P1S's travel, with the soft endstops off (#657).
     #[command(
-        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE>] [--allow-other-model]"
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE> [--external-spool]] [--allow-other-model]"
     )]
     Map {
         /// The sliced .3mf on this machine; its file name is the name on the printer
@@ -181,10 +188,10 @@ pub enum FilesAction {
         /// Upload the file and start the job after deriving the mapping
         #[arg(long, requires = "bed_type")]
         print: bool,
-        /// Bed plate type sent with the job: auto, textured_plate, hot_plate (smooth PEI),
-        /// cool_plate, eng_plate, supertack_plate or 3d_effect_plate
+        /// Bed plate type sent with the job
         ///
-        /// bambuddy sends auto. Bambu Studio sends the plate open in its own project.
+        /// One of auto, textured_plate, hot_plate (smooth PEI), cool_plate, eng_plate,
+        /// supertack_plate or 3d_effect_plate. bambuddy sends auto. Bambu Studio sends the plate open in its own project.
         #[arg(long, value_name = "TYPE", requires = "print", value_parser = parse_bed_type)]
         bed_type: Option<BedType>,
         /// With --print, start the job even if the file was sliced for another printer model
@@ -193,6 +200,11 @@ pub enum FilesAction {
         /// on a P1S (#657).
         #[arg(long, requires = "print")]
         allow_other_model: bool,
+        /// With --print, print from the external spool and ignore the derived mapping
+        ///
+        /// For a printer with no AMS, where no filament matches a tray.
+        #[arg(long, requires = "print")]
+        external_spool: bool,
     },
 }
 
@@ -418,6 +430,7 @@ pub async fn run(
             print,
             bed_type,
             allow_other_model,
+            external_spool,
         } => {
             let result = run_map(
                 &mut printer,
@@ -426,6 +439,7 @@ pub async fn run(
                 plate,
                 bed_type.filter(|_| print),
                 allow_other_model,
+                external_spool,
             )
             .await;
             let _ = printer.disconnect_ftps().await;
@@ -750,7 +764,8 @@ async fn run_catalog(
             let file = find(&name)?.clone();
             println!("Reading '{name}' for a print dialog...");
             let started = Instant::now();
-            let read = printer.read_print_dialog(&file).await?;
+            let mut buf = vec![0u8; DIALOG_BUFFER_BYTES];
+            let read = printer.read_print_dialog(&file, &mut buf).await?;
             print_transfer_time("read_print_dialog", started);
             print_dialog(&read, out_dir.as_deref())?;
             if !printer.is_ftps_connected() {
@@ -768,7 +783,7 @@ async fn run_catalog(
 
 /// Prints what `read_print_dialog` returned, and writes each plate's image into `out_dir` when given.
 fn print_dialog(
-    read: &bambino::ftps::project::ProjectRead,
+    read: &bambino::ftps::project::ProjectRead<'_>,
     out_dir: Option<&str>,
 ) -> Result<(), CliError> {
     let plates = read.gcode_plates.clone().unwrap_or_default();
@@ -1247,6 +1262,7 @@ async fn run_map(
     plate: u32,
     bed_type: Option<BedType>,
     allow_other_model: bool,
+    external_spool: bool,
 ) -> Result<(), CliError> {
     let path = Path::new(local_3mf);
 
@@ -1301,10 +1317,11 @@ async fn run_map(
             "plate {plate} lists no filaments in the file; not starting a print"
         )));
     }
-    if !result.is_complete() {
+    if !external_spool && !result.is_complete() {
         return Err(CliError::InvalidArgs(String::from(
             "some filaments matched no loaded tray; load matching filament. Bambu Studio \
-             refuses to send such a mapping too.",
+             refuses to send such a mapping too. A printer with no AMS prints from the external \
+             spool: pass --external-spool.",
         )));
     }
     refuse_if_busy(printer.print_status())?;
@@ -1318,10 +1335,18 @@ async fn run_map(
         .and_then(|n| n.to_str())
         .ok_or_else(|| CliError::InvalidArgs(format!("'{local_3mf}' has no usable file name")))?;
 
+    let source = if external_spool {
+        String::from(
+            "the job prints from the external spool (--external-spool); the derived mapping \
+             above is ignored",
+        )
+    } else {
+        format!("mapping2: {mapping_json}")
+    };
     let prompt = format!(
         "This uploads '{file_name}' to the printer and STARTS A REAL PRINT.\n  sliced for: {}\n  \
          printer model: {printer_model}\n  plate: {plate}\n  bed type: {}\n  \
-         mapping2: {mapping_json}\nType 'yes' to proceed: ",
+         {source}\nType 'yes' to proceed: ",
         describe_sliced_for(sliced_for.as_deref()),
         bed_type.as_wire()
     );
@@ -1352,8 +1377,12 @@ async fn run_map(
     let config = PrintJobConfig::new(&file.name, &format!("Metadata/plate_{plate}.gcode"))
         .subtask_name(stem)
         .subtask_id(subtask_id)
-        .bed_type(bed_type)
-        .with_ams_mapping_result(result);
+        .bed_type(bed_type);
+    let config = if external_spool {
+        config.external_spool()
+    } else {
+        config.with_ams_mapping_result(result)
+    };
     let config = if allow_other_model {
         config.model_unchecked()
     } else {

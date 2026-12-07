@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::files::{INTERNAL_STORAGE_LABEL, project_over_tunnel};
+use super::transfer_keepalive::NoHook;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::AmsMappingResult;
 use crate::ams::ids::normalize_ams_unit_id;
@@ -13,7 +14,7 @@ use crate::ams::mapping::AmsMapping2Entry;
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
 use crate::ftps::project::PlateFilaments;
-use crate::ftps::project::{ProjectRead, ProjectReadOptions};
+use crate::ftps::project::{ProjectRead, ProjectReadOptions, SLICE_INFO_MAX_BYTES, VecArena};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
@@ -29,7 +30,13 @@ use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
 ///
 /// See [`PrinterClient::start_print`]'s `# Errors`.
 fn check_mapping_choice(config: &PrintJobConfig) -> Result<(), Error> {
-    if !config.unmatched_filaments.is_empty() {
+    // The unmatched list belongs to the mapping `with_ams_mapping_result` took; a caller who
+    // has since assigned `config.ams` has made their own choice.
+    let still_derived = matches!(
+        &config.ams,
+        Some(AmsSource::Structured(entries)) if *entries == config.unmatched_mapping
+    );
+    if !config.unmatched_filaments.is_empty() && still_derived {
         return Err(Error::InvalidArgument(
             format!(
                 "the AMS mapping left filament(s) {:?} unmatched, and BambuStudio refuses to send \
@@ -531,14 +538,19 @@ where
     /// unsafe to send. Nothing is published. BambuStudio keeps Send disabled until the mapping
     /// is valid (`SelectMachineDialog::update_show_status`; `DevMappingUtil::is_valid_mapping_result`,
     /// `DevMapping.cpp`: every filament must map to a tray the printer reports, an empty
-    /// result is invalid, and there is no override), and bambino refuses where Studio blocks:
+    /// result is invalid, and there is no override). bambino refuses where it can tell:
     ///
     /// - the config has no mapping and did not choose [`external_spool`](PrintJobConfig::external_spool);
     /// - a [`with_ams_mapping_result`](PrintJobConfig::with_ams_mapping_result) mapping left a
-    ///   filament unmatched (no override: a mapping the user chose goes through
-    ///   [`with_ams_mapping2`](PrintJobConfig::with_ams_mapping2));
+    ///   filament unmatched, while `config.ams` is still that mapping (no override: a mapping
+    ///   the user chose goes through [`with_ams_mapping2`](PrintJobConfig::with_ams_mapping2));
     /// - a mapping, from any source, maps nothing (every entry unmapped, or empty). The external
     ///   spool is chosen with [`external_spool`](PrintJobConfig::external_spool).
+    ///
+    /// **A hand-picked mapping gets only the nothing-mapped check and the slot-exists check
+    /// below. One with some entries unmapped is sent:** an unmapped entry can't be told from a
+    /// filament index the plate doesn't use, so the caller is responsible for covering every
+    /// filament the plate uses.
     ///
     /// [`Error::InvalidState`], also before anything is read, when telemetry can't confirm the
     /// routing. Poll telemetry (or `request_pushall`) first:
@@ -773,7 +785,11 @@ where
         }
         let path = format!("/{}", config.job_filename.trim_start_matches('/'));
         let read = self
-            .read_project_over_ftps(&path, &ProjectReadOptions::default().slice_info())
+            .read_project_over_ftps(
+                &path,
+                &ProjectReadOptions::default().slice_info(),
+                VecArena::new(SLICE_INFO_MAX_BYTES),
+            )
             .await;
         sliced_for_of_read(read)
     }
@@ -863,6 +879,8 @@ where
             &mut tunnel,
             &file,
             &ProjectReadOptions::default().slice_info(),
+            &mut NoHook,
+            VecArena::new(SLICE_INFO_MAX_BYTES),
         )
         .await;
         sliced_for_of_read(read)

@@ -439,6 +439,17 @@ async fn test_tunnel_thumbnail_reads_the_thumbnail_member() {
     }
 }
 
+/// Incompressible bytes, so a deflated entry stays long.
+fn noise_bytes(len: usize) -> Vec<u8> {
+    let mut state = 0x1234_5678u32;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
 /// Lists one `job.3mf` on the card (internal storage unavailable) and returns the client with it.
 macro_rules! listed_job {
     ($printer:ident, $file:ident, $server:ident, $steps:expr) => {
@@ -473,16 +484,17 @@ async fn test_tunnel_plate_images_are_three_sub_file_requests() {
         ]
     );
 
+    let mut buf = vec![0u8; 4096];
     let images = printer
-        .read_plate_images(&file, Some(2))
+        .read_plate_images(&file, Some(2), &mut buf)
         .await
         .expect("tunnel plate images");
 
     assert_eq!(images.plate, Some(2));
     assert!(!images.from_file);
-    assert_eq!(images.plate_image, Some(plate));
+    assert_eq!(images.plate_image, Some(plate.as_slice()));
     assert_eq!(images.small_image, None);
-    assert_eq!(images.pick_image, Some(pick));
+    assert_eq!(images.pick_image, Some(pick.as_slice()));
     assert_eq!(images.gcode_plates, None);
     let seen = requests(server).await;
     let paths: Vec<_> = seen[2..]
@@ -513,9 +525,31 @@ async fn test_tunnel_plate_images_over_the_member_cap_is_an_error() {
     let plate = vec![0u8; 262_144 + 1];
     listed_job!(printer, file, server, [Step::member(&plate)]);
 
-    let result = printer.read_plate_images(&file, Some(2)).await.map(|_| ());
+    let mut buf = vec![0u8; 512 * 1024];
+    let result = printer
+        .read_plate_images(&file, Some(2), &mut buf)
+        .await
+        .map(|_| ());
 
     assert!(result.is_err(), "{result:?}");
+    drop(server);
+}
+
+#[tokio::test]
+async fn test_tunnel_plate_images_too_small_a_buffer_is_an_error() {
+    let plate = mock_ftps::test_png(b"plate 2");
+    listed_job!(printer, file, server, [Step::member(&plate)]);
+
+    let mut buf = vec![0u8; plate.len() - 1];
+    let result = printer
+        .read_plate_images(&file, Some(2), &mut buf)
+        .await
+        .map(|_| ());
+
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("plate_2.png") && m.contains(&plate.len().to_string())),
+        "{result:?}"
+    );
     drop(server);
 }
 
@@ -552,8 +586,9 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
         [Step::download(&file_bytes, 600), Step::silent()]
     );
 
+    let mut buf = vec![0u8; 64 * 1024];
     let images = printer
-        .read_plate_images(&file, None)
+        .read_plate_images(&file, None, &mut buf)
         .await
         .expect("prefix read");
 
@@ -561,9 +596,9 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
     assert!(images.from_file);
     assert_eq!(images.gcode_plates, Some(vec![2]));
     let expected = |name: &str| mock_ftps::test_png(name.as_bytes());
-    assert_eq!(images.plate_image, Some(expected("plate 2")));
-    assert_eq!(images.small_image, Some(expected("small 2")));
-    assert_eq!(images.pick_image, Some(expected("pick 2")));
+    assert_eq!(images.plate_image, Some(expected("plate 2").as_slice()));
+    assert_eq!(images.small_image, Some(expected("small 2").as_slice()));
+    assert_eq!(images.pick_image, Some(expected("pick 2").as_slice()));
     assert!(
         printer.is_file_tunnel_connected(),
         "a cancelled stream leaves the session working"
@@ -575,14 +610,27 @@ async fn test_tunnel_plate_images_without_a_plate_read_the_front_and_cancel_the_
 }
 
 #[tokio::test]
-async fn test_tunnel_gcode_plates_past_the_front_read_are_refused_and_cancelled() {
-    // A front section longer than the 128 KiB the tunnel read takes never reaches its list.
+async fn test_tunnel_front_longer_than_128_kib_still_reads_its_plates_and_images() {
+    // Five plates of 30 KB images: a front of 150 KB, past what the tunnel read once held.
     let mut file_bytes = Vec::new();
     mock_ftps::zip_entry(&mut file_bytes, "[Content_Types].xml", 8, b"\x8d\x8eK");
-    let image = mock_ftps::test_png(&vec![7u8; 140_000]);
-    mock_ftps::stored_entry(&mut file_bytes, "Metadata/plate_1.png", &image);
-    mock_ftps::zip_entry(&mut file_bytes, "Metadata/plate_2.gcode.md5", 8, b"md5");
-    mock_ftps::zip_entry(&mut file_bytes, "Metadata/plate_2.gcode", 8, &[b';'; 100]);
+    for plate in 1..=5u8 {
+        let image = mock_ftps::test_png(&vec![plate; 30_000]);
+        mock_ftps::stored_entry(
+            &mut file_bytes,
+            &format!("Metadata/plate_{plate}.png"),
+            &image,
+        );
+    }
+    mock_ftps::zip_entry(&mut file_bytes, "Metadata/plate_5.gcode.md5", 8, b"md5");
+    // G-code behind the front, so the transfer is still running when the list is complete.
+    mock_ftps::zip_entry(
+        &mut file_bytes,
+        "Metadata/plate_5.gcode",
+        8,
+        &noise_bytes(40_000),
+    );
+    assert!(file_bytes.len() > 128 * 1024);
     listed_job!(
         printer,
         file,
@@ -590,14 +638,25 @@ async fn test_tunnel_gcode_plates_past_the_front_read_are_refused_and_cancelled(
         [Step::download(&file_bytes, 4096), Step::silent()]
     );
 
-    let result = printer.read_gcode_plates(&file).await;
+    let mut buf = vec![0u8; 512 * 1024];
+    let images = printer
+        .read_plate_images(&file, None, &mut buf)
+        .await
+        .expect("front read");
 
-    assert!(
-        matches!(result, Err(Error::InvalidArgument(_))),
-        "{result:?}"
+    assert_eq!(images.gcode_plates, Some(vec![5]));
+    assert_eq!(images.plate, Some(5));
+    assert!(images.from_file);
+    assert_eq!(
+        images.plate_image,
+        Some(mock_ftps::test_png(&vec![5u8; 30_000]).as_slice())
     );
+    assert!(printer.is_file_tunnel_connected());
+    // The mock is still writing frames the cancelled read left unread: closing the session
+    // lets it go on to read the cancel.
+    printer.disconnect_file_tunnel().await;
     let seen = requests(server).await;
-    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL);
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL, "the rest is cancelled");
 }
 
 #[tokio::test]
@@ -622,7 +681,11 @@ async fn test_tunnel_print_dialog_is_a_front_read_and_one_sub_file_per_member() 
         ]
     );
 
-    let read = printer.read_print_dialog(&file).await.expect("dialog");
+    let mut buf = vec![0u8; 256 * 1024];
+    let read = printer
+        .read_print_dialog(&file, &mut buf)
+        .await
+        .expect("dialog");
 
     assert_eq!(read.gcode_plates, Some(vec![2]));
     assert_eq!(read.sliced_for().unwrap().as_deref(), Some("C12"));
@@ -668,10 +731,12 @@ async fn test_tunnel_print_dialog_is_a_front_read_and_one_sub_file_per_member() 
 async fn test_tunnel_read_project_without_slice_info_is_not_a_sliced_file() {
     listed_job!(printer, file, server, [Step::member(b"")]);
 
+    let mut buf = vec![0u8; 4096];
     let result = printer
         .read_project(
             &file,
             &bambino::ftps::project::ProjectReadOptions::default().slice_info(),
+            &mut buf,
         )
         .await
         .map(|_| ());

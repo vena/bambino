@@ -240,9 +240,10 @@ async fn test_read_plate_images_is_none_for_a_timelapse_without_a_request() {
         .expect("list")
         .files
         .remove(0);
+    let mut buf = [0u8; 64];
     let images = fx
         .client
-        .read_plate_images(&video, Some(1))
+        .read_plate_images(&video, Some(1), &mut buf)
         .await
         .expect("read");
     assert_eq!(images.plate, None);

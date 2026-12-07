@@ -211,21 +211,25 @@ async fn running_job_images_come_through_the_tunnel_by_name() {
     .with_file_tunnel(DummyTlsConnector, tunnel_factory);
     printer.poll_telemetry().await.expect("plate_idx report");
 
+    let mut buf = [0u8; 256];
     let images = printer
-        .read_running_job_images()
+        .read_running_job_images(&mut buf)
         .await
         .expect("tunnel route");
     assert_eq!(images.plate.map(|p| p.plate), Some(2));
     assert_eq!(
         images.plate_image,
-        Some(member_bytes("Metadata/plate_2.png"))
+        Some(member_bytes("Metadata/plate_2.png").as_slice())
     );
     assert_eq!(
         images.small_image,
-        Some(member_bytes("Metadata/plate_2_small.png"))
+        Some(member_bytes("Metadata/plate_2_small.png").as_slice())
     );
     assert_eq!(images.file, None, "the tunnel route never learns the file");
-    assert_eq!(images.pick_image, Some(member_bytes("Metadata/pick_2.png")));
+    assert_eq!(
+        images.pick_image,
+        Some(member_bytes("Metadata/pick_2.png").as_slice())
+    );
     assert!(
         !printer.is_file_tunnel_connected(),
         "the routed read disconnects the tunnel when done"
@@ -253,7 +257,8 @@ async fn running_job_images_fall_back_to_ftps_when_the_tunnel_fails() {
     .with_file_tunnel(DummyTlsConnector, MockDataStreamFactory::empty());
     printer.poll_telemetry().await.expect("plate_idx report");
 
-    let result = printer.read_running_job_images().await.map(|_| ());
+    let mut buf = [0u8; 256];
+    let result = printer.read_running_job_images(&mut buf).await.map(|_| ());
     assert!(
         matches!(result, Err(Error::NotConfigured(_))),
         "expected the FTPS route's NotConfigured after the tunnel dial failed, got {result:?}"
