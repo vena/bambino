@@ -12,6 +12,7 @@ use bambino::client::{DummyFactory, DummyTls, PrinterClient};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 
+use crate::client_negative_test::{assert_nothing_published, publish_ready_report};
 use crate::common::client::{ACCESS_CODE, SERIAL, spawn_broker, test_identity};
 use crate::common::io::{CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
@@ -296,13 +297,22 @@ fn slice_info(printer_model_id: &str) -> Vec<u8> {
 }
 
 fn unsupplied_job() -> PrintJobConfig {
-    PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
+    PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").external_spool()
+}
+
+/// A lazy MQTT dial whose broker handshakes, takes the connect-time pushall and publishes the ready report.
+///
+/// `start_print` refuses a job it can't check against telemetry, so every test below that gets as
+/// far as the model lookup polls this report first. The broker returns its stream.
+fn ready_mqtt() -> (MockDataStreamFactory, tokio::task::JoinHandle<DuplexStream>) {
+    let (stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
+        server
+    });
+    let (factory, _) = MockDataStreamFactory::with_stream(stream);
+    (factory, broker)
 }
 
 /// What the mock tunnel answers `SUB_FILE` with.
@@ -351,19 +361,21 @@ async fn run_mock_listing_tunnel(
 
 const ONE_MODEL: &str = r#"[{"name":"job.3mf","path":"/m/job.3mf","time":1,"size":10}]"#;
 
-/// A P2S whose tunnel serves `file_lists` and `member`, with no MQTT broker: a start that got past the check would fail with `Network`, not `ModelMismatch`.
+/// A P2S whose tunnel serves `file_lists` and `member`, and whose broker publishes only the ready report: a start that got past the check would publish, which the test checks it didn't.
 async fn start_print_refused_by_lookup(file_lists: &str, member: Member) -> (String, Vec<String>) {
     let (tunnel_stream, tunnel) = spawn_broker({
         let file_lists = file_lists.to_owned();
         move |server| run_mock_listing_tunnel(server, file_lists, member)
     });
     let (tunnel_factory, _) = MockDataStreamFactory::with_stream(tunnel_stream);
+    let (mqtt_factory, broker) = ready_mqtt();
     let mut printer = PrinterClient::new(
         DummyTlsConnector,
-        MockDataStreamFactory::empty(),
+        mqtt_factory,
         test_identity(PrinterModel::P2S),
     )
     .with_file_tunnel(DummyTlsConnector, tunnel_factory);
+    printer.poll_telemetry().await.expect("ready report");
     let result = printer.start_print(&unsupplied_job()).await;
     let Err(Error::ModelMismatch(message)) = result else {
         panic!("expected ModelMismatch, got {result:?}");
@@ -373,6 +385,7 @@ async fn start_print_refused_by_lookup(file_lists: &str, member: Member) -> (Str
         !printer.is_file_tunnel_connected(),
         "the lookup disconnects"
     );
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
     (message.to_string(), tunnel.await.expect("mock tunnel"))
 }
 
@@ -380,12 +393,14 @@ async fn start_print_refused_by_lookup(file_lists: &str, member: Member) -> (Str
 async fn start_print_without_a_tunnel_does_not_dial_the_tunnel() {
     // A P1S reads the card file over FTPS (#717; `client_slice_info_test`). With no FTPS
     // session to dial, that read fails, and the refusal still names both ways forward.
+    let (mqtt_factory, _broker) = ready_mqtt();
     let mut printer = PrinterClient::new(
         DummyTlsConnector,
-        MockDataStreamFactory::empty(),
+        mqtt_factory,
         test_identity(PrinterModel::P1S),
     )
     .with_file_tunnel(DummyTlsConnector, MockDataStreamFactory::empty());
+    printer.poll_telemetry().await.expect("ready report");
     let result = printer.start_print(&unsupplied_job()).await;
     assert!(
         matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("FTPS") && m.contains("model_unchecked")),
@@ -398,6 +413,7 @@ async fn start_print_publishes_when_the_listed_file_names_an_accepted_model() {
     let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
         handle_mqtt_handshake(&mut server).await;
         let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
         read_publish_payload(&mut server).await
     });
     let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
@@ -415,6 +431,7 @@ async fn start_print_publishes_when_the_listed_file_names_an_accepted_model() {
         test_identity(PrinterModel::P2S),
     )
     .with_file_tunnel(DummyTlsConnector, tunnel_factory);
+    printer.poll_telemetry().await.expect("ready report");
 
     printer
         .start_print(&unsupplied_job())
@@ -482,12 +499,14 @@ async fn start_print_refuses_when_the_member_is_missing() {
 
 #[tokio::test]
 async fn start_print_refuses_when_the_tunnel_handshake_fails() {
+    let (mqtt_factory, _broker) = ready_mqtt();
     let mut printer = PrinterClient::new(
         DummyTlsConnector,
-        MockDataStreamFactory::empty(),
+        mqtt_factory,
         test_identity(PrinterModel::P2S),
     )
     .with_file_tunnel(DummyTlsConnector, MockDataStreamFactory::empty());
+    printer.poll_telemetry().await.expect("ready report");
     let result = printer.start_print(&unsupplied_job()).await;
     assert!(
         matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("connection failed") && m.contains("model_unchecked")),
@@ -499,8 +518,9 @@ async fn start_print_refuses_when_the_tunnel_handshake_fails() {
 async fn run_broker_reporting_fun2(mut server: DuplexStream, fun2: &'static str) -> DuplexStream {
     handle_mqtt_handshake(&mut server).await;
     let _pushall = read_publish_payload(&mut server).await;
-    let report =
-        format!(r#"{{"print":{{"command":"push_status","fun2":"{fun2}","sequence_id":"1"}}}}"#);
+    let report = format!(
+        r#"{{"print":{{"command":"push_status","fun2":"{fun2}","sequence_id":"1","ams":{{"ams":[]}},"vt_tray":{{"id":"254"}}}}}}"#
+    );
     ReportPublisher::new(SERIAL)
         .publish(&mut server, report.as_bytes())
         .await;

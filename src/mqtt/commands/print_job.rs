@@ -233,6 +233,78 @@ pub fn resolve_rack_nozzle_mapping(
     Some(wire)
 }
 
+/// The bed plate type a job sends as `bed_type`.
+///
+/// The wire strings are BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`).
+/// [`Auto`](Self::Auto) is what bambuddy's `start_print` and ha-bambulab's `PRINT_PROJECT_FILE`
+/// (`pybambu/commands.py`) send to every model. What the firmware does with each value is not
+/// verified on hardware.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[non_exhaustive]
+pub enum BedType {
+    /// `"auto"`: the printer uses the plate it has.
+    #[default]
+    Auto,
+    /// `"cool_plate"`.
+    CoolPlate,
+    /// `"eng_plate"`.
+    EngineeringPlate,
+    /// `"hot_plate"`, the smooth PEI plate.
+    HighTempPlate,
+    /// `"textured_plate"`.
+    TexturedPeiPlate,
+    /// `"supertack_plate"`.
+    SupertackPlate,
+    /// `"3d_effect_plate"`.
+    Effect3dPlate,
+}
+
+impl BedType {
+    /// The string the `project_file` command carries as `bed_type`.
+    #[must_use]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CoolPlate => "cool_plate",
+            Self::EngineeringPlate => "eng_plate",
+            Self::HighTempPlate => "hot_plate",
+            Self::TexturedPeiPlate => "textured_plate",
+            Self::SupertackPlate => "supertack_plate",
+            Self::Effect3dPlate => "3d_effect_plate",
+        }
+    }
+
+    /// Parses the slicer's config spelling of a bed type, as a `.3mf` records it.
+    ///
+    /// The names are BambuStudio's `s_keys_map_BedType` (`PrintConfig.cpp`): `"Cool Plate"`,
+    /// `"Engineering Plate"`, `"High Temp Plate"`, `"Textured PEI Plate"`,
+    /// `"Supertack Plate"` and `"3D Effect Plate"`. `"Default Plate"` and any other name is
+    /// `None`.
+    #[must_use]
+    pub fn from_slicer_name(name: &str) -> Option<Self> {
+        match name {
+            "Cool Plate" => Some(Self::CoolPlate),
+            "Engineering Plate" => Some(Self::EngineeringPlate),
+            "High Temp Plate" => Some(Self::HighTempPlate),
+            "Textured PEI Plate" => Some(Self::TexturedPeiPlate),
+            "Supertack Plate" => Some(Self::SupertackPlate),
+            "3D Effect Plate" => Some(Self::Effect3dPlate),
+            _ => None,
+        }
+    }
+}
+
+/// The print queue label for a file: its name without a trailing `.gcode.3mf`, else without a trailing `.3mf`, else unchanged.
+///
+/// BambuStudio's `SelectMachineDialog::on_send_print` (`SelectMachine.cpp`), `FROM_SDCARD_VIEW`
+/// branch.
+fn default_subtask_name(job_filename: &str) -> &str {
+    job_filename
+        .strip_suffix(".gcode.3mf")
+        .or_else(|| job_filename.strip_suffix(".3mf"))
+        .unwrap_or(job_filename)
+}
+
 /// Where a print job's AMS routing comes from: one mapping form or the other, never both.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AmsSource {
@@ -347,14 +419,27 @@ pub struct PrintJobConfig {
     /// Sliced plate gcode path inside the `.3mf` (e.g. "Metadata/plate_1.gcode").
     pub plate_gcode_path: String,
     /// User-friendly label for the print queue task.
-    pub subtask_name: String,
-    /// Unique 32-bit tracking identifier before clamping (see `ClampedTaskId`).
-    pub raw_subtask_id: u64,
-    /// Bed plate type, as BambuStudio's `bed_type_to_gcode_string` (`libslic3r/PrintConfig.hpp`) spells it.
     ///
-    /// `"textured_plate"`, `"hot_plate"` (smooth PEI), `"cool_plate"`, `"eng_plate"`,
-    /// `"supertack_plate"` or `"3d_effect_plate"`; bambuddy sends `"auto"`.
-    pub bed_type: String,
+    /// [`PrintJobConfig::new`] derives it from `job_filename`; set it with
+    /// [`subtask_name`](Self::subtask_name).
+    pub subtask_name: String,
+    /// The tracking identifier shared by `subtask_id`, `project_id` and `task_id`, before clamping (see `ClampedTaskId`).
+    ///
+    /// `None` (the default) uses the start request's own sequence id, which is fresh per
+    /// submission. Set it with [`subtask_id`](Self::subtask_id). It stays an unclamped `u64`
+    /// until `ProjectFileRequest::from_config` converts it.
+    pub raw_subtask_id: Option<u64>,
+    /// The bed plate type sent as `bed_type`; [`BedType::Auto`] by default.
+    ///
+    /// What BambuStudio sends for a file already on the printer is the bed type of the plate
+    /// open in its own project (`PrintJob::process`, `curr_plate->get_bed_type(true)` when
+    /// `plate_data.is_valid` is false), not the file's, so `Auto` is the default. A caller that
+    /// wants the file's plate type reads it from the file: it records it in
+    /// `Metadata/model_settings.config` per plate (`bed_type`, only when the plate overrides) or
+    /// `Metadata/project_settings.config` (`curr_bed_type`), BambuStudio
+    /// `_add_model_config_file_to_archive` (`bbs_3mf.cpp`); [`BedType::from_slicer_name`] parses
+    /// the spelling. **What the firmware does with each value is not verified on hardware.**
+    pub bed_type: BedType,
     /// Whether to run automatic bed leveling before the print.
     pub bed_leveling: CalibrationMode,
     /// Whether to run dynamic flow calibration before the print.
@@ -371,8 +456,23 @@ pub struct PrintJobConfig {
     pub layer_inspect: bool,
     /// `None` defers to the quirks engine default in `PrinterClient::start_print()`.
     pub nozzle_offset_cali: Option<CalibrationMode>,
-    /// AMS routing; `None` prints from the external spool (`use_ams: false`).
+    /// AMS routing, set by [`with_ams`](Self::with_ams), [`with_ams_mapping2`](Self::with_ams_mapping2) or [`with_ams_mapping_result`](Self::with_ams_mapping_result).
+    ///
+    /// `None` is a job with no mapping, which `start_print` refuses unless
+    /// [`external_spool`](Self::external_spool) chose the external spool: that job is sent with
+    /// `use_ams: false`.
     pub ams: Option<AmsSource>,
+    /// Whether [`external_spool`](Self::external_spool) chose to print with no AMS mapping.
+    ///
+    /// Distinguishes "no mapping and no choice" (refused by `start_print`) from "external spool
+    /// chosen". Meaningful only while [`ams`](Self::ams) is `None`.
+    pub(crate) external_spool_chosen: bool,
+    /// The filament ids a [`with_ams_mapping_result`](Self::with_ams_mapping_result) mapping left unmatched.
+    ///
+    /// `start_print` refuses a job while this is non-empty. Cleared by [`with_ams`](Self::with_ams),
+    /// [`with_ams_mapping2`](Self::with_ams_mapping2) and [`external_spool`](Self::external_spool),
+    /// which are the caller's own choice.
+    pub(crate) unmatched_filaments: Vec<u32>,
     /// Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`] or [`PrintJobConfig::with_nozzle_mapping`].
     ///
     /// Only consulted on a model whose quirks report [`has_nozzle_rack`].
@@ -402,32 +502,37 @@ pub struct PrintJobConfig {
 
 impl PrintJobConfig {
     /// Builds a job config with these defaults: bed leveling and flow calibration on,
-    /// **timelapse recording and first-layer inspection on**, vibration compensation off, AMS
-    /// disabled, and the model's own nozzle-offset-calibration default.
+    /// **timelapse recording and first-layer inspection on**, vibration compensation off, no AMS
+    /// mapping, and the model's own nozzle-offset-calibration default.
     ///
-    /// **AMS disabled means the external spool.** A job sliced for AMS slots and started with
-    /// this default prints from the external spool. No sender leaves the mapping out:
-    /// BambuStudio derives one from the file's filaments and the loaded trays before every
-    /// send, and bambuddy computes one when a job has none. Pass the mapping through
-    /// [`with_ams`](Self::with_ams) or [`with_ams_mapping2`](Self::with_ams_mapping2). A caller
-    /// that doesn't ask the user can derive one: read the plate's filaments with
-    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) from a file it holds,
-    /// then [`PrinterClient::derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping),
-    /// and check the result for unmatched filaments before sending. See
+    /// For a file already on the printer, the three values a job needs besides its name and
+    /// plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
+    /// on the printer"):
+    ///
+    /// - `subtask_name` is `job_filename` without a trailing `.gcode.3mf`, else without a
+    ///   trailing `.3mf`, as BambuStudio derives it. Override with
+    ///   [`subtask_name`](Self::subtask_name).
+    /// - the task id is the start request's own sequence id. Override with
+    ///   [`subtask_id`](Self::subtask_id).
+    /// - `bed_type` is [`BedType::Auto`]. Override with [`bed_type`](Self::bed_type).
+    ///
+    /// **A config with no mapping is refused by `start_print`.** A job sliced for AMS slots and
+    /// sent with `use_ams: false` prints from the external spool, and BambuStudio keeps Send
+    /// disabled until a mapping is valid. Pass the mapping through
+    /// [`with_ams_mapping_result`](Self::with_ams_mapping_result) (a
+    /// [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) result),
+    /// [`with_ams_mapping2`](Self::with_ams_mapping2) or [`with_ams`](Self::with_ams), or choose
+    /// the external spool explicitly with [`external_spool`](Self::external_spool). Read the
+    /// plate's filaments for a derived mapping with
+    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments). See
     /// `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
-    pub fn new(
-        job_filename: &str,
-        plate_gcode_path: &str,
-        subtask_name: &str,
-        raw_subtask_id: u64,
-        bed_type: &str,
-    ) -> Self {
+    pub fn new(job_filename: &str, plate_gcode_path: &str) -> Self {
         Self {
             job_filename: String::from(job_filename),
             plate_gcode_path: String::from(plate_gcode_path),
-            subtask_name: String::from(subtask_name),
-            raw_subtask_id,
-            bed_type: String::from(bed_type),
+            subtask_name: String::from(default_subtask_name(job_filename)),
+            raw_subtask_id: None,
+            bed_type: BedType::Auto,
             bed_leveling: CalibrationMode::On,
             run_flow_calibration: CalibrationMode::On,
             run_vibration_compensation: CalibrationMode::Off,
@@ -435,11 +540,69 @@ impl PrintJobConfig {
             layer_inspect: true,
             nozzle_offset_cali: None,
             ams: None,
+            external_spool_chosen: false,
+            unmatched_filaments: Vec::new(),
             nozzle_routing: None,
             pa_profile_shared_by_type: None,
             file_location: JobFileLocation::Card,
             sliced_for: SlicedFor::NotSupplied,
         }
+    }
+
+    /// Sets the print queue task's label, replacing the one [`new`](Self::new) derived from the file name.
+    #[must_use]
+    pub fn subtask_name(mut self, name: &str) -> Self {
+        self.subtask_name = String::from(name);
+        self
+    }
+
+    /// Sets the identifier shared by the job's `subtask_id`, `project_id` and `task_id`, instead of the request's own sequence id.
+    ///
+    /// It must be fresh per submission: bambuddy mints one per start and reuses it for all three
+    /// because the firmware continues a task whose id repeats (bambuddy #1042/#1011). Clamped to
+    /// the 32-bit signed range when the request is built.
+    #[must_use]
+    pub fn subtask_id(mut self, id: u64) -> Self {
+        self.raw_subtask_id = Some(id);
+        self
+    }
+
+    /// Sets the bed plate type the job sends; see [`bed_type`](Self::bed_type) for what the default is and why.
+    #[must_use]
+    pub fn bed_type(mut self, bed_type: BedType) -> Self {
+        self.bed_type = bed_type;
+        self
+    }
+
+    /// Chooses to print from the external spool, with no AMS mapping (`use_ams: false`).
+    ///
+    /// The explicit opt-in [`start_print`](crate::client::PrinterClient::start_print) requires
+    /// when a job has no mapping. BambuStudio on a printer without an AMS maps each filament to
+    /// the external spool explicitly. Replaces any mapping set before it.
+    #[must_use]
+    pub fn external_spool(mut self) -> Self {
+        self.ams = None;
+        self.unmatched_filaments.clear();
+        self.external_spool_chosen = true;
+        self
+    }
+
+    /// Takes the mapping of a [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) result and remembers which filaments it left unmatched.
+    ///
+    /// Sends what [`with_ams_mapping2`](Self::with_ams_mapping2) would send for the same
+    /// `mapping2`. [`start_print`](crate::client::PrinterClient::start_print) refuses the job
+    /// while any filament is unmatched, with no override: BambuStudio's send refuses a mapping
+    /// that doesn't place every filament on a tray the printer reports
+    /// (`DevMappingUtil::is_valid_mapping_result`, `DeviceCore/DevMapping.cpp`). A mapping the
+    /// user chose by hand goes through [`with_ams_mapping2`](Self::with_ams_mapping2).
+    ///
+    /// Replaces any other mapping, and any [`external_spool`](Self::external_spool) choice.
+    #[must_use]
+    pub fn with_ams_mapping_result(mut self, result: AmsMappingResult) -> Self {
+        self.unmatched_filaments = result.unmatched().map(|m| m.filament_id).collect();
+        self.ams = Some(AmsSource::Structured(result.mapping2().to_vec()));
+        self.external_spool_chosen = false;
+        self
     }
 
     /// Supplies the printer type id the file was sliced for, so [`start_print`](crate::client::PrinterClient::start_print) can refuse a file for another model.
@@ -507,16 +670,25 @@ impl PrintJobConfig {
             "with_ams",
             |_| true,
         )));
+        self.unmatched_filaments.clear();
+        self.external_spool_chosen = false;
         self
     }
 
     /// Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
     /// derived from them.
     ///
+    /// This is the hand-picked path: [`start_print`](crate::client::PrinterClient::start_print)
+    /// still refuses a mapping with nothing mapped, or one naming a tray the printer doesn't
+    /// report. For a [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping)
+    /// result use [`with_ams_mapping_result`](Self::with_ams_mapping_result).
+    ///
     /// Replaces any mapping set by [`with_ams`](Self::with_ams).
     #[must_use]
     pub fn with_ams_mapping2(mut self, mapping2: Vec<AmsMapping2Entry>) -> Self {
         self.ams = Some(AmsSource::Structured(mapping2));
+        self.unmatched_filaments.clear();
+        self.external_spool_chosen = false;
         self
     }
 
@@ -923,12 +1095,16 @@ impl ProjectFileRequest {
         // subtask_id/project_id/task_id all share one value — bambuddy mints a
         // single fresh ID per submission and reuses it for all three; see ProjectFilePayload's
         // `project_id` doc comment for why reusing bambino's own subtask_id here is equivalent.
-        let submission_id = ClampedTaskId::from(config.raw_subtask_id).to_string();
+        let sequence_id: ClampedTaskId = sequence_id.into();
+        let submission_id = config
+            .raw_subtask_id
+            .map_or(sequence_id, ClampedTaskId::from)
+            .to_string();
 
         Self {
             print: ProjectFilePayload {
                 command: Self::COMMAND,
-                sequence_id: sequence_id.into(),
+                sequence_id,
                 param: config.plate_gcode_path.clone(),
                 subtask_name: config.subtask_name.clone(),
                 subtask_id: submission_id.clone(),
@@ -939,7 +1115,7 @@ impl ProjectFileRequest {
                 file: config.job_filename.clone(),
                 url,
                 timelapse: config.timelapse,
-                bed_type: config.bed_type.clone(),
+                bed_type: String::from(config.bed_type.as_wire()),
                 bed_leveling: config.bed_leveling.as_wire_bool(),
                 auto_bed_leveling: config.bed_leveling.as_wire_i32(),
                 extrude_cali_flag: config.run_flow_calibration.as_wire_i32(),
@@ -1550,8 +1726,7 @@ mod tests {
 
     #[test]
     fn url_follows_the_file_location() {
-        let config =
-            PrintJobConfig::new("job.gcode.3mf", "Metadata/plate_1.gcode", "job", 1, "auto");
+        let config = PrintJobConfig::new("job.gcode.3mf", "Metadata/plate_1.gcode");
         let card = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
         assert_eq!(card.print.url, "ftp://job.gcode.3mf");
         let internal = ProjectFileRequest::from_config(
@@ -1561,6 +1736,135 @@ mod tests {
         );
         assert_eq!(internal.print.url, "brtc://emmc/job.gcode.3mf");
         assert_eq!(internal.print.file, "job.gcode.3mf");
+    }
+
+    #[test]
+    fn new_derives_the_subtask_name_from_the_file_name() {
+        let name = |file: &str| PrintJobConfig::new(file, "p").subtask_name;
+        assert_eq!(name("a.gcode.3mf"), "a");
+        assert_eq!(name("a.3mf"), "a");
+        assert_eq!(name("a.gcode"), "a.gcode");
+        assert_eq!(name("plain"), "plain");
+        assert_eq!(name("a.3mf.gcode.3mf"), "a.3mf");
+        let config = PrintJobConfig::new("a.3mf", "p").subtask_name("My print");
+        assert_eq!(config.subtask_name, "My print");
+    }
+
+    #[test]
+    fn new_without_a_subtask_id_uses_the_request_sequence_id() {
+        let config = PrintJobConfig::new("a.3mf", "p");
+        assert_eq!(config.raw_subtask_id, None);
+        let request = ProjectFileRequest::from_config(&config, 4242u64, PrinterModel::P2S);
+        assert_eq!(request.print.subtask_id, "4242");
+        assert_eq!(request.print.project_id, "4242");
+        assert_eq!(request.print.task_id, "4242");
+        assert_eq!(request.print.subtask_name, "a");
+
+        let set = config.subtask_id(77);
+        let request = ProjectFileRequest::from_config(&set, 4242u64, PrinterModel::P2S);
+        assert_eq!(request.print.subtask_id, "77");
+        assert_eq!(request.print.project_id, "77");
+        assert_eq!(request.print.task_id, "77");
+    }
+
+    #[test]
+    fn an_explicit_subtask_id_is_clamped_when_the_request_is_built() {
+        let config = PrintJobConfig::new("a.3mf", "p").subtask_id(u64::MAX);
+        assert_eq!(config.raw_subtask_id, Some(u64::MAX));
+        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        assert_eq!(
+            request.print.subtask_id,
+            ClampedTaskId::from(u64::MAX).to_string()
+        );
+    }
+
+    #[test]
+    fn bed_type_defaults_to_auto_and_the_setter_overrides_it() {
+        let config = PrintJobConfig::new("a.3mf", "p");
+        assert_eq!(config.bed_type, BedType::Auto);
+        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        assert_eq!(request.print.bed_type, "auto");
+        let config = config.bed_type(BedType::TexturedPeiPlate);
+        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        assert_eq!(request.print.bed_type, "textured_plate");
+    }
+
+    #[test]
+    fn bed_type_wire_strings() {
+        assert_eq!(BedType::default(), BedType::Auto);
+        for (bed, wire) in [
+            (BedType::Auto, "auto"),
+            (BedType::CoolPlate, "cool_plate"),
+            (BedType::EngineeringPlate, "eng_plate"),
+            (BedType::HighTempPlate, "hot_plate"),
+            (BedType::TexturedPeiPlate, "textured_plate"),
+            (BedType::SupertackPlate, "supertack_plate"),
+            (BedType::Effect3dPlate, "3d_effect_plate"),
+        ] {
+            assert_eq!(bed.as_wire(), wire);
+        }
+    }
+
+    #[test]
+    fn bed_type_parses_the_slicer_spelling() {
+        for (name, bed) in [
+            ("Cool Plate", BedType::CoolPlate),
+            ("Engineering Plate", BedType::EngineeringPlate),
+            ("High Temp Plate", BedType::HighTempPlate),
+            ("Textured PEI Plate", BedType::TexturedPeiPlate),
+            ("Supertack Plate", BedType::SupertackPlate),
+            ("3D Effect Plate", BedType::Effect3dPlate),
+        ] {
+            assert_eq!(BedType::from_slicer_name(name), Some(bed));
+        }
+        assert_eq!(BedType::from_slicer_name("Default Plate"), None);
+        assert_eq!(BedType::from_slicer_name("cool_plate"), None);
+        assert_eq!(BedType::from_slicer_name(""), None);
+    }
+
+    #[test]
+    fn the_mapping_choices_replace_each_other() {
+        let unmatched =
+            AmsMappingResult::from_parts(vec![AmsMapping2Entry::UNMAPPED], vec![found(1, None)]);
+        let config = PrintJobConfig::new("a.3mf", "p").with_ams_mapping_result(unmatched);
+        assert_eq!(config.unmatched_filaments, [1]);
+        assert!(!config.external_spool_chosen);
+        let config = config.with_ams_mapping2(vec![AmsMapping2Entry {
+            ams_id: 0,
+            slot_id: 0,
+        }]);
+        assert!(config.unmatched_filaments.is_empty());
+        let config = config.external_spool();
+        assert!(config.ams.is_none() && config.external_spool_chosen);
+        let config = config.with_ams(vec![0]);
+        assert!(!config.external_spool_chosen);
+    }
+
+    #[test]
+    fn a_complete_result_sends_what_with_ams_mapping2_sends() {
+        let entries = vec![
+            AmsMapping2Entry {
+                ams_id: 0,
+                slot_id: 1,
+            },
+            AmsMapping2Entry::UNMAPPED,
+        ];
+        let source = MaterialSource::StandardAms {
+            ams_id: 0,
+            slot_id: 1,
+        };
+        let result = AmsMappingResult::from_parts(entries.clone(), vec![found(1, Some(source))]);
+        let via_result = PrintJobConfig::new("a.3mf", "p").with_ams_mapping_result(result);
+        let via_mapping2 = PrintJobConfig::new("a.3mf", "p").with_ams_mapping2(entries);
+        let wire = |config: &PrintJobConfig| {
+            serde_json::to_value(ProjectFileRequest::from_config(
+                config,
+                9u64,
+                PrinterModel::P2S,
+            ))
+            .unwrap()
+        };
+        assert_eq!(wire(&via_result), wire(&via_mapping2));
     }
 
     // ------------------------------------------------------------------
@@ -1583,7 +1887,9 @@ mod tests {
     }
 
     fn job() -> PrintJobConfig {
-        PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "auto")
+        PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
+            .subtask_name("job")
+            .subtask_id(1)
     }
 
     const V1_XML: &str = r##"<config><plate>
@@ -1643,9 +1949,9 @@ mod tests {
     }
 
     fn ams_result() -> AmsMappingResult {
-        AmsMappingResult {
-            mapping2: Vec::new(),
-            matches: vec![
+        AmsMappingResult::from_parts(
+            Vec::new(),
+            vec![
                 found(
                     1,
                     Some(MaterialSource::StandardAms {
@@ -1671,7 +1977,7 @@ mod tests {
                     }),
                 ),
             ],
-        }
+        )
     }
 
     fn ams_report() -> AmsStatusReport {
@@ -1809,10 +2115,7 @@ mod tests {
 
         // An empty AMS mapping.
         let plate = plate(V0_XML);
-        let empty = AmsMappingResult {
-            mapping2: Vec::new(),
-            matches: Vec::new(),
-        };
+        let empty = AmsMappingResult::from_parts(Vec::new(), Vec::new());
         let input = v0_input(&job, &plate, &[], &empty, &report, &nozzles);
         assert!(AutoNozzleMappingRequest::v0(&input, 1u64).is_none());
     }

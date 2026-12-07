@@ -188,12 +188,12 @@ let file = printer
     .upload_file(StorageKind::External, "job.3mf", &file_bytes[..], ModelCheck::Enforce)
     .await?;
 
+// The task name defaults to the file name without `.gcode.3mf`, the task id to the request's
+// own sequence id, and the bed type to `BedType::Auto`; `.subtask_name(..)`, `.subtask_id(..)`
+// and `.bed_type(..)` override them.
 let config = PrintJobConfig::new(
     &file.name,                     // file on SD card
     "Metadata/plate_1.gcode",       // plate gcode path inside the 3mf
-    "My Print",                     // task name
-    12345,                          // subtask ID
-    "textured_plate",               // bed type
 )
 // A config that doesn't say what model the file was sliced for is looked up through the file
 // tunnel where the printer serves it, and refused otherwise. Or use `read_sliced_for` on a local copy.
@@ -202,18 +202,21 @@ let config = PrintJobConfig::new(
 // (`ams_id * 4 + slot_id`, so 0..=15 for standard AMS, 128..=135 for AMS-HT) or -1 for
 // "not fed from the AMS". Out-of-range values are folded to -1 with a warning.
 .with_ams(vec![0, -1, 1]);
+// Or, from a derived mapping: `.with_ams_mapping_result(printer.derive_ams_mapping(&plate))`.
+// Or, to print from the external spool: `.external_spool()`.
 
 printer.start_print(&config).await?;
 ```
 
 **A file sliced for another printer model is refused.** Its start G-code is written for that model: an A1 file started on a P1S turned the soft endstops off and commanded X -48.2, 66 mm past anything the P1S's own start G-code commands, and the printer made loud grinding noises (#657). `upload_file` and `start_print` return `Error::ModelMismatch` when the file's `printer_model_id` is not the printer's own or one BambuStudio lists as compatible (the X1 and P1 line accept each other, and so do H2D and H2D Pro), and when the file records none. This is BambuStudio's blocking rule. `ModelCheck::Skip` and `PrintJobConfig::model_unchecked()` override it; don't use them casually. For a `PrintJobConfig` that never says what the file was sliced for, `start_print` reads it from the printer through the file tunnel, as BambuStudio does for a file already on the printer (needs `.with_file_tunnel()`), and refuses on a printer without the tunnel (P1 and A1 series) or when that read fails. That lookup is not verified on hardware (#637). Otherwise read an id from a local copy with `bambino::ftps::project::read_sliced_for`, or use `model_unchecked()`.
 
-Bed leveling and flow calibration run automatically as part of the print (enabled by default in `PrintJobConfig`), and so do **timelapse recording and first-layer inspection**: turn those off with `.timelapse(false)` / `.layer_inspect(false)`. `.with_ams(..)` and `.with_ams_mapping2(..)` set one mapping source; whichever is called last wins. Vibration compensation is off by default on every model, matching BambuStudio, which always sends `vibration_cali: false`; opt in with `.vibration_compensation(true)`. Use the builder methods to change them—they take either a `bool` or a `CalibrationMode` (`Off`/`On`/`Auto`, matching BambuStudio's tri-state encoding):
+Bed leveling and flow calibration run automatically as part of the print (enabled by default in `PrintJobConfig`), and so do **timelapse recording and first-layer inspection**: turn those off with `.timelapse(false)` / `.layer_inspect(false)`. `.with_ams(..)`, `.with_ams_mapping2(..)`, `.with_ams_mapping_result(..)` and `.external_spool()` set one routing; whichever is called last wins. **`start_print` refuses a job with none of them**, a mapping that maps nothing, a derived result with an unmatched filament, a mapping naming a tray the printer's last report doesn't have, and any job before an AMS report has arrived (poll telemetry first). This follows BambuStudio, whose Send refuses an invalid mapping. Vibration compensation is off by default on every model, matching BambuStudio, which always sends `vibration_cali: false`; opt in with `.vibration_compensation(true)`. Use the builder methods to change them—they take either a `bool` or a `CalibrationMode` (`Off`/`On`/`Auto`, matching BambuStudio's tri-state encoding):
 
 ```rust
 use bambino::mqtt::CalibrationMode;
 
-let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode", "My Print", 12345, "textured_plate")
+let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+    .subtask_name("My Print")
     .bed_leveling(CalibrationMode::Auto) // skip if leveled recently, matching BambuStudio's default
     .flow_calibration(false)
     .timelapse(false);
@@ -371,8 +374,9 @@ if printer.capabilities().file_tunnel_support().is_supported() {
 printer.disconnect_file_tunnel().await; // frees the TLS session
 
 // Print the uploaded file from internal storage (url: brtc://emmc/job.gcode.3mf)
-let config = PrintJobConfig::new("job.gcode.3mf", "Metadata/plate_1.gcode", "job", 1, "textured_plate")
-    .from_internal_storage();
+let config = PrintJobConfig::new("job.gcode.3mf", "Metadata/plate_1.gcode")
+    .from_internal_storage()
+    .external_spool();
 ```
 
 The tunnel also reads single members of a listed file (`read_file_member`), deletes files (`delete_file`), and cancels a stream it stops early instead of dropping the session. `printer.read_running_job_images(&mut buf)` reads the running job's plate image, thumbnail and pick image through the tunnel where it can, without knowing where the file is stored, and falls back to FTPS (`job_file`, then `read_plate_images`). `printer.read_plate_images(&file, plate, &mut buf)` reads the same images from any listed `.3mf`, independent of the running job.

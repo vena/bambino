@@ -420,8 +420,8 @@ where
     /// `filaments` is the plate's filament list, from
     /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) on a file the caller
     /// holds, or built by the caller. The result's
-    /// [`mapping2`](crate::ams::AmsMappingResult::mapping2) goes to
-    /// [`PrintJobConfig::with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2).
+    /// whole result goes to
+    /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
     /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
     /// model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
     /// an H3C or P3C, `device().nozzle` (which slots each rack hotend reaches) are what it matches
@@ -429,11 +429,13 @@ where
     /// every filament is unmatched, which is not an error. The rack path is single-source
     /// (BambuStudio) and unverified on hardware.
     ///
-    /// **Check [`unmatched`](crate::ams::AmsMappingResult::unmatched) before starting the job.**
-    /// A filament nothing loaded matched is an unmapped entry, and sending one does not fail
-    /// safe: on a single-nozzle printer with nothing matched, [`start_print`](Self::start_print)
-    /// sends `use_ams: false` and the job prints from the external spool. Whether to send anyway,
-    /// ask the user or stop is the caller's decision.
+    /// **[`start_print`](Self::start_print) refuses a result with an
+    /// [`unmatched`](crate::ams::AmsMappingResult::unmatched) filament**, with no override, as
+    /// BambuStudio's send does (`DevMappingUtil::is_valid_mapping_result`, `DevMapping.cpp`).
+    /// Check it first to say which filament is missing; the user's own mapping goes through
+    /// [`with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2), and printing from
+    /// the external spool is chosen with
+    /// [`external_spool`](crate::mqtt::PrintJobConfig::external_spool).
     /// [`derive_ams_mapping`](crate::ams::derive_ams_mapping) has the match rules and where they
     /// differ from BambuStudio.
     #[must_use]

@@ -10,7 +10,7 @@ use bambino::diagnostics::ExtrusionCaliGetResponse;
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{FilamentSpec, TrayFilamentDetails};
-use bambino::mqtt::{CalibrationMode, MQTT_ZOMBIE_TIMEOUT_SECS, PrintJobConfig};
+use bambino::mqtt::{BedType, CalibrationMode, MQTT_ZOMBIE_TIMEOUT_SECS, PrintJobConfig};
 use bambino::quirks::Support;
 use bambino::types::DryingMaterial;
 use bambino::types::telemetry::AmsUnitModel;
@@ -126,13 +126,14 @@ async fn test_start_print_wire_payload() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            publish_ready_report(&mut server_stream, SERIAL).await;
 
             let json = read_publish_payload(&mut server_stream).await;
             assert_eq!(json["print"]["command"], "project_file");
             assert_eq!(json["print"]["file"], "job.3mf");
             assert_eq!(json["print"]["param"], "Metadata/plate_1.gcode");
             assert_eq!(json["print"]["subtask_name"], "Test Print");
-            assert_eq!(json["print"]["bed_type"], "textured");
+            assert_eq!(json["print"]["bed_type"], "textured_plate");
             assert_eq!(json["print"]["url"], "ftp://job.3mf");
             assert_eq!(json["print"]["use_ams"], false);
             assert_eq!(json["print"]["ams_mapping"], "");
@@ -154,19 +155,19 @@ async fn test_start_print_wire_payload() {
             let subtask_id = json["print"]["subtask_id"].clone();
             assert_eq!(json["print"]["project_id"], subtask_id);
             assert_eq!(json["print"]["task_id"], subtask_id);
+            // No `subtask_id` was set, so the shared value is the request's sequence id (#725).
+            assert_eq!(json["print"]["subtask_id"], json["print"]["sequence_id"]);
             // Unset PA profile switch: the key is left off, as before #620.
             assert!(json["print"].get("extrude_cali_manual_mode").is_none());
         })
         .await;
+    client.poll_telemetry().await.expect("ready report");
 
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        1718626458000,
-        "textured",
-    )
-    .model_unchecked();
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .subtask_name("Test Print")
+        .bed_type(BedType::TexturedPeiPlate)
+        .external_spool()
+        .model_unchecked();
     client
         .start_print(&config)
         .await
@@ -179,27 +180,14 @@ async fn test_start_print_wire_payload() {
 #[tokio::test]
 async fn test_start_print_refuses_pa_profile_sharing_without_support() {
     let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
-    .pa_profile_sharing(true);
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").pa_profile_sharing(true);
     assert!(matches!(
         client.start_print(&config).await,
         Err(Error::ModelMismatch(_))
     ));
     // P1 has no flow dynamics calibration option, so Auto is refused too.
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
-    .flow_calibration(CalibrationMode::Auto);
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .flow_calibration(CalibrationMode::Auto);
     assert!(matches!(
         client.start_print(&config).await,
         Err(Error::ModelMismatch(_))
@@ -208,19 +196,44 @@ async fn test_start_print_refuses_pa_profile_sharing_without_support() {
 }
 
 fn model_job() -> PrintJobConfig {
-    PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
+    PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").external_spool()
+}
+
+/// A `push_status` with what `start_print`'s routing check reads: unit 0 with trays 0 and 1, the single-nozzle external spool and the dual-nozzle ones.
+pub(crate) const READY_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0"},{"id":"1"}]}]},"vt_tray":{"id":"254"},"vir_slot":[{"id":"254"},{"id":"255"}]}}"#;
+
+/// Publishes [`READY_REPORT`] on `serial`'s report topic and reads the client's PUBACK.
+pub(crate) async fn publish_ready_report(server: &mut DuplexStream, serial: &str) {
+    ReportPublisher::new(serial)
+        .publish(server, READY_REPORT)
+        .await;
+}
+
+/// Asserts that nothing is waiting on the broker's end of the stream, i.e. the client published nothing.
+pub(crate) async fn assert_nothing_published(server: &mut DuplexStream) {
+    let read =
+        tokio::time::timeout(std::time::Duration::from_millis(100), read_packet(server)).await;
+    assert!(read.is_err(), "the client published something: {read:?}");
+}
+
+/// [`connect_idle_client`], after the broker published [`READY_REPORT`] and the client polled it.
+async fn connect_ready_client(
+    model: PrinterModel,
+) -> (TestClient<TokioIo<DuplexStream>>, JoinHandle<DuplexStream>) {
+    let (mut client, broker) = with_broker(SERIAL, model, |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
+        server
+    })
+    .await;
+    client.poll_telemetry().await.expect("ready report");
+    (client, broker)
 }
 
 /// A file with no recorded model, one sliced for another model, or a config that never says, is refused with nothing published (#657).
 #[tokio::test]
 async fn test_start_print_refuses_a_file_for_another_model_without_publishing() {
-    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+    let (mut client, broker_task) = connect_ready_client(PrinterModel::P1S).await;
     // An A1 file on a P1S, the incident.
     let a1_file = model_job().sliced_for(Some("N2S".to_string()));
     let refused = client.start_print(&a1_file).await;
@@ -249,12 +262,14 @@ async fn test_start_print_sends_for_compatible_unsupplied_and_unchecked_models()
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            publish_ready_report(&mut server_stream, SERIAL).await;
             for _ in 0..3 {
                 let json = read_publish_payload(&mut server_stream).await;
                 assert_eq!(json["print"]["command"], "project_file");
             }
         })
         .await;
+    client.poll_telemetry().await.expect("ready report");
     for config in [
         // X1 Carbon file on a P1S: BambuStudio lists them as compatible.
         model_job().sliced_for(Some("BL-P001".to_string())),
@@ -284,7 +299,7 @@ async fn test_pa_capabilities_follow_report_and_gate_the_job_field() {
             reports
                 .publish(
                     &mut server_stream,
-                    br#"{"print":{"fun2":"8","cali_version":3,"support_flow_calibration":true}}"#,
+                    br#"{"print":{"fun2":"8","cali_version":3,"support_flow_calibration":true,"ams":{"ams":[]},"vir_slot":[{"id":"254"},{"id":"255"}]}}"#,
                 )
                 .await;
 
@@ -311,16 +326,11 @@ async fn test_pa_capabilities_follow_report_and_gate_the_job_field() {
     assert_eq!(caps.k_profile_selection_support(), Support::Reported(true));
     assert_eq!(caps.pa_calibration_auto_support(), Support::Inferred(true));
 
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
-    .flow_calibration(CalibrationMode::Auto)
-    .pa_profile_sharing(false)
-    .model_unchecked();
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .external_spool()
+        .flow_calibration(CalibrationMode::Auto)
+        .pa_profile_sharing(false)
+        .model_unchecked();
     client
         .start_print(&config)
         .await
@@ -336,6 +346,9 @@ async fn test_start_print_idex_nozzle_offset_default() {
         PrinterModel::X2D,
         |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            ReportPublisher::new("20P000000000000")
+                .publish(&mut server_stream, br#"{"print":{"ams":{"ams":[]}}}"#)
+                .await;
 
             let json = read_publish_payload(&mut server_stream).await;
             // X2D: IDEX → nozzle_offset_cali defaults to 1
@@ -346,15 +359,11 @@ async fn test_start_print_idex_nozzle_offset_default() {
     )
     .await;
 
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "IDEX Print",
-        12345,
-        "textured",
-    )
-    .with_ams(vec![0, -1])
-    .model_unchecked();
+    client.poll_telemetry().await.expect("ams report");
+
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .with_ams(vec![0, -1])
+        .model_unchecked();
     client
         .start_print(&config)
         .await
@@ -373,21 +382,18 @@ async fn test_start_print_single_nozzle_overrides_nozzle_offset_off() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            publish_ready_report(&mut server_stream, SERIAL).await;
 
             let json = read_publish_payload(&mut server_stream).await;
             assert_eq!(json["print"]["nozzle_offset_cali"], 0);
         })
         .await;
+    client.poll_telemetry().await.expect("ready report");
 
-    let config = PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
-    .nozzle_offset_calibration(true)
-    .model_unchecked();
+    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .external_spool()
+        .nozzle_offset_calibration(true)
+        .model_unchecked();
     client
         .start_print(&config)
         .await
@@ -3255,4 +3261,226 @@ async fn test_set_led_allowed_before_any_report_and_after_an_incremental_one() {
         .expect("an incremental frame never settles absence");
 
     broker_task.await.expect("Broker task panicked");
+}
+// ============================================================================
+// start_print's AMS routing refusals (#726)
+// ============================================================================
+
+/// Unit 0 with trays 0 and 1, an A2L-attached AMS Lite (wire id 16, normalized to 6) with tray 0, and the single-nozzle external spool.
+const ROUTING_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0"},{"id":"1"}]},{"id":"16","tray":[{"id":"0"}]}]},"vt_tray":{"id":"254"}}}"#;
+/// As [`ROUTING_REPORT`], but the printer reports no external spool.
+const NO_SPOOL_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0"}]}]}}}"#;
+/// A report with no `ams` key at all.
+const NO_AMS_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1"}}"#;
+/// A dual-nozzle printer's report: unit 0 and the deputy external spool only.
+const DUAL_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0"}]}]},"vir_slot":[{"id":"254"}]}}"#;
+
+/// Polls `report` on a `model` client, runs `start_print(config)`, and returns its outcome with the
+/// `project_file` the broker saw (`None` when the client published nothing).
+async fn start_after_report(
+    model: PrinterModel,
+    report: &'static [u8],
+    config: &PrintJobConfig,
+) -> (Result<(), Error>, Option<serde_json::Value>) {
+    let (mut client, broker) = with_broker(SERIAL, model, |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        ReportPublisher::new(SERIAL)
+            .publish(&mut server, report)
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            read_publish_payload(&mut server),
+        )
+        .await
+        .ok()
+    })
+    .await;
+    client.poll_telemetry().await.expect("report");
+    let result = client.start_print(config).await.map(|_| ());
+    (result, broker.await.expect("broker"))
+}
+
+fn routing_job() -> PrintJobConfig {
+    PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").model_unchecked()
+}
+
+fn entry(ams_id: u8, slot_id: u8) -> bambino::ams::AmsMapping2Entry {
+    bambino::ams::AmsMapping2Entry { ams_id, slot_id }
+}
+
+/// A plate that uses filament 1 (PLA, white).
+fn one_filament_plate() -> bambino::ftps::project::PlateFilaments {
+    bambino::ftps::project::parse_slice_info(
+        r##"<config><plate><metadata key="index" value="1"/>
+        <filament id="1" tray_info_idx="GFA00" type="PLA" color="#FFFFFF"/></plate></config>"##,
+        1,
+    )
+    .expect("plate 1")
+}
+
+fn loaded_ams() -> bambino::types::telemetry::AmsStatusReport {
+    serde_json::from_str(
+        r#"{"ams":[{"id":"0","tray":[
+            {"id":"1","tray_type":"PLA","tray_color":"FFFFFFFF","tray_info_idx":"GFA00"}]}]}"#,
+    )
+    .expect("ams report")
+}
+
+fn derived(
+    ams: Option<&bambino::types::telemetry::AmsStatusReport>,
+) -> bambino::ams::AmsMappingResult {
+    bambino::ams::derive_ams_mapping(
+        &one_filament_plate(),
+        ams,
+        &[],
+        bambino::ams::MappingNozzles::Single,
+    )
+}
+
+#[tokio::test]
+async fn test_start_print_refuses_no_mapping_unless_the_external_spool_is_chosen() {
+    // Refused before telemetry is looked at, so no report is needed.
+    let (mut client, broker) = connect_idle_client(PrinterModel::P1S).await;
+    let result = client.start_print(&routing_job()).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m))
+            if m.contains("with_ams_mapping_result") && m.contains("with_ams_mapping2") && m.contains("external_spool()")),
+        "{result:?}"
+    );
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
+
+    let (result, sent) = start_after_report(
+        PrinterModel::P1S,
+        ROUTING_REPORT,
+        &routing_job().external_spool(),
+    )
+    .await;
+    result.expect("the external spool was chosen");
+    let json = sent.expect("published");
+    assert_eq!(json["print"]["use_ams"], false);
+    assert_eq!(json["print"]["ams_mapping"], "");
+}
+
+#[tokio::test]
+async fn test_start_print_refuses_a_result_with_an_unmatched_filament() {
+    let unmatched = derived(None);
+    assert_eq!(unmatched.unmatched().count(), 1);
+    let config = routing_job().with_ams_mapping_result(unmatched.clone());
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("[1]")),
+        "{result:?}"
+    );
+    assert!(sent.is_none(), "nothing is published: {sent:?}");
+
+    // The user's own choice goes through the hand-picked path.
+    let config = routing_job().with_ams_mapping2(vec![entry(0, 1)]);
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    result.expect("a hand-picked mapping");
+    assert!(sent.is_some());
+
+    // A complete result sends what with_ams_mapping2 sends for the same entries.
+    let complete = derived(Some(&loaded_ams()));
+    assert!(complete.is_complete());
+    assert_eq!(complete.mapping2(), [entry(0, 1)]);
+    let config = routing_job().with_ams_mapping_result(complete);
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    result.expect("a complete result");
+    let json = sent.expect("published");
+    assert_eq!(json["print"]["use_ams"], true);
+    assert_eq!(json["print"]["ams_mapping"], serde_json::json!([1]));
+    assert_eq!(
+        json["print"]["ams_mapping2"],
+        serde_json::json!([{"ams_id": 0, "slot_id": 1}])
+    );
+}
+
+#[tokio::test]
+async fn test_start_print_refuses_a_mapping_that_maps_nothing() {
+    for config in [
+        routing_job().with_ams_mapping2(vec![bambino::ams::AmsMapping2Entry::UNMAPPED; 2]),
+        routing_job().with_ams_mapping2(Vec::new()),
+        routing_job().with_ams(vec![-1, -1]),
+    ] {
+        let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("external_spool()")),
+            "{config:?}: {result:?}"
+        );
+        assert!(sent.is_none(), "nothing is published: {sent:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_start_print_refuses_without_telemetry() {
+    for config in [
+        routing_job().with_ams_mapping2(vec![entry(0, 0)]),
+        routing_job().with_ams(vec![0]),
+        routing_job().external_spool(),
+    ] {
+        let (result, sent) = start_after_report(PrinterModel::P1S, NO_AMS_REPORT, &config).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidState(m)) if m.contains("poll telemetry")),
+            "{result:?}"
+        );
+        assert!(sent.is_none(), "nothing is published: {sent:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_start_print_checks_the_mapped_slot_against_the_report() {
+    // Unit 0 has trays 0 and 1; the A2L's AMS Lite is reported as id 16 and kept as 6.
+    for (ams_id, slot_id) in [(0, 2), (1, 0), (5, 0), (0, 4)] {
+        let config = routing_job().with_ams_mapping2(vec![entry(ams_id, slot_id)]);
+        let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidState(m))
+                if m.contains(&format!("ams_id {ams_id} slot {slot_id}"))),
+            "({ams_id}, {slot_id}): {result:?}"
+        );
+        assert!(sent.is_none(), "nothing is published: {sent:?}");
+    }
+    // A partly unmapped mapping is checked only where it maps something.
+    for mapping2 in [
+        vec![entry(0, 1)],
+        vec![entry(0, 0), bambino::ams::AmsMapping2Entry::UNMAPPED],
+        vec![entry(16, 0)],
+        vec![entry(6, 0)],
+    ] {
+        let config = routing_job().with_ams_mapping2(mapping2.clone());
+        let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+        result.unwrap_or_else(|e| panic!("{mapping2:?}: {e:?}"));
+        assert!(sent.is_some(), "{mapping2:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_start_print_checks_the_external_spool_against_the_report() {
+    // A single-nozzle printer needs `vt_tray`.
+    let config = routing_job().with_ams_mapping2(vec![entry(255, 0)]);
+    let (result, _) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    result.expect("vt_tray reported");
+    let (result, sent) = start_after_report(PrinterModel::P1S, NO_SPOOL_REPORT, &config).await;
+    assert!(matches!(&result, Err(Error::InvalidState(_))), "{result:?}");
+    assert!(sent.is_none());
+    let (result, sent) = start_after_report(
+        PrinterModel::P1S,
+        NO_SPOOL_REPORT,
+        &routing_job().external_spool(),
+    )
+    .await;
+    assert!(
+        matches!(&result, Err(Error::InvalidState(m)) if m.contains("external spool")),
+        "{result:?}"
+    );
+    assert!(sent.is_none());
+
+    // A dual-nozzle printer needs the `vir_slot` entry with that id.
+    let deputy = routing_job().with_ams_mapping2(vec![entry(254, 0)]);
+    let (result, _) = start_after_report(PrinterModel::H2D, DUAL_REPORT, &deputy).await;
+    result.expect("vir_slot 254 reported");
+    let main = routing_job().with_ams_mapping2(vec![entry(255, 0)]);
+    let (result, sent) = start_after_report(PrinterModel::H2D, DUAL_REPORT, &main).await;
+    assert!(matches!(&result, Err(Error::InvalidState(_))), "{result:?}");
+    assert!(sent.is_none());
 }

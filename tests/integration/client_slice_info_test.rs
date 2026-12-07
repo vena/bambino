@@ -9,6 +9,7 @@
 //! **What this cannot show:** how long the read takes on a printer, or that the printer ends the
 //! session as it did in #629 for this read. Both are hardware checks.
 
+use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
 use bambino::client::{DummyTimer, FileKind, PrinterClient};
@@ -17,7 +18,8 @@ use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
 use bambino::mqtt::PrintJobConfig;
 
-use crate::common::client::{spawn_broker, test_identity};
+use crate::client_negative_test::{assert_nothing_published, publish_ready_report};
+use crate::common::client::{SERIAL, spawn_broker, test_identity};
 use crate::common::io::{DataContainer, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_ftps::{self, Step};
 use crate::common::mock_mqtt::{handle_mqtt_handshake, read_publish_payload};
@@ -167,13 +169,21 @@ macro_rules! listed_file {
 }
 
 fn job() -> PrintJobConfig {
-    PrintJobConfig::new(
-        "job.3mf",
-        "Metadata/plate_1.gcode",
-        "Test Print",
-        12345,
-        "textured",
-    )
+    PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").external_spool()
+}
+
+/// A lazy MQTT dial whose broker handshakes, takes the connect-time pushall and publishes the ready report.
+///
+/// The broker returns its stream, so a test can check that the client published nothing.
+fn ready_mqtt() -> (MockDataStreamFactory, JoinHandle<DuplexStream>) {
+    let (stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
+        server
+    });
+    let (factory, _) = MockDataStreamFactory::with_stream(stream);
+    (factory, broker)
 }
 
 #[tokio::test]
@@ -281,11 +291,13 @@ async fn test_start_print_on_a_p1s_reads_the_card_file_and_accepts_its_own_model
     let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
         handle_mqtt_handshake(&mut server).await;
         let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
         read_publish_payload(&mut server).await
     });
     let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
     let mut ftps = FtpsSide::new();
     let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
     let session = ftps
         .session(vec![Step::RetrStopped("/job.3mf".into(), file)])
         .await;
@@ -301,9 +313,10 @@ async fn test_start_print_on_a_p1s_reads_the_card_file_and_accepts_its_own_model
 #[tokio::test]
 async fn test_start_print_on_a_p1s_refuses_an_a1_file_and_publishes_nothing() {
     let file = three_mf(&slice_info(A1_ID));
-    // No MQTT stream: a start that got past the check would fail with `Network`.
+    let (mqtt_factory, broker) = ready_mqtt();
     let mut ftps = FtpsSide::new();
-    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
     let session = ftps
         .session(vec![Step::RetrStopped("/job.3mf".into(), file)])
         .await;
@@ -317,12 +330,15 @@ async fn test_start_print_on_a_p1s_refuses_an_a1_file_and_publishes_nothing() {
         "{message}"
     );
     session.await.expect("session");
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
 }
 
 #[tokio::test]
 async fn test_start_print_on_a_p1s_refuses_when_the_read_fails() {
+    let (mqtt_factory, broker) = ready_mqtt();
     let mut ftps = FtpsSide::new();
-    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
     let session = ftps
         .session(vec![Step::RetrMissing("/job.3mf".into())])
         .await;
@@ -338,6 +354,7 @@ async fn test_start_print_on_a_p1s_refuses_when_the_read_fails() {
         "{message}"
     );
     session.await.expect("session");
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
 }
 
 #[tokio::test]
@@ -345,12 +362,14 @@ async fn test_start_print_with_a_supplied_id_reads_nothing() {
     let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
         handle_mqtt_handshake(&mut server).await;
         let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
         read_publish_payload(&mut server).await
     });
     let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
     // An FTPS factory with no session: any dial would fail the call.
     let mut ftps = FtpsSide::new();
     let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
 
     client
         .start_print(&job().sliced_for(Some(P1S_ID.to_owned())))
@@ -364,8 +383,10 @@ async fn test_start_print_with_a_supplied_id_reads_nothing() {
 
 #[tokio::test]
 async fn test_start_print_from_internal_storage_without_a_tunnel_is_refused() {
+    let (mqtt_factory, _broker) = ready_mqtt();
     let mut ftps = FtpsSide::new();
-    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
     let result = client.start_print(&job().from_internal_storage()).await;
     assert!(
         matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("internal storage") && m.contains("model_unchecked")),

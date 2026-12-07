@@ -48,9 +48,9 @@ pub use hardware::{
 };
 pub use print_job::{
     AmsMappingTable, AmsSource, AutoNozzleMappingPayload, AutoNozzleMappingReply,
-    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, CalibrationMode,
-    FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack, NozzleRouting,
-    PrintJobConfig, ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
+    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, BedType,
+    CalibrationMode, FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack,
+    NozzleRouting, PrintJobConfig, ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
 };
 pub use rack::{
     AbRackPosition, DirectRackPosition, HolderNozzleRefreshRequest, NozzleExchangeRequest,
@@ -164,13 +164,7 @@ mod tests {
         );
 
         // ProjectFileRequest::from_config previously skipped clamp_task_id() too.
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            u64::MAX,
-            "textured",
-        );
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         let project_req = ProjectFileRequest::from_config(&config, u64::MAX, PrinterModel::P1S);
         assert!(
             i64::from(project_req.print.sequence_id.get()) <= i32::MAX as i64,
@@ -204,13 +198,7 @@ mod tests {
 
     #[test]
     fn test_ams_mapping_polymorphism_inactive() {
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        );
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -219,14 +207,8 @@ mod tests {
 
     #[test]
     fn test_ams_mapping_polymorphism_active() {
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams(vec![0, -1, 1]);
+        let config =
+            PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").with_ams(vec![0, -1, 1]);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -237,8 +219,7 @@ mod tests {
     fn test_rack_external_inputs_keep_their_id_in_the_flat_mapping() {
         // #698: BambuStudio's `get_ams_mapping_result` turns only 254/255 into -1, so a rack
         // printer's input 248 goes out as 248. Another model has no input 248, so it stays -1.
-        let base =
-            || PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let base = || PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         let entries = vec![
             crate::ams::AmsMapping2Entry {
                 ams_id: 248,
@@ -283,14 +264,8 @@ mod tests {
         // `use_ams: true` when every mapped filament is actually on the external spool
         // (no real physical AMS channel) makes real firmware reject the job with
         // `07FF_8012`. `from_config` must override `use_ams` to `false` in that case.
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams(vec![-1, -1]);
+        let config =
+            PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").with_ams(vec![-1, -1]);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -303,14 +278,8 @@ mod tests {
         // issue #56: with_ams's raw i32 path had no equivalent to ams_mapping2's
         // flat_channel_id_for_entry sanitization — 254/255 (external-spool sentinels) and
         // other out-of-range values must fold to -1 (unmapped) instead of reaching the wire.
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams(vec![0, 15, 128, 135, 254, 255, 16, -5, -1]);
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+            .with_ams(vec![0, 15, 128, 135, 254, 255, 16, -5, -1]);
 
         assert_eq!(
             config.ams,
@@ -325,17 +294,13 @@ mod tests {
         // `use_ams`-gated serialization below.
         use crate::ams::mapping::AmsMapping2Entry;
 
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams_mapping2(vec![AmsMapping2Entry {
-            ams_id: 0,
-            slot_id: 1,
-        }]);
+        let config =
+            PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").with_ams_mapping2(vec![
+                AmsMapping2Entry {
+                    ams_id: 0,
+                    slot_id: 1,
+                },
+            ]);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -351,23 +316,17 @@ mod tests {
         // config.ams_mapping directly.
         use crate::ams::mapping::AmsMapping2Entry;
 
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams_mapping2(vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 1,
-            },
-            AmsMapping2Entry {
-                ams_id: 128,
-                slot_id: 0,
-            },
-        ]);
+        let config =
+            PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").with_ams_mapping2(vec![
+                AmsMapping2Entry {
+                    ams_id: 0,
+                    slot_id: 1,
+                },
+                AmsMapping2Entry {
+                    ams_id: 128,
+                    slot_id: 0,
+                },
+            ]);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -384,17 +343,13 @@ mod tests {
         // (the exact contradictory shape that causes firmware error `0700_8012`).
         use crate::ams::mapping::AmsMapping2Entry;
 
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .with_ams_mapping2(vec![AmsMapping2Entry {
-            ams_id: 255,
-            slot_id: 0,
-        }]);
+        let config =
+            PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode").with_ams_mapping2(vec![
+                AmsMapping2Entry {
+                    ams_id: 255,
+                    slot_id: 0,
+                },
+            ]);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
 
         let json = serde_json::to_string(&req).unwrap();
@@ -404,13 +359,7 @@ mod tests {
 
     #[test]
     fn test_nozzle_offset_cali_quirks_default_idex() {
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        );
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         assert!(config.nozzle_offset_cali.is_none());
 
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::X2D);
@@ -420,13 +369,7 @@ mod tests {
 
     #[test]
     fn test_nozzle_offset_cali_quirks_default_single_nozzle() {
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        );
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""nozzle_offset_cali":0"#));
@@ -434,14 +377,8 @@ mod tests {
 
     #[test]
     fn test_nozzle_offset_cali_explicit_override() {
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .nozzle_offset_calibration(false);
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+            .nozzle_offset_calibration(false);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::X2D);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""nozzle_offset_cali":0"#));
@@ -451,16 +388,10 @@ mod tests {
     fn test_calibration_mode_auto_wire_encoding() {
         use crate::mqtt::CalibrationMode;
 
-        let config = PrintJobConfig::new(
-            "job.3mf",
-            "Metadata/plate_1.gcode",
-            "Test Print",
-            12345,
-            "textured",
-        )
-        .bed_leveling(CalibrationMode::Auto)
-        .flow_calibration(CalibrationMode::Auto)
-        .nozzle_offset_calibration(CalibrationMode::Auto);
+        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+            .bed_leveling(CalibrationMode::Auto)
+            .flow_calibration(CalibrationMode::Auto)
+            .nozzle_offset_calibration(CalibrationMode::Auto);
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::X2D);
         let json = serde_json::to_string(&req).unwrap();
 
@@ -783,7 +714,7 @@ mod tests {
 
     #[test]
     fn test_with_nozzle_rack_rejects_a_non_rack_id_and_ams_builders_replace_each_other() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         assert!(matches!(
             config
                 .clone()
@@ -827,10 +758,9 @@ mod tests {
 
     #[test]
     fn test_nozzle_mapping_omitted_on_non_rack_models_and_present_on_h2c() {
-        let with_rack =
-            PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured")
-                .with_nozzle_rack(vec![0, 1], 17, PrinterModel::H2C)
-                .expect("17 is a rack position");
+        let with_rack = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
+            .with_nozzle_rack(vec![0, 1], 17, PrinterModel::H2C)
+            .expect("17 is a rack position");
 
         let h2c = ProjectFileRequest::from_config(&with_rack, 1, PrinterModel::H2C);
         assert_eq!(h2c.print.nozzle_mapping.as_ref().map(|m| m.len()), Some(32));
@@ -844,7 +774,7 @@ mod tests {
         assert!(!json.contains("nozzle_mapping"));
 
         // An H2C job that never called with_nozzle_rack also omits it.
-        let bare = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let bare = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         let h2c_bare = ProjectFileRequest::from_config(&bare, 1, PrinterModel::H2C);
         assert!(h2c_bare.print.nozzle_mapping.is_none());
         assert!(
@@ -856,7 +786,7 @@ mod tests {
 
     #[test]
     fn test_with_nozzle_mapping_truncates_and_sends_only_to_a_rack_model() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         let long: Vec<i32> = (0..40).collect();
         let with_mapping = config.clone().with_nozzle_mapping(long.clone());
         assert_eq!(
@@ -891,7 +821,7 @@ mod tests {
 
     #[test]
     fn test_the_last_nozzle_builder_wins() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         let rack_last = config
             .clone()
             .with_nozzle_mapping(vec![16, 1])
@@ -918,7 +848,7 @@ mod tests {
 
     #[test]
     fn test_with_nozzle_rack_still_refuses_h3c_and_names_the_replacement() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         for model in [PrinterModel::H3C, PrinterModel::P3C] {
             match config.clone().with_nozzle_rack(vec![0, -1], 16, model) {
                 Err(crate::error::Error::InvalidArgument(message)) => {
@@ -932,7 +862,7 @@ mod tests {
 
     #[test]
     fn test_vibration_cali_defaults_off_on_every_model() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured");
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
         for model in [
             PrinterModel::P1S,
             PrinterModel::X1C,
@@ -949,7 +879,7 @@ mod tests {
 
     #[test]
     fn test_vibration_cali_explicit_opt_in_honored_on_every_model() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "textured")
+        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
             .vibration_compensation(CalibrationMode::On);
         for model in [PrinterModel::P1S, PrinterModel::P2S] {
             let req = ProjectFileRequest::from_config(&config, 1, model);

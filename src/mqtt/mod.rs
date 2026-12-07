@@ -26,7 +26,7 @@ pub use client::{
 pub use commands::{
     AirductMode, AirductRequest, AmsChangeFilamentRequest, AmsControlRequest,
     AmsFilamentDryingRequest, AmsFilamentSettingRequest, AmsGetRfidRequest, AmsMappingTable,
-    AmsSource, BuzzerRequest, CalibrationMode, CalibrationRequest, ClampedTaskId,
+    AmsSource, BedType, BuzzerRequest, CalibrationMode, CalibrationRequest, ClampedTaskId,
     CleanPrintErrorRequest, DryingParams, GCodeRequest, GetAccessCodeRequest, GetVersionRequest,
     HmsActionRequest, IdleIgnoreRequest, JobFileLocation, LedCtrlRequest,
     MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, NozzleRack, PrintJobConfig,

@@ -25,7 +25,7 @@ use bambino::ftps::project::{
 use bambino::io::TokioIo;
 use bambino::io::tokio::TokioTlsConnector;
 use bambino::io::tokio::{TokioRawStreamFactory, TokioTimer};
-use bambino::mqtt::PrintJobConfig;
+use bambino::mqtt::{BedType, PrintJobConfig};
 use bambino::resolve_model;
 use clap::{Subcommand, ValueEnum};
 
@@ -161,16 +161,16 @@ pub enum FilesAction {
     ///
     /// With --print the file is uploaded to the printer's card in chunks under its own name and
     /// the job is started with the derived mapping. This starts a real print, so it asks for
-    /// confirmation first. It refuses if the printer is busy, and if any filament found no
-    /// loaded tray unless --allow-unmatched is given: on a single-nozzle printer a mapping with
-    /// nothing matched prints from the external spool.
+    /// confirmation first. It refuses if the printer is busy, if any filament found no loaded
+    /// tray (as Bambu Studio does; load matching filament), and if the mapping names a tray the
+    /// printer's last report lacks.
     ///
     /// The table is headed by the printer type id the file was sliced for and the printer's own
     /// model. With --print it also refuses a file sliced for a model the printer doesn't accept,
     /// or that records none, unless --allow-other-model is given: an A1 file's start G-code
     /// commands moves past a P1S's travel, with the soft endstops off (#657).
     #[command(
-        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE>] [--allow-unmatched] [--allow-other-model]"
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE>] [--allow-other-model]"
     )]
     Map {
         /// The sliced .3mf on this machine; its file name is the name on the printer
@@ -181,15 +181,12 @@ pub enum FilesAction {
         /// Upload the file and start the job after deriving the mapping
         #[arg(long, requires = "bed_type")]
         print: bool,
-        /// Bed plate type sent with the job, passed through unchecked
+        /// Bed plate type sent with the job: auto, textured_plate, hot_plate (smooth PEI),
+        /// cool_plate, eng_plate, supertack_plate or 3d_effect_plate
         ///
-        /// Bambu Studio sends the plate the file was sliced for: textured_plate, hot_plate (smooth
-        /// PEI), cool_plate, eng_plate, supertack_plate or 3d_effect_plate. bambuddy sends auto.
-        #[arg(long, value_name = "TYPE", requires = "print")]
-        bed_type: Option<String>,
-        /// With --print, start the job even if some filament matched no loaded tray
-        #[arg(long, requires = "print")]
-        allow_unmatched: bool,
+        /// bambuddy sends auto. Bambu Studio sends the plate open in its own project.
+        #[arg(long, value_name = "TYPE", requires = "print", value_parser = parse_bed_type)]
+        bed_type: Option<BedType>,
         /// With --print, start the job even if the file was sliced for another printer model
         ///
         /// Its start G-code can command moves past this printer's travel, as an A1 file's does
@@ -407,7 +404,6 @@ pub async fn run(
             plate,
             print,
             bed_type,
-            allow_unmatched,
             allow_other_model,
         } => {
             let result = run_map(
@@ -416,7 +412,6 @@ pub async fn run(
                 &local_3mf,
                 plate,
                 bed_type.filter(|_| print),
-                allow_unmatched,
                 allow_other_model,
             )
             .await;
@@ -1153,14 +1148,35 @@ async fn wait_for_ams(printer: &mut FtpsPrinter, need_state: bool) -> Result<boo
     Ok(printer.ams().is_some())
 }
 
+/// Parses `--bed-type`: one of the wire strings [`BedType::as_wire`] returns.
+fn parse_bed_type(text: &str) -> Result<BedType, String> {
+    const ALL: [BedType; 7] = [
+        BedType::Auto,
+        BedType::CoolPlate,
+        BedType::EngineeringPlate,
+        BedType::HighTempPlate,
+        BedType::TexturedPeiPlate,
+        BedType::SupertackPlate,
+        BedType::Effect3dPlate,
+    ];
+    ALL.into_iter()
+        .find(|bed| bed.as_wire() == text)
+        .ok_or_else(|| {
+            let names: Vec<&str> = ALL.iter().map(|bed| bed.as_wire()).collect();
+            format!(
+                "unknown bed type '{text}'; expected one of: {}",
+                names.join(", ")
+            )
+        })
+}
+
 /// Derives an AMS mapping for `local_3mf` plate `plate` and, with `bed_type`, uploads the file and starts the job.
 async fn run_map(
     printer: &mut FtpsPrinter,
     ip: &str,
     local_3mf: &str,
     plate: u32,
-    bed_type: Option<String>,
-    allow_unmatched: bool,
+    bed_type: Option<BedType>,
     allow_other_model: bool,
 ) -> Result<(), CliError> {
     let path = Path::new(local_3mf);
@@ -1190,7 +1206,7 @@ async fn run_map(
     let result = printer.derive_ams_mapping(&plate_filaments);
     println!();
     print_mapping_table(&plate_filaments.filaments, &result);
-    let mapping_json = serde_json::to_string(&result.mapping2)
+    let mapping_json = serde_json::to_string(result.mapping2())
         .map_err(|e| CliError::Other(format!("failed to serialize mapping2: {e}")))?;
     println!("\nmapping2: {mapping_json}");
 
@@ -1216,11 +1232,10 @@ async fn run_map(
             "plate {plate} lists no filaments in the file; not starting a print"
         )));
     }
-    if !result.is_complete() && !allow_unmatched {
+    if !result.is_complete() {
         return Err(CliError::InvalidArgs(String::from(
-            "some filaments matched no loaded tray. On a single-nozzle printer a mapping with \
-             nothing matched prints from the external spool, and a partly matched one is untested \
-             on hardware. Load matching filament, or pass --allow-unmatched to start anyway.",
+            "some filaments matched no loaded tray; load matching filament. Bambu Studio \
+             refuses to send such a mapping too.",
         )));
     }
     refuse_if_busy(printer.print_status())?;
@@ -1236,9 +1251,10 @@ async fn run_map(
 
     let prompt = format!(
         "This uploads '{file_name}' to the printer and STARTS A REAL PRINT.\n  sliced for: {}\n  \
-         printer model: {printer_model}\n  plate: {plate}\n  bed type: {bed_type}\n  \
+         printer model: {printer_model}\n  plate: {plate}\n  bed type: {}\n  \
          mapping2: {mapping_json}\nType 'yes' to proceed: ",
-        describe_sliced_for(sliced_for.as_deref())
+        describe_sliced_for(sliced_for.as_deref()),
+        bed_type.as_wire()
     );
     if !crate::prompt::confirm(&prompt)? {
         return Ok(());
@@ -1264,14 +1280,11 @@ async fn run_map(
     // The firmware clamps task ids to 32 bits signed (reference/03_mqtt_telemetry.md, "Task
     // Tracking & Sequence Boundaries"); seconds since the epoch is unique per run and in range.
     let subtask_id = unix_now_secs() % 2_147_483_647;
-    let config = PrintJobConfig::new(
-        &file.name,
-        &format!("Metadata/plate_{plate}.gcode"),
-        stem,
-        subtask_id,
-        &bed_type,
-    )
-    .with_ams_mapping2(result.mapping2);
+    let config = PrintJobConfig::new(&file.name, &format!("Metadata/plate_{plate}.gcode"))
+        .subtask_name(stem)
+        .subtask_id(subtask_id)
+        .bed_type(bed_type)
+        .with_ams_mapping_result(result);
     let config = if allow_other_model {
         config.model_unchecked()
     } else {

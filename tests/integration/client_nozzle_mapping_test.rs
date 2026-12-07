@@ -3,7 +3,7 @@
 //! The reply shapes are invented from BambuStudio's `ParseAutoNozzleMapping`: no real reply was
 //! ever captured, so these tests prove the client's handling, not the printer's behaviour.
 
-use bambino::ams::AmsMappingResult;
+use bambino::ams::{AmsMappingResult, MappingNozzles, derive_ams_mapping};
 use bambino::client::{AckExpectation, SEQUENCE_ID_FLOOR, TelemetryEvent};
 use bambino::error::Error;
 use bambino::ftps::project::{PlateFilaments, parse_slice_info};
@@ -33,14 +33,13 @@ fn plate(xml: &str) -> PlateFilaments {
 }
 
 fn job() -> PrintJobConfig {
-    PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode", "job", 1, "auto")
+    PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
 }
 
+/// A result with no filaments in it, from a plate that lists none.
 fn no_ams() -> AmsMappingResult {
-    AmsMappingResult {
-        mapping2: Vec::new(),
-        matches: Vec::new(),
-    }
+    let empty = plate(r#"<config><plate><metadata key="index" value="1"/></plate></config>"#);
+    derive_ams_mapping(&empty, None, &[], MappingNozzles::Single)
 }
 
 /// Serves one version 1 request on an H3C, answering with `reply` (the request's `sequence_id` in, the reply text out), and runs the client call.

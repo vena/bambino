@@ -74,15 +74,16 @@
 //!
 //! # Using the result
 //!
-//! A filament with no match is [`AmsMapping2Entry::UNMAPPED`] in the array, and sending it does
-//! not fail safe. **On a single-nozzle printer a mapping with nothing matched goes out with
-//! `use_ams: false`** ([`is_external_spool_safety_valid`](super::mapping::is_external_spool_safety_valid)),
-//! so the job prints from the external spool. With some filaments matched, or on a dual-nozzle
-//! printer, `use_ams` stays `true`; bambuddy reports the firmware rejecting an unresolved
-//! mapping with an AMS mapping error (`PrintScheduler._ensure_ams_mapping`,
-//! `print_scheduler.py`), but a partly unresolved one has not been checked. Check
-//! [`AmsMappingResult::unmatched`] before sending: whether to send anyway, ask the user, or stop
-//! is the caller's decision.
+//! A filament with no match is [`AmsMapping2Entry::UNMAPPED`] in the array. Pass the whole result
+//! to [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result):
+//! [`start_print`](crate::client::PrinterClient::start_print) then **refuses a job with any
+//! unmatched filament**, and a mapping with nothing mapped, publishing nothing. There is no
+//! override, as in BambuStudio, whose send refuses a mapping that doesn't place every filament on a
+//! tray the printer reports (`DevMappingUtil::is_valid_mapping_result`, `DevMapping.cpp`;
+//! `s_is_ams_mapping_result_valid`, `SelectMachine.cpp`). A caller that wants to go ahead
+//! anyway reports the unmatched filaments, asks the user for a mapping of their own and sends it
+//! with [`with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2), or chooses the
+//! external spool with [`external_spool`](crate::mqtt::PrintJobConfig::external_spool).
 
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};
@@ -161,19 +162,33 @@ pub struct FilamentMatch {
 pub struct AmsMappingResult {
     /// The `ams_mapping2` array: one entry per project filament index up to the highest the
     /// plate uses, [`AmsMapping2Entry::UNMAPPED`] for an index the plate doesn't use and for a
-    /// filament nothing matched. Pass it to
-    /// [`PrintJobConfig::with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2).
-    pub mapping2: Vec<AmsMapping2Entry>,
+    /// filament nothing matched. Read it with [`mapping2`](Self::mapping2); send the result with
+    /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
+    mapping2: Vec<AmsMapping2Entry>,
     /// One record per filament given, in the order given.
     pub matches: Vec<FilamentMatch>,
 }
 
 impl AmsMappingResult {
+    /// The `ams_mapping2` array, for display or serialising; send it with
+    /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
+    #[must_use]
+    pub fn mapping2(&self) -> &[AmsMapping2Entry] {
+        &self.mapping2
+    }
+
+    /// Builds a result from its parts, for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn from_parts(mapping2: Vec<AmsMapping2Entry>, matches: Vec<FilamentMatch>) -> Self {
+        Self { mapping2, matches }
+    }
+
     /// The filaments nothing loaded matched.
     ///
-    /// Sending `mapping2` with one of these does not fail safe: see the module doc's "Using the
-    /// result" (with none matched on a single-nozzle printer, the job prints from the external
-    /// spool). Report it, ask the user for a mapping, or stop: the crate does not choose.
+    /// [`start_print`](crate::client::PrinterClient::start_print) refuses a job built with
+    /// [`with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result) while
+    /// this is non-empty, with no override: see the module doc's "Using the result". Report
+    /// them, or ask the user for a mapping of their own.
     pub fn unmatched(&self) -> impl Iterator<Item = &FilamentMatch> {
         self.matches.iter().filter(|m| m.source.is_none())
     }

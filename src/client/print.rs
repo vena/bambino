@@ -8,6 +8,8 @@ use alloc::vec::Vec;
 use super::files::INTERNAL_STORAGE_LABEL;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::AmsMappingResult;
+use crate::ams::ids::normalize_ams_unit_id;
+use crate::ams::mapping::AmsMapping2Entry;
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
 use crate::ftps::project::PlateFilaments;
@@ -19,9 +21,51 @@ use crate::mqtt::commands::{
     AutoNozzleMappingReply, AutoNozzleMappingRequest, AutoNozzleMappingV0Input, IdleIgnoreScope,
     StandardCommand,
 };
-use crate::mqtt::{JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
+use crate::mqtt::{AmsSource, JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
 use crate::quirks::Support;
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
+
+/// Refuses a config whose AMS routing is not a choice the caller made, before any telemetry or file is read.
+///
+/// See [`PrinterClient::start_print`]'s `# Errors`.
+fn check_mapping_choice(config: &PrintJobConfig) -> Result<(), Error> {
+    if !config.unmatched_filaments.is_empty() {
+        return Err(Error::InvalidArgument(
+            format!(
+                "the AMS mapping left filament(s) {:?} unmatched, and BambuStudio refuses to send \
+                 such a mapping. Report them and ask for a mapping, send the user's own with \
+                 PrintJobConfig::with_ams_mapping2, or choose PrintJobConfig::external_spool()",
+                config.unmatched_filaments
+            )
+            .into(),
+        ));
+    }
+    let nothing_mapped = match &config.ams {
+        None => {
+            if config.external_spool_chosen {
+                return Ok(());
+            }
+            return Err(Error::InvalidArgument(
+                "the job has no AMS mapping: pass one with PrintJobConfig::with_ams_mapping_result \
+                 (from derive_ams_mapping) or with_ams_mapping2, or choose \
+                 PrintJobConfig::external_spool() to print from the external spool"
+                    .into(),
+            ));
+        }
+        Some(AmsSource::Structured(entries)) => entries
+            .iter()
+            .all(|entry| *entry == AmsMapping2Entry::UNMAPPED),
+        Some(AmsSource::Flat(flat)) => flat.iter().all(|&channel| channel == -1),
+    };
+    if nothing_mapped {
+        return Err(Error::InvalidArgument(
+            "the AMS mapping maps no filament to a tray; BambuStudio refuses to send one. \
+             Choose PrintJobConfig::external_spool() to print from the external spool"
+                .into(),
+        ));
+    }
+    Ok(())
+}
 
 /// Picks the listed file a job's `job_filename` names, matching its final path component.
 ///
@@ -483,6 +527,33 @@ where
     /// [`Error::ModelMismatch`] naming the cause and both ways forward
     /// ([`sliced_for`](PrintJobConfig::sliced_for) and
     /// [`model_unchecked`](PrintJobConfig::model_unchecked)), and nothing is published.
+    ///
+    /// [`Error::InvalidArgument`], before anything is read, when the job's AMS routing is
+    /// unsafe to send. Nothing is published. BambuStudio keeps Send disabled until the mapping
+    /// is valid (`SelectMachineDialog::update_show_status`; `DevMappingUtil::is_valid_mapping_result`,
+    /// `DevMapping.cpp`: every filament must map to a tray the printer reports, an empty
+    /// result is invalid, and there is no override), and bambino refuses where Studio blocks:
+    ///
+    /// - the config has no mapping and did not choose [`external_spool`](PrintJobConfig::external_spool);
+    /// - a [`with_ams_mapping_result`](PrintJobConfig::with_ams_mapping_result) mapping left a
+    ///   filament unmatched (no override: a mapping the user chose goes through
+    ///   [`with_ams_mapping2`](PrintJobConfig::with_ams_mapping2));
+    /// - a mapping, from any source, maps nothing (every entry unmapped, or empty). The external
+    ///   spool is chosen with [`external_spool`](PrintJobConfig::external_spool).
+    ///
+    /// [`Error::InvalidState`], also before anything is read, when telemetry can't confirm the
+    /// routing. Poll telemetry (or `request_pushall`) first:
+    ///
+    /// - no AMS report has been received (a printer without an AMS still reports an empty one);
+    /// - a mapped `ams_mapping2` entry names a unit and slot the report doesn't have, or an
+    ///   external spool the printer hasn't reported (`vt_tray` on a single-nozzle printer,
+    ///   `vir_slot` otherwise). The slot needn't hold filament, as in Studio's send;
+    /// - [`external_spool`](PrintJobConfig::external_spool) was chosen and the printer reports
+    ///   no external spool.
+    ///
+    /// A flat [`with_ams`](PrintJobConfig::with_ams) mapping gets the first and the "nothing
+    /// mapped" check only: a flat channel is a bare local slot with no unit, so it can't be
+    /// matched to a reported tray.
     pub async fn start_print(&mut self, config: &PrintJobConfig) -> Result<CommandHandle, Error> {
         if config.run_flow_calibration == CalibrationMode::Auto {
             let support = self.capabilities().pa_calibration_auto_support();
@@ -504,6 +575,9 @@ where
                 ));
             }
         }
+        // Before the sliced-for check, which can read the file: a config this refuses reads nothing.
+        check_mapping_choice(config)?;
+        self.check_mapping_against_telemetry(config)?;
         let model = self.core.identity.model;
         match &config.sliced_for {
             SlicedFor::NotSupplied => {
@@ -706,6 +780,67 @@ where
         let mut bytes = out.into_vec();
         bytes.truncate(len);
         sliced_for_of_member(Some(bytes))
+    }
+
+    /// Refuses a mapping the cached telemetry can't confirm: no AMS report yet, or a mapped entry naming a unit and slot (or external spool) the printer doesn't report.
+    fn check_mapping_against_telemetry(&self, config: &PrintJobConfig) -> Result<(), Error> {
+        let Some(ams) = self.ams() else {
+            return Err(Error::InvalidState(
+                "no AMS report has been received, so the job's mapping can't be checked; \
+                 poll telemetry (or request_pushall) first"
+                    .into(),
+            ));
+        };
+        let quirks = self.quirks();
+        let single_nozzle = quirks.physical_nozzle_count() == 1;
+        let external_reported = |id: Option<u8>| {
+            if single_nozzle {
+                self.vt_tray().is_some()
+            } else {
+                self.vir_slot().is_some_and(|trays| {
+                    trays.iter().any(|tray| {
+                        let tray_id = tray.id.trim().parse::<u8>().ok();
+                        tray_id.is_some() && (id.is_none() || tray_id == id)
+                    })
+                })
+            }
+        };
+        match &config.ams {
+            None => {
+                // `check_mapping_choice` has already established that the external spool was chosen.
+                if !external_reported(None) {
+                    return Err(Error::InvalidState(
+                        "external_spool() chosen, but the printer has reported no external spool; \
+                         poll telemetry (or request_pushall) first"
+                            .into(),
+                    ));
+                }
+            }
+            Some(AmsSource::Structured(entries)) => {
+                for entry in entries.iter().filter(|e| **e != AmsMapping2Entry::UNMAPPED) {
+                    let present = if quirks.is_external_spool_id(entry.ams_id) {
+                        external_reported(Some(entry.ams_id))
+                    } else {
+                        ams.tray(normalize_ams_unit_id(entry.ams_id), entry.slot_id)
+                            .is_some()
+                    };
+                    if !present {
+                        return Err(Error::InvalidState(
+                            format!(
+                                "the mapping names ams_id {} slot {}, which the printer's last \
+                                 report doesn't have; poll telemetry (or request_pushall) first, \
+                                 or fix the mapping",
+                                entry.ams_id, entry.slot_id
+                            )
+                            .into(),
+                        ));
+                    }
+                }
+            }
+            // A flat channel is a bare local slot with no unit, so no tray can be named from it.
+            Some(AmsSource::Flat(_)) => {}
+        }
+        Ok(())
     }
 
     /// Lists the models on the job's storage, finds the job's file and parses its `slice_info.config`, over the file tunnel.

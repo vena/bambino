@@ -14,6 +14,7 @@ use bambino::mqtt::PrintJobConfig;
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
+use crate::client_negative_test::publish_ready_report;
 use crate::common::client::{SERIAL, test_identity, with_broker};
 use crate::common::io::{DataContainer, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_ftps::{self, Step};
@@ -81,7 +82,10 @@ async fn test_await_ack_records_the_job_start() {
     let (mut client, task) = with_broker(SERIAL, PrinterModel::P1S, |mut stream| async move {
         let mut reports = ReportPublisher::new(SERIAL);
         handle_mqtt_handshake(&mut stream).await;
+        publish_ready_report(&mut stream, SERIAL).await;
         let sent = read_publish_payload(&mut stream).await;
+        // The default name is the file name without `.gcode.3mf`, which the echo repeats.
+        assert_eq!(sent["print"]["subtask_name"], "632-multiplate-test_plate_2");
         let seq = sent["print"]["sequence_id"].as_str().unwrap().to_owned();
         let echo = format!(
             r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"ftp://{FILE}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"{seq}","reason":"success","result":"success"}}}}"#
@@ -91,14 +95,11 @@ async fn test_await_ack_records_the_job_start() {
     })
     .await;
 
-    let config = PrintJobConfig::new(
-        FILE,
-        "Metadata/plate_2.gcode",
-        "632-multiplate-test_plate_2",
-        1718626458000,
-        "textured",
-    )
-    .model_unchecked();
+    client.poll_telemetry().await.expect("ready report");
+
+    let config = PrintJobConfig::new(FILE, "Metadata/plate_2.gcode")
+        .external_spool()
+        .model_unchecked();
     let handle = client.start_print(&config).await.expect("start_print");
     assert_eq!(
         client.await_ack(&handle).await.expect("ack"),
