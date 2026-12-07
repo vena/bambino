@@ -363,11 +363,12 @@ pub(crate) const FEEDRATE_30_MM_S: u32 = 30 * 60;
 /// 50 mm/s in mm/min: the normal-mode `machine_max_speed_e` of H2D, H2D Pro and H2C.
 pub(crate) const FEEDRATE_50_MM_S: u32 = 50 * 60;
 
-/// Default length (mm) of a manual extrusion: BambuStudio's extrude button.
+/// Default length (mm) of a manual extrusion or retraction: BambuStudio's extrude buttons.
 ///
 /// `StatusPanel::on_axis_ctrl_e_down_10` and `run_extrude`
 /// (`DeviceWeb/ViewModels/DevicePage/ControlPanel/ViewModelActions.cpp`) send
-/// `Ctrl_Axis("E", 1.0, 10.0, 900)`; the "up" button sends -10 (retract).
+/// `Ctrl_Axis("E", 1.0, 10.0, 900)`, and the "up" button (`on_axis_ctrl_e_up_10`) sends -10.
+/// `PrinterClient::extrude` uses it as +10 and `PrinterClient::retract` as -10.
 pub(crate) const DEFAULT_EXTRUDE_LENGTH_MM: f32 = 10.0;
 /// Default feedrate (mm/min) of a manual extrusion: the `900` in BambuStudio's
 /// `Ctrl_Axis("E", 1.0, +-10.0, 900)` (`StatusPanel::on_axis_ctrl_e_down_10`).

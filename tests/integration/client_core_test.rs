@@ -666,6 +666,20 @@ async fn test_extrude_defaults_and_retract() {
                 read_gcode_param(&mut server_stream).await,
                 "M83\nG0 E-10.00 F900\n"
             );
+            // `retract(None, None)` is Studio's "up" button: the same frame as a -10 extrude.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E-10.00 F900\n"
+            );
+            // The sign of a retract length is ignored: +2.5 and -2.5 both retract.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E-2.50 F600\n"
+            );
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E-2.50 F600\n"
+            );
         })
         .await;
 
@@ -674,6 +688,15 @@ async fn test_extrude_defaults_and_retract() {
         .extrude(Some(-10.0), None)
         .await
         .expect("negative length retracts");
+    client.retract(None, None).await.expect("default retract");
+    client
+        .retract(Some(2.5), Some(600))
+        .await
+        .expect("positive retract");
+    client
+        .retract(Some(-2.5), Some(600))
+        .await
+        .expect("negative retract");
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -702,6 +725,19 @@ async fn test_extrude_rejects_bad_arguments_without_publishing() {
     }
     assert!(matches!(
         client.extrude(Some(5.0), Some(0)).await,
+        Err(Error::InvalidArgument(_))
+    ));
+    for length in [0.0, -0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        assert!(
+            matches!(
+                client.retract(Some(length), None).await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "retract length {length}"
+        );
+    }
+    assert!(matches!(
+        client.retract(None, Some(0)).await,
         Err(Error::InvalidArgument(_))
     ));
     client
@@ -782,6 +818,10 @@ async fn test_extrude_refuses_cold_nozzle() {
         client.extrude(Some(-2.0), None).await,
         Err(Error::ModelMismatch(_))
     ));
+    assert!(matches!(
+        client.retract(None, None).await,
+        Err(Error::ModelMismatch(_))
+    ));
 
     client.poll_telemetry().await.expect("hot report");
     client
@@ -826,10 +866,7 @@ async fn test_extrude_np_sends_set_extrusion_length() {
 
     client.poll_telemetry().await.expect("np report");
     client.extrude(None, None).await.expect("default extrude");
-    client
-        .extrude(Some(-10.0), Some(900))
-        .await
-        .expect("retract");
+    client.retract(None, Some(900)).await.expect("retract");
     client
         .extrude(Some(10.7), Some(600))
         .await

@@ -382,6 +382,27 @@ where
         self.send_gcode_raw(&gcode).await
     }
 
+    /// Retracts `length` mm of filament: [`extrude()`](Self::extrude) with a negative length.
+    ///
+    /// The sign of `length` is ignored: `Some(10.0)` and `Some(-10.0)` both send -10, so this
+    /// never extrudes. `None` takes BambuStudio's retract button values: 10 mm at 900 mm/min,
+    /// the "up" button's `Ctrl_Axis("E", 1.0, -10.0, 900)` (`StatusPanel::on_axis_ctrl_e_up_10`).
+    /// Everything else is `extrude`'s: the length and feedrate checks, the feedrate default and
+    /// bound, the cold-nozzle refusal, and `set_extrusion_length` on np firmware.
+    ///
+    /// # Errors
+    ///
+    /// Every error [`extrude()`](Self::extrude) returns. Nothing is published on any error.
+    pub async fn retract(
+        &mut self,
+        length: Option<f32>,
+        feedrate: Option<u32>,
+    ) -> Result<CommandHandle, Error> {
+        let length = length.unwrap_or(DEFAULT_EXTRUDE_LENGTH_MM);
+        // Zero and non-finite values stay zero and non-finite, so `extrude` refuses them.
+        self.extrude(Some(-length.abs()), feedrate).await
+    }
+
     /// Blocks until a `G28` homing cycle observed via telemetry has completed.
     ///
     /// Standalone — does not require this client to have issued [`home_all()`](Self::home_all).
