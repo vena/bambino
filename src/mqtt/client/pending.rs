@@ -86,6 +86,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {
+        self.settle_parked();
         // Scanned in place: rebuilding the deque allocated and moved every buffered message on
         // each call, even when nothing matched. `VecDeque::remove` keeps the rest in order.
         let (index, result) = self
@@ -99,8 +100,20 @@ impl<IO: AsyncIo> MqttClient<IO> {
         Some(result)
     }
 
+    /// Moves a message left in the `parked` slot by a cancelled PUBACK write to the back of the buffer.
+    ///
+    /// The parked message was read after everything already buffered and before anything read
+    /// since, so the back is its place in delivery order (#735). Every entry point that reads
+    /// the buffer or the wire calls this first.
+    pub(crate) fn settle_parked(&mut self) {
+        if let Some(message) = self.parked.take() {
+            self.push_pending(message);
+        }
+    }
+
     /// Pops the oldest buffered message, keeping `pending_bytes` in sync.
     pub(crate) fn take_pending(&mut self) -> Option<MqttMessage> {
+        self.settle_parked();
         let msg = self.pending_messages.pop_front()?;
         self.pending_bytes = self.pending_bytes.saturating_sub(Self::message_size(&msg));
         Some(msg)

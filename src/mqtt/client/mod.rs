@@ -75,9 +75,11 @@ pub(crate) const MQTT_STALE_CONNECTION_SECS: u32 = 60;
 /// sent zero bytes and was dropped after ~45s — surfacing as a bare I/O error, since
 /// `MQTT_STALE_CONNECTION_SECS` (60) could not even report staleness before the disconnect.
 ///
-/// 20s sits below both bounds that matter: the 45s broker deadline, and
-/// `MQTT_READ_TIMEOUT_SECS` (30), so a ping still falls due between two consecutive
-/// blocking reads on a link with no inbound telemetry at all.
+/// 20s sits below the 45s broker deadline with room for the ping to cross the link. Reads in
+/// `poll_wire` are bounded by the time until the next ping is due (`read_budget_ms`), so a
+/// ping goes out within this interval of the last outbound frame however a poll starts and
+/// even on a link with no inbound telemetry at all; the `MQTT_READ_TIMEOUT_SECS` (30) wait is
+/// not shortened for the caller (#734).
 pub(crate) const MQTT_PING_INTERVAL_SECS: u64 = 20;
 
 /// How long [`MqttClient::drain_available`] waits for the next frame before deciding nothing more is
@@ -138,6 +140,13 @@ pub struct MqttClient<IO: AsyncIo> {
     /// Kept in sync by `push_pending()` (adds/evicts) and `poll_telemetry()` (drains) so
     /// eviction in `push_pending()` never has to walk the whole deque to size it.
     pending_bytes: usize,
+    /// A message read off the wire whose automatic PUBACK write is in progress (#306).
+    ///
+    /// Empty except while that write is pending: `handle_packet` takes it straight back after
+    /// the write. If the future is dropped mid-write it stays here, and the next entry point
+    /// moves it to the back of `pending_messages` (`settle_parked`), so it comes out after the
+    /// older buffered messages and before anything read later. Not counted in `pending_bytes`.
+    parked: Option<MqttMessage>,
     /// Accumulated elapsed seconds since the last command publish while waiting for a response update.
     write_pending_secs: Option<u32>,
     /// [`EchoKey`] [REF-MQTT-ACK] of the command that armed `write_pending_secs`.
@@ -642,6 +651,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
             in_flight: BTreeMap::new(),
             pending_messages: VecDeque::new(),
             pending_bytes: 0,
+            parked: None,
             write_pending_secs: None,
             write_pending_echo: None,
             last_outbound_ms: None,
@@ -786,9 +796,9 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// Sends a keepalive PINGREQ if the connection has been silent outbound for
     /// [`MQTT_PING_INTERVAL_SECS`], honoring the keepalive this client advertises in CONNECT.
     ///
-    /// Sent *before* the blocking read rather than after: `poll_wire` may block for up to
-    /// `MQTT_READ_TIMEOUT_SECS` on a link with no inbound telemetry, and a ping issued after
-    /// that would already be too late on the second such read.
+    /// Sent *before* each read, and `poll_wire` bounds that read by the time until the next ping
+    /// is due (`read_budget_ms`), so a ping is never delayed behind a block of up to
+    /// `MQTT_READ_TIMEOUT_SECS` on a link with no inbound telemetry.
     ///
     /// No-op without a real wall-clock (`DummyTimer`), which unit-test clients use.
     pub(crate) async fn send_keepalive_if_due<T: TimerProvider>(
@@ -843,6 +853,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
         if !timer.has_real_clock() {
             return Ok(());
         }
+        self.settle_parked();
         let headroom_limit = pending::MQTT_PENDING_BUFFER_MAX_BYTES
             .saturating_sub(frame::MQTT_MAX_PAYLOAD_BYTES + usize::from(u16::MAX));
         for _ in 0..MQTT_DRAIN_MAX_FRAMES {
@@ -891,22 +902,55 @@ impl<IO: AsyncIo> MqttClient<IO> {
         &mut self,
         timer: &T,
     ) -> Result<MqttMessage, Error> {
+        // A message parked by a cancelled PUBACK write goes behind anything buffered before it.
+        self.settle_parked();
+        // Start of the current wait for the next frame. The caller-visible deadline is
+        // `MQTT_READ_TIMEOUT_SECS` from here, restarted after each packet, as when each
+        // iteration made one `MQTT_READ_TIMEOUT_SECS` read.
+        let mut wait_started_ms = timer.now_millis();
         loop {
             // Per iteration, not once per call: a burst of non-message packets can keep this
             // loop spinning past the broker's deadline without ever returning to the caller.
             self.send_keepalive_if_due(timer).await?;
-            let (header, payload_buf) = read_exact_packet(
-                &mut self.stream,
-                &mut self.read_state,
-                timer,
-                MQTT_READ_TIMEOUT_SECS * 1000,
-            )
-            .await?;
-
-            if let Some(message) = self.handle_packet(header, payload_buf, timer).await? {
-                return Ok(message);
+            let budget_ms = self.read_budget_ms(timer, wait_started_ms);
+            match read_exact_packet(&mut self.stream, &mut self.read_state, timer, budget_ms).await
+            {
+                Ok((header, payload_buf)) => {
+                    if let Some(message) = self.handle_packet(header, payload_buf, timer).await? {
+                        return Ok(message);
+                    }
+                    wait_started_ms = timer.now_millis();
+                }
+                // The read was cut short so a ping could go out, not because the full wait
+                // elapsed. `read_state` keeps any partial frame; go round and send the ping.
+                Err(SocketError::TimedOut)
+                    if timer.has_real_clock()
+                        && timer.now_millis().saturating_sub(wait_started_ms)
+                            < MQTT_READ_TIMEOUT_SECS * 1000 =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
             }
         }
+    }
+
+    /// Returns how long the next read in [`poll_wire`](Self::poll_wire) may block, in milliseconds.
+    ///
+    /// The lesser of what is left of the `MQTT_READ_TIMEOUT_SECS` wait that began at
+    /// `wait_started_ms` and the time until a keep-alive ping falls due, so a ping is never
+    /// held back behind a read (#734). At least 1 ms. Without a real clock the value is unused:
+    /// the read is unbounded.
+    fn read_budget_ms<T: TimerProvider>(&self, timer: &T, wait_started_ms: u64) -> u64 {
+        let now_ms = timer.now_millis();
+        let remaining_ms =
+            (MQTT_READ_TIMEOUT_SECS * 1000).saturating_sub(now_ms.saturating_sub(wait_started_ms));
+        let until_ping_ms = match self.last_outbound_ms {
+            Some(last_outbound_ms) if timer.has_real_clock() => (MQTT_PING_INTERVAL_SECS * 1000)
+                .saturating_sub(now_ms.saturating_sub(last_outbound_ms)),
+            _ => u64::MAX,
+        };
+        remaining_ms.min(until_ping_ms).max(1)
     }
 
     /// Handles one complete wire packet, returning the application message it carried, if any.
@@ -1004,13 +1048,14 @@ impl<IO: AsyncIo> MqttClient<IO> {
                 if let (1, Some(id)) = (qos, packet_id) {
                     log::trace!("Sending automatic PUBACK for packet_id: {}", id);
 
-                    // Park the message in the pending buffer across the ack write. The frame
-                    // is already consumed and `read_state` reset, so if a `select!` drops this
-                    // future while the write is pending, the next poll delivers the message
-                    // from the buffer instead of losing it (#306).
-                    let size = Self::message_size(&message);
-                    self.pending_messages.push_front(message);
-                    self.pending_bytes += size;
+                    // Park the message across the ack write. The frame is already consumed
+                    // and `read_state` reset, so if a `select!` drops this future while the
+                    // write is pending, the next entry point delivers the message instead of
+                    // losing it (#306). A separate slot, not the front of `pending_messages`:
+                    // this message is newer than everything buffered, and the front would
+                    // deliver it first (#735). Callers settle the slot before reaching here.
+                    debug_assert!(self.parked.is_none(), "parked slot not settled");
+                    self.parked = Some(message);
 
                     // Deliver the message even if the ack write fails: the payload is
                     // already off the wire and parsed, and `write_frame_guarded` sets
@@ -1021,7 +1066,8 @@ impl<IO: AsyncIo> MqttClient<IO> {
                     let ack_result = self.write_frame_guarded(&ack, timer).await;
 
                     let message = self
-                        .take_pending()
+                        .parked
+                        .take()
                         .expect("message parked above; nothing else runs in between");
                     if let Err(e) = ack_result {
                         log::warn!(
@@ -1573,6 +1619,214 @@ mod tests {
             );
 
             server_task.abort();
+        }
+
+        #[tokio::test]
+        async fn test_parked_publish_is_delivered_after_older_buffered_messages() {
+            // Regression (#735): the message parked across a cancelled PUBACK write used to sit
+            // at the front of `pending_messages`, so the next poll returned it ahead of older
+            // messages already buffered (by `poll_until`'s stash or `drain_available`).
+            const CAPACITY: usize = 64;
+            let (client_stream, mut server_stream) = tokio::io::duplex(CAPACITY);
+
+            let server_task = tokio::spawn(async move {
+                serve_handshake(&mut server_stream, 0x01).await;
+                let frame = encode_publish_qos1(1, DRAIN_TOPIC, b"newest");
+                server_stream.write_all(&frame).await.unwrap();
+                tokio::time::sleep(core::time::Duration::from_secs(5)).await;
+            });
+
+            let mut client =
+                MqttClient::connect(TokioIo::new(client_stream), "01P000000000000", "12345678")
+                    .await
+                    .expect("connect should succeed");
+            for payload in [&b"older-1"[..], b"older-2"] {
+                client.push_pending(MqttMessage {
+                    topic: "earlier".into(),
+                    payload: payload.to_vec(),
+                });
+            }
+            // Read through `poll_wire`, as `poll_until` does, so the buffer stays as it is.
+            client
+                .stream
+                .get_mut()
+                .write_all(&[0u8; CAPACITY])
+                .await
+                .expect("fill the client->server buffer");
+            let dropped = tokio::time::timeout(
+                core::time::Duration::from_millis(200),
+                client.poll_wire(&DummyTimer),
+            )
+            .await;
+            assert!(dropped.is_err(), "the PUBACK write must have been pending");
+
+            let mut payloads = Vec::new();
+            for _ in 0..3 {
+                payloads.push(client.poll_telemetry(&DummyTimer).await.unwrap().payload);
+            }
+            assert_eq!(
+                payloads,
+                vec![b"older-1".to_vec(), b"older-2".to_vec(), b"newest".to_vec()]
+            );
+            assert_eq!(client.pending_bytes, 0);
+            assert!(client.pending_messages.is_empty() && client.parked.is_none());
+
+            server_task.abort();
+        }
+
+        /// A clock that only moves when a `sleep` completes, by the slept duration.
+        ///
+        /// Against a stream that is `Pending` this turns every read deadline into an instant,
+        /// deterministic expiry that advances time by exactly the deadline, so a test can run a
+        /// 30 s wait without waiting. It yields once before completing, so a write that is ready
+        /// wins its race against the write deadline.
+        struct VirtualClock {
+            now_ms: core::cell::Cell<u64>,
+        }
+
+        impl crate::io::TimerProvider for VirtualClock {
+            async fn sleep(
+                &self,
+                duration: core::time::Duration,
+            ) -> Result<(), crate::io::TimerError> {
+                let mut yielded = false;
+                core::future::poll_fn(|cx| {
+                    if yielded {
+                        core::task::Poll::Ready(())
+                    } else {
+                        yielded = true;
+                        cx.waker().wake_by_ref();
+                        core::task::Poll::Pending
+                    }
+                })
+                .await;
+                self.now_ms
+                    .set(self.now_ms.get() + duration.as_millis() as u64);
+                Ok(())
+            }
+            fn now_millis(&self) -> u64 {
+                self.now_ms.get()
+            }
+        }
+
+        /// One step of a [`ScriptedIo`] read side.
+        enum Step {
+            /// Bytes delivered by as many reads as the caller needs to take them.
+            Bytes(Vec<u8>),
+            /// One read that never completes, so its deadline fires.
+            Silence,
+        }
+
+        /// A stream that replays [`Step`]s on read and records every write with the virtual time it happened at.
+        struct ScriptedIo<'a> {
+            steps: std::collections::VecDeque<Step>,
+            clock: &'a VirtualClock,
+            writes: Vec<(u64, Vec<u8>)>,
+        }
+
+        impl embedded_io_async::ErrorType for ScriptedIo<'_> {
+            type Error = embedded_io_async::ErrorKind;
+        }
+
+        impl embedded_io_async::Read for ScriptedIo<'_> {
+            async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+                match self.steps.pop_front() {
+                    Some(Step::Bytes(mut bytes)) => {
+                        let n = bytes.len().min(buf.len());
+                        buf[..n].copy_from_slice(&bytes[..n]);
+                        if n < bytes.len() {
+                            bytes.drain(..n);
+                            self.steps.push_front(Step::Bytes(bytes));
+                        }
+                        Ok(n)
+                    }
+                    Some(Step::Silence) | None => core::future::pending().await,
+                }
+            }
+        }
+
+        impl embedded_io_async::Write for ScriptedIo<'_> {
+            async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+                self.writes.push((self.clock.now_ms.get(), buf.to_vec()));
+                Ok(buf.len())
+            }
+            async fn flush(&mut self) -> Result<(), Self::Error> {
+                Ok(())
+            }
+        }
+
+        #[tokio::test]
+        async fn test_ping_goes_out_before_the_broker_deadline_on_a_silent_link() {
+            // Regression (#734): a poll starting 19 s after the last outbound frame used to
+            // block for the full 30 s read before the ping check ran again, which left 49 s of
+            // outbound silence against a 45 s broker deadline.
+            let clock = VirtualClock {
+                now_ms: core::cell::Cell::new(19_000),
+            };
+            let io = ScriptedIo {
+                steps: std::collections::VecDeque::new(),
+                clock: &clock,
+                writes: Vec::new(),
+            };
+            let mut client = MqttClient::with_stream(io, "01P000000000000");
+            client.last_outbound_ms = Some(0);
+
+            let result = client.poll_wire(&clock).await;
+
+            // The caller still sees the full 30 s wait, not a shortened one.
+            assert!(matches!(result, Err(Error::Network(SocketError::TimedOut))));
+            assert_eq!(clock.now_ms.get(), 19_000 + MQTT_READ_TIMEOUT_SECS * 1000);
+
+            let ping_times: Vec<u64> = client
+                .stream
+                .writes
+                .iter()
+                .inspect(|(_, bytes)| assert_eq!(bytes, &encode_pingreq()))
+                .map(|(at_ms, _)| *at_ms)
+                .collect();
+            assert_eq!(ping_times, vec![20_000, 40_000]);
+            // Outbound silence never reached the 45 s the broker allows.
+            let mut last_ms = 0;
+            for at_ms in ping_times {
+                assert!(at_ms - last_ms < 45_000);
+                last_ms = at_ms;
+            }
+        }
+
+        #[tokio::test]
+        async fn test_frame_split_across_a_ping_shortened_read_still_decodes() {
+            // The read is cut short for the ping while half the frame is in `read_state`; the
+            // other half arrives after, and the message must come out whole.
+            let clock = VirtualClock {
+                now_ms: core::cell::Cell::new(19_000),
+            };
+            let payload = b"{\"print\":{}}";
+            let mut frame = vec![0x30];
+            let body_len = 2 + DRAIN_TOPIC.len() + payload.len();
+            frame.push(body_len as u8);
+            frame.extend_from_slice(&(DRAIN_TOPIC.len() as u16).to_be_bytes());
+            frame.extend_from_slice(DRAIN_TOPIC.as_bytes());
+            frame.extend_from_slice(payload);
+            let split = frame.len() / 2;
+            let io = ScriptedIo {
+                steps: [
+                    Step::Bytes(frame[..split].to_vec()),
+                    Step::Silence,
+                    Step::Bytes(frame[split..].to_vec()),
+                ]
+                .into(),
+                clock: &clock,
+                writes: Vec::new(),
+            };
+            let mut client = MqttClient::with_stream(io, "01P000000000000");
+            client.last_outbound_ms = Some(0);
+
+            let message = client.poll_wire(&clock).await.expect("whole frame");
+
+            assert_eq!(message.topic, DRAIN_TOPIC);
+            assert_eq!(message.payload, payload);
+            assert_eq!(client.stream.writes.len(), 1);
+            assert_eq!(client.stream.writes[0], (20_000, encode_pingreq()));
         }
 
         #[tokio::test]
