@@ -48,13 +48,18 @@ enum Error {
     Backpressure,
     InvalidArgument(std::borrow::Cow<'static, str>),
     InvalidState(std::borrow::Cow<'static, str>),
+    UploadIncomplete {
+        path: String,
+        may_have_replaced: bool,
+        cause: Box<Error>,
+    },
 }
 ```
 
 Unified error type for the `bambino` crate.
 
 This enum wraps all protocol, serialization, and transport-level failures. `Network` and
-`TimerFailure` return the wrapped I/O error from `source()`.
+`TimerFailure` return the wrapped I/O error from `source()`, and `UploadIncomplete` its cause.
 
 #### Variants
 
@@ -165,6 +170,27 @@ This enum wraps all protocol, serialization, and transport-level failures. `Netw
   These gates read `PrinterClient`'s *cached* `gcode_state`, so they are only as fresh as
   the last `poll_telemetry()`. A caller that has not polled recently can be refused on a
   stale reading; poll and retry rather than treating it as final.
+
+- **`UploadIncomplete`**
+
+  An upload failed after the printer accepted it, so a file may remain under `path`.
+  
+  Over FTPS the printer accepted it by answering `STOR` with `150`; over the file tunnel, by
+  answering the init with `CONTINUE` or `FILE_EXIST`. What the printer holds under `path`
+  afterwards is unknown: nothing, part of the file, or all of it (a final reply that never
+  came may hide a complete write). bambino never deletes it, as no upstream client does
+  outside its own cancel (`reference/02_ftps.md` [REF-FTPS-PARTIAL-UPLOAD]); remove it with
+  [`PrinterClient::delete_file`](../client/index.md#printerclient) if wanted. A
+  failure before the printer accepted the upload is returned unwrapped, and the printer's
+  storage is unchanged.
+  
+  [`upload_cause`](#error) returns `cause` for matching on what went wrong.
+
+#### Implementations
+
+- <span id="error-upload-cause"></span>`fn upload_cause(&self) -> &Error` — [`Error`](#error)
+
+  Returns the error that ended an upload: `cause` for an [`Error::UploadIncomplete`](#error), else `self`.
 
 #### Trait Implementations
 

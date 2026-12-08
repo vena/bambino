@@ -212,6 +212,13 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   back without reading between them: open-bamboo-networking found that a P2S answers a
   per-chunk read with `-9203`.
 
+  **Nothing is deleted after a failure**, as neither BambuStudio's send dialog nor
+  open-bamboo-networking does (`reference/08_file_service.md` §8.4 `FILE_UPLOAD`). Any error
+  after the init was answered `CONTINUE` or `FILE_EXIST` is [`Error::UploadIncomplete`](../../error/index.md#error)
+  wrapping the cause: the printer may hold part of the file under `name`, and with
+  `FILE_EXIST` the earlier file may be gone. An error before that is returned as it is, and
+  storage is unchanged.
+
   **Not yet run against a printer.** The pipelining rests on open-bamboo-networking's P2S
   captures alone. Which print URL finds a file uploaded to a storage other than `emmc`
   (`udisk`) is also unchecked.

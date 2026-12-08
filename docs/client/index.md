@@ -2379,6 +2379,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`list_files`](#printerclient)`(FileKind::Model)` lists. A name that fails is
   [`Error::InvalidArgument`](../error/index.md#error), with nothing sent. The file is overwritten if it exists.
 
+  **Nothing is ever deleted after a failure**, on either storage, as no upstream client
+  does outside its own cancel (`reference/02_ftps.md` [REF-FTPS-PARTIAL-UPLOAD], #766). A
+  failure after the printer accepted the upload is [`Error::UploadIncomplete`]: a file may
+  remain under `name` (partial, or even complete when the final reply was lost), and
+  `may_have_replaced` says whether an earlier file of that name may be gone. A cancel, by
+  returning an error from [`UploadSource::read_at`](../upload/index.md#uploadsource), is one of these. To remove what is
+  left, list the storage and call [`delete_file`](#printerclient). A failure before
+  the printer accepted the upload is returned unwrapped, and its storage is unchanged.
+
   To print it, build a
   [`PrintJobConfig`](../mqtt/index.md) whose `job_filename` is `file.name`
   (`PrintJobConfig::new`'s first argument; a card-root file is its bare name) and call
@@ -2400,7 +2409,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   external storage without FTPS and for internal storage without a file tunnel to use
   (above), and whatever [`FtpsClient::upload_from`](../ftps/client/index.md#ftpsclient) (external) or
   [`FileTunnelClient::upload`](../file_tunnel/index.md) (internal)
-  returns, and the tunnel's connect error.
+  returns (wrapped in [`Error::UploadIncomplete`](../error/index.md#error) once the printer accepted the upload;
+  [`Error::upload_cause`](../error/index.md#error) unwraps it), and the tunnel's connect error.
 
   [`Error::ModelMismatch`](../error/index.md#error) under [`ModelCheck::Enforce`](files/index.md#modelcheck) when the file's `printer_model_id`
   isn't one this printer accepts

@@ -171,7 +171,8 @@ mediating every method call the way it does for MQTT/camera (no call site to thr
   3. Unconditionally verify the uploaded size via the `SIZE` command on both a `226` and a
      transient `426` reply — this guards against silent SD card write truncation on every
      model, not only the P2S/X2D TLS 1.3 close race [REF-FTPS-CONN]. A size mismatch is
-     [`Error::DiskWriteFailure`](../../error/index.md#error); a final reply other than `226`/`426` is [`Error::FtpReply`](../../error/index.md#error).
+     [`Error::DiskWriteFailure`](../../error/index.md#error); a final reply other than `226`/`426` is [`Error::FtpReply`](../../error/index.md#error);
+     both arrive wrapped in [`Error::UploadIncomplete`](../../error/index.md#error) (below).
 
   A source larger than [`MAX_TRANSFER_BYTES`](../index.md#max-transfer-bytes) is refused
   with [`Error::InvalidArgument`](../../error/index.md#error) before anything is sent: `download_file` would refuse to
@@ -181,6 +182,11 @@ mediating every method call the way it does for MQTT/camera (no call site to thr
   [`len`](../../upload/index.md#uploadsource), or returns more than asked for fails the upload mid-transfer,
   with the data channel half written and the final reply still owed. The client is poisoned,
   and `PrinterClient::ftps()` reconnects.
+
+  **Nothing is deleted after a failure.** Any error after the printer answered `STOR` with
+  `150` is [`Error::UploadIncomplete`](../../error/index.md#error) wrapping the cause: a file may remain at
+  `remote_path`, and an earlier file there is gone. An error before that (the size limit,
+  `PASV`, a refused `STOR`) is returned as it is, and the card is unchanged.
 
   The source is read into one heap buffer of `FTPS_UPLOAD_CHUNK_SIZE` bytes (64 KiB).
 
