@@ -44,6 +44,9 @@
 //!     target/riscv32imac-esp-espidf/release/esp32-hw-probe 2>&1 | tee 724-test1.log
 //! ```
 //!
+//! Or unattended: `./run-probe.sh 724-test1.log /job.gcode.3mf` builds, flashes, monitors until
+//! the closing banner, and scrubs the credentials and the path from the transcript.
+//!
 //! The transcript never logs the file's name or path, the serial or the access code.
 //!
 //! Prior investigations are recoverable via `git log -- esp32-hw-probe/src/main.rs`.
@@ -80,9 +83,12 @@ const FTPS_PATH: Option<&str> = option_env!("PROBE_FTPS_PATH");
 
 /// The largest dialog buffer the probe asks for: `read_print_dialog`'s doc says 256 KiB holds a file of a few plates.
 const DIALOG_BUF_MAX: usize = 256 * 1024;
-/// Heap left free beside the dialog buffer, for the TLS sessions (MQTT, FTPS control and data) and the inflater.
-const HEAP_HEADROOM: usize = 96 * 1024;
-/// A buffer too small for `project_settings.config` alone (about 64 KB inflated), for step 6.
+/// Heap left free beside the dialog buffer, for the FTPS data channel's TLS session and the inflater.
+///
+/// The #724 run 1 transcript measured the read itself at about 45 KB of heap (free 190 KB
+/// before, lowest 110 KB during, with a 36 KB buffer); 56 KB leaves about 10 KB of margin.
+const HEAP_HEADROOM: usize = 56 * 1024;
+/// A buffer too small for the 32 KiB window the bed-type scan of `project_settings.config` needs, for step 6.
 const SMALL_BUF: usize = 16 * 1024;
 /// A telemetry read ends after this long with no event, or after `DRAIN_CAP` in all.
 const QUIET: Duration = Duration::from_secs(3);
@@ -194,7 +200,7 @@ fn report_dialog(read: &ProjectRead<'_>) -> String {
     let mut problems = 0u32;
     for &plate in &plates {
         let bed = read.bed_type(plate);
-        let image = read.image(plate, ImageKind::Plate);
+        let image = read.image(plate, ImageKind::Small);
         if let Some(bytes) = image {
             images += 1;
             image_bytes += bytes.len();
@@ -203,7 +209,7 @@ fn report_dialog(read: &ProjectRead<'_>) -> String {
             }
         }
         log::info!(
-            "  plate {plate}: bed type {bed:?}, plate image {}",
+            "  plate {plate}: bed type {bed:?}, small image {}",
             describe_image(image)
         );
         match read.plate_filaments(plate) {
@@ -226,7 +232,7 @@ fn report_dialog(read: &ProjectRead<'_>) -> String {
     }
     let slice_info = read.slice_info_text().map_or(0, str::len);
     format!(
-        "{} plate(s) {plates:?}, sliced for {sliced_for}, {images} plate image(s) ({image_bytes} B), \
+        "{} plate(s) {plates:?}, sliced for {sliced_for}, {images} small image(s) ({image_bytes} B), \
          slice_info {slice_info} B, {problems} problem(s)",
         plates.len()
     )
