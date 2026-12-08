@@ -47,7 +47,7 @@ The client applies model-aware safety checks automatically:
 | [`drying`](drying/index.md) | mod | # Drying Cycle Builder |
 | [`dummy`](dummy/index.md) | mod | Zero-cost dummy implementations for [`PrinterClient`](#printerclient)'s type parameters. |
 | [`types`](#types) | mod | Client-facing helper types (telemetry events, print progress, calibration options). |
-| [`PrinterClient`](#printerclient) | struct | High-level client for controlling a Bambu Lab printer. |
+| [`PrinterClient`](#printerclient) | struct | High-level client for controlling a Bambu Lab printer, and the entry point for every channel it coordinates. |
 | [`DEFAULT_COMMAND_TIMEOUT`](#default-command-timeout) | const | Default command timeout; override with [`PrinterClient::with_command_timeout`](#printerclient). |
 | [`DEFAULT_CONNECT_TIMEOUT`](#default-connect-timeout) | const | Default bound on each channel's dial+TLS+handshake; override with [`PrinterClient::with_connect_timeout`](#printerclient). |
 | [`KEEPALIVE_TICK_SECS`](#keepalive-tick-secs) | const | How often to call [`PrinterClient::keepalive_tick`]: half the 30s keepalive this client advertises in CONNECT, so a missed tick still leaves margin before the broker's 45s cutoff. |
@@ -1314,10 +1314,19 @@ where
 }
 ```
 
-High-level client for controlling a Bambu Lab printer.
+High-level client for controlling a Bambu Lab printer, and the entry point for every channel it coordinates.
 
-Wraps an MQTT session (connected or lazy) and optionally a [`FtpsClient`](../ftps/client/index.md#ftpsclient) for
-SD card access. `MqttRawIO`/`MqttTls`/`MqttFactory` are MQTT's [`TlsConnector`](../io/index.md#tlsconnector)+
+One `PrinterClient` covers MQTT (commands and telemetry, connected or lazy), FTPS (the SD
+card), the port-6000 file tunnel (both storages, on printers that serve it) and the port-6000
+binary camera. It routes each file call to the service that holds the file: the tunnel where
+[`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities) allows, FTPS otherwise, so `upload_file` sends
+[`StorageKind::External`](files/index.md#storagekind) over FTPS and [`Internal`](https://docs.rs/core/latest/core/error/private/struct.Internal.html) over the tunnel. It applies the
+printer model's quirks itself: temperature, feedrate and G-code limits, the camera protocol,
+optional hardware, and the sliced-for-model check before an upload or print. The
+[`mqtt`](../mqtt/index.md), [`ftps`](../ftps/index.md) and [`file_tunnel`](../file_tunnel/index.md) modules
+are lower-level building blocks that do none of this routing or checking.
+
+`MqttRawIO`/`MqttTls`/`MqttFactory` are MQTT's [`TlsConnector`](../io/index.md#tlsconnector)+
 [`RawStreamFactory`](../io/index.md#rawstreamfactory) pair (mandatory — every `PrinterClient` needs MQTT);
 `FtpsRawIO`/`FtpsTls`/`FtpsFactory` are FTPS's independent pair (defaulted, configured via
 [`.with_ftps()`](#printerclient)). Use `PreConnected` for both MQTT slots when wrapping

@@ -5,8 +5,9 @@
 Talk to Bambu Lab 3D printers over your local network.
 
 `bambino` is an async Rust library that speaks the Bambu Lab LAN protocol —
-MQTT for commands and telemetry, implicit FTPS for file management, and SSDP
-for printer discovery. It compiles to three targets from one codebase:
+MQTT for commands and telemetry, implicit FTPS and the port-6000 file tunnel for
+file management, the port-6000 binary camera stream, and SSDP for printer
+discovery. It compiles to three targets from one codebase:
 
 | Target | Runtime | TLS | Feature flags |
 |--------|---------|-----|---------------|
@@ -72,11 +73,18 @@ async fn example() -> Result<(), bambino::Error> {
 
 - [`identity`](identity/index.md) — [`PrinterIdentity`](identity/index.md#printeridentity), the IP + serial + access code bundle every
   connection is built from.
-- [`client`](client/index.md) — The main entry point. [`PrinterClient`](client/index.md#printerclient) wraps MQTT + FTPS into
-  one coordinated interface with methods for thermal control, motion, print jobs, etc.
+- [`client`](client/index.md) — The main entry point. [`PrinterClient`](client/index.md#printerclient) coordinates MQTT, FTPS,
+  the file tunnel and the binary camera in one interface, with methods for thermal
+  control, motion, print jobs, files, etc. It routes each file call to FTPS or the
+  tunnel by printer and storage, and applies the model's quirks itself.
 - [`mqtt`](mqtt/index.md) — Low-level MQTT v3.1.1 client and command serialization.
-- [`ftps`](ftps/index.md) — Implicit FTPS client for SD card file operations.
-- [`file_tunnel`](file_tunnel/index.md) — Port-6000 file service on newer printers: internal storage and the running job's files.
+- [`ftps`](ftps/index.md) — Low-level implicit FTPS client for SD card file operations.
+- [`file_tunnel`](file_tunnel/index.md) — Low-level port-6000 file service on newer printers: internal storage and
+  the running job's files.
+
+`mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
+directly skips its storage routing and model checks (safety limits, the sliced-for-model
+check).
 - [`discovery`](discovery/index.md) — SSDP-based printer discovery on the local network.
 - [`types`](client/types/index.md#types) — Telemetry schemas, version info, and shared data types.
 - [`models`](models/index.md) — Printer model identification from serial numbers.
