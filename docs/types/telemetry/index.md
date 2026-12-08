@@ -1735,6 +1735,8 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 - **`info2`**: `Option<u32>`
 
   Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
+  
+  BambuStudio reads it as an int; a string or negative value reads `None` here.
 
 - **`job`**: `Option<i32>`
 
@@ -1743,6 +1745,9 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 - **`step`**: `Option<Vec<i32>>`
 
   Job step codes (`step`); BambuStudio keeps only the integer entries.
+  
+  A string, float or `null` entry is dropped, as BambuStudio's `ParseRackInfoV1_0` does
+  with its `is_number_integer()` filter.
 
 - **`pos`**: `Option<i32>`
 

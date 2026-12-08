@@ -1399,6 +1399,29 @@ defaults for calibration flags.
   [`read_plate_filaments`](../../ftps/project/index.md). See
   `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
 
+- <span id="printjobconfig-for-file"></span>`fn for_file(file: &PrinterFile, plate_gcode_path: &str) -> Result<Self, Error>` — [`PrinterFile`](../../client/index.md#printerfile), [`Error`](../../error/index.md#error)
+
+  Builds a job config for a file the printer listed, deriving where the printer finds it from the listing.
+
+  Takes the defaults of [`new`](print_job/index.md#printjobconfig). The file's own address decides the rest:
+
+  - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) sends
+    `url: "ftp://<path without its leading />"`, so `/cache/x.3mf` is `ftp://cache/x.3mf` and
+    `/x.3mf` is `ftp://x.3mf`; `job_filename` is that path.
+  - A file the file tunnel listed, on the card or internal storage, sends
+    `url: "file://<listed path>"` ([`JobFileLocation::DevicePath`](print_job/index.md#jobfilelocation), unverified on hardware);
+    `job_filename` is the listed absolute path.
+
+  `file` is the base name in both cases, as BambuStudio sends it. `start_print`'s model
+  lookup finds the file by its listed address, not its name, so two files with one name in
+  different folders can't be mixed up.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) for a file whose url the crate can't vouch for: one that isn't
+  a [`FileKind::Model`](../../file_tunnel/index.md#filekind) listing, a card path that isn't
+  absolute, or a tunnel listing that gave no absolute `path`.
+
 - <span id="printjobconfig-subtask-name"></span>`fn subtask_name(self, name: &str) -> Self`
 
   Sets the print queue task's label, replacing the one [`new`](print_job/index.md#printjobconfig) derived from the file name.
@@ -1864,7 +1887,7 @@ The `print` namespace envelope a command payload is published in.
   Confirmed against BambuStudio's `command_ams_filament_settings`
   (`DeviceManager.cpp`), whose `tag_tray_id` maps either
   `VIRTUAL_TRAY_MAIN_ID`/`VIRTUAL_TRAY_DEPUTY_ID` to `254` and whose own call sites pass
-  `slot_id: 0` for a virtual tray (`:4853`, `:4877`); and against bambuddy's
+  `slot_id: 0` for a virtual tray (`MachineObject::check_ams_filament_valid`); and against bambuddy's
   `ams_set_filament_setting`, which sends `ams_id: 255`, `tray_id: 254`, `slot_id: 0` for
   a single external slot.
 
@@ -3474,6 +3497,7 @@ Mirrors BambuStudio's own `getValueInt()` encoding for these fields (confirmed i
 enum JobFileLocation {
     Card,
     InternalStorage,
+    DevicePath(crate::client::StorageKind),
 }
 ```
 
@@ -3492,6 +3516,24 @@ Where the printer finds a job's `.3mf`, which decides the start command's `url` 
   The URL Bambu's own plugin sends after a tunnel upload to internal storage
   (open-bamboo-networking capture on a P2S), and the dispatch URL bambuddy records for H2,
   P2S and X2D jobs sent there (`print_storage.py`). Not yet sent by bambino to a printer.
+
+- **`DevicePath`**
+
+  A file the printer's file system listed through the file tunnel, on the given storage: `file://<absolute path>`.
+  
+  [`PrintJobConfig::for_file`](print_job/index.md#printjobconfig) sets it, and `job_filename` then holds the listed absolute
+  path (`/media/usb0/x.3mf`, `/userdata/model/history/x.gcode.3mf`), so the url is
+  `file:///media/usb0/x.3mf`. BambuStudio's "Print" on a file in the device file system
+  (`MediaFilePanel.cpp`, an `F_MODEL` file) strips the leading `/` from the listed path and
+  runs `SelectMachineDialog` as `from_sdcard_view`; the network plugin rebuilds the url as
+  `file://` + `/` + that path (open-bamboo-networking `print_job_naming.cpp`
+  `build_file_url`, used by `Agent::run_sdcard_print_job`). That project's
+  `research/08.08-print-abi.md`, "URL schemes for model location", records
+  `file:///media/usb0/cache/<name>` captured on a secured X2D ("open exactly that file,
+  typical for Print from Device"), and bambuddy's `_capture_report_project_file`
+  (`bambu_mqtt.py`) saw an H2S screen start echo `file:///userdata/model/history/<name>.gcode.3mf`.
+  **Unverified on bambino's own hardware: no printer with the file tunnel was available.**
+  The storage decides which tunnel label `start_print`'s model lookup lists.
 
 #### Trait Implementations
 

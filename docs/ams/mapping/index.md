@@ -153,7 +153,9 @@ cannot omit a unit type by hand.
 - **`External`**
 
   One of the two external-spool sentinel ids (254/255), including the
-  `{255, 255}` unmapped sentinel.
+  `{255, 255}` unmapped sentinel, or a rack external input `247..=253` with slot `0`.
+  
+  Model-free: a caller that knows the model narrows the range itself.
 
 - **`Invalid`**
 

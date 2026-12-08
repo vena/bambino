@@ -411,17 +411,17 @@ must adapt to.
 
 - <span id="modelquirks-physical-nozzle-count"></span>`fn physical_nozzle_count(&self) -> u8`
 
-  Returns the number of physical hotends: `1` single, `2` IDEX, `7` on the H2C's rack (1 fixed + 6 interchangeable), `9` on the H3C's.
+  Returns the number of physical hotends: `1` single, `2` IDEX, `7` on the H2C's rack (1 fixed + 6 interchangeable), `9` on the H3C's, `7` on the P3C's.
 
 - <span id="modelquirks-has-nozzle-rack"></span>`fn has_nozzle_rack(&self) -> bool`
 
-  Returns true if the model mounts its hotends from a swappable tool-changer rack (H2C, H3C) — see [`NozzleLayout::Rack`](#nozzlelayout).
+  Returns true if the model mounts its hotends from a swappable tool-changer rack (H2C, H3C, P3C) — see [`NozzleLayout::Rack`](#nozzlelayout).
 
 - <span id="modelquirks-rack-nozzle-ids"></span>`fn rack_nozzle_ids(&self) -> Option<core::ops::RangeInclusive<u8>>`
 
   Returns the physical nozzle ids of this model's rack docks, or `None` without a rack.
 
-  `RACK_NOZZLE_ID_BASE ..= RACK_NOZZLE_ID_BASE + docks - 1`: `16..=21` on the H2C, `16..=24` on the H3C.
+  `RACK_NOZZLE_ID_BASE ..= RACK_NOZZLE_ID_BASE + docks - 1`: `16..=21` on the H2C, `16..=24` on the H3C, `16..=22` on the P3C.
 
 - <span id="modelquirks-external-spool-ids"></span>`fn external_spool_ids(&self) -> core::ops::RangeInclusive<u8>`
 
@@ -526,9 +526,9 @@ must adapt to.
 
   Whether `id` addresses a nozzle on this model, as `M104 T<id>` and the print-job nozzle mapping use it.
 
-  On a tool changer ([`has_nozzle_rack`](#modelquirks), H2C and H3C) that is `0` or
+  On a tool changer ([`has_nozzle_rack`](#modelquirks), H2C, H3C and P3C) that is `0` or
   a dock id in [`rack_nozzle_ids`](#modelquirks) (`16..=21` on the H2C, `16..=24` on
-  the H3C) — *not* `0..physical_nozzle_count()`, even though that count is `7` or `9` there.
+  the H3C, `16..=22` on the P3C) — *not* `0..physical_nozzle_count()`, even though that count is `7` or `9` there.
   Elsewhere it is `0..physical_nozzle_count()`.
 
   **`0` stays valid on every rack model, the H3C included, though the H3C has no fixed
@@ -573,11 +573,11 @@ must adapt to.
 
 - <span id="modelquirks-has-chamber-exhaust-fan"></span>`fn has_chamber_exhaust_fan(&self) -> bool`
 
-  Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, X2D [REF-CLIM-FANS].
+  Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, P3C, X2D [REF-CLIM-FANS].
 
 - <span id="modelquirks-supports-airduct-mode"></span>`fn supports_airduct_mode(&self) -> bool`
 
-  Returns true if the model switches climate modes with airduct dampers: H2S, H2D, H2D Pro, H2C, P2S, X2D [REF-CLIM-FANS].
+  Returns true if the model switches climate modes with airduct dampers: H2S, H2D, H2D Pro, H2C, H3C, P2S, P3C, X2D [REF-CLIM-FANS].
 
 - <span id="modelquirks-prompt-sound-support"></span>`fn prompt_sound_support(&self, ctx: &QuirkContext<'_>) -> Support` — [`QuirkContext`](context/index.md#quirkcontext), [`Support`](#support)
 
@@ -673,7 +673,7 @@ must adapt to.
 
 - <span id="modelquirks-supports-store-sent-files"></span>`fn supports_store_sent_files(&self) -> bool`
 
-  Returns true if the model can keep sent print files on external storage: X1, X1C, X2D, P2S, H2S, H2D, H2D Pro, H2C.
+  Returns true if the model can keep sent print files on external storage: X1, X1C, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C, H3C.
 
   No telemetry bit reports it. BambuStudio's per-model
   `support_save_remote_print_file_to_storage` (`resources/printers/*.json`) is true from
@@ -695,7 +695,7 @@ must adapt to.
   * **First-layer inspection** — per-model `support_first_layer_inspect`: X1, X1C, X1E only.
 
   The model rule for AI monitoring and plate markers is `support_ai_monitoring` /
-  `support_build_plate_marker_detect`, true on X1, X1C, X1E, X2D, P2S and the H2 family, and
+  `support_build_plate_marker_detect`, true on X1, X1C, X1E, X2D, P2S, P3C and the H2 family (H3C included), and
   on X1/X1C only from the release in [`auto_recovery_support`](#modelquirks).
   P1 and A1 profiles mark every camera detector unsupported.
 
@@ -726,7 +726,7 @@ must adapt to.
   [`pa_calibration_support`](#modelquirks) first, whose answer is returned
   unchanged when it denies. Otherwise the model rule: BambuStudio's per-model
   `support_auto_flow_calibration` (`resources/printers/*.json`), true on H2S, H2D, H2D Pro,
-  H2C, P2S, X2D and A2L. The wiki lists the same models, less the A2L, as offering
+  H2C, H3C, P2S, P3C, X2D and A2L. The wiki lists the same models, less the A2L, as offering
   Auto/On/Off; X1 and A1 offer On/Off only.
 
   BambuStudio also refuses Auto for filaments in a model's `auto_cali_not_support_filaments`,
@@ -893,7 +893,7 @@ must adapt to.
 
   Returns this model's active chamber heater ceiling in °C (M141), or `None` if it has no active chamber heater [REF-MOTO-GCODE].
 
-  Supported on: X1E, X2D, H2S, H2D, H2D Pro, H2C. One `Option` rather than a "has heater"
+  Supported on: X1E, X2D, H2S, H2D, H2D Pro, H2C, H3C. One `Option` rather than a "has heater"
   flag plus a ceiling, so the two facts can't be stated inconsistently.
 
 #### Trait Implementations
@@ -1054,7 +1054,7 @@ How a model's hotends are arranged.
 - **`Rack`**
 
   Hotends mounted from a swappable tool-changer rack, with or without a fixed hotend
-  (H2C: 6 rack docks + 1 fixed hotend; H3C: 9 rack docks, no fixed hotend).
+  (H2C: 6 rack docks + 1 fixed hotend; H3C: 9 rack docks, P3C: 7 rack docks, no fixed hotend on either).
   
   A rack model addresses nozzles by *physical ID* rather than by extruder index, and the two
   namespaces overlap in a way that makes an untranslated value silently wrong rather than

@@ -2003,6 +2003,8 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 - **`info2`**: `Option<u32>`
 
   Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
+  
+  BambuStudio reads it as an int; a string or negative value reads `None` here.
 
 - **`job`**: `Option<i32>`
 
@@ -2011,6 +2013,9 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 - **`step`**: `Option<Vec<i32>>`
 
   Job step codes (`step`); BambuStudio keeps only the integer entries.
+  
+  A string, float or `null` entry is dropped, as BambuStudio's `ParseRackInfoV1_0` does
+  with its `is_number_integer()` filter.
 
 - **`pos`**: `Option<i32>`
 
@@ -4683,10 +4688,11 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
   temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet
   three raw profile values break that rule (TPU idle on both units, PVA idle on the AMS-HT).
   The value returned is the one BambuStudio would let a loaded tray start with. It also
-  floors the printing column at the softening temperature
+  caps the printing column at the softening temperature
   (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`);
   no published printing value exceeds [`softening_temp`](drying/index.md#dryingmaterial), so that
-  half is a no-op here.
+  cap changes nothing today. The idle column is not capped at softening: PETG's idle 65 °C
+  on the AMS 2 Pro exceeds its 60 °C softening temperature.
 
 - <span id="dryingmaterial-default-duration-hours"></span>`fn default_duration_hours(self, unit: AmsUnitModel, printing: bool) -> Option<u32>` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
 
@@ -4713,8 +4719,8 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
   from `fdm_filament_common.json:108-110`; BambuStudio reads the merged parent+child config
   (`PresetBundle.cpp`). BambuStudio refuses to start a cycle above this on a
   loaded tray (`AMSDryControl.cpp`), and it is one of the three inputs to the
-  while-printing clamp (`min(printing_temp, softening_temp, heat_distortion_temp)`,
-  `AMSDryControl.cpp`).
+  cap [`default_temp`](drying/index.md#dryingmaterial) applies
+  (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`).
 
 - <span id="dryingmaterial-fully-dryable-by"></span>`fn fully_dryable_by(self, unit: AmsUnitModel) -> bool` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
 

@@ -794,9 +794,11 @@ client
   Names the drying zone to start, for a unit that has several (the AMS 3H). Defaults to `0`.
 
   `0` is what BambuStudio sends for a unit without zones (`m_dry_zone_id.value_or(0)` in
-  `AMSDryControl.cpp`). On an AMS 3H or AMS 3P, [`send()`](drying/index.md#dryingcycle) checks the zone against
+  `AMSDryControl.cpp`). On an AMS 3H, [`send()`](drying/index.md#dryingcycle) checks the zone against
   the unit's reported `zone_info` and refuses one that does not exist or cannot dry (a zone
-  dries only with exactly two slots). On any other unit the value is sent as set.
+  dries only with exactly two slots). An AMS 3P runs the same zone check but is then refused
+  with [`Error::ModelMismatch`](../error/index.md#error), because no temperature range is recorded for it. On any
+  other unit the value is sent as set.
 
 - <span id="dryingcycle-close-power-conflict"></span>`fn close_power_conflict(self, close: bool) -> Self`
 
@@ -839,8 +841,10 @@ client
   On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
   [`Error::ModelMismatch`](../error/index.md#error) when its `zone_info` has not been reported yet (this includes an
   unobserved unit `32` or `33`), or when the [`with_zone()`](drying/index.md#dryingcycle) zone cannot dry;
-  [`Error::InvalidArgument`](../error/index.md#error) when no reported zone has that id. No temperature range is
-  enforced for these units, because none is recorded.
+  [`Error::InvalidArgument`](../error/index.md#error) when no reported zone has that id. An AMS 3H then has its
+  temperature checked against `45..=85` (`AMS_DRY_TEMP_MIN..=AMS_3H_DRY_TEMP_MAX`). An AMS 3P
+  has no recorded range, so once the zone check passes it is refused with
+  [`Error::ModelMismatch`](../error/index.md#error) rather than sent an unbounded heater target.
 
   [`Error::InvalidArgument`](../error/index.md#error) when the temperature falls outside the unit's
   [`dry_temp_range`](../types/telemetry/ams/index.md#amsunitmodel). **Both bounds are rejected, not
@@ -1083,7 +1087,7 @@ public, so a file is always reached the way it was found.
   Over FTPS it is the full card path, such as `/cache/job.3mf`. Over the file tunnel it is
   the `path` the printer listed (`/media/usb0/...`, `/userdata/model/...`), or the file's
   name when the printer gave none. It is for display and comparison; pass the `PrinterFile`
-  itself back to reach the file.
+  itself back to reach the file, or to [`PrintJobConfig::for_file`](../mqtt/index.md) to print it.
 
 #### Trait Implementations
 
@@ -2024,9 +2028,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   only when it is configured and applicable, and is otherwise reported as `None`
   (not attempted) rather than as an error:
 
-  - **MQTT** — attempted unless already connected.
+  - **MQTT** — attempted unless already connected. A poisoned session counts as not
+    connected: it is disconnected and redialed.
   - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
-    connected. A consumer that never configured FTPS simply gets `None`.
+    connected (a poisoned session is disconnected and redialed). A consumer that never configured FTPS simply gets `None`.
   - **Camera** — attempted only if `.with_camera()` supplied a config *and* the model's
     [`CameraProtocol`](../camera/index.md#cameraprotocol) is `BinaryJpeg`. Note the deliberate difference from
     [`connect_camera()`](#printerclient), which returns
@@ -3924,7 +3929,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidArgument`](../error/index.md#error) for a handle whose outcome this client no longer holds — it
   was delivered more than 32 outcomes ago, or already returned by an earlier `await_ack`.
   Transport errors from reading the wire are returned as-is; the command then resolves as
-  [`CommandOutcome::ConnectionLost`](command/index.md#commandoutcome) once the session is re-established.
+  [`CommandOutcome::ConnectionLost`](command/index.md#commandoutcome) once the session is re-established. If the session is
+  redialed by this call (the old one was poisoned), the wait ends at once with
+  `Ok(CommandOutcome::ConnectionLost)`, which is then not delivered again by
+  `poll_telemetry()`.
 
 - <span id="superprinterclient-print-status"></span>`fn print_status(&self) -> Option<PrintStatus>` — [`PrintStatus`](../types/control/index.md#printstatus)
 
