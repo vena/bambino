@@ -695,14 +695,19 @@ async fn test_tunnel_print_dialog_is_a_front_read_and_one_sub_file_per_member() 
         read.bed_type(2),
         Some(bambino::mqtt::BedType::SupertackPlate)
     );
+    // The dialog's default image is the small thumbnail, not `plate_<N>.png`.
     let png = |name: &str| mock_ftps::test_png(name.as_bytes());
     assert_eq!(
-        read.image(1, bambino::ftps::project::ImageKind::Plate),
-        Some(png("plate 1").as_slice())
+        read.image(1, bambino::ftps::project::ImageKind::Small),
+        Some(png("small 1").as_slice())
     );
     assert_eq!(
-        read.image(2, bambino::ftps::project::ImageKind::Plate),
-        Some(png("plate 2").as_slice())
+        read.image(2, bambino::ftps::project::ImageKind::Small),
+        Some(png("small 2").as_slice())
+    );
+    assert_eq!(
+        read.image(1, bambino::ftps::project::ImageKind::Plate),
+        None
     );
     assert!(printer.is_file_tunnel_connected());
     let seen = requests(server).await;

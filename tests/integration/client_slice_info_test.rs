@@ -251,7 +251,7 @@ async fn test_read_slice_info_refuses_a_member_over_its_cap() {
     let mut buf = vec![0u8; 3 * 1024 * 1024];
     let result = client.read_slice_info(&listed, &mut buf).await;
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/slice_info.config") && m.contains("2097152")),
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/slice_info.config") && m.contains("2 097 152")),
         "{result:?}"
     );
     read.await.expect("read session");
@@ -436,7 +436,9 @@ fn dialog_slice_info() -> String {
 struct DialogFile {
     bytes: Vec<u8>,
     plate_1: Vec<u8>,
+    small_1: Vec<u8>,
     plate_2: Vec<u8>,
+    small_2: Vec<u8>,
 }
 
 /// Plate images, project settings and the G-code list in front; the G-code, then `model_settings` and `slice_info`.
@@ -502,7 +504,9 @@ fn dialog_3mf(with_settings: bool) -> DialogFile {
     DialogFile {
         bytes: out,
         plate_1,
+        small_1,
         plate_2,
+        small_2,
     }
 }
 
@@ -556,15 +560,16 @@ async fn test_read_print_dialog_reads_everything_in_one_retr() {
     // Plate 1 follows the project; plate 2 overrides it.
     assert_eq!(read.bed_type(1), Some(BedType::TexturedPeiPlate));
     assert_eq!(read.bed_type(2), Some(BedType::CoolPlate));
+    // The dialog's default image is the small thumbnail.
     assert_eq!(
-        read.image(1, ImageKind::Plate),
-        Some(dialog.plate_1.as_slice())
+        read.image(1, ImageKind::Small),
+        Some(dialog.small_1.as_slice())
     );
     assert_eq!(
-        read.image(2, ImageKind::Plate),
-        Some(dialog.plate_2.as_slice())
+        read.image(2, ImageKind::Small),
+        Some(dialog.small_2.as_slice())
     );
-    assert_eq!(read.image(1, ImageKind::Small), None, "not asked for");
+    assert_eq!(read.image(1, ImageKind::Plate), None, "not asked for");
     // The transfer stopped after `slice_info.config`: the 30 KB member behind it wasn't taken.
     assert!(
         written.load(Ordering::SeqCst) < dialog.bytes.len() - 20_000,
@@ -594,6 +599,10 @@ async fn test_read_project_for_plates_and_images_stops_in_the_front() {
 
     session.await.expect("one RETR");
     assert_eq!(read.gcode_plates, Some(vec![1, 2]));
+    assert_eq!(
+        read.image(1, ImageKind::Plate),
+        Some(dialog.plate_1.as_slice())
+    );
     assert_eq!(
         read.image(2, ImageKind::Plate),
         Some(dialog.plate_2.as_slice())
@@ -728,7 +737,9 @@ async fn test_read_project_into_a_buffer_too_small_names_the_part_and_into_owned
         )
         .await;
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/plate_1.png")),
+        matches!(&result, Err(Error::InvalidArgument(m))
+            if m.contains("Metadata/plate_1.png") && m.contains("doesn't fit")
+                && m.contains("of the 1 000-byte buffer are left")),
         "{:?}",
         result.map(|_| ())
     );
@@ -749,8 +760,40 @@ async fn test_read_project_into_a_buffer_too_small_names_the_part_and_into_owned
     };
     session.await.expect("one RETR");
     assert_eq!(
-        owned.image(2, ImageKind::Plate),
-        Some(dialog.plate_2.as_slice())
+        owned.image(2, ImageKind::Small),
+        Some(dialog.small_2.as_slice())
     );
     assert_eq!(owned.bed_type(2), Some(BedType::CoolPlate));
+}
+
+#[tokio::test]
+async fn test_read_project_print_dialog_with_other_image_kinds() {
+    let dialog = dialog_3mf(true);
+    // `images` chained onto `print_dialog` replaces its small thumbnails.
+    for (kinds, plate, small) in [
+        (ImageKinds::PLATE, true, false),
+        (ImageKinds::NONE, false, false),
+    ] {
+        let mut ftps = FtpsSide::new();
+        let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+        let (session, _) = dialog_session(&ftps, &dialog.bytes).await;
+        let listed = listed_file!(client);
+        let options = ProjectReadOptions::print_dialog().images(PlateSelection::All, kinds);
+        let mut buf = vec![0u8; READ_BUFFER_BYTES];
+        let read = client
+            .read_project(&listed, &options, &mut buf)
+            .await
+            .expect("dialog");
+        session.await.expect("one RETR");
+        assert_eq!(read.image(1, ImageKind::Plate).is_some(), plate);
+        assert_eq!(read.image(1, ImageKind::Small).is_some(), small);
+        assert_eq!(read.images().count(), if plate { 2 } else { 0 });
+        assert_eq!(read.bed_type(2), Some(BedType::CoolPlate));
+        if plate {
+            assert_eq!(
+                read.image(2, ImageKind::Plate),
+                Some(dialog.plate_2.as_slice())
+            );
+        }
+    }
 }

@@ -15,7 +15,8 @@ use alloc::borrow::Cow;
 use std::borrow::Cow;
 
 use crate::ftps::project::arena::OUTPUT_GROW_STEP;
-use crate::ftps::project::{ImageKinds, VecArena};
+use crate::ftps::project::{ImageKinds, SliceArena, VecArena};
+use crate::mqtt::BedType;
 
 /// What a finished stream kept, with the bytes of its arena.
 struct Kept {
@@ -34,10 +35,6 @@ impl Kept {
 
     fn model_settings(&self) -> Option<&[u8]> {
         self.of(&self.parts.model_settings)
-    }
-
-    fn project_settings(&self) -> Option<&[u8]> {
-        self.of(&self.parts.project_settings)
     }
 }
 
@@ -324,7 +321,7 @@ fn test_stream_refuses_a_member_larger_than_the_buffer() {
     for chunk in [1, 4096] {
         let result = read(&bytes, chunk, 1000);
         assert!(
-            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("more than the output's 1000")),
+            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("inflates past its 1 000-byte limit")),
             "{result:?}"
         );
     }
@@ -332,7 +329,7 @@ fn test_stream_refuses_a_member_larger_than_the_buffer() {
     target.bit3 = false;
     let result = read(&archive(&[target]), 4096, 1000);
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("5017") && m.contains("1000")),
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("(inflated, 5 017 bytes)") && m.contains("1 000-byte limit")),
         "{result:?}"
     );
 }
@@ -608,15 +605,20 @@ fn test_stream_reads_a_whole_print_dialog_in_one_pass() {
         assert_eq!(parts.gcode_plates, Some(vec![1, 2]));
         assert_eq!(kept.slice_info(), Some(XML.as_bytes()));
         assert_eq!(kept.model_settings(), Some(MODEL_SETTINGS_XML.as_bytes()));
-        assert_eq!(
-            kept.project_settings(),
-            Some(PROJECT_SETTINGS_JSON.as_bytes())
-        );
+        // The member is scanned, not kept: only its bed type is recorded.
+        assert_eq!(parts.project_bed, Some(Some(BedType::TexturedPeiPlate)));
         let kinds: Vec<_> = parts.images.iter().map(|(p, k, _)| (*p, *k)).collect();
         assert_eq!(
             kinds,
-            vec![(1, ImageKind::Plate), (2, ImageKind::Plate)],
-            "print_dialog keeps plate_<N>.png only"
+            vec![(1, ImageKind::Small), (2, ImageKind::Small)],
+            "print_dialog keeps plate_<N>_small.png only"
+        );
+        // Nothing of project_settings.config is in the arena: the kept members are the rest.
+        assert_eq!(
+            parts.used,
+            XML.len()
+                + MODEL_SETTINGS_XML.len()
+                + parts.images.iter().map(|(.., s)| s.len()).sum::<usize>()
         );
     }
 }
@@ -701,7 +703,7 @@ fn test_stream_settles_absent_parts_at_the_central_directory() {
         let (_, stream) = run(&options, &bytes, chunk);
         let (parts, _) = stream.finish().unwrap();
         assert_eq!(parts.gcode_plates, Some(vec![1]));
-        assert!(parts.model_settings.is_none() && parts.project_settings.is_none());
+        assert!(parts.model_settings.is_none() && parts.project_bed.is_none());
         assert!(parts.slice_info.is_some());
         assert!(parts.images.is_empty());
     }
@@ -799,5 +801,282 @@ fn test_stream_settles_images_at_the_first_entry_past_the_front() {
             .0
             .image(1, ImageKind::Plate)
             .is_none()
+    );
+}
+
+// ---- project_settings.config is scanned, not kept ----
+
+/// A `project_settings.config` of about 80 KB that names `curr_bed_type` after 60 KB of other text.
+///
+/// The filler repeats a 20 KB run, so the deflate stream has matches reaching back across the
+/// 32 KiB window's wrap.
+fn big_project_settings() -> String {
+    let run: String = noise(20_000)
+        .iter()
+        .map(|b| char::from(b'a' + b % 26))
+        .collect();
+    format!(
+        "{{\"filler\": \"{run}{run}{run}\", \"curr_bed_type\": \"Cool Plate\", \"tail\": \"{run}\"}}"
+    )
+}
+
+/// A buffer that holds the window and `extra` more bytes.
+fn buffer_for_window(extra: usize) -> Vec<u8> {
+    vec![0; INFLATE_WINDOW + extra]
+}
+
+fn bed_options() -> ProjectReadOptions {
+    ProjectReadOptions::default().bed_types()
+}
+
+/// Feeds `bytes` in `chunk`-sized pieces into a stream over `buf`, and finishes it.
+fn read_into(
+    options: &ProjectReadOptions,
+    buf: &mut [u8],
+    bytes: &[u8],
+    chunk: usize,
+) -> Result<ProjectParts, Error> {
+    let mut stream = ProjectStream::new(options, SliceArena::new(buf));
+    for piece in bytes.chunks(chunk) {
+        if stream.feed(piece)? == Flow::Done {
+            break;
+        }
+    }
+    stream.finish().map(|(parts, _)| parts)
+}
+
+#[test]
+fn test_project_settings_is_scanned_past_the_window_without_being_kept() {
+    let json = big_project_settings();
+    assert!(json.len() > 2 * INFLATE_WINDOW);
+    let bytes = archive(&[
+        M::new(
+            MODEL_SETTINGS_MEMBER,
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::new(PROJECT_SETTINGS_MEMBER, ZIP_METHOD_DEFLATE, json.as_bytes()),
+    ]);
+    // The buffer is smaller than the member: only the window and `model_settings.config` fit.
+    for chunk in [1, 7, 4096, usize::MAX] {
+        let mut buf = buffer_for_window(MODEL_SETTINGS_XML.len());
+        assert!(buf.len() < json.len());
+        let parts = read_into(&bed_options(), &mut buf, &bytes, chunk.min(bytes.len()))
+            .unwrap_or_else(|e| panic!("chunk {chunk}: {e:?}"));
+        assert_eq!(parts.project_bed, Some(Some(BedType::CoolPlate)), "{chunk}");
+        assert_eq!(parts.used, MODEL_SETTINGS_XML.len(), "{chunk}");
+        let span = parts.model_settings.clone().unwrap();
+        assert_eq!(&buf[span], MODEL_SETTINGS_XML.as_bytes(), "{chunk}");
+    }
+}
+
+#[test]
+fn test_project_settings_window_is_released_for_the_members_after_it() {
+    let json = big_project_settings();
+    let bytes = archive(&[
+        M::new(PROJECT_SETTINGS_MEMBER, ZIP_METHOD_DEFLATE, json.as_bytes()),
+        M::new(
+            MODEL_SETTINGS_MEMBER,
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::target(ZIP_METHOD_DEFLATE),
+    ]);
+    let options = bed_options().slice_info();
+    // Only the window's worth: the two kept members reuse its space.
+    let mut buf = buffer_for_window(0);
+    let parts = read_into(&options, &mut buf, &bytes, 33).unwrap();
+    assert_eq!(parts.project_bed, Some(Some(BedType::CoolPlate)));
+    assert_eq!(parts.model_settings, Some(0..MODEL_SETTINGS_XML.len()));
+    let slice_info = parts.slice_info.clone().unwrap();
+    assert_eq!(slice_info.start, MODEL_SETTINGS_XML.len());
+    assert_eq!(&buf[slice_info], XML.as_bytes());
+}
+
+#[test]
+fn test_project_settings_needs_its_window_in_the_buffer() {
+    let bytes = archive(&[
+        M::new(
+            MODEL_SETTINGS_MEMBER,
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::new(
+            PROJECT_SETTINGS_MEMBER,
+            ZIP_METHOD_DEFLATE,
+            PROJECT_SETTINGS_JSON.as_bytes(),
+        ),
+    ]);
+    // One byte short of the window beside what is kept.
+    let mut buf = buffer_for_window(MODEL_SETTINGS_XML.len() - 1);
+    let result = read_into(&bed_options(), &mut buf, &bytes, 4096);
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m))
+            if m.contains("Metadata/project_settings.config") && m.contains("32 KiB")),
+        "{result:?}"
+    );
+    // A VecArena grows for it, and gives it back.
+    let mut stream = ProjectStream::new(&bed_options(), VecArena::unbounded());
+    assert_eq!(stream.feed(&bytes).unwrap(), Flow::Done);
+    let kept = finish(stream).unwrap();
+    assert_eq!(
+        kept.parts.project_bed,
+        Some(Some(BedType::TexturedPeiPlate))
+    );
+    assert_eq!(kept.bytes.len(), MODEL_SETTINGS_XML.len());
+}
+
+#[test]
+fn test_project_settings_integrity_is_still_checked() {
+    let json = big_project_settings();
+    for bit3 in [true, false] {
+        let mut bad = M::new(PROJECT_SETTINGS_MEMBER, ZIP_METHOD_DEFLATE, json.as_bytes());
+        bad.bad_crc = true;
+        bad.bit3 = bit3;
+        let bytes = archive(&[bad]);
+        for chunk in [1, 4096] {
+            let mut buf = buffer_for_window(0);
+            let result = read_into(&bed_options(), &mut buf, &bytes, chunk);
+            assert!(
+                matches!(&result, Err(Error::ProtocolViolation(_))),
+                "bit3 {bit3}, chunk {chunk}: {result:?}"
+            );
+        }
+    }
+    // A stored member too, with and without a descriptor.
+    for bit3 in [true, false] {
+        let mut bad = M::new(
+            PROJECT_SETTINGS_MEMBER,
+            ZIP_METHOD_STORED,
+            PROJECT_SETTINGS_JSON.as_bytes(),
+        );
+        bad.bad_crc = true;
+        bad.bit3 = bit3;
+        let mut buf = vec![0; 16];
+        let result = read_into(&bed_options(), &mut buf, &archive(&[bad]), 5);
+        assert!(
+            matches!(&result, Err(Error::ProtocolViolation(_))),
+            "stored, bit3 {bit3}: {result:?}"
+        );
+    }
+}
+
+#[test]
+fn test_project_settings_stored_needs_no_window() {
+    for bit3 in [true, false] {
+        let mut stored = M::new(
+            PROJECT_SETTINGS_MEMBER,
+            ZIP_METHOD_STORED,
+            PROJECT_SETTINGS_JSON.as_bytes(),
+        );
+        stored.bit3 = bit3;
+        let bytes = archive(&[stored]);
+        for chunk in [1, 4096] {
+            let mut buf = vec![0; 4];
+            let parts = read_into(&bed_options(), &mut buf, &bytes, chunk).unwrap();
+            assert_eq!(
+                parts.project_bed,
+                Some(Some(BedType::TexturedPeiPlate)),
+                "bit3 {bit3}, chunk {chunk}"
+            );
+            assert_eq!(parts.used, 0);
+        }
+    }
+}
+
+#[test]
+fn test_project_settings_over_its_cap_is_refused() {
+    let json = big_project_settings();
+    let bytes = archive(&[M::new(
+        PROJECT_SETTINGS_MEMBER,
+        ZIP_METHOD_DEFLATE,
+        json.as_bytes(),
+    )]);
+    let mut buf = buffer_for_window(0);
+    let mut stream =
+        ProjectStream::with_caps(&bed_options(), caps(50_000), SliceArena::new(&mut buf));
+    let result = bytes
+        .chunks(4096)
+        .try_for_each(|c| stream.feed(c).map(drop));
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("50 000-byte limit")),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn test_print_dialog_image_kinds() {
+    let dialog = dialog_archive();
+    let none = ProjectReadOptions::print_dialog().images(PlateSelection::All, ImageKinds::NONE);
+    let (_, stream) = run(&none, &dialog.bytes, 4096);
+    let (parts, _) = stream.finish().unwrap();
+    assert!(parts.images.is_empty());
+    assert!(parts.slice_info.is_some());
+    let plate = ProjectReadOptions::print_dialog().images(PlateSelection::All, ImageKinds::PLATE);
+    let (_, stream) = run(&plate, &dialog.bytes, 4096);
+    let (parts, _) = stream.finish().unwrap();
+    let kinds: Vec<_> = parts.images.iter().map(|(p, k, _)| (*p, *k)).collect();
+    assert_eq!(kinds, vec![(1, ImageKind::Plate), (2, ImageKind::Plate)]);
+}
+
+// ---- What the over-buffer messages say ----
+
+/// The error a stream over a `total`-byte buffer gives for `bytes`.
+fn refused(options: &ProjectReadOptions, total: usize, bytes: &[u8]) -> String {
+    let mut buf = vec![0; total];
+    match read_into(options, &mut buf, bytes, 64) {
+        Err(Error::InvalidArgument(message)) => message.to_string(),
+        other => panic!("expected InvalidArgument, got {other:?}"),
+    }
+}
+
+#[test]
+fn test_over_buffer_messages_name_the_part_how_it_is_held_and_the_room() {
+    let png = noise(500);
+    let images = ProjectReadOptions::default().images(PlateSelection::All, ImageKinds::PLATE);
+    let first = noise(767);
+    // 1000-byte buffer, 767 taken by plate 1: 233 left. A header with sizes names the part's size.
+    let mut one = M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &first);
+    one.bit3 = false;
+    let mut sized = M::new("Metadata/plate_2.png", ZIP_METHOD_STORED, &png);
+    sized.bit3 = false;
+    assert_eq!(
+        refused(&images, 1000, &archive(&[one, sized])),
+        "Metadata/plate_2.png (stored, 500 bytes) doesn't fit: 233 of the 1 000-byte buffer are left"
+    );
+    // Flag bit 3: the size isn't known when the part starts.
+    let mut one = M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &first);
+    one.bit3 = false;
+    let unsized_png = M::new("Metadata/plate_2.png", ZIP_METHOD_STORED, &png);
+    assert_eq!(
+        refused(&images, 1000, &archive(&[one, unsized_png])),
+        "Metadata/plate_2.png (stored) doesn't fit: 233 of the 1 000-byte buffer are left"
+    );
+}
+
+#[test]
+fn test_over_buffer_messages_for_an_inflated_member() {
+    let big = "<config>".to_owned() + &"x".repeat(5000) + "</config>";
+    let first = noise(767);
+    let one = || {
+        let mut one = M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, &first);
+        one.bit3 = false;
+        one
+    };
+    let options = ProjectReadOptions::default()
+        .images(PlateSelection::All, ImageKinds::PLATE)
+        .slice_info();
+    // Unknown final size: only the room left is known.
+    let unsized_member = M::new(SLICE_INFO_MEMBER, ZIP_METHOD_DEFLATE, big.as_bytes());
+    assert_eq!(
+        refused(&options, 1000, &archive(&[one(), unsized_member])),
+        "Metadata/slice_info.config inflates past the 233 bytes left of the 1 000-byte buffer"
+    );
+    // The header gives the size.
+    let mut sized_member = M::new(SLICE_INFO_MEMBER, ZIP_METHOD_DEFLATE, big.as_bytes());
+    sized_member.bit3 = false;
+    assert_eq!(
+        refused(&options, 1000, &archive(&[one(), sized_member])),
+        "Metadata/slice_info.config (inflated, 5 017 bytes) doesn't fit: 233 of the 1 000-byte buffer are left"
     );
 }

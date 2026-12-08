@@ -10,6 +10,14 @@
 //! inflated with `miniz_oxide`'s non-wrapping core) one after another into an [`Arena`]: a slice
 //! the caller owns, or a `Vec` that grows to what the members need.
 //!
+//! **`project_settings.config` is the one member that is not kept.** It is about 64 KB inflated
+//! and only its `curr_bed_type` is wanted, so it is inflated in `miniz_oxide`'s wrapping mode
+//! (no `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF`; the output slice is a power of two,
+//! `TINFL_LZ_DICT_SIZE` = 32 KiB, which `decompress` wraps `out_pos` within, `inflate/core.rs`)
+//! in a window the [`Arena`] lends from its end, and each inflated byte goes straight to a
+//! [`BedScan`] and the running CRC-32. The window is released when the member ends, so the
+//! members after it reuse the space. Its size and CRC-32 are checked like a kept member's.
+//!
 //! One pass serves every part of a read: the plates that hold G-code (from the names of the
 //! `Metadata/plate_<N>.gcode.md5` entries as they pass), `slice_info.config`, the two bed-type
 //! members, and plate images. The stream is [`Flow::Done`] once every wanted part is
@@ -52,6 +60,8 @@ use alloc::format;
 use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
+use super::super::arena::INFLATE_WINDOW;
+use super::super::read::{BedScan, group_digits};
 use super::{
     MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
     PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER,
@@ -62,8 +72,8 @@ use crate::ftps::project::{
     Arena, ImageKind, OutputFull, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX, PlateSelection,
     ProjectParts, ProjectReadOptions, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
     ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG,
-    ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, find_extra,
-    le_u16, le_u32, le_u64, plate_of, violation,
+    ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, crc32_extend,
+    find_extra, le_u16, le_u32, le_u64, plate_of, violation,
 };
 
 /// How much of a local header's extra field is kept, to find the Zip64 record in.
@@ -181,7 +191,12 @@ pub(crate) struct ProjectStream<A> {
     member_cap: usize,
     /// How much of the member being kept is written, counted from where it starts (`parts.used`).
     out_pos: usize,
+    /// The CRC-32 of the member's bytes so far, for a member that is scanned instead of kept.
     out_crc: u32,
+    /// Where the next inflated byte lands in the scanned member's wrapping window.
+    win_pos: usize,
+    /// Finds `curr_bed_type` in the member being scanned.
+    bed_scan: BedScan,
     state: State,
     hdr: [u8; ZIP_LOCAL_HEADER_LEN],
     name: [u8; NAME_KEEP],
@@ -216,6 +231,8 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             member_cap: 0,
             out_pos: 0,
             out_crc: 0,
+            win_pos: 0,
+            bed_scan: BedScan::new(),
             state: State::Fixed { have: 0 },
             hdr: [0; ZIP_LOCAL_HEADER_LEN],
             name: [0; NAME_KEEP],
@@ -286,7 +303,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         (!options.gcode_plates || self.front_ended)
             && (!options.slice_info || parts.slice_info.is_some())
             && (!options.bed_types
-                || (parts.model_settings.is_some() && parts.project_settings.is_some()))
+                || (parts.model_settings.is_some() && parts.project_bed.is_some()))
             && options.images.as_ref().is_none_or(|(plates, kinds)| {
                 self.images_settled
                     || match plates {
@@ -504,7 +521,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             if parts.model_settings.is_none() && is(MODEL_SETTINGS_MEMBER) {
                 return Some(Slot::ModelSettings);
             }
-            if parts.project_settings.is_none() && is(PROJECT_SETTINGS_MEMBER) {
+            if parts.project_bed.is_none() && is(PROJECT_SETTINGS_MEMBER) {
                 return Some(Slot::ProjectSettings);
             }
         }
@@ -575,18 +592,39 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         self.member_cap = self.cap_of(slot);
         self.out_pos = 0;
         self.out_crc = 0;
+        self.win_pos = 0;
+        self.bed_scan = BedScan::new();
         self.in_total = 0;
         self.inflater = None;
+        let scanned = self.scanned();
         if !self.entry.descriptor {
             let size = self.entry.uncompressed_size;
             if usize::try_from(size).map_or(true, |s| s > self.out_capacity()) {
-                return Err(too_large(self.member(), self.out_capacity(), Some(size)));
+                return Err(self.too_large(Some(size)));
             }
-            let end = self.parts.used + size as usize;
-            // Within `out_capacity`, so the arena has the room.
-            self.arena
-                .ensure(end, end)
-                .map_err(|OutputFull| too_large(self.member(), self.out_capacity(), Some(size)))?;
+            if !scanned {
+                let end = self.parts.used + size as usize;
+                // Within `out_capacity`, so the arena has the room.
+                self.arena
+                    .ensure(end, end)
+                    .map_err(|OutputFull| self.too_large(Some(size)))?;
+            }
+        }
+        if scanned && self.entry.method == ZIP_METHOD_DEFLATE {
+            let used = self.parts.used;
+            self.arena.lend_window(used).map_err(|OutputFull| {
+                let total = self.arena.limit();
+                Error::InvalidArgument(
+                    format!(
+                        "{PROJECT_SETTINGS_MEMBER} needs a {} KiB inflate window to scan the bed type, \
+                         but only {} of the {}-byte buffer are left",
+                        INFLATE_WINDOW / 1024,
+                        group_digits(total.saturating_sub(used) as u64),
+                        group_digits(total as u64),
+                    )
+                    .into(),
+                )
+            })?;
         }
         let entry = &self.entry;
         match entry.method {
@@ -617,15 +655,58 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         Ok(())
     }
 
-    /// Writes stored kept-member bytes to the output.
+    /// Whether the member being read is scanned as it passes rather than kept.
+    fn scanned(&self) -> bool {
+        matches!(self.entry.slot, Some(Slot::ProjectSettings))
+    }
+
+    /// The CRC-32 of the member's bytes: the running one for a scanned member, else computed over its output.
+    fn member_crc(&mut self) -> u32 {
+        if self.scanned() {
+            return self.out_crc;
+        }
+        let pos = self.out_pos;
+        crc32(&self.out_bytes()[..pos])
+    }
+
+    /// The error for the member being read not fitting its cap or what is left of the arena, with its size when known.
+    fn too_large(&self, size: Option<u64>) -> Error {
+        let total = self.arena.limit();
+        // A scanned member takes none of the room.
+        let room = if self.scanned() {
+            usize::MAX
+        } else {
+            total.saturating_sub(self.parts.used)
+        };
+        too_large(
+            self.member(),
+            self.entry.method == ZIP_METHOD_STORED,
+            size,
+            Room {
+                left: room,
+                total,
+                cap: self.member_cap,
+            },
+        )
+    }
+
+    /// Writes stored kept-member bytes to the output, or scans them for a member that isn't kept.
     fn append_output(&mut self, bytes: &[u8]) -> Result<(), Error> {
         if bytes.is_empty() {
             return Ok(());
         }
+        if self.scanned() {
+            self.bed_scan.feed(bytes);
+            self.out_crc = crc32_extend(self.out_crc, bytes);
+            self.out_pos += bytes.len();
+            if self.out_pos > self.member_cap {
+                return Err(self.too_large(self.known_size()));
+            }
+            return Ok(());
+        }
         let end = self.out_pos + bytes.len();
-        self.room(end).map_err(|OutputFull| {
-            too_large(self.member(), self.out_capacity(), self.known_size())
-        })?;
+        self.room(end)
+            .map_err(|OutputFull| self.too_large(self.known_size()))?;
         let pos = self.out_pos;
         self.out_bytes()[pos..end].copy_from_slice(bytes);
         self.out_pos = end;
@@ -634,6 +715,9 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// The most the member being kept can hold: its cap, or what is left of the arena.
     fn out_capacity(&self) -> usize {
+        if self.scanned() {
+            return self.member_cap;
+        }
         self.member_cap
             .min(self.arena.limit().saturating_sub(self.parts.used))
     }
@@ -664,13 +748,18 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// The kept member is complete and checked: file it, and go on to the next entry unless every wanted part is settled.
     fn member_done(&mut self) {
-        let span = self.parts.used..self.parts.used + self.out_pos;
+        // A scanned member leaves nothing in the arena.
+        let kept = if self.scanned() { 0 } else { self.out_pos };
+        let span = self.parts.used..self.parts.used + kept;
         self.parts.used = span.end;
         self.out_pos = 0;
         match self.entry.slot.take() {
             Some(Slot::SliceInfo) => self.parts.slice_info = Some(span),
             Some(Slot::ModelSettings) => self.parts.model_settings = Some(span),
-            Some(Slot::ProjectSettings) => self.parts.project_settings = Some(span),
+            Some(Slot::ProjectSettings) => {
+                self.parts.project_bed = Some(self.bed_scan.bed_type());
+                self.arena.return_window(self.parts.used);
+            }
             Some(Slot::Image(kind, plate)) => self.parts.images.push((plate, kind, span)),
             None => {}
         }
@@ -683,8 +772,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// Checks a stored kept member of known size once all of it has passed.
     fn stored_done(&mut self) -> Result<(), Error> {
-        let pos = self.out_pos;
-        if crc32(&self.out_bytes()[..pos]) != self.entry.crc {
+        if self.member_crc() != self.entry.crc {
             return Err(member_violation(self.member(), "fails its CRC-32"));
         }
         self.member_done();
@@ -693,6 +781,9 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// Inflates `data`, returning how much of it the deflate stream used and whether the stream ended.
     fn inflate(&mut self, data: &[u8]) -> Result<(usize, bool), Error> {
+        if self.scanned() {
+            return self.inflate_scanned(data);
+        }
         const FLAGS: u32 = inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF
             | inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
         let mut inflater = self.inflater.take().unwrap_or_default();
@@ -725,11 +816,50 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
                             self.inflater = Some(inflater);
                             return Ok((used_total, false));
                         }
-                        return Err(too_large(
-                            self.member(),
-                            self.out_capacity(),
-                            self.known_size(),
-                        ));
+                        return Err(self.too_large(self.known_size()));
+                    }
+                }
+                _ => return Err(member_violation(self.member(), "fails to inflate")),
+            }
+        }
+    }
+
+    /// Inflates `data` of a scanned member through the arena's wrapping window, feeding each byte to the scan.
+    ///
+    /// `decompress` without `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` takes the window as a
+    /// power-of-two ring (`INFLATE_WINDOW`) and writes `out[out_pos..out_pos + wrote]`; it stops
+    /// with `HasMoreOutput` when `out_pos` reaches the end, and the caller wraps `out_pos` to 0.
+    fn inflate_scanned(&mut self, data: &[u8]) -> Result<(usize, bool), Error> {
+        const FLAGS: u32 = inflate_flags::TINFL_FLAG_HAS_MORE_INPUT;
+        let mut inflater = self.inflater.take().unwrap_or_default();
+        let mut used_total = 0;
+        loop {
+            let pos = self.win_pos;
+            let window = self.arena.window(self.parts.used);
+            let (status, used, wrote) =
+                decompress(&mut inflater, &data[used_total..], window, pos, FLAGS);
+            let fresh = &window[pos..pos + wrote];
+            self.bed_scan.feed(fresh);
+            self.out_crc = crc32_extend(self.out_crc, fresh);
+            used_total += used;
+            self.in_total += used as u64;
+            self.out_pos += wrote;
+            self.win_pos = (pos + wrote) & (INFLATE_WINDOW - 1);
+            if self.out_pos > self.member_cap {
+                return Err(self.too_large(self.known_size()));
+            }
+            match status {
+                TINFLStatus::Done => return Ok((used_total, true)),
+                TINFLStatus::NeedsMoreInput => {
+                    self.inflater = Some(inflater);
+                    return Ok((used_total, false));
+                }
+                // The window filled and wrapped; as above, a full output with no input left
+                // waits for the next chunk.
+                TINFLStatus::HasMoreOutput => {
+                    if used == 0 && wrote == 0 && used_total == data.len() {
+                        self.inflater = Some(inflater);
+                        return Ok((used_total, false));
                     }
                 }
                 _ => return Err(member_violation(self.member(), "fails to inflate")),
@@ -739,8 +869,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// The deflate stream ended: check it against the header, or wait for the descriptor.
     fn inflate_done(&mut self) -> Result<(), Error> {
-        let pos = self.out_pos;
-        self.out_crc = crc32(&self.out_bytes()[..pos]);
+        self.out_crc = self.member_crc();
         if self.entry.descriptor {
             self.state = State::Descriptor { have: 0 };
             return Ok(());
@@ -860,8 +989,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         if kept {
             let crc =
                 u32::from_le_bytes([at(crc_at), at(crc_at + 1), at(crc_at + 2), at(crc_at + 3)]);
-            let pos = self.out_pos;
-            if crc32(&self.out_bytes()[..pos]) != crc {
+            if self.member_crc() != crc {
                 return Err(member_violation(
                     self.member(),
                     "disagrees with its data descriptor (CRC-32 or size)",
@@ -921,16 +1049,58 @@ fn descriptor_at(
     None
 }
 
+/// Extends a CRC-32, as `crc32` returns it, over more bytes.
+/// What limits a kept member: the arena's room, and the member's own cap.
+struct Room {
+    /// Bytes of the arena not yet taken by kept members.
+    left: usize,
+    /// The arena's whole size.
+    total: usize,
+    /// The most the member may inflate to.
+    cap: usize,
+}
+
 /// The error for a member that doesn't fit its cap or what is left of the arena.
-fn too_large(member: &str, capacity: usize, needed: Option<u64>) -> Error {
-    match needed {
-        Some(needed) => Error::InvalidArgument(
-            format!("{member} inflates to {needed} bytes, but the output holds {capacity}").into(),
-        ),
-        None => Error::InvalidArgument(
-            format!("{member} inflates to more than the output's {capacity} bytes").into(),
-        ),
-    }
+///
+/// Names the member, whether it is `stored` or inflated, its size when the header gave one, and
+/// the room left out of the whole buffer. When the member's own cap is what stops it and the
+/// buffer has room, it says so instead.
+fn too_large(member: &str, stored: bool, size: Option<u64>, room: Room) -> Error {
+    let how = if stored { "stored" } else { "inflated" };
+    let g = |n: usize| group_digits(n as u64);
+    let message = if room.cap < room.left {
+        match size {
+            Some(size) => format!(
+                "{member} ({how}, {} bytes) is over its {}-byte limit",
+                group_digits(size),
+                g(room.cap)
+            ),
+            None if stored => {
+                format!("{member} (stored) is over its {}-byte limit", g(room.cap))
+            }
+            None => format!("{member} inflates past its {}-byte limit", g(room.cap)),
+        }
+    } else {
+        match size {
+            Some(size) => format!(
+                "{member} ({how}, {} bytes) doesn't fit: {} of the {}-byte buffer are left",
+                group_digits(size),
+                g(room.left),
+                g(room.total)
+            ),
+            None if stored => format!(
+                "{member} (stored) doesn't fit: {} of the {}-byte buffer are left",
+                g(room.left),
+                g(room.total)
+            ),
+            None => format!(
+                "{member} inflates past the {} bytes left of the {}-byte buffer",
+                g(room.left),
+                g(room.total)
+            ),
+        }
+    };
+    Error::InvalidArgument(message.into())
 }
 
 #[cfg(test)]

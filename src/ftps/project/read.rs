@@ -26,8 +26,6 @@ use core::ops::Range;
 #[cfg(feature = "std")]
 use std::borrow::Cow;
 
-use serde::Deserialize;
-
 use super::arena::Arena;
 use super::slice_info::parse_plate_bed_overrides;
 use super::{PlateFilaments, parse_slice_info, parse_sliced_for, violation};
@@ -218,6 +216,12 @@ impl ProjectReadOptions {
     ///
     /// Reads `Metadata/model_settings.config` and `Metadata/project_settings.config`. A file
     /// lacking either is not an error: the plates it can't say anything about have no bed type.
+    ///
+    /// **Memory:** `model_settings.config` (about 16 KB) is kept whole in the buffer.
+    /// `project_settings.config` (about 64 KB inflated) is never kept: its one key,
+    /// `curr_bed_type`, is scanned out as it inflates, in a 32 KiB window borrowed from the end of
+    /// the buffer (the caller's slice, or a `Vec` grown for the read) and released when the member
+    /// ends. So the bed types cost a transient 32 KiB plus the 16 KB kept.
     #[must_use]
     pub fn bed_types(mut self) -> Self {
         self.bed_types = true;
@@ -231,14 +235,24 @@ impl ProjectReadOptions {
         self
     }
 
-    /// What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>.png`.
+    /// What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>_small.png`.
+    ///
+    /// The images default to the 128×128 thumbnail ([`ImageKinds::SMALL`]), about 3 KB a plate
+    /// against about 15 KB for the 512×512 `plate_<N>.png`: a C6 with MQTT and FTPS open had
+    /// about 85 KB to spare for a 3-plate file's whole read, which the larger kind doesn't fit
+    /// (sizes from the offsets in `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]: `plate_1.png` at
+    /// 286, `plate_1_small.png` at 14924, `plate_no_light_1.png` at 17986).
+    ///
+    /// To ask for other kinds, chain [`images`](Self::images) onto it, which replaces this
+    /// call's choice: `ProjectReadOptions::print_dialog().images(PlateSelection::All,
+    /// ImageKinds::PLATE)`. `ImageKinds::NONE` asks for no images.
     #[must_use]
     pub fn print_dialog() -> Self {
         Self::default()
             .gcode_plates()
             .slice_info()
             .bed_types()
-            .images(PlateSelection::All, ImageKinds::PLATE)
+            .images(PlateSelection::All, ImageKinds::SMALL)
     }
 
     /// Whether the options ask for nothing, so a read has nothing to do.
@@ -265,8 +279,10 @@ pub(crate) struct ProjectParts {
     pub(crate) slice_info: Option<Span>,
     /// `Metadata/model_settings.config`, inflated.
     pub(crate) model_settings: Option<Span>,
-    /// `Metadata/project_settings.config`, inflated.
-    pub(crate) project_settings: Option<Span>,
+    /// What `Metadata/project_settings.config` says: `Some` once the member has passed, holding its `curr_bed_type` when it names a known one.
+    ///
+    /// The member itself is never kept (see [`BedScan`]).
+    pub(crate) project_bed: Option<Option<BedType>>,
     /// The images kept.
     pub(crate) images: Vec<(u32, ImageKind, Span)>,
     /// How many bytes of the arena the kept members fill; the next member starts here.
@@ -306,9 +322,10 @@ impl ProjectParts {
         arena.ensure(end, end).map_err(|_| {
             Error::InvalidArgument(
                 format!(
-                    "{member} is {} bytes, but only {} bytes of the buffer are left",
-                    bytes.len(),
-                    arena.limit().saturating_sub(start)
+                    "{member} ({} bytes) doesn't fit: {} of the {}-byte buffer are left",
+                    group_digits(bytes.len() as u64),
+                    group_digits(arena.limit().saturating_sub(start) as u64),
+                    group_digits(arena.limit() as u64)
                 )
                 .into(),
             )
@@ -328,16 +345,117 @@ struct BedTypes {
     unlisted: Option<BedType>,
 }
 
-/// The one field of `project_settings.config` the bed type needs; every other field is ignored.
-#[derive(Deserialize)]
-struct ProjectSettings {
-    curr_bed_type: Option<String>,
+/// The key whose string value is the project's bed type, quotes included.
+const BED_KEY: &[u8] = b"\"curr_bed_type\"";
+/// The longest `curr_bed_type` value kept; the longest slicer spelling is under 30 bytes.
+const BED_VALUE_MAX: usize = 64;
+
+/// Where a [`BedScan`] is in `"curr_bed_type" : "<value>"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanState {
+    /// Matching the key; this many of its bytes are in.
+    Key(usize),
+    /// The key is whole: waiting for the `:`.
+    Colon,
+    /// The colon is in: waiting for the value's opening quote.
+    Quote,
+    /// Collecting the value up to its closing quote.
+    Value,
+    /// The first match is settled; `true` when it left a usable value.
+    Done(bool),
+}
+
+/// Finds the `curr_bed_type` string in `project_settings.config` as its bytes pass, keeping nothing else.
+///
+/// A byte-wise state machine, so chunk and window boundaries don't matter. The first match
+/// wins. A value with an escape, or longer than 64 bytes, or one that isn't a string, is
+/// unknown ([`bed_type`](Self::bed_type) is `None`); a key not followed by `:` was text inside
+/// a string, and the scan goes on.
+#[derive(Debug, Clone)]
+pub(crate) struct BedScan {
+    state: ScanState,
+    value: [u8; BED_VALUE_MAX],
+    len: usize,
+}
+
+impl BedScan {
+    /// A scan that has seen nothing.
+    pub(crate) fn new() -> Self {
+        Self {
+            state: ScanState::Key(0),
+            value: [0; BED_VALUE_MAX],
+            len: 0,
+        }
+    }
+
+    /// Takes the next bytes of the member.
+    pub(crate) fn feed(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            if matches!(self.state, ScanState::Done(_)) {
+                return;
+            }
+            self.step(byte);
+        }
+    }
+
+    fn step(&mut self, byte: u8) {
+        let blank = matches!(byte, b' ' | b'\t' | b'\r' | b'\n');
+        self.state = match self.state {
+            ScanState::Key(at) if byte == BED_KEY[at] => {
+                if at + 1 == BED_KEY.len() {
+                    ScanState::Colon
+                } else {
+                    ScanState::Key(at + 1)
+                }
+            }
+            // The key's only other quote is its last byte, so a mismatch restarts at 1 on a quote, else 0.
+            ScanState::Key(_) => ScanState::Key(usize::from(byte == b'"')),
+            ScanState::Colon if blank => ScanState::Colon,
+            ScanState::Colon if byte == b':' => ScanState::Quote,
+            ScanState::Colon => ScanState::Key(usize::from(byte == b'"')),
+            ScanState::Quote if blank => ScanState::Quote,
+            ScanState::Quote if byte == b'"' => ScanState::Value,
+            ScanState::Quote => ScanState::Done(false),
+            ScanState::Value if byte == b'"' => ScanState::Done(true),
+            ScanState::Value if byte == b'\\' || self.len == BED_VALUE_MAX => {
+                ScanState::Done(false)
+            }
+            ScanState::Value => {
+                self.value[self.len] = byte;
+                self.len += 1;
+                ScanState::Value
+            }
+            done @ ScanState::Done(_) => done,
+        };
+    }
+
+    /// The project's bed type: the value of the first `curr_bed_type`, when it is a plain string [`BedType::from_slicer_name`] knows.
+    pub(crate) fn bed_type(&self) -> Option<BedType> {
+        if self.state != ScanState::Done(true) {
+            return None;
+        }
+        let name = core::str::from_utf8(&self.value[..self.len]).ok()?;
+        BedType::from_slicer_name(name.trim())
+    }
+}
+
+/// Writes `n` with a space between thousands (`36 864`), for a message.
+pub(crate) fn group_digits(n: u64) -> String {
+    let digits = format!("{n}");
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(' ');
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// What one read of a `.3mf` returned: the parts [`ProjectReadOptions`] asked for.
 ///
 /// Borrows the buffer the read was given, which holds every member the read kept
-/// (`slice_info.config`, the bed-type configs and the images, one after another); a part that
+/// (`slice_info.config`, `model_settings.config` and the images, one after another); a part that
 /// wasn't asked for is simply absent (`None`, or an error from the method that needs it).
 /// [`into_owned`](Self::into_owned) copies what is kept out of the buffer so the result outlives it.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -375,7 +493,7 @@ impl<'b> ProjectRead<'b> {
         let beds = options.bed_types.then(|| {
             resolve_bed_types(
                 parts.model_settings.map(|span| &data[span]),
-                parts.project_settings.map(|span| &data[span]),
+                parts.project_bed.flatten(),
             )
         });
         Ok(Self {
@@ -394,7 +512,7 @@ impl<'b> ProjectRead<'b> {
 
     /// The same result with what it kept copied out of the buffer, for a caller that keeps it past the buffer's life.
     ///
-    /// Copies every member the read kept, the bed-type configs included.
+    /// Copies every member the read kept, `model_settings.config` included.
     #[must_use]
     pub fn into_owned(self) -> ProjectRead<'static> {
         ProjectRead {
@@ -510,20 +628,7 @@ impl<'b> ProjectRead<'b> {
 }
 
 /// Resolves each plate's bed type from the two config members, whichever of them the file had.
-fn resolve_bed_types(model_settings: Option<&[u8]>, project_settings: Option<&[u8]>) -> BedTypes {
-    let project =
-        project_settings.and_then(
-            |bytes| match serde_json::from_slice::<ProjectSettings>(bytes) {
-                Ok(settings) => settings
-                    .curr_bed_type
-                    .as_deref()
-                    .and_then(|name| BedType::from_slicer_name(name.trim())),
-                Err(e) => {
-                    log::debug!("project_settings.config has no readable curr_bed_type: {e}");
-                    None
-                }
-            },
-        );
+fn resolve_bed_types(model_settings: Option<&[u8]>, project: Option<BedType>) -> BedTypes {
     let Some(model_settings) = model_settings else {
         return BedTypes {
             plates: Vec::new(),
@@ -588,8 +693,11 @@ mod tests {
         let mut arena = VecArena::unbounded();
         parts.model_settings =
             model.map(|m| parts.keep(&mut arena, "model", m.as_bytes()).unwrap());
-        parts.project_settings =
-            project.map(|p| parts.keep(&mut arena, "project", p.as_bytes()).unwrap());
+        parts.project_bed = project.map(|p| {
+            let mut scan = BedScan::new();
+            scan.feed(p.as_bytes());
+            scan.bed_type()
+        });
         ProjectRead::from_parts(&options, parts, arena).unwrap()
     }
 
@@ -692,5 +800,76 @@ mod tests {
         );
         assert!(!kinds.contains(ImageKind::Top));
         assert_eq!(ImageKinds::ALL.iter().count(), 5);
+        // The dialog's default image is the small thumbnail; `images` replaces it.
+        let dialog = ProjectReadOptions::print_dialog();
+        assert_eq!(
+            dialog.images,
+            Some((PlateSelection::All, ImageKinds::SMALL))
+        );
+        let plates = dialog.images(PlateSelection::All, ImageKinds::PLATE);
+        assert_eq!(
+            plates.images,
+            Some((PlateSelection::All, ImageKinds::PLATE))
+        );
+    }
+
+    /// The bed type a scan finds after being fed `text` in `chunk`-byte pieces.
+    fn scanned(text: &[u8], chunk: usize) -> Option<BedType> {
+        let mut scan = BedScan::new();
+        for piece in text.chunks(chunk) {
+            scan.feed(piece);
+        }
+        scan.bed_type()
+    }
+
+    #[test]
+    fn test_bed_scan_finds_the_key_at_any_chunking() {
+        let text = br#"{"a": "curr_bed_type", "curr_bed_type" :
+            "Textured PEI Plate", "curr_bed_type": "Cool Plate"}"#;
+        for chunk in [1, 2, 3, 7, 64, text.len()] {
+            assert_eq!(
+                scanned(text, chunk),
+                Some(BedType::TexturedPeiPlate),
+                "chunk {chunk}"
+            );
+        }
+        // A key quote inside the partial match doesn't lose the real key.
+        assert_eq!(
+            scanned(br#"{"curr"curr_bed_type": "Cool Plate"}"#, 1),
+            Some(BedType::CoolPlate)
+        );
+    }
+
+    #[test]
+    fn test_bed_scan_without_a_usable_value_is_none() {
+        for text in [
+            &br#"{"other": "Cool Plate"}"#[..],
+            br#"{"curr_bed_type": "Nope"}"#,
+            br#"{"curr_bed_type": null}"#,
+            br#"{"curr_bed_type": 3}"#,
+            // An escape makes the value unknown.
+            br#"{"curr_bed_type": "Cool\\u0020Plate"}"#,
+            b"",
+            // Cut off inside the value.
+            br#"{"curr_bed_type": "Cool Pla"#,
+        ] {
+            assert_eq!(scanned(text, 1), None, "{}", String::from_utf8_lossy(text));
+        }
+        // Over 64 bytes is unknown, and the first match wins over a later good one.
+        let long = format!(
+            r#"{{"curr_bed_type": "{}", "curr_bed_type": "Cool Plate"}}"#,
+            "x".repeat(65)
+        );
+        assert_eq!(scanned(long.as_bytes(), 5), None);
+        let first = br#"{"curr_bed_type": "Nope", "curr_bed_type": "Cool Plate"}"#;
+        assert_eq!(scanned(first, 5), None);
+    }
+
+    #[test]
+    fn test_group_digits() {
+        for (n, want) in [(0, "0"), (233, "233"), (1000, "1 000"), (36_864, "36 864")] {
+            assert_eq!(group_digits(n), want);
+        }
+        assert_eq!(group_digits(1_234_567), "1 234 567");
     }
 }

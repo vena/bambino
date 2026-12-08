@@ -19,8 +19,8 @@ use bambino::client::{
 };
 use bambino::ftps::CurrentDateTime;
 use bambino::ftps::project::{
-    PlateFilament, front_members, pick_image_member, plate_image_member, read_plate_filaments,
-    read_sliced_for,
+    ImageKinds, PlateFilament, PlateSelection, ProjectReadOptions, front_members,
+    pick_image_member, plate_image_member, read_plate_filaments, read_sliced_for,
 };
 use bambino::io::TokioIo;
 use bambino::io::tokio::TokioTlsConnector;
@@ -252,9 +252,10 @@ pub enum CatalogOp {
     },
     /// Read a listed print file once for a print dialog: plates, filaments, model, bed types, plate images
     ///
-    /// PrinterClient::read_print_dialog. Prints the plates with G-code, the printer type id the
-    /// file was sliced for, and per plate its bed type and filaments; --out-dir also writes each
-    /// plate_<N>.png there. Only for `catalog model`. Over FTPS this reads about the whole file,
+    /// PrinterClient::read_project with ProjectReadOptions::print_dialog and full plate_<N>.png
+    /// images (the library default is the smaller plate_<N>_small.png, for a device with little
+    /// memory). Prints the plates with G-code, the printer type id the file was sliced for, and
+    /// per plate its bed type and filaments; --out-dir also writes each plate_<N>.png there. Only for `catalog model`. Over FTPS this reads about the whole file,
     /// then stops the transfer, which ends the FTPS session.
     Dialog {
         /// The file's name or path, as the listing shows it
@@ -765,8 +766,10 @@ async fn run_catalog(
             println!("Reading '{name}' for a print dialog...");
             let started = Instant::now();
             let mut buf = vec![0u8; DIALOG_BUFFER_BYTES];
-            let read = printer.read_print_dialog(&file, &mut buf).await?;
-            print_transfer_time("read_print_dialog", started);
+            let options =
+                ProjectReadOptions::print_dialog().images(PlateSelection::All, ImageKinds::PLATE);
+            let read = printer.read_project(&file, &options, &mut buf).await?;
+            print_transfer_time("read_project", started);
             print_dialog(&read, out_dir.as_deref())?;
             if !printer.is_ftps_connected() {
                 println!("Transfer stopped early; the printer has closed this FTPS session.");
@@ -781,7 +784,7 @@ async fn run_catalog(
     Ok(())
 }
 
-/// Prints what `read_print_dialog` returned, and writes each plate's image into `out_dir` when given.
+/// Prints what the dialog's `read_project` returned, and writes each plate's image into `out_dir` when given.
 fn print_dialog(
     read: &bambino::ftps::project::ProjectRead<'_>,
     out_dir: Option<&str>,

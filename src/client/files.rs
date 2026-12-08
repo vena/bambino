@@ -30,7 +30,7 @@ use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
 use crate::ftps::client::PrinterClockProbe;
 use crate::ftps::parser::{FTP_MAX_LISTING_ENTRIES, advance_timestamp};
 use crate::ftps::project::{
-    Arena, ImageKind, ImageKinds, MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER,
+    Arena, BedScan, ImageKind, ImageKinds, MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER,
     PROJECT_IMAGE_MAX_BYTES, PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, PlateSelection,
     ProjectParts, ProjectRead, ProjectReadOptions, ProjectStream, SLICE_INFO_MAX_BYTES,
     SLICE_INFO_MEMBER, SliceArena, no_slice_info, read_sliced_for,
@@ -481,8 +481,10 @@ pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Are
             .read_file_member(file, PROJECT_SETTINGS_MEMBER, PROJECT_SETTINGS_MAX_BYTES)
             .await?
         {
-            parts.project_settings =
-                Some(parts.keep(&mut arena, PROJECT_SETTINGS_MEMBER, &bytes)?);
+            // Scanned, not kept: like an FTPS read, the member never takes room in the arena.
+            let mut scan = BedScan::new();
+            scan.feed(&bytes);
+            parts.project_bed = Some(scan.bed_type());
         }
     }
     ProjectRead::from_parts(options, parts, arena)
@@ -1180,16 +1182,28 @@ where
     /// options that ask for nothing return an empty result without a request.
     ///
     /// **`buf` is the caller's memory for everything this keeps.** Each kept member
-    /// (`slice_info.config`, `model_settings.config` and `project_settings.config` for the bed
-    /// types, every image) is written into it one after another, each contiguous, and the
-    /// returned [`ProjectRead`] borrows them; the small G-code plate list is the only part held
-    /// on the heap. Size it from what the members measured (`reference/02_ftps.md`
-    /// [REF-FTPS-3MF-FRONT]): `project_settings.config` about 64 KB inflated, `model_settings.config`
-    /// about 16 KB, `slice_info.config` a few KB per plate, and about 15 KB for each
-    /// `plate_<N>.png`; all of a plate's front images come to 35 to 40 KB. A member that doesn't fit what
-    /// is left of `buf` is [`Error::InvalidArgument`] naming it and, when known, its size. Each
-    /// member also has its own cap: 2 MiB for `slice_info.config`, 1 MiB for each of the others.
-    /// [`ProjectRead::into_owned`] copies the result out of `buf` for a caller that keeps it.
+    /// (`slice_info.config`, `model_settings.config` for the bed types, every image) is written
+    /// into it one after another, each contiguous, and the returned [`ProjectRead`] borrows
+    /// them; the small G-code plate list is the only part held on the heap. Size it from what
+    /// the members measured (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]):
+    ///
+    /// - **Bed types** cost `model_settings.config` (about 16 KB, kept) and a transient 32 KiB.
+    ///   `project_settings.config` (about 64 KB inflated) is not kept: its `curr_bed_type` is
+    ///   scanned out as it inflates, in a 32 KiB window borrowed from the end of `buf` and
+    ///   released when the member ends, so the members after it reuse the space. `buf` must be
+    ///   able to hold that window beside what is kept so far, or the read is
+    ///   [`Error::InvalidArgument`] naming `Metadata/project_settings.config`.
+    /// - **`slice_info.config`** a few KB per plate.
+    /// - **Images**, per kind and plate: `plate_<N>.png` (512×512) about 15 KB,
+    ///   `plate_<N>_small.png` (128×128) about 3 KB, from the measured offsets (`plate_1.png` at
+    ///   286, `plate_1_small.png` at 14924, `plate_no_light_1.png` at 17986). All of a plate's
+    ///   front images come to 35 to 40 KB.
+    ///
+    /// A member that doesn't fit what is left of `buf` is [`Error::InvalidArgument`] naming it,
+    /// whether it is stored or inflated, its size when known, and the room left out of the
+    /// whole buffer. Each member also has its own cap: 2 MiB for `slice_info.config`, 1 MiB for
+    /// each of the others. [`ProjectRead::into_owned`] copies the result out of `buf` for a
+    /// caller that keeps it.
     ///
     /// **Over FTPS the file is read once, from the front, and the transfer stops as soon as the
     /// last wanted part is settled** (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A read of
@@ -1260,11 +1274,20 @@ where
     /// Reads what a print dialog needs from a print file's `.3mf` in one pass: [`read_project`](Self::read_project) with [`ProjectReadOptions::print_dialog`].
     ///
     /// The plates with G-code, `slice_info.config` (per-plate filaments and the model the file
-    /// was sliced for), each plate's bed type, and every plate's `plate_<N>.png`, kept in `buf`.
-    /// This costs about a whole download over FTPS, which has no tunnel to ask for one member.
-    /// Size `buf` for `project_settings.config` (about 64 KB), `model_settings.config` (about
-    /// 16 KB), `slice_info.config` (a few KB per plate) and about 15 KB per plate image; 256 KiB
-    /// holds a file of a few plates.
+    /// was sliced for), each plate's bed type, and every plate's `plate_<N>_small.png`, kept in
+    /// `buf`. This costs about a whole download over FTPS, which has no tunnel to ask for one
+    /// member.
+    ///
+    /// **Sizing `buf`:** the bed types cost a transient 32 KiB (the scan window for
+    /// `project_settings.config`, which is not kept) plus `model_settings.config` (about 16 KB);
+    /// `slice_info.config` a few KB per plate; the images about 3 KB per plate for the default
+    /// `plate_<N>_small.png` (128×128), against about 15 KB for `plate_<N>.png` (512×512)
+    /// (offsets in `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). The small kind is the default
+    /// because a C6 with MQTT and FTPS open had about 85 KB to spare in the measured run, which
+    /// the larger images of a 3-plate file don't fit. For other kinds, chain
+    /// [`ProjectReadOptions::images`] onto [`ProjectReadOptions::print_dialog`] (it replaces the
+    /// default) and pass the result to [`read_project`](Self::read_project);
+    /// `ImageKinds::NONE` asks for no images.
     ///
     /// # Errors
     ///

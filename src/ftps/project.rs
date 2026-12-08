@@ -27,7 +27,7 @@ mod read;
 mod slice_info;
 
 pub(crate) use arena::{Arena, OutputFull, SliceArena, VecArena};
-pub(crate) use read::ProjectParts;
+pub(crate) use read::{BedScan, ProjectParts};
 pub use read::{ImageKind, ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions};
 pub(crate) use slice_info::{
     MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
@@ -543,7 +543,12 @@ fn le_u64(buf: &[u8], at: usize) -> u64 {
 /// Bitwise rather than table-driven: it runs over a few tens of KB once per read, and a 1 KiB
 /// table isn't worth carrying for that.
 fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
+    crc32_extend(0, data)
+}
+
+/// Continues the CRC-32 `crc` of earlier bytes over `data`; `crc32_extend(0, data)` is `crc32(data)`.
+pub(crate) fn crc32_extend(crc: u32, data: &[u8]) -> u32 {
+    let mut crc = !crc;
     for &byte in data {
         crc ^= u32::from(byte);
         for _ in 0..8 {

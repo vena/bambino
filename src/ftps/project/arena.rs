@@ -7,6 +7,10 @@
 //! read with no caller buffer). One parser serves both.
 //!
 //! The inflater uses the output as its own history, so a member stays contiguous in the arena.
+//!
+//! A member that is scanned as it inflates and never kept (`project_settings.config`) borrows a
+//! [`INFLATE_WINDOW`]-byte wrapping window from the arena instead, after what is kept, and gives
+//! it back when the member ends, so the members after it reuse the space.
 
 #[cfg(not(feature = "std"))]
 use alloc::borrow::Cow;
@@ -17,6 +21,13 @@ use std::borrow::Cow;
 
 /// How far a [`VecArena`] grows when a member's size isn't known up front.
 pub(crate) const OUTPUT_GROW_STEP: usize = 4096;
+
+/// The size of the wrapping output buffer a deflate stream's history needs (32 KiB).
+///
+/// `miniz_oxide`'s `TINFL_LZ_DICT_SIZE` (`inflate/core.rs`): `decompress` without
+/// `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF` takes a power-of-two output slice and wraps
+/// `out_pos` within it, and a match may reach back the format's whole 32 KiB.
+pub(crate) const INFLATE_WINDOW: usize = miniz_oxide::inflate::core::TINFL_LZ_DICT_SIZE;
 
 /// The arena has no room for more.
 pub(crate) struct OutputFull;
@@ -31,6 +42,14 @@ pub(crate) trait Arena<'b> {
     fn ensure(&mut self, end: usize, ceiling: usize) -> Result<(), OutputFull>;
     /// The memory members are written into.
     fn bytes_mut(&mut self) -> &mut [u8];
+    /// Makes room for an [`INFLATE_WINDOW`] after the first `used` bytes, or says it can't.
+    fn lend_window(&mut self, used: usize) -> Result<(), OutputFull>;
+    /// The [`INFLATE_WINDOW`] bytes [`lend_window`](Self::lend_window) made room for.
+    ///
+    /// Disjoint from the first `used` bytes.
+    fn window(&mut self, used: usize) -> &mut [u8];
+    /// Gives the window back: the space is free for the members after it.
+    fn return_window(&mut self, used: usize);
     /// The first `used` bytes, borrowed from the caller's slice or owned.
     fn into_bytes(self, used: usize) -> Cow<'b, [u8]>;
 }
@@ -61,6 +80,22 @@ impl<'b> Arena<'b> for SliceArena<'b> {
     fn bytes_mut(&mut self) -> &mut [u8] {
         self.0
     }
+
+    fn lend_window(&mut self, used: usize) -> Result<(), OutputFull> {
+        if used.saturating_add(INFLATE_WINDOW) <= self.0.len() {
+            Ok(())
+        } else {
+            Err(OutputFull)
+        }
+    }
+
+    /// The last [`INFLATE_WINDOW`] bytes of the caller's slice.
+    fn window(&mut self, _used: usize) -> &mut [u8] {
+        let start = self.0.len() - INFLATE_WINDOW;
+        &mut self.0[start..]
+    }
+
+    fn return_window(&mut self, _used: usize) {}
 
     fn into_bytes(self, used: usize) -> Cow<'b, [u8]> {
         let buf: &'b [u8] = self.0;
@@ -111,6 +146,21 @@ impl Arena<'static> for VecArena {
 
     fn bytes_mut(&mut self) -> &mut [u8] {
         &mut self.vec
+    }
+
+    fn lend_window(&mut self, used: usize) -> Result<(), OutputFull> {
+        let end = used.saturating_add(INFLATE_WINDOW);
+        self.ensure(end, end)
+    }
+
+    /// The window grows the `Vec` past what is kept; [`return_window`](Self::return_window) cuts it back.
+    fn window(&mut self, used: usize) -> &mut [u8] {
+        &mut self.vec[used..used + INFLATE_WINDOW]
+    }
+
+    fn return_window(&mut self, used: usize) {
+        self.vec.truncate(used);
+        self.vec.shrink_to_fit();
     }
 
     fn into_bytes(mut self, used: usize) -> Cow<'static, [u8]> {
