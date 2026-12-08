@@ -371,6 +371,15 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             };
             if head.is_notify() {
                 log::debug!("file tunnel notify {:?} skipped", head.cmdtype);
+                skipped += 1;
+                if skipped > max_skipped {
+                    return self.poison(Error::ProtocolViolation(
+                        format!(
+                            "file tunnel sent {max_skipped} unrelated frames without answering"
+                        )
+                        .into(),
+                    ));
+                }
                 continue;
             }
             if head.sequence == Some(sequence) && head.cmdtype.is_none_or(|c| c == cmdtype) {
@@ -1447,6 +1456,33 @@ mod tests {
             client.media_ability(&DummyTimer).await.unwrap(),
             vec!["emmc"]
         );
+    }
+
+    #[tokio::test]
+    async fn a_few_notifies_before_the_reply_are_tolerated() {
+        let mut script = vec![reply(r#"{"cmdtype":256,"sequence":0,"notify":{}}"#); 5];
+        script.push(reply(
+            r#"{"cmdtype":7,"reply":{"storage":["emmc"]},"result":0,"sequence":1}"#,
+        ));
+        let mut client = connected(&script).await;
+        assert_eq!(
+            client.media_ability(&DummyTimer).await.unwrap(),
+            vec!["emmc"]
+        );
+        assert!(!client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn a_notify_flood_poisons_the_session() {
+        let mut script =
+            vec![reply(r#"{"cmdtype":256,"sequence":0,"notify":{}}"#); MAX_SKIPPED_FRAMES + 1];
+        script.push(reply(
+            r#"{"cmdtype":7,"reply":{"storage":["emmc"]},"result":0,"sequence":1}"#,
+        ));
+        let mut client = connected(&script).await;
+        let err = client.media_ability(&DummyTimer).await.unwrap_err();
+        assert!(matches!(err, Error::ProtocolViolation(_)), "{err:?}");
+        assert!(client.is_poisoned());
     }
 
     #[tokio::test]

@@ -763,3 +763,18 @@ fn test_rustls_other_error_maps_to_pin_mismatch_only_for_the_pin_marker() {
         CertificateFailure::Unspecified
     );
 }
+
+#[test]
+fn test_is_per_datagram_error() {
+    use std::io::{Error, ErrorKind};
+    assert!(is_per_datagram_error(&Error::from(
+        ErrorKind::ConnectionReset
+    )));
+    assert!(!is_per_datagram_error(&Error::from(
+        ErrorKind::PermissionDenied
+    )));
+    #[cfg(windows)]
+    assert!(is_per_datagram_error(&Error::from_raw_os_error(
+        WSAEMSGSIZE
+    )));
+}

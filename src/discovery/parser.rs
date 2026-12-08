@@ -260,7 +260,12 @@ pub fn parse_ssdp_payload(buf: &[u8]) -> Option<SsdpDevice> {
     // keeps only the UUID part; without it the whole URN suffix is glued onto the serial, which
     // still passes resolve_model's 3-char prefix match and so is accepted as a corrupt serial —
     // one that then routes MQTT topics and TLS identity to a name the printer never answers to.
-    let uuid_part = raw_usn_str.strip_prefix("uuid:").unwrap_or(raw_usn_str);
+    // The `uuid:` prefix is matched case-insensitively, like the scheme in `parse_location`.
+    const UUID_PREFIX: &str = "uuid:";
+    let uuid_part = match raw_usn_str.split_at_checked(UUID_PREFIX.len()) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case(UUID_PREFIX) => rest,
+        _ => raw_usn_str,
+    };
     let serial = uuid_part
         .split("::")
         .next()
@@ -470,6 +475,20 @@ mod tests {
         let device = parse_ssdp_payload(payload).unwrap();
         assert_eq!(device.serial, "01P06A521703222");
         assert_eq!(device.model, PrinterModel::P1S);
+    }
+
+    #[test]
+    fn test_parse_ssdp_usn_uuid_prefix_is_case_insensitive() {
+        for prefix in ["UUID:", "Uuid:"] {
+            let payload = format!(
+                "HTTP/1.1 200 OK\r\n\
+                 LOCATION: http://10.0.0.5:80/\r\n\
+                 USN: {prefix}01P06A521703222::urn:bambulab-com:device:3dprinter:1\r\n\
+                 DevModel.bambu.com: C12\r\n\r\n"
+            );
+            let device = parse_ssdp_payload(payload.as_bytes()).unwrap();
+            assert_eq!(device.serial, "01P06A521703222", "prefix {prefix}");
+        }
     }
 
     #[test]

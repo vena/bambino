@@ -96,10 +96,36 @@ impl AsyncUdpSocket for TokioUdpSocket {
         .await
         {
             Ok(Ok((len, addr))) => Ok((len, addr)),
+            Ok(Err(e)) if is_per_datagram_error(&e) => {
+                log::debug!("UDP recv_from skipped a datagram: {e}");
+                Err(SocketError::TimedOut)
+            }
             Ok(Err(e)) => Err(e.into()),
             Err(_) => Err(SocketError::TimedOut),
         }
     }
+}
+
+/// Windows `WSAEMSGSIZE` (10040): the datagram was larger than the receive buffer.
+#[cfg(windows)]
+const WSAEMSGSIZE: i32 = 10040;
+
+/// Reports whether a `recv_from` error concerns one datagram rather than the socket.
+///
+/// On Windows an ICMP port-unreachable for an earlier send surfaces as `ConnectionReset` on a
+/// later `recv_from` of an unconnected UDP socket, and an oversized datagram as `WSAEMSGSIZE`.
+/// Neither means the socket is broken, so discovery treats them as "no data yet" and retries.
+/// std has no stable `ErrorKind` for message-too-large, hence the raw OS error. This has not
+/// been run on Windows.
+fn is_per_datagram_error(e: &std::io::Error) -> bool {
+    if e.kind() == std::io::ErrorKind::ConnectionReset {
+        return true;
+    }
+    #[cfg(windows)]
+    if e.raw_os_error() == Some(WSAEMSGSIZE) {
+        return true;
+    }
+    false
 }
 
 /// Maps a failed `tokio_rustls` handshake to a `SocketError`, keeping rustls's certificate
