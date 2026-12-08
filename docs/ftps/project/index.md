@@ -122,7 +122,7 @@ struct ProjectRead<'b> {
 What one read of a `.3mf` returned: the parts [`ProjectReadOptions`](#projectreadoptions) asked for.
 
 Borrows the buffer the read was given, which holds every member the read kept
-(`slice_info.config`, the bed-type configs and the images, one after another); a part that
+(`slice_info.config`, `model_settings.config` and the images, one after another); a part that
 wasn't asked for is simply absent (`None`, or an error from the method that needs it).
 [`into_owned`](read/index.md#projectread) copies what is kept out of the buffer so the result outlives it.
 
@@ -144,7 +144,7 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
 
   The same result with what it kept copied out of the buffer, for a caller that keeps it past the buffer's life.
 
-  Copies every member the read kept, the bed-type configs included.
+  Copies every member the read kept, `model_settings.config` included.
 
 - <span id="projectread-slice-info-text"></span>`fn slice_info_text(&self) -> Option<&str>`
 
@@ -244,13 +244,29 @@ Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
   Reads `Metadata/model_settings.config` and `Metadata/project_settings.config`. A file
   lacking either is not an error: the plates it can't say anything about have no bed type.
 
+  **Memory:** `model_settings.config` (about 16 KB) is kept whole in the buffer.
+  `project_settings.config` (about 64 KB inflated) is never kept: its one key,
+  `curr_bed_type`, is scanned out as it inflates, in a 32 KiB window borrowed from the end of
+  the buffer (the caller's slice, or a `Vec` grown for the read) and released when the member
+  ends. So the bed types cost a transient 32 KiB plus the 16 KB kept.
+
 - <span id="projectreadoptions-images"></span>`fn images(self, plates: PlateSelection, kinds: ImageKinds) -> Self` — [`PlateSelection`](#plateselection), [`ImageKinds`](#imagekinds)
 
   Wants the front-section images of `kinds` for the selected plates, replacing an earlier call.
 
 - <span id="projectreadoptions-print-dialog"></span>`fn print_dialog() -> Self`
 
-  What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>.png`.
+  What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>_small.png`.
+
+  The images default to the 128×128 thumbnail ([`ImageKinds::SMALL`](read/index.md#imagekinds)), about 3 KB a plate
+  against about 15 KB for the 512×512 `plate_<N>.png`: a C6 with MQTT and FTPS open had
+  about 85 KB to spare for a 3-plate file's whole read, which the larger kind doesn't fit
+  (sizes from the offsets in `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]: `plate_1.png` at
+  286, `plate_1_small.png` at 14924, `plate_no_light_1.png` at 17986).
+
+  To ask for other kinds, chain [`images`](read/index.md#projectreadoptions) onto it, which replaces this
+  call's choice: `ProjectReadOptions::print_dialog().images(PlateSelection::All,
+  ImageKinds::PLATE)`. `ImageKinds::NONE` asks for no images.
 
 - <span id="projectreadoptions-is-empty"></span>`fn is_empty(&self) -> bool`
 
