@@ -6,8 +6,9 @@
 //! Talk to Bambu Lab 3D printers over your local network.
 //!
 //! `bambino` is an async Rust library that speaks the Bambu Lab LAN protocol —
-//! MQTT for commands and telemetry, implicit FTPS for file management, and SSDP
-//! for printer discovery. It compiles to three targets from one codebase:
+//! MQTT for commands and telemetry, implicit FTPS and the port-6000 file tunnel for
+//! file management, the port-6000 binary camera stream, and SSDP for printer
+//! discovery. It compiles to three targets from one codebase:
 //!
 //! | Target | Runtime | TLS | Feature flags |
 //! |--------|---------|-----|---------------|
@@ -73,11 +74,18 @@
 //!
 //! - [`identity`] — [`identity::PrinterIdentity`], the IP + serial + access code bundle every
 //!   connection is built from.
-//! - [`client`] — The main entry point. [`client::PrinterClient`] wraps MQTT + FTPS into
-//!   one coordinated interface with methods for thermal control, motion, print jobs, etc.
+//! - [`client`] — The main entry point. [`client::PrinterClient`] coordinates MQTT, FTPS,
+//!   the file tunnel and the binary camera in one interface, with methods for thermal
+//!   control, motion, print jobs, files, etc. It routes each file call to FTPS or the
+//!   tunnel by printer and storage, and applies the model's quirks itself.
 //! - [`mqtt`] — Low-level MQTT v3.1.1 client and command serialization.
-//! - [`ftps`] — Implicit FTPS client for SD card file operations.
-//! - [`file_tunnel`] — Port-6000 file service on newer printers: internal storage and the running job's files.
+//! - [`ftps`] — Low-level implicit FTPS client for SD card file operations.
+//! - [`file_tunnel`] — Low-level port-6000 file service on newer printers: internal storage and
+//!   the running job's files.
+//!
+//! `mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
+//! directly skips its storage routing and model checks (safety limits, the sliced-for-model
+//! check).
 //! - [`discovery`] — SSDP-based printer discovery on the local network.
 //! - [`types`] — Telemetry schemas, version info, and shared data types.
 //! - [`models`] — Printer model identification from serial numbers.

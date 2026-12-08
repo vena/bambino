@@ -254,10 +254,19 @@ pub(crate) fn duration_millis(d: Duration) -> u64 {
     u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// High-level client for controlling a Bambu Lab printer.
+/// High-level client for controlling a Bambu Lab printer, and the entry point for every channel it coordinates.
 ///
-/// Wraps an MQTT session (connected or lazy) and optionally a [`FtpsClient`] for
-/// SD card access. `MqttRawIO`/`MqttTls`/`MqttFactory` are MQTT's [`TlsConnector`]+
+/// One `PrinterClient` covers MQTT (commands and telemetry, connected or lazy), FTPS (the SD
+/// card), the port-6000 file tunnel (both storages, on printers that serve it) and the port-6000
+/// binary camera. It routes each file call to the service that holds the file: the tunnel where
+/// [`Capabilities::file_tunnel_support`] allows, FTPS otherwise, so `upload_file` sends
+/// [`StorageKind::External`] over FTPS and [`StorageKind::Internal`] over the tunnel. It applies the
+/// printer model's quirks itself: temperature, feedrate and G-code limits, the camera protocol,
+/// optional hardware, and the sliced-for-model check before an upload or print. The
+/// [`mqtt`](crate::mqtt), [`ftps`](crate::ftps) and [`file_tunnel`](crate::file_tunnel) modules
+/// are lower-level building blocks that do none of this routing or checking.
+///
+/// `MqttRawIO`/`MqttTls`/`MqttFactory` are MQTT's [`TlsConnector`]+
 /// [`RawStreamFactory`] pair (mandatory — every `PrinterClient` needs MQTT);
 /// `FtpsRawIO`/`FtpsTls`/`FtpsFactory` are FTPS's independent pair (defaulted, configured via
 /// [`.with_ftps()`](Self::with_ftps)). Use [`PreConnected`] for both MQTT slots when wrapping
