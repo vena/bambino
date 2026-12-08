@@ -8,10 +8,11 @@
 //! reported" state to degrade to, and the structural members: an `AmsUnit`/`AmsTray` `id`, and
 //! a nested object or array (`ams.ams`, `tray`, `zone_info`, `dry_setting`) of the wrong shape.
 //! Those still fail the frame. A string parsed as hex or used as an encoded id (the `*_bits`
-//! masks, `info`, `tray_color`, `tag_uid`) reads `None` from a bare number, through
-//! `refill::deserialize_string_only`, rather than as the number's decimal text. Scalar and list fields of `print.ams`, its units, zones and trays,
-//! and of `device.holder`, are covered; other `device` members are covered only where they use
-//! one of these readers.
+//! masks, `info`, `tray_color`, `tag_uid`, and `aux`/`fun`/`fun2`/`cfg`/`stat` on `print`)
+//! reads `None` from a bare number, through `refill::deserialize_string_only`, rather than as
+//! the number's decimal text. Scalar and list fields of `print.ams`, its units, zones and
+//! trays, and of `device.holder`, are covered; other `device` members are covered only where
+//! they use one of these readers.
 
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};

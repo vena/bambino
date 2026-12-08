@@ -1134,7 +1134,8 @@ impl ModelQuirks {
     /// unchanged when it denies. Otherwise the model rule: BambuStudio's per-model
     /// `support_auto_flow_calibration` (`resources/printers/*.json`), true on H2S, H2D, H2D Pro,
     /// H2C, H3C, P2S, P3C, X2D and A2L. The wiki lists the same models, less the A2L, as offering
-    /// Auto/On/Off; X1 and A1 offer On/Off only.
+    /// Auto/On/Off (its listing for the H3C and P3C has not been checked); X1 and A1 offer On/Off
+    /// only.
     ///
     /// BambuStudio also refuses Auto for filaments in a model's `auto_cali_not_support_filaments`,
     /// but every model with that list (`GFU03`, `GFU04`) lacks Auto anyway, so this doesn't check

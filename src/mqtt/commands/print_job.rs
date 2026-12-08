@@ -1077,7 +1077,11 @@ impl ProjectFileRequest {
                 config.job_filename.trim_start_matches('/')
             ),
         };
-        let file = if config.from_listed_file {
+        // A path-addressed job sends the base name as `file`, as BambuStudio does, whether
+        // `for_file` built the config or a caller set `DevicePath` on one from `new`.
+        let file = if config.from_listed_file
+            || matches!(config.file_location, JobFileLocation::DevicePath(_))
+        {
             String::from(
                 config
                     .job_filename
