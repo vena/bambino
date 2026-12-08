@@ -32,6 +32,9 @@ fn test_nothing_reported() {
         (PrinterModel::X2D, true),
         // Every published release has it.
         (PrinterModel::A2L, true),
+        // `DryRule::Unstated`: no vendor source states the release, so an unread version assumes it.
+        (PrinterModel::H3C, true),
+        (PrinterModel::P3C, true),
         // No source either way.
         (PrinterModel::X1E, true),
         (PrinterModel::Unknown, true),
@@ -125,6 +128,8 @@ fn test_reported_bit_outranks_every_model_rule() {
         PrinterModel::P2S,
         PrinterModel::X2D,
         PrinterModel::A2L,
+        PrinterModel::H3C,
+        PrinterModel::P3C,
     ] {
         // The A1 family sends no `fun2` today, but a reported bit would still win there too.
         assert!(

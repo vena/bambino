@@ -210,7 +210,7 @@ async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
         .expect("read_slice_info");
     assert_eq!(text, xml);
     assert_eq!(
-        bambino::ftps::project::parse_sliced_for(&text)
+        bambino::ftps::project::parse_sliced_for(text)
             .unwrap()
             .as_deref(),
         Some(P1S_ID)
@@ -723,7 +723,8 @@ async fn test_read_project_images_of_a_file_with_no_gcode_stop_before_the_meshes
 #[tokio::test]
 async fn test_read_project_into_a_buffer_too_small_names_the_part_and_into_owned_outlives_it() {
     let dialog = dialog_3mf(true);
-    // A buffer that holds the project settings (a few dozen bytes) but not plate 1's image.
+    // plate_1.png precedes project_settings.config in the archive, so it is the part that runs out
+    // of room first (project_settings.config borrows a 32 KiB window rather than being kept).
     let mut ftps = FtpsSide::new();
     let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
     let (session, _) = dialog_session(&ftps, &dialog.bytes).await;

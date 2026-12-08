@@ -247,18 +247,24 @@ async fn test_start_print_refuses_a_file_for_another_model_without_publishing() 
         client.start_print(&no_id).await,
         Err(Error::ModelMismatch(_))
     ));
-    // A config that never said what the file was sliced for.
+    // A config that never said what the file was sliced for is looked up on the printer. This
+    // client has no FTPS backend (and a P1S has no file tunnel), so that lookup fails and the
+    // start is refused; the lookup succeeding is covered in `client_slice_info_test.rs`.
     let refused = client.start_print(&model_job()).await;
     assert!(
-        matches!(&refused, Err(Error::ModelMismatch(m)) if m.contains("model_unchecked")),
+        matches!(&refused, Err(Error::ModelMismatch(m))
+            if m.contains("FTPS, reading the whole file up to it") && m.contains("with_ftps()")),
         "{refused:?}"
     );
     broker_task.await.expect("P1S broker task panicked");
 }
 
 /// Compatible and overridden models publish the `project_file`.
+///
+/// A `NotSupplied` config whose printer-side lookup succeeds is in `client_slice_info_test.rs`
+/// (`test_start_print_on_a_p1s_reads_the_card_file_and_accepts_its_own_model`).
 #[tokio::test]
-async fn test_start_print_sends_for_compatible_unsupplied_and_unchecked_models() {
+async fn test_start_print_sends_for_compatible_and_unchecked_models() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
@@ -960,6 +966,8 @@ async fn test_drying_lifecycle_wire_payload() {
             assert_eq!(json_start["print"]["temp"], 55);
             assert_eq!(json_start["print"]["duration"], 8);
             assert_eq!(json_start["print"]["filament"], "PA-CF");
+            assert_eq!(json_start["print"]["rotate_tray"], true);
+            assert_eq!(json_start["print"]["cooling_temp"], 20);
 
             let json_stop = read_publish_payload(&mut server_stream).await;
             assert_eq!(json_stop["print"]["command"], "ams_filament_drying");
@@ -2130,7 +2138,7 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
                 .publish(
                     &mut server_stream,
                     // `cfg`/`fun`/`aux`/`stat` keep `scan_rfid` on `ams_get_rfid` (np format).
-                    br#"{"print":{"command":"push_status","cfg":"0","fun":"0","aux":"0","stat":"0","support_filament_remain_edit":true}}"#,
+                    br#"{"print":{"command":"push_status","cfg":"0","fun":"0","aux":"0","stat":"0","support_filament_remain_edit":true,"ams":{"ams":[{"id":"16","info":"2"}]}}}"#,
                 )
                 .await;
 
@@ -2175,6 +2183,13 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
         .expect("poll_telemetry failed");
 
     for id in AMS_LITE_ON_A2L_IDS {
+        // The report's unit (physical `16`, `info` type nibble 2) is stored as 6; a lookup by
+        // either spelling must find it.
+        assert_eq!(
+            client.ams_unit_model(id),
+            Some(AmsUnitModel::AmsLite),
+            "ams_unit_model({id})"
+        );
         client
             .change_filament(id, 1, -1, -1, None)
             .await

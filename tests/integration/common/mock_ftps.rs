@@ -1089,6 +1089,17 @@ pub async fn run_script(
                     .read_exact(&mut received)
                     .await
                     .expect("upload data read");
+                // The client closes the data channel after the last byte; nothing may follow.
+                let mut extra = Vec::new();
+                server_data
+                    .read_to_end(&mut extra)
+                    .await
+                    .expect("upload data drain");
+                assert!(
+                    extra.is_empty(),
+                    "STOR {path} sent {} bytes past the expected {len}",
+                    extra.len()
+                );
                 drop(server_data);
                 ctl.respond(b"226 File receive OK.\r\n").await;
             }

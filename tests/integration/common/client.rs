@@ -61,18 +61,25 @@ where
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    spawn_broker_sized(DUPLEX_BYTES, broker)
+    spawn_broker_sized(DUPLEX_BYTES, SERIAL, broker)
 }
 
 /// [`spawn_broker`] over a duplex that buffers `bytes` in each direction.
-fn spawn_broker_sized<F, Fut, T>(bytes: usize, broker: F) -> (TokioIo<DuplexStream>, JoinHandle<T>)
+fn spawn_broker_sized<F, Fut, T>(
+    bytes: usize,
+    serial: &str,
+    broker: F,
+) -> (TokioIo<DuplexStream>, JoinHandle<T>)
 where
     F: FnOnce(DuplexStream) -> Fut,
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
     let (client_stream, server_stream) = tokio::io::duplex(bytes);
-    let task = tokio::spawn(broker(server_stream));
+    let task = tokio::spawn(super::mock_mqtt::serving_serial(
+        serial.to_owned(),
+        broker(server_stream),
+    ));
     (TokioIo::new(client_stream), task)
 }
 
@@ -103,7 +110,7 @@ where
     Fut: Future<Output = T> + Send + 'static,
     T: Send + 'static,
 {
-    let (stream, task) = spawn_broker_sized(bytes, broker);
+    let (stream, task) = spawn_broker_sized(bytes, serial, broker);
     let client = connect_test_client(stream, serial, model).await;
     (client, task)
 }

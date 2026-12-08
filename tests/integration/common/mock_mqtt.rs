@@ -84,6 +84,58 @@ fn report_topic(serial: &str) -> String {
     bambino::mqtt::report_topic(serial)
 }
 
+tokio::task_local! {
+    /// The serial the broker task serves, set by `spawn_broker` and read by the handshake and
+    /// `read_publish_payload` to check the topics and credentials the client used.
+    static BROKER_SERIAL: String;
+}
+
+/// Runs `broker` with `serial` as the serial it checks the client's topics against.
+pub async fn serving_serial<Fut: std::future::Future>(serial: String, broker: Fut) -> Fut::Output {
+    BROKER_SERIAL.scope(serial, broker).await
+}
+
+/// The serial this broker task serves; panics outside a task started by `spawn_broker`.
+fn broker_serial() -> String {
+    BROKER_SERIAL
+        .try_with(String::clone)
+        .expect("MQTT mock used outside a task spawned by spawn_broker / with_broker")
+}
+
+/// Reads a length-prefixed (u16 big-endian) UTF-8 string from `buf`, returning it and the rest.
+fn take_mqtt_string(buf: &[u8]) -> (&str, &[u8]) {
+    let len = u16::from_be_bytes([buf[0], buf[1]]) as usize;
+    let s = std::str::from_utf8(&buf[2..2 + len]).expect("UTF-8 MQTT string");
+    (s, &buf[2 + len..])
+}
+
+/// MQTT CONNECT flag bits for username and password presence.
+const CONNECT_FLAG_USERNAME: u8 = 0x80;
+const CONNECT_FLAG_PASSWORD: u8 = 0x40;
+
+/// Asserts the CONNECT packet carries the `bblp` username and the mock's `ACCESS_CODE`.
+fn assert_connect_credentials(body: &[u8]) {
+    let (protocol, rest) = take_mqtt_string(body);
+    assert_eq!(protocol, "MQTT", "CONNECT protocol name");
+    // Protocol level (1), connect flags (1), keep-alive (2).
+    let flags = rest[1];
+    let rest = &rest[4..];
+    let (_client_id, rest) = take_mqtt_string(rest);
+    assert_eq!(
+        flags & (CONNECT_FLAG_USERNAME | CONNECT_FLAG_PASSWORD),
+        CONNECT_FLAG_USERNAME | CONNECT_FLAG_PASSWORD,
+        "CONNECT must carry a username and password"
+    );
+    let (user, rest) = take_mqtt_string(rest);
+    let (password, _) = take_mqtt_string(rest);
+    assert_eq!(user, "bblp", "CONNECT username");
+    assert_eq!(
+        password,
+        crate::common::client::ACCESS_CODE,
+        "CONNECT password"
+    );
+}
+
 /// Reads a single, complete MQTT frame from an asynchronous stream.
 ///
 /// **Not cancellation-safe**: internally awaits across several sequential reads
@@ -134,8 +186,14 @@ pub async fn read_packet<R: AsyncRead + Unpin>(
 /// Reads and validates the CONNECT packet, replies with CONNACK (accepted),
 /// then reads and validates the SUBSCRIBE packet, replies with SUBACK (QoS 1 granted).
 pub async fn handle_mqtt_handshake(stream: &mut DuplexStream) {
+    handshake_for(stream, &broker_serial()).await;
+}
+
+/// [`handle_mqtt_handshake`] for an explicit `serial`: also checks the CONNECT credentials and
+/// that the SUBSCRIBE is for `serial`'s report topic.
+async fn handshake_for(stream: &mut DuplexStream, serial: &str) {
     // 1. Validate CONNECT packet
-    let (header, _payload) = read_packet(stream)
+    let (header, connect) = read_packet(stream)
         .await
         .expect("Failed to read CONNECT packet");
     assert_eq!(
@@ -143,6 +201,7 @@ pub async fn handle_mqtt_handshake(stream: &mut DuplexStream) {
         "Expected CONNECT header (0x{:02X})",
         HEADER_CONNECT
     );
+    assert_connect_credentials(&connect);
 
     // Reply with CONNACK (accepted)
     stream
@@ -160,6 +219,9 @@ pub async fn handle_mqtt_handshake(stream: &mut DuplexStream) {
         "Expected SUBSCRIBE header (0x{:02X})",
         HEADER_SUBSCRIBE
     );
+    // Packet id (2), then the topic filter and requested QoS.
+    let (filter, _) = take_mqtt_string(&payload[2..]);
+    assert_eq!(filter, report_topic(serial), "SUBSCRIBE topic filter");
 
     // Reply with SUBACK, echoing the packet ID and granting QoS 1
     stream
@@ -185,7 +247,12 @@ pub async fn read_publish_payload(stream: &mut DuplexStream) -> serde_json::Valu
             HEADER_PUBLISH_QOS1, header
         );
 
-        let (_, _, payload) = parse_publish(header, &packet);
+        let (topic, _, payload) = parse_publish(header, &packet);
+        assert_eq!(
+            topic,
+            bambino::mqtt::request_topic(&broker_serial()),
+            "PUBLISH topic"
+        );
         return serde_json::from_slice(payload).expect("Failed to parse PUBLISH JSON payload");
     }
 }
@@ -277,7 +344,7 @@ pub async fn run_mock_mqtt_broker(
     mut inject_rx: mpsc::Receiver<Vec<u8>>,
     ack_tx: oneshot::Sender<()>,
 ) {
-    handle_mqtt_handshake(&mut stream).await;
+    handshake_for(&mut stream, &serial).await;
 
     let (mut read_half, mut write_half) = tokio::io::split(stream);
 
@@ -311,7 +378,14 @@ pub async fn run_mock_mqtt_broker(
                         let packet_type = header >> 4;
                         match packet_type {
                             PACKET_TYPE_PUBLISH => {
-                                if let (_, Some(id), _) = parse_publish(header, &payload) {
+                                if let (published_topic, Some(id), _) =
+                                    parse_publish(header, &payload)
+                                {
+                                    assert_eq!(
+                                        published_topic,
+                                        bambino::mqtt::request_topic(&serial),
+                                        "PUBLISH topic"
+                                    );
                                     let [id_msb, id_lsb] = id.to_be_bytes();
                                     write_half
                                         .write_all(&[HEADER_PUBACK, 0x02, id_msb, id_lsb])

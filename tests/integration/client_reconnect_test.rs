@@ -23,7 +23,7 @@ use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publ
 
 #[tokio::test]
 async fn test_connect_all_reports_rtsps_camera_as_not_attempted() {
-    // ensure_camera() returns ProtocolViolation on an RTSPS model, but connect_all() must
+    // ensure_camera() returns ModelMismatch on an RTSPS model, but connect_all() must
     // report that channel as None ("not attempted") instead. An RTSPS camera is a channel
     // that does not apply to this printer rather than a failure, and surfacing it as an
     // Err would hand every P2S/X2D consumer a guaranteed error on an otherwise clean
@@ -520,7 +520,7 @@ async fn test_camera_trio_unconfigured_error() {
     // FTPS's disconnect_ftps/re-ftps() test above covers for the FTPS trio
     // (see "FTPS not configured" a few tests up). A PrinterClient that never called
     // .with_camera()/.attach_camera() must fail read_camera_frame()/camera() with a clear
-    // ProtocolViolation, not a panic or a misleading dial-level error.
+    // NotConfigured, not a panic or a misleading dial-level error.
     let mut client = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S));
     assert!(!client.is_camera_connected());
 
