@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 
 use bambino::Error;
 use bambino::client::{
-    AirPurificationMode, BuzzerMode, DoorOpenCheck, NozzleBlobDetectMode, XcamHaltSensitivity,
-    XcamModule,
+    AirPurificationMode, BuzzerMode, DoorOpenCheck, NozzleBlobDetectMode, PrintStatus,
+    XcamHaltSensitivity, XcamModule,
 };
 use bambino::io::tokio::TokioTimer;
 use bambino::models::PrinterModel;
@@ -713,11 +713,15 @@ async fn refuse_if_busy(client: &mut Printer) -> Result<(), CliError> {
             "printer is busy (gcode_state={status:?}) — ack-probe refuses to run during a \
                  print; skip_objects and project_file are destructive in that state"
         ))),
-        Some(_) => Ok(()),
-        None => Err(CliError::Other(format!(
-            "no gcode_state received within {RESPONSE_TIMEOUT_SECS}s of a pushall — cannot confirm the \
-             printer is idle, refusing to run"
+        // An unrecognized state is not confirmed idle. Upstream treats it as not busy (BambuStudio
+        // `MachineObject::is_in_printing_status`, bambuddy `_ACTIVE_PRINT_STATES`), but only to gate
+        // print starts the firmware refuses itself; this sends actuating commands it doesn't, and
+        // `PrintStatus::is_busy` leaves that burden on safety callers.
+        Some(PrintStatus::Unknown) | None => Err(CliError::Other(format!(
+            "no recognized gcode_state received within {RESPONSE_TIMEOUT_SECS}s of a pushall — \
+             cannot confirm the printer is idle, refusing to run"
         ))),
+        Some(_) => Ok(()),
     }
 }
 
@@ -857,9 +861,21 @@ pub async fn run(
     let serial_owned = client.serial().to_string();
     let timestamp = unix_now_secs();
 
+    // A failing `run_one` stops the loop but must not skip the error clear or the report:
+    // `project_file` latches 0500_C010 on the printer, and the entries so far are the result.
+    // `AckEntry` needs a sequence_id and payload that a `run_one` failure may precede, so the
+    // error is kept and returned after the report is written.
     let mut entries = Vec::new();
+    let mut run_error = None;
     for (idx, test) in tests.iter().enumerate() {
-        entries.push(run_one(&mut client, idx, tests.len(), *test, window).await?);
+        match run_one(&mut client, idx, tests.len(), *test, window).await {
+            Ok(entry) => entries.push(entry),
+            Err(e) => {
+                eprintln!("\n{} failed: {e}; stopping the sweep", test.selector());
+                run_error = Some(e);
+                break;
+            }
+        }
     }
 
     if tests.contains(&AckTest::ProjectFile) {
@@ -876,5 +892,9 @@ pub async fn run(
     };
 
     print_summary(&report);
-    write_report(output, &report)
+    let written = write_report(output, &report);
+    match run_error {
+        Some(e) => Err(e),
+        None => written,
+    }
 }

@@ -265,17 +265,28 @@ async fn send_command(client: &mut Printer, test: ProbeTest) -> Result<(), Error
     Ok(())
 }
 
-/// Returns whether the printer is actively printing, preparing to print, or paused —
-/// the one verified busy signal ([REF-MQTT-IDLEBUG]: `gcode_state` is the only field
-/// this codebase treats as authoritative for busy/idle classification). `Preparing`
-/// (wire `"PREPARE"`) covers homing/bed-leveling/priming motion before `RUNNING`.
-fn printer_is_busy(client: &Printer) -> bool {
-    client.print_status().is_some_and(PrintStatus::is_busy)
+/// Returns whether the printer is not confirmed idle: printing, preparing, paused, or in a state
+/// that is unrecognized or not yet received.
+///
+/// `gcode_state` is the one verified busy signal ([REF-MQTT-IDLEBUG]: the only field this
+/// codebase treats as authoritative for busy/idle classification). `Preparing` (wire
+/// `"PREPARE"`) covers homing/bed-leveling/priming motion before `RUNNING`.
+///
+/// Unknown and missing count as not idle. Upstream treats an unknown state as not busy
+/// (BambuStudio `MachineObject::is_in_printing_status`, bambuddy `_ACTIVE_PRINT_STATES`), but only
+/// to gate print starts the firmware itself refuses when busy; the probe sends motion the firmware
+/// doesn't refuse, and `PrintStatus::is_busy`'s doc puts this burden on safety callers.
+fn printer_not_confirmed_idle(client: &Printer) -> bool {
+    match client.print_status() {
+        Some(PrintStatus::Unknown) | None => true,
+        Some(status) => status.is_busy(),
+    }
 }
 
 /// Demonstrates a consumer-style holistic homing routine for [`ProbeTest::HomeAxesWithBusyCheck`]:
 ///
-/// 1. Refuse outright if the printer is actively printing/paused (hard safety gate).
+/// 1. Refuse outright if the printer is actively printing/paused, or not confirmed idle
+///    (hard safety gate).
 /// 2. Skip if already homed.
 /// 3. Otherwise always try `wait_for_homing()` first. It tracks `home_flag`, which
 ///    stays in the "not all set" state for an active cycle's entire duration — unlike
@@ -316,9 +327,9 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
         .await?;
     }
 
-    if printer_is_busy(client) {
+    if printer_not_confirmed_idle(client) {
         return Ok(format!(
-            "refused: printer busy (gcode_state={:?})",
+            "refused: printer busy or could not be confirmed idle (gcode_state={:?})",
             client.print_status()
         ));
     }
@@ -341,9 +352,9 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
             )
             .await
             .map_err(|_| Error::Timeout)??;
-            if printer_is_busy(client) {
+            if printer_not_confirmed_idle(client) {
                 return Ok(format!(
-                    "refused after wait: printer busy (gcode_state={:?})",
+                    "refused after wait: printer busy or could not be confirmed idle (gcode_state={:?})",
                     client.print_status()
                 ));
             }
@@ -443,12 +454,13 @@ fn refuse_if_busy(client: &Printer) -> Result<(), CliError> {
                  test sweep during a print; HomeAxes/MoveZUnhomed/MoveXUnhomed and friends can \
                  drive motion into an in-progress part"
         ))),
-        Some(_) => Ok(()),
-        None => Err(CliError::Other(
-            "no gcode_state received from the pushall capture — cannot confirm the printer is \
-             idle, refusing to run the default test sweep"
+        // An unrecognized state is not confirmed idle; see `printer_not_confirmed_idle`.
+        Some(PrintStatus::Unknown) | None => Err(CliError::Other(
+            "no recognized gcode_state received from the pushall capture — cannot confirm the \
+             printer is idle, refusing to run the default test sweep"
                 .to_string(),
         )),
+        Some(_) => Ok(()),
     }
 }
 

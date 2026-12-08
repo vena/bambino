@@ -57,7 +57,7 @@ Control actions:  home  move  extrude  fan  temp  led  speed  clear-error
                   passed, and bypasses all model safety checks; see its --help.
                   ams (dry | dry-stop)
 Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete  space
-                  clock-check  catalog (get | thumb | rm)  map
+                  clock-check  catalog (get | thumb | rm | dialog)  map
 Camera actions:   snapshot
 Probe options:    -o/--output  -t/--tests
 Ack-probe:        -o/--output  -t/--tests  --window
