@@ -202,6 +202,13 @@ The first reply frame carries `reply.mem_dl_param_size` and the printer's own JS
 
 Not exercised on the H2C: `result 19` on re-upload, uploads over 255 KiB, the `-9203` rule, and non-`.3mf` names.
 
+**Failed or cancelled uploads** (checked 2026-12-08, GitHub issue #766; FTPS side in [REF-FTPS-PARTIAL-UPLOAD]):
+
+- **No rename request.** The `cmdtype` set in `PrinterFileSystem.h` has none. `FILE_RENAME_ERR` (24) and `MD5_COMPARE_ERR` (23) appear only as result codes, in `PrinterFileSystem` and `SendToPrinterDialog`'s shared result enum. That fits a printer that writes an upload aside, checks the MD5 and renames it into place, but no source shows it: inferred, unverified.
+- **Cancel.** OBN (`src/tunnel_upload.cpp` `run_chunked_upload`, `897716a`) stops sending chunks and returns; it sends neither `FILE_DEL` nor `TASK_CANCEL`. Studio's cancel (`FileTransferJob::cancel` → `ft_job_cancel`) is inside the closed plugin.
+- **Resume.** OBN honours a non-zero init `reply.offset`: it hashes the file's first `offset` bytes and sends from there. Every observed init answered `offset` 0, and no source records what the printer keeps from an interrupted upload, whether a later init for the same name resumes it, or whether a partial upload is visible in `LIST_INFO`.
+- **Delete.** `FILE_DEL` above is the only removal request. OBN advises against sending it before an upload.
+
 #### `FILE_DEL` (3)
 
 `{"paths":[<path>, ...]}`, or `{"delete":[<name>, ...]}` when there's no `path`. Studio sends at most 64 per request. **(OBN only)**: its client adds `storage`, and a P2S's `FILE_DEL` with `storage:"emmc"` sometimes reports paths under `/media/usb0/timelapse/`.
