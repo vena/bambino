@@ -94,7 +94,7 @@ fn test_bed_temperatures_old_gen_direct() {
 #[test]
 fn test_bed_temperatures_old_gen_direct_above_composite_threshold() {
     // Guards the invariant in `src/types/telemetry/CLAUDE.md`: the flat old-gen fields are a
-    // direct `as u16` cast, never the composite unpacker. Every other old-gen test uses values
+    // rounded via `round_temp`, never `unpack_temperature`. Every other old-gen test uses values
     // <= 500, so routing these through `unpack_temperature` — e.g. while "fixing" the apparent
     // inconsistency with `chamber_temper` — would decode 600.0 as 0/0 with nothing failing.
     let json = r#"{

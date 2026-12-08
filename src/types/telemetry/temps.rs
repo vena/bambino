@@ -108,9 +108,8 @@ pub(crate) fn decode_nozzle_temperatures(
     if let Some(info) = device
         .and_then(|d| d.extruder.as_ref())
         .and_then(|extruder| extruder.info.as_deref())
-        && !info.is_empty()
     {
-        return info
+        let decoded: Vec<NozzleTemps> = info
             .iter()
             .filter_map(|entry| {
                 let temps = entry.temperatures()?;
@@ -121,6 +120,10 @@ pub(crate) fn decode_nozzle_temperatures(
                 })
             })
             .collect();
+        // Entries that carry no packed temp (all `None`) fall through to the flat fields.
+        if !decoded.is_empty() {
+            return decoded;
+        }
     }
 
     if nozzle_temper.is_none() && nozzle_target_temper.is_none() {

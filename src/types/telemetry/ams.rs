@@ -5,9 +5,14 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
-use super::loose::deserialize_permissive_opt_int;
+use super::loose::{
+    deserialize_permissive_opt_bool, deserialize_permissive_opt_f64,
+    deserialize_permissive_opt_int, deserialize_permissive_opt_string,
+};
 use super::merge::{Mergeable, keep_new, merge_keyed, merge_opt};
-use super::refill::deserialize_lenient_vec;
+use super::refill::{
+    deserialize_lenient_nullable_vec, deserialize_lenient_vec, deserialize_string_only,
+};
 use serde::de::IgnoredAny;
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -51,7 +56,8 @@ fn deserialize_zone_slots<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    let raw = Option::<Vec<ZoneSlotValue>>::deserialize(deserializer)?.unwrap_or_default();
+    // A non-array (or null) reads as no slots, like an entry of the wrong shape.
+    let raw = deserialize_lenient_vec::<_, ZoneSlotValue>(deserializer)?;
     Ok(raw
         .into_iter()
         .filter_map(|slot| match slot {
@@ -292,31 +298,40 @@ pub struct AmsStatusReport {
     pub ams: Option<Vec<AmsUnit>>,
 
     /// Hexadecimal bitmask string indicating which AMS units are physically present.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub ams_exist_bits: Option<String>,
 
     /// Hexadecimal bitmask string indicating which tray slots contain a physical spool.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_exist_bits: Option<String>,
 
     /// Hexadecimal bitmask string indicating which trays contain Bambu Lab branded spools.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_is_bbl_bits: Option<String>,
 
     /// Index of the currently active tray feeding filament to the toolhead.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_now: Option<String>,
 
     /// Index of the previously active tray.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_pre: Option<String>,
 
     /// Target tray index.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_tar: Option<String>,
 
     /// AMS protocol version.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub version: Option<i32>,
 
     /// RFID read completion bitmask (hex string).
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_read_done_bits: Option<String>,
 
     /// Active RFID read bitmask (hex string), in the same bit layout as `tray_exist_bits`
     /// ([REF-AMS-DECODE]).
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_reading_bits: Option<String>,
 
     /// Whether the AMS "read RFID on insert" option is enabled.
@@ -325,6 +340,7 @@ pub struct AmsStatusReport {
     /// to `SetDetectOnInsertEnabled`. `print.cfg` bit 0 carries the same option
     /// (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not an
     /// insertion event ([REF-AMS-DECODE]).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_bool")]
     pub insert_flag: Option<bool>,
 
     /// Whether the AMS "read RFID on startup" option is enabled.
@@ -334,22 +350,27 @@ pub struct AmsStatusReport {
     /// (`MachineObject::parse_new_info`, `DeviceManager.cpp`). It is a user setting, not a power
     /// state, and is `false` on a normal idle printer; it does not qualify `tray_exist_bits`
     /// ([REF-AMS-DECODE]).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_bool")]
     pub power_on_flag: Option<bool>,
 
     /// Calibration tracking ID.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub cali_id: Option<i32>,
 
     /// Calibration tracking status.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub cali_stat: Option<i32>,
 
     /// Whether AMS-side remaining-filament detection is enabled (BambuStudio's "Update remaining capacity", which `ams_user_setting` sets). Confirmed
     /// independently by `bambu-printer-manager` (`bambucommands.py`, `bambutools.py`)
     /// and `OpenBambuAPI/local-printer-api.md` (community protocol spec).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_bool")]
     pub calibrate_remain_flag: Option<bool>,
 
     /// Per-slot filament-change step codes. Confirmed against BambuStudio's
     /// `DevFilaSystem.cpp` (`GetVal<std::vector<DevFilamentStep>>(jj["ams"], "cfs")`);
     /// consistent with pybambu's `MOCK-X2D.json:184-189` fixture (`"cfs": [2, 9, 5, 7]`).
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub cfs: Option<Vec<AmsFilamentStep>>,
 
     /// The AMS-wide status word, read with [`task_run_status`](AmsStatusReport::task_run_status).
@@ -519,8 +540,10 @@ impl Mergeable for AmsStatusReport {
         } = incoming;
         if ams.is_some() {
             // BambuStudio reads these only from a push that carries the unit array, and clears
-            // them when that push omits them (`ParseV1_0`): they say what is changing *now*, so a
-            // stale value would keep reporting a finished change.
+            // them when that push omits them (`DevFilaSystemParser::ParseV1_0`): `cfs`, `cfs_m`,
+            // `csl` and `cs` say what is changing *now*, so a stale value would keep reporting a
+            // finished change.
+            self.cfs.clone_from(cfs);
             self.cfs_m.clone_from(cfs_m);
             self.csl.clone_from(csl);
             self.cs.clone_from(cs);
@@ -549,7 +572,6 @@ impl Mergeable for AmsStatusReport {
         keep_new(&mut self.cali_id, cali_id);
         keep_new(&mut self.cali_stat, cali_stat);
         keep_new(&mut self.calibrate_remain_flag, calibrate_remain_flag);
-        keep_new(&mut self.cfs, cfs);
         keep_new(&mut self.stat, stat);
     }
 }
@@ -571,17 +593,21 @@ pub struct AmsUnit {
     ///
     /// Optional because BambuStudio reads it only when present (`ParseAmsInfo`,
     /// `DevFilaSystem.cpp`): a partial unit push without it must not fail the frame.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub temp: Option<String>,
 
     /// Enclosure climate relative humidity index (1-5 scale). Optional, as for `temp`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub humidity: Option<String>,
 
     /// Actual relative humidity percentage (1-100) from the onboard sensor.
     /// Sent as a string on the wire (e.g., `"17"`).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub humidity_raw: Option<String>,
 
     /// Remaining drying time in minutes during an active dry cycle [REF-AMS-DRYER].
     /// Sent as an integer on the wire but may vary by firmware.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_time: Option<u32>,
 
     /// Drying configuration settings (target temperature, duration, filament type).
@@ -599,9 +625,11 @@ pub struct AmsUnit {
     pub tray: Option<Vec<AmsTray>>,
 
     /// Hex-encoded bitmask: bits 0–3 = AMS type, bits 4–7 = dry_status, bits 8–11 = extruder assignment (IDEX routing).
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub info: Option<String>,
 
     /// Drying failure reason codes per slot (X2D).
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub dry_sf_reason: Option<Vec<i32>>,
 
     /// Per-zone climate and drying state of an AMS 3H or AMS 3P, whose slots are split into
@@ -622,6 +650,7 @@ pub struct AmsUnit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AmsZone {
     /// The zone's id (`0` and `1` in the capture); what a drying command's `zone_id` addresses.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub zone_id: Option<u8>,
 
     /// The unit-local slots this zone covers. A zone dries only with exactly two.
@@ -632,17 +661,21 @@ pub struct AmsZone {
     pub zone_slots: Vec<u8>,
 
     /// Zone temperature in degrees Celsius, as a string (e.g. `"16.7"`).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub temp: Option<String>,
 
     /// Coarse humidity level `1..=5`, `1` wettest, as for [`AmsUnit::humidity`].
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub humidity: Option<String>,
 
     /// Relative humidity percentage, as a string (e.g. `"27"`). The AMS 3H reports a real
     /// percentage (BambuStudio `SupportHumidityPercent` includes `ZMULTI_A`); the AMS 3P is not
     /// in that list, so read this only for a unit whose type is [`AmsUnitModel::Ams3H`].
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub humidity_raw: Option<String>,
 
     /// Remaining drying time in minutes.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_time: Option<u32>,
 
     /// Drying cycle configuration of this zone.
@@ -650,14 +683,17 @@ pub struct AmsZone {
 
     /// Why the firmware will not start a drying cycle in this zone, as for
     /// [`AmsUnit::dry_sf_reason`].
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub dry_sf_reason: Option<Vec<i32>>,
 
     /// Hex bitmask in the unit `info` layout (drying status in bits 4-7, fans 18-21, sub-status
     /// 22-23); the capture repeats the unit's own `info` here.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub info: Option<String>,
 
     /// Raw `zone_dry_info` string (`"1"` / `"0"` in the capture). Meaning unrecorded:
     /// BambuStudio doesn't read it.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub zone_dry_info: Option<String>,
 }
 
@@ -744,6 +780,7 @@ impl Mergeable for AmsUnit {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AmsDrySetting {
     /// Target drying temperature in degrees Celsius.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_temperature: Option<i32>,
     /// Configured drying duration in hours (firmware range 1-24), not minutes.
     ///
@@ -752,8 +789,10 @@ pub struct AmsDrySetting {
     /// (`DevFilaSystem.cpp`), with a "1-24 h" UI input hint (`AMSDryControl.cpp`);
     /// ha-bambulab likewise exposes it as a `UnitOfTime.HOURS` sensor with the value
     /// taken unmodified off the wire.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_duration: Option<i32>,
     /// Filament type string for the active drying profile (e.g. "PA-CF").
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub dry_filament: Option<String>,
 }
 
@@ -840,21 +879,27 @@ pub struct AmsTray {
     /// ([`NozzleInfo::snow`](super::NozzleInfo::snow)). bambuddy's capture
     /// `backend/tests/unit/test_p3c_ams3p.py` `FRAME` has loaded slots at `283` and empty ones at
     /// `27`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub state: Option<u32>,
 
     /// Material class abbreviation (e.g. "PLA", "PETG", "PA-CF").
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_type: Option<String>,
 
     /// RRGGBBAA hexadecimal color string defining the filament profile.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_color: Option<String>,
 
     /// Short or unique customized preset index matching slicer calibrations.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_info_idx: Option<String>,
 
     /// 16-character hexadecimal RFID tag UID, if reading a native spool.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tag_uid: Option<String>,
 
     /// 32-character globally unique ID of the filament spool.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub tray_uuid: Option<String>,
 
     /// Remaining filament volume percentage (or -1 if uncalculated).
@@ -862,66 +907,86 @@ pub struct AmsTray {
     /// Only estimated for a spool whose Bambu RFID tag was read (non-zero `tag_uid`); an
     /// untagged spool reports `-1`, and the external spool reports `0`. See
     /// `reference/05_materials_ams.md` ("Remaining Filament").
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub remain: Option<i32>,
 
     /// Sub-brand or variant string (e.g. "PLA Matte", "Support for PLA").
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_sub_brands: Option<String>,
 
     /// Maximum nozzle temperature for the loaded filament (sent as string).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub nozzle_temp_max: Option<String>,
 
     /// Minimum nozzle temperature for the loaded filament (sent as string).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub nozzle_temp_min: Option<String>,
 
     /// Filament diameter in mm (sent as string, e.g. `"1.75"`).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_diameter: Option<String>,
 
     /// Spool net weight in grams (sent as string).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_weight: Option<String>,
 
     /// Filament preset display name (e.g. "S02-W0", "A01-K1").
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_id_name: Option<String>,
 
     /// Filament drying temperature (sent as string). Newer firmware uses `drying_temp`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_temp: Option<String>,
 
     /// Filament drying time (sent as string). Newer firmware uses `drying_time`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub tray_time: Option<String>,
 
     /// Drying temperature on newer firmware (alias for `tray_temp`).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub drying_temp: Option<String>,
 
     /// Drying time on newer firmware (alias for `tray_time`).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub drying_time: Option<String>,
 
     /// Per-tray bed temperature setting (sent as string).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub bed_temp: Option<String>,
 
     /// Bed temperature type/profile (sent as string).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_string")]
     pub bed_temp_type: Option<String>,
 
     /// XCam inspection info hex string.
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub xcam_info: Option<String>,
 
     /// Flow rate calibration K factor.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_f64")]
     pub k: Option<f64>,
 
     /// Flow rate calibration N factor.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub n: Option<i32>,
 
     /// Calibration index; -1 means no K profile is selected.
     ///
     /// -1 is not only "never calibrated": an X1C power-cycled mid-print came back with every
     /// tray at -1 while the spools were unchanged (bambuddy #3219).
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub cali_idx: Option<i32>,
 
     /// Multi-color columns array (e.g. `["000000FF"]`).
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub cols: Option<Vec<String>>,
 
     /// Color type indicator.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub ctype: Option<i32>,
 
     /// Total filament spool length in mm.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub total_len: Option<u32>,
 
     /// Accurate remaining weight in grams, when firmware can resolve it. Distinct
@@ -930,6 +995,7 @@ pub struct AmsTray {
     /// "ENH: support accurate filament remain weight", 2026-06-12) — firmware sends `-1` for
     /// "not provided", preserved here as the raw wire value; use `remaining_weight_grams()`
     /// for the sentinel-translated `Option<u32>`.
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub remain_g: Option<i32>,
 
     /// Filament preset ID BambuStudio resolves and prefers for print-preset auto-matching,

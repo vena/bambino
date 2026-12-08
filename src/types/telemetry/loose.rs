@@ -4,8 +4,14 @@
 //! (to `None`, or to the documented default for a required field) and never fails the frame. A
 //! telemetry push carries dozens of fields; losing all of them because one arrived as `"2"` instead
 //! of `2`, or as an object nobody expected, costs far more than the one value this crate couldn't
-//! read. The only exception is [`deserialize_permissive_string`], whose field has no "not
-//! reported" state to degrade to.
+//! read. The exceptions are [`deserialize_permissive_string`], whose field has no "not
+//! reported" state to degrade to, and the structural members: an `AmsUnit`/`AmsTray` `id`, and
+//! a nested object or array (`ams.ams`, `tray`, `zone_info`, `dry_setting`) of the wrong shape.
+//! Those still fail the frame. A string parsed as hex or used as an encoded id (the `*_bits`
+//! masks, `info`, `tray_color`, `tag_uid`) reads `None` from a bare number, through
+//! `refill::deserialize_string_only`, rather than as the number's decimal text. Scalar and list fields of `print.ams`, its units, zones and trays,
+//! and of `device.holder`, are covered; other `device` members are covered only where they use
+//! one of these readers.
 
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};

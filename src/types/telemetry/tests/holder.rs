@@ -264,6 +264,15 @@ fn test_rack_reading_state_fields() {
 }
 
 #[test]
+fn test_no_read_target_reads_no_nozzle_even_without_an_addr_id() {
+    // Target byte 0 means no read; a hotend with id 0 and no `addr_id` must not match it.
+    let collection: NozzleCollection = serde_json::from_str(r#"{"state": 0}"#).unwrap();
+    assert_eq!(collection.reading_nozzle_flag(), Some(0));
+    let bare = nozzle_json(r#"{"id": 0}"#);
+    assert!(!collection.is_being_read(&bare));
+}
+
+#[test]
 fn test_extrusion_direction_bit_boundaries() {
     use ExtrusionDirection::*;
     let decode = |info: u32| {

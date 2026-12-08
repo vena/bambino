@@ -344,9 +344,30 @@ fn test_decode_nozzle_temperatures_single_nozzle_flat_fallback() {
 }
 
 #[test]
+fn test_decode_nozzle_temperatures_falls_back_when_no_extruder_entry_has_a_temp() {
+    let json = r#"{
+            "device": {
+                "extruder": { "info": [{ "id": 0 }, { "id": 1 }], "state": 18 },
+                "nozzle": { "info": [{ "id": 0 }] }
+            },
+            "print": {
+                "nozzle_temper": 210.0,
+                "nozzle_target_temper": 220.0
+            }
+        }"#;
+    let report = parse_report(json);
+    let temps = decode_nozzle_temperatures(
+        report.device(),
+        report.print.as_ref().unwrap().nozzle_temper,
+        report.print.as_ref().unwrap().nozzle_target_temper,
+    );
+    assert_eq!(nozzle_tuples(&temps), vec![(0, 210, 220)]);
+}
+
+#[test]
 fn test_decode_nozzle_temperatures_flat_fallback_above_composite_threshold() {
     // Same guard as the bed-side test: the flat `nozzle_temper`/`nozzle_target_temper` fields
-    // are a direct `as u16` cast, never `unpack_temperature`. Every other flat-fallback test
+    // are rounded via `round_temp`, never `unpack_temperature`. Every other flat-fallback test
     // stays <= 500, so a change routing these through the composite unpacker would silently
     // decode 600.0 as 0/0 (`src/types/telemetry/CLAUDE.md`).
     let json = r#"{

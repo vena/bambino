@@ -142,7 +142,10 @@ pub struct HtDryerTelemetry {
     pub state: Option<u32>,
     /// Why the module will not dry (`forbid_reason`), as [`DryBlockReason`] codes; see
     /// [`HtDryerTelemetry::forbid_reasons`].
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub forbid_reason: Option<Vec<i32>>,
     /// Filament type being dried (`filament`).
     #[serde(
@@ -444,7 +447,12 @@ pub struct HolderTelemetry {
     )]
     pub info: Option<i32>,
     /// Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
-    #[serde(default)]
+    ///
+    /// BambuStudio reads it as an int; a string or negative value reads `None` here.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub info2: Option<u32>,
     /// Current rack job code (`job`); `0` means none. Meanings are unrecorded here.
     #[serde(
@@ -453,7 +461,13 @@ pub struct HolderTelemetry {
     )]
     pub job: Option<i32>,
     /// Job step codes (`step`); BambuStudio keeps only the integer entries.
-    #[serde(default)]
+    ///
+    /// A string, float or `null` entry is dropped, as BambuStudio's `ParseRackInfoV1_0` does
+    /// with its `is_number_integer()` filter.
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub step: Option<Vec<i32>>,
     /// Rack position (`pos`), which BambuStudio reads only when the rack is not directly connected.
     #[serde(
@@ -753,8 +767,9 @@ impl NozzleCollection {
     /// BambuStudio's `DevicePageHotendSlotStateResolver::ResolveOpState`.
     #[must_use]
     pub fn is_being_read(&self, nozzle: &NozzleInfo) -> bool {
-        self.reading_nozzle_flag()
-            .is_some_and(|flag| flag == NOZZLE_READING_ALL || nozzle.position_id() == Some(flag))
+        self.reading_nozzle_flag().is_some_and(|flag| {
+            flag != 0 && (flag == NOZZLE_READING_ALL || nozzle.position_id() == Some(flag))
+        })
     }
 
     fn state_field(&self, shift: u32, mask: u32) -> Option<u8> {
@@ -919,7 +934,10 @@ pub struct NozzleInfo {
     /// `DevNozzleSystem.cpp`). The rack's automatic mapping reads it
     /// (`_collect_mapping_hotend_item_candidates`, `DevMapping.cpp`); no capture with a non-empty
     /// one exists, so that part of the port is untested against hardware.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub bind_ams: Option<Vec<u32>>,
 
     /// Packed hotend temperature: bits 0-15 current, bits 16-31 target, in °C.
@@ -1419,7 +1437,7 @@ pub struct ExtruderInfo {
     /// Each set bit is a member tray in the `tray_exist_bits` layout (bits 0-15 standard AMS
     /// `ams_id*4 + slot`, 16-23 AMS-HT 128-135, 24-27 an A2L's AMS Lite); a slot's backups are
     /// the other members of its group. See `reference/05_materials_ams.md`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::refill::deserialize_lenient_vec")]
     pub filam_bak: Vec<u32>,
 
     /// Z-axis offset compensation (X2D).

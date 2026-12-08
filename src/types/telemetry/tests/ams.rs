@@ -1575,12 +1575,16 @@ fn test_ams_filament_change_steps_pick_the_sub_step_row_only_for_a_multi_slot_ch
 
 #[test]
 fn test_ams_status_report_merge_clears_change_fields_only_with_the_unit_array() {
-    let cached =
-        || parse_ams_status(r#"{"ams":[{"id":"0"}],"stat":1,"cfs_m":[[2]],"csl":[1],"cs":[2]}"#);
+    let cached = || {
+        parse_ams_status(
+            r#"{"ams":[{"id":"0"}],"stat":1,"cfs":[3],"cfs_m":[[2]],"csl":[1],"cs":[2]}"#,
+        )
+    };
 
     // A partial push without the unit array leaves everything as it was.
     let mut c = cached();
     c.merge_from(&parse_ams_status(r#"{"tray_tar":"3"}"#));
+    assert_eq!(c.cfs, Some(vec![AmsFilamentStep::CutFilament]));
     assert_eq!(c.cfs_m, Some(vec![vec![AmsFilamentStep::HeatNozzle]]));
     assert_eq!(c.csl, Some(vec![1]));
     assert_eq!(c.cs, Some(vec![2]));
@@ -1590,6 +1594,7 @@ fn test_ams_status_report_merge_clears_change_fields_only_with_the_unit_array() 
     // while `stat` keeps its last value like any other field.
     let mut c = cached();
     c.merge_from(&parse_ams_status(r#"{"ams":[{"id":"0"}],"csl":[7]}"#));
+    assert_eq!(c.cfs, None);
     assert_eq!(c.cfs_m, None);
     assert_eq!(c.csl, Some(vec![7]));
     assert_eq!(c.cs, None);
@@ -1598,6 +1603,96 @@ fn test_ams_status_report_merge_clears_change_fields_only_with_the_unit_array() 
     // `stat` takes a new value when sent.
     c.merge_from(&parse_ams_status(r#"{"stat":0}"#));
     assert_eq!(c.stat, Some(0));
+}
+
+#[test]
+fn test_wrong_typed_ams_and_holder_values_degrade_the_field_not_the_frame() {
+    let report = parse_report(
+        r#"{
+        "print": {
+            "gcode_state": "RUNNING",
+            "ams": {
+                "version": "1", "cali_id": "2", "cali_stat": [1], "insert_flag": "1",
+                "power_on_flag": 1, "calibrate_remain_flag": null, "cfs": "x", "tray_tar": 3, "tray_exist_bits": 15, "ams_exist_bits": "1",
+                "ams": [{
+                    "id": "0", "humidity": 3, "temp": 25.5, "dry_time": -1,
+                    "dry_sf_reason": [1, "x", null, 2],
+                    "dry_setting": {"dry_temperature": "55", "dry_duration": "x", "dry_filament": 7},
+                    "zone_info": [{"zone_id": "1", "zone_slots": "nope", "dry_time": "5", "temp": "16.7"}],
+                    "tray": [{
+                        "id": "0", "remain": "50", "state": -1, "k": "0.02", "n": "x",
+                        "tray_type": 7, "total_len": -5, "cols": "x", "ctype": 1.0,
+                        "tray_color": "FF0000FF", "tag_uid": 123
+                    }]
+                }]
+            }
+        },
+        "device": {
+            "holder": {"step": [1, "x", null, 2.5, 3], "info2": "x", "stat": 4},
+            "extruder": {"info": [{"id": 0, "filam_bak": null}]},
+            "nozzle": {"info": [{"id": 0, "bind_ams": "x"}]},
+            "ht_dryer": null
+        }
+    }"#,
+    );
+    let print = report.print.as_ref().unwrap();
+    assert_eq!(print.gcode_state.as_deref(), Some("RUNNING"));
+    let ams = print.ams.as_ref().unwrap();
+    assert_eq!(ams.version, Some(1));
+    assert_eq!(ams.cali_id, Some(2));
+    assert_eq!(ams.cali_stat, None);
+    assert_eq!(ams.insert_flag, Some(true));
+    assert_eq!(ams.power_on_flag, Some(true));
+    assert_eq!(ams.calibrate_remain_flag, None);
+    assert_eq!(ams.cfs, None);
+    // A hex bitmask sent as a bare number would read as the wrong bits, so it reads None.
+    assert_eq!(ams.tray_exist_bits, None);
+    assert_eq!(ams.ams_exist_bits.as_deref(), Some("1"));
+    assert_eq!(ams.tray_tar.as_deref(), Some("3"));
+    let unit = &ams.units()[0];
+    assert_eq!(unit.humidity.as_deref(), Some("3"));
+    assert_eq!(unit.temp.as_deref(), Some("25.5"));
+    assert_eq!(
+        unit.dry_time, None,
+        "negative into u32 reads None, not a wrap"
+    );
+    assert_eq!(unit.dry_sf_reason, Some(vec![1, 2]));
+    let dry = unit.dry_setting.as_ref().unwrap();
+    assert_eq!(dry.dry_temperature, Some(55));
+    assert_eq!(dry.dry_duration, None);
+    assert_eq!(dry.dry_filament.as_deref(), Some("7"));
+    let zone = &unit.zone_info.as_ref().unwrap()[0];
+    assert_eq!(zone.zone_id, Some(1));
+    assert!(zone.zone_slots.is_empty());
+    assert_eq!(zone.dry_time, Some(5));
+    assert_eq!(zone.temp.as_deref(), Some("16.7"));
+    let tray = &unit.tray.as_ref().unwrap()[0];
+    assert_eq!(tray.remain, Some(50));
+    assert_eq!(tray.state, None);
+    assert_eq!(tray.k, Some(0.02));
+    assert_eq!(tray.n, None);
+    assert_eq!(tray.tray_type.as_deref(), Some("7"));
+    assert_eq!(tray.total_len, None);
+    assert_eq!(tray.cols, None);
+    assert_eq!(tray.ctype, Some(1));
+    assert_eq!(tray.tray_color.as_deref(), Some("FF0000FF"));
+    assert_eq!(tray.tag_uid, None);
+
+    let device = report.device().unwrap();
+    let holder = device.holder.as_deref().unwrap();
+    assert_eq!(holder.step.as_deref(), Some(&[1, 3][..]));
+    assert_eq!(holder.info2, None);
+    assert_eq!(holder.stat, Some(4));
+    assert!(
+        device.extruder.as_ref().unwrap().info.as_ref().unwrap()[0]
+            .filam_bak
+            .is_empty()
+    );
+    assert_eq!(
+        device.nozzle.as_ref().unwrap().info.as_ref().unwrap()[0].bind_ams,
+        None,
+        "a non-array bind_ams reads as not reported"
+    );
 }
 
 #[test]

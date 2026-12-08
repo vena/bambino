@@ -278,6 +278,41 @@ where
     })
 }
 
+/// Reads a JSON array into an `Option<Vec<T>>`, dropping the elements that aren't a `T`.
+///
+/// An explicit `null` or a non-array reads `None`, as an absent key does; only an array reads `Some`.
+pub(crate) fn deserialize_lenient_nullable_vec<'de, D, T>(
+    deserializer: D,
+) -> Result<Option<Vec<T>>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(match Option::<LenientSeq<T>>::deserialize(deserializer)? {
+        Some(LenientSeq::Items(items)) => Some(
+            items
+                .into_iter()
+                .filter_map(|item| match item {
+                    Lenient::Item(item) => Some(item),
+                    Lenient::Skip(_) => None,
+                })
+                .collect(),
+        ),
+        Some(LenientSeq::Skip(_)) | None => None,
+    })
+}
+
+/// Reads a JSON string, or `None` for any other shape, a bare number included.
+///
+/// For a string that is parsed as hex or is an encoded id (a bitmask, a colour, a tag UID): the
+/// decimal text of a number would read as different bits, which is worse than no value.
+pub(crate) fn deserialize_string_only<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    deserialize_lenient_opt(deserializer)
+}
+
 /// Reads a `T`, or `None` for any other shape.
 fn deserialize_lenient_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
