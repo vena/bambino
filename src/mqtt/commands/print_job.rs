@@ -23,6 +23,7 @@ use crate::ams::mapping::{AmsMapping2Entry, MaterialSource, flat_channel_id_for_
 use crate::ams::{
     AmsMappingResult, is_external_spool_safety_valid, is_external_spool_safety_valid_flat,
 };
+use crate::client::{PrinterFile, StorageKind};
 use crate::error::Error;
 use crate::ftps::project::{PlateFilaments, SlicedNozzle};
 use crate::models::PrinterModel;
@@ -356,6 +357,22 @@ pub enum JobFileLocation {
     /// (open-bamboo-networking capture on a P2S), and the dispatch URL bambuddy records for H2,
     /// P2S and X2D jobs sent there (`print_storage.py`). Not yet sent by bambino to a printer.
     InternalStorage,
+    /// A file the printer's file system listed through the file tunnel, on the given storage: `file://<absolute path>`.
+    ///
+    /// [`PrintJobConfig::for_file`] sets it, and `job_filename` then holds the listed absolute
+    /// path (`/media/usb0/x.3mf`, `/userdata/model/history/x.gcode.3mf`), so the url is
+    /// `file:///media/usb0/x.3mf`. BambuStudio's "Print" on a file in the device file system
+    /// (`MediaFilePanel.cpp`, an `F_MODEL` file) strips the leading `/` from the listed path and
+    /// runs `SelectMachineDialog` as `from_sdcard_view`; the network plugin rebuilds the url as
+    /// `file://` + `/` + that path (open-bamboo-networking `print_job_naming.cpp`
+    /// `build_file_url`, used by `Agent::run_sdcard_print_job`). That project's
+    /// `research/08.08-print-abi.md`, "URL schemes for model location", records
+    /// `file:///media/usb0/cache/<name>` captured on a secured X2D ("open exactly that file,
+    /// typical for Print from Device"), and bambuddy's `_capture_report_project_file`
+    /// (`bambu_mqtt.py`) saw an H2S screen start echo `file:///userdata/model/history/<name>.gcode.3mf`.
+    /// **Unverified on bambino's own hardware: no printer with the file tunnel was available.**
+    /// The storage decides which tunnel label `start_print`'s model lookup lists.
+    DevicePath(StorageKind),
 }
 
 /// Which printer model a job's `.3mf` was sliced for, as [`PrinterClient::start_print`](crate::client::PrinterClient::start_print) checks it.
@@ -407,6 +424,8 @@ pub enum SlicedFor {
 const INTERNAL_STORAGE_URL_PREFIX: &str = "brtc://emmc/";
 /// The `url` prefix of a job on the card.
 const CARD_URL_PREFIX: &str = "ftp://";
+/// The `url` prefix of a job at an absolute path in the printer's file system.
+const DEVICE_PATH_URL_PREFIX: &str = "file://";
 
 /// Structured configuration for submitting a print job [REF-MQTT-LIFECYCLE].
 ///
@@ -508,6 +527,8 @@ pub struct PrintJobConfig {
     /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) or override. The tunnel lookup
     /// is not verified on hardware (#637), nor is the FTPS read's timing (#717).
     pub sliced_for: SlicedFor,
+    /// Whether [`for_file`](Self::for_file) built the config, which sends only the file's base name as `file`.
+    pub(crate) from_listed_file: bool,
 }
 
 impl PrintJobConfig {
@@ -559,7 +580,37 @@ impl PrintJobConfig {
             pa_profile_shared_by_type: None,
             file_location: JobFileLocation::Card,
             sliced_for: SlicedFor::NotSupplied,
+            from_listed_file: false,
         }
+    }
+
+    /// Builds a job config for a file the printer listed, deriving where the printer finds it from the listing.
+    ///
+    /// Takes the defaults of [`new`](Self::new). The file's own address decides the rest:
+    ///
+    /// - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) sends
+    ///   `url: "ftp://<path without its leading />"`, so `/cache/x.3mf` is `ftp://cache/x.3mf` and
+    ///   `/x.3mf` is `ftp://x.3mf`; `job_filename` is that path.
+    /// - A file the file tunnel listed, on the card or internal storage, sends
+    ///   `url: "file://<listed path>"` ([`JobFileLocation::DevicePath`], unverified on hardware);
+    ///   `job_filename` is the listed absolute path.
+    ///
+    /// `file` is the base name in both cases, as BambuStudio sends it. `start_print`'s model
+    /// lookup finds the file by its listed address, not its name, so two files with one name in
+    /// different folders can't be mixed up.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for a file whose url the crate can't vouch for: one that isn't
+    /// a [`FileKind::Model`](crate::file_tunnel::FileKind::Model) listing, a card path that isn't
+    /// absolute, or a tunnel listing that gave no absolute `path`.
+    pub fn for_file(file: &PrinterFile, plate_gcode_path: &str) -> Result<Self, Error> {
+        let (job_filename, file_location) = file.job_target()?;
+        let mut config = Self::new(&job_filename, plate_gcode_path);
+        config.subtask_name = String::from(default_subtask_name(&file.name));
+        config.file_location = file_location;
+        config.from_listed_file = true;
+        Ok(config)
     }
 
     /// Sets the print queue task's label, replacing the one [`new`](Self::new) derived from the file name.
@@ -1021,6 +1072,21 @@ impl ProjectFileRequest {
             JobFileLocation::InternalStorage => {
                 format!("{INTERNAL_STORAGE_URL_PREFIX}{}", config.job_filename)
             }
+            JobFileLocation::DevicePath(_) => format!(
+                "{DEVICE_PATH_URL_PREFIX}/{}",
+                config.job_filename.trim_start_matches('/')
+            ),
+        };
+        let file = if config.from_listed_file {
+            String::from(
+                config
+                    .job_filename
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&config.job_filename),
+            )
+        } else {
+            config.job_filename.clone()
         };
 
         let quirks = model.quirks();
@@ -1133,7 +1199,7 @@ impl ProjectFileRequest {
                 profile_id: "0",
                 project_id: submission_id.clone(),
                 task_id: submission_id,
-                file: config.job_filename.clone(),
+                file,
                 url,
                 timelapse: config.timelapse,
                 bed_type: String::from(config.bed_type.as_wire()),

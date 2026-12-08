@@ -38,6 +38,7 @@ use crate::ftps::project::{
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
+use crate::mqtt::JobFileLocation;
 use crate::upload::UploadSource;
 
 use super::PrinterClient;
@@ -236,12 +237,52 @@ impl PrinterFile {
     /// Over FTPS it is the full card path, such as `/cache/job.3mf`. Over the file tunnel it is
     /// the `path` the printer listed (`/media/usb0/...`, `/userdata/model/...`), or the file's
     /// name when the printer gave none. It is for display and comparison; pass the `PrinterFile`
-    /// itself back to reach the file.
+    /// itself back to reach the file, or to [`PrintJobConfig::for_file`](crate::mqtt::PrintJobConfig::for_file) to print it.
     #[must_use]
     pub fn path(&self) -> &str {
         match &self.address {
             FileAddress::Ftps { path } => path,
             FileAddress::Tunnel { file } => file.path.as_deref().unwrap_or(&file.name),
+        }
+    }
+
+    /// The `job_filename` and location [`PrintJobConfig::for_file`](crate::mqtt::PrintJobConfig::for_file) gives a job for this file.
+    ///
+    /// A card path over FTPS is the path without its leading `/` (the card root the start
+    /// command's `ftp://<job_filename>` names); a tunnel listing is its absolute `path` on
+    /// [`JobFileLocation::DevicePath`]. Anything else is refused.
+    pub(crate) fn job_target(&self) -> Result<(String, JobFileLocation), Error> {
+        let refuse = |why: &str| {
+            Error::InvalidArgument(
+                format!(
+                    "{:?} can't be started: {why}, so the crate can't vouch for its url",
+                    self.name
+                )
+                .into(),
+            )
+        };
+        if self.kind != FileKind::Model {
+            return Err(refuse("it isn't a print file (.3mf) listing"));
+        }
+        match &self.address {
+            FileAddress::Ftps { path } => {
+                let relative = path
+                    .strip_prefix('/')
+                    .filter(|rest| !rest.is_empty() && !rest.ends_with('/'))
+                    .ok_or_else(|| refuse("its card path isn't an absolute file path"))?;
+                Ok((String::from(relative), JobFileLocation::Card))
+            }
+            FileAddress::Tunnel { file } => {
+                let path = file
+                    .path
+                    .as_deref()
+                    .filter(|p| p.starts_with('/') && !p.ends_with('/'))
+                    .ok_or_else(|| refuse("the printer listed it with no absolute path"))?;
+                Ok((
+                    String::from(path),
+                    JobFileLocation::DevicePath(self.storage),
+                ))
+            }
         }
     }
 
@@ -1571,6 +1612,90 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mqtt::PrintJobConfig;
+
+    fn tunnel_model(path: Option<&str>, storage: StorageKind) -> PrinterFile {
+        let file = TunnelFile {
+            name: String::from("x.gcode.3mf"),
+            path: path.map(String::from),
+            time: 0,
+            size: 1,
+            storage: None,
+        };
+        PrinterFile::from_tunnel(file, FileKind::Model, storage)
+    }
+
+    fn ftps_model(path: &str) -> PrinterFile {
+        PrinterFile::from_ftps_path(String::from(path), 1, FileTime::Unknown, FileKind::Model)
+    }
+
+    /// The start command `for_file` gives a file: its `file` and `url`.
+    fn start_of(file: &PrinterFile) -> (String, String) {
+        use crate::models::PrinterModel;
+        use crate::mqtt::{PrintJobConfig, ProjectFileRequest};
+        let config = PrintJobConfig::for_file(file, "Metadata/plate_1.gcode").unwrap();
+        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        (request.print.file, request.print.url)
+    }
+
+    #[test]
+    fn for_file_sends_the_card_path_without_its_leading_slash_over_ftps() {
+        let (file, url) = start_of(&ftps_model("/cache/x.3mf"));
+        assert_eq!(
+            (file.as_str(), url.as_str()),
+            ("x.3mf", "ftp://cache/x.3mf")
+        );
+        let (file, url) = start_of(&ftps_model("/x.3mf"));
+        assert_eq!((file.as_str(), url.as_str()), ("x.3mf", "ftp://x.3mf"));
+    }
+
+    #[test]
+    fn for_file_sends_a_tunnel_listed_path_as_a_file_url() {
+        let card = tunnel_model(Some("/media/usb0/cache/x.gcode.3mf"), StorageKind::External);
+        let (file, url) = start_of(&card);
+        assert_eq!(file, "x.gcode.3mf");
+        assert_eq!(url, "file:///media/usb0/cache/x.gcode.3mf");
+        let internal = tunnel_model(
+            Some("/userdata/model/history/x.gcode.3mf"),
+            StorageKind::Internal,
+        );
+        let (_, url) = start_of(&internal);
+        assert_eq!(url, "file:///userdata/model/history/x.gcode.3mf");
+        let config = PrintJobConfig::for_file(&internal, "p").unwrap();
+        assert_eq!(config.subtask_name, "x");
+        assert_eq!(
+            config.file_location,
+            JobFileLocation::DevicePath(StorageKind::Internal)
+        );
+    }
+
+    #[test]
+    fn for_file_refuses_what_it_cannot_vouch_for() {
+        let refused = |file: &PrinterFile| {
+            matches!(
+                PrintJobConfig::for_file(file, "p"),
+                Err(Error::InvalidArgument(_))
+            )
+        };
+        assert!(refused(&tunnel_model(None, StorageKind::External)));
+        assert!(refused(&tunnel_model(
+            Some("x.gcode.3mf"),
+            StorageKind::External
+        )));
+        assert!(refused(&tunnel_model(
+            Some("/media/usb0/"),
+            StorageKind::External
+        )));
+        assert!(refused(&ftps_model("x.3mf")));
+        assert!(refused(&ftps_model("/")));
+        let timelapse = PrinterFile::from_ftps_path(
+            String::from("/timelapse/a.mp4"),
+            1,
+            FileTime::Unknown,
+            FileKind::Timelapse,
+        );
+        assert!(refused(&timelapse));
+    }
 
     #[test]
     fn test_is_model_file() {

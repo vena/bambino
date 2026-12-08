@@ -798,3 +798,45 @@ async fn test_read_project_print_dialog_with_other_image_kinds() {
         }
     }
 }
+
+/// A `LIST` line for a card file called `x.3mf`.
+fn x_listing_line(size: usize) -> Vec<u8> {
+    format!("-rw-r--r--    1 1000     1000    {size:>8} Jun 17  2025 x.3mf\r\n").into_bytes()
+}
+
+#[tokio::test]
+async fn test_start_print_for_file_prints_the_cache_file_not_the_root_file_of_that_name() {
+    let file = three_mf(&slice_info(P1S_ID));
+    let (mqtt_stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let _pushall = read_publish_payload(&mut server).await;
+        publish_ready_report(&mut server, SERIAL).await;
+        read_publish_payload(&mut server).await
+    });
+    let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(mqtt_factory, &mut ftps);
+    client.poll_telemetry().await.expect("ready report");
+    // The listing leaves the session open, and the model lookup reads down the same one.
+    let session = ftps
+        .session(vec![
+            Step::List("/cache".into(), x_listing_line(file.len())),
+            Step::List("/".into(), x_listing_line(file.len())),
+            Step::RetrStopped("/cache/x.3mf".into(), file.clone()),
+        ])
+        .await;
+    let listing = client.list_files(FileKind::Model).await.expect("listing");
+    let paths: Vec<&str> = listing.files.iter().map(|f| f.path()).collect();
+    assert_eq!(paths, ["/cache/x.3mf", "/x.3mf"]);
+
+    let config = PrintJobConfig::for_file(&listing.files[0], "Metadata/plate_1.gcode")
+        .expect("for_file")
+        .external_spool();
+    client.start_print(&config).await.expect("start_print");
+
+    session.await.expect("session");
+    let json = broker.await.expect("broker");
+    assert_eq!(json["print"]["url"], "ftp://cache/x.3mf");
+    assert_eq!(json["print"]["file"], "x.3mf");
+    assert_eq!(json["print"]["subtask_name"], "x");
+}

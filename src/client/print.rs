@@ -5,6 +5,7 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use super::StorageKind;
 use super::files::{INTERNAL_STORAGE_LABEL, project_over_tunnel};
 use super::transfer_keepalive::NoHook;
 use super::{CommandHandle, PrinterClient};
@@ -74,10 +75,23 @@ fn check_mapping_choice(config: &PrintJobConfig) -> Result<(), Error> {
     Ok(())
 }
 
-/// Picks the listed file a job's `job_filename` names, matching its final path component.
+/// Picks the listed file a job's `job_filename` names.
 ///
-/// An error says why no single file matched: none is listed, or several share the name.
-fn find_listed_model(files: Vec<TunnelFile>, job_filename: &str) -> Result<TunnelFile, String> {
+/// A config built by [`PrintJobConfig::for_file`] holds the listed absolute path, which
+/// `by_path` matches against the listing's own `path`; any other config holds a name or a
+/// card path, matched by its final component. An error says why no single file matched: none
+/// is listed, or several share the name.
+fn find_listed_model(
+    files: Vec<TunnelFile>,
+    job_filename: &str,
+    by_path: bool,
+) -> Result<TunnelFile, String> {
+    if by_path {
+        return files
+            .into_iter()
+            .find(|f| f.path.as_deref() == Some(job_filename))
+            .ok_or_else(|| format!("{job_filename:?} is not in the printer's model listing"));
+    }
     let name = job_filename.rsplit('/').next().unwrap_or(job_filename);
     let mut matches = files.into_iter().filter(|f| f.name == name);
     let first = matches
@@ -749,8 +763,10 @@ where
         }
         // A printer that reports it doesn't serve these reads answers the member read with `2`,
         // so refuse now, before any tunnel traffic. Nothing reported: try, as before.
-        if config.file_location == JobFileLocation::InternalStorage
-            && self.capabilities().internal_model_read_support() == Support::Reported(false)
+        if matches!(
+            config.file_location,
+            JobFileLocation::InternalStorage | JobFileLocation::DevicePath(StorageKind::Internal)
+        ) && self.capabilities().internal_model_read_support() == Support::Reported(false)
         {
             return Err(Error::ModelMismatch(
                 format!(
@@ -781,6 +797,11 @@ where
         if config.file_location == JobFileLocation::InternalStorage {
             return Err(String::from(
                 "this printer has no file tunnel, and FTPS reaches only the card, not internal storage",
+            ));
+        }
+        if matches!(config.file_location, JobFileLocation::DevicePath(_)) {
+            return Err(String::from(
+                "the file was listed through the file tunnel, which this printer isn't set up to use, and FTPS can't open a tunnel path",
             ));
         }
         let path = format!("/{}", config.job_filename.trim_start_matches('/'));
@@ -863,9 +884,11 @@ where
         // Studio's file browser sends no storage for the External tab and the printer's label for
         // the Internal one (reference/08_file_service.md, `REQUEST_MEDIA_ABILITY`).
         let storage = match config.file_location {
-            JobFileLocation::Card => None,
-            JobFileLocation::InternalStorage => Some(INTERNAL_STORAGE_LABEL),
+            JobFileLocation::Card | JobFileLocation::DevicePath(StorageKind::External) => None,
+            JobFileLocation::InternalStorage
+            | JobFileLocation::DevicePath(StorageKind::Internal) => Some(INTERNAL_STORAGE_LABEL),
         };
+        let by_path = matches!(config.file_location, JobFileLocation::DevicePath(_));
         let mut tunnel = self
             .file_tunnel()
             .await
@@ -874,7 +897,7 @@ where
             .list_files(FileKind::Model, storage)
             .await
             .map_err(|e| format!("listing the models failed: {e}"))?;
-        let file = find_listed_model(files, &config.job_filename)?;
+        let file = find_listed_model(files, &config.job_filename, by_path)?;
         let read = project_over_tunnel(
             &mut tunnel,
             &file,
@@ -884,5 +907,42 @@ where
         )
         .await;
         sliced_for_of_read(read)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn listed(name: &str, path: &str) -> TunnelFile {
+        TunnelFile {
+            name: String::from(name),
+            path: Some(String::from(path)),
+            time: 0,
+            size: 1,
+            storage: None,
+        }
+    }
+
+    #[test]
+    fn find_listed_model_by_path_tells_same_named_files_apart() {
+        let files = || {
+            alloc_vec([
+                listed("x.gcode.3mf", "/media/usb0/x.gcode.3mf"),
+                listed("x.gcode.3mf", "/media/usb0/cache/x.gcode.3mf"),
+            ])
+        };
+        let picked = find_listed_model(files(), "/media/usb0/cache/x.gcode.3mf", true).unwrap();
+        assert_eq!(
+            picked.path.as_deref(),
+            Some("/media/usb0/cache/x.gcode.3mf")
+        );
+        assert!(find_listed_model(files(), "/media/usb0/none.3mf", true).is_err());
+        // A config from `new` holds a bare name, and two files of that name are ambiguous.
+        assert!(find_listed_model(files(), "x.gcode.3mf", false).is_err());
+    }
+
+    fn alloc_vec<const N: usize>(files: [TunnelFile; N]) -> Vec<TunnelFile> {
+        Vec::from(files)
     }
 }
