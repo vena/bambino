@@ -81,10 +81,8 @@ async fn example() -> Result<(), bambino::Error> {
 - [`ftps`](ftps/index.md) — Low-level implicit FTPS client for SD card file operations.
 - [`file_tunnel`](file_tunnel/index.md) — Low-level port-6000 file service on newer printers: internal storage and
   the running job's files.
-
-`mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
-directly skips its storage routing and model checks (safety limits, the sliced-for-model
-check).
+- [`upload`](upload/index.md) — [`UploadSource`](upload/index.md#uploadsource), the byte source an upload reads its file from a chunk
+  at a time, so a large `.3mf` can stream from an SD card instead of sitting in RAM.
 - [`discovery`](discovery/index.md) — SSDP-based printer discovery on the local network.
 - [`types`](client/types/index.md#types) — Telemetry schemas, version info, and shared data types.
 - [`models`](models/index.md) — Printer model identification from serial numbers.
@@ -94,6 +92,10 @@ check).
 - [`camera`](camera/index.md) — Camera streaming protocols (binary JPEG on port 6000, RTSPS on port 322).
 - [`diagnostics`](diagnostics/index.md) — HMS alert decoding and K-profile (Linear Advance) management.
 - [`error`](error/index.md#error) — The unified [`Error`](https://docs.rs/asn1_rs/latest/asn1_rs/error/enum.Error.html) type.
+
+`mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
+directly skips its storage routing and model checks (safety limits, the sliced-for-model
+check).
 
 ## Contents
 
