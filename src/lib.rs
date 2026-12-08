@@ -82,10 +82,8 @@
 //! - [`ftps`] — Low-level implicit FTPS client for SD card file operations.
 //! - [`file_tunnel`] — Low-level port-6000 file service on newer printers: internal storage and
 //!   the running job's files.
-//!
-//! `mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
-//! directly skips its storage routing and model checks (safety limits, the sliced-for-model
-//! check).
+//! - [`upload`] — [`upload::UploadSource`], the byte source an upload reads its file from a chunk
+//!   at a time, so a large `.3mf` can stream from an SD card instead of sitting in RAM.
 //! - [`discovery`] — SSDP-based printer discovery on the local network.
 //! - [`types`] — Telemetry schemas, version info, and shared data types.
 //! - [`models`] — Printer model identification from serial numbers.
@@ -95,6 +93,10 @@
 //! - [`camera`] — Camera streaming protocols (binary JPEG on port 6000, RTSPS on port 322).
 //! - [`diagnostics`] — HMS alert decoding and K-profile (Linear Advance) management.
 //! - [`error`] — The unified [`Error`] type.
+//!
+//! `mqtt`, `ftps` and `file_tunnel` are building blocks below `PrinterClient`: calling them
+//! directly skips its storage routing and model checks (safety limits, the sliced-for-model
+//! check).
 
 // Not gated on `not(feature = "std")`: `alloc::` paths need this declaration in edition 2018+
 // whether or not `std` is present, and `io/embassy.rs` names `alloc::ffi::CString` directly.
