@@ -1317,12 +1317,20 @@ where
         let Some((parent, name)) = split_parent(path) else {
             return Err(refused);
         };
-        match self.list_directory(parent, NAMES_ONLY_LISTING_CLOCK).await {
-            Ok(entries) if !entries.iter().any(|entry| entry.name == name) => {
+        // Streamed, not `list_directory`: that one stops at `FTP_MAX_LISTING_ENTRIES`, so an
+        // entry past the cap would read as absent and a refused removal as already done.
+        let mut listed = false;
+        let result = self
+            .list_directory_each(parent, NAMES_ONLY_LISTING_CLOCK, |entry| {
+                listed |= entry.name == name;
+            })
+            .await;
+        match result {
+            Ok(()) if !listed => {
                 log::debug!("FTPS {verb} got 550 and {path:?} is not listed: already absent");
                 Ok(())
             }
-            Ok(_) => Err(refused),
+            Ok(()) => Err(refused),
             // A transport failure poisoned the client: surface it, not a 550 that reads as a
             // still-usable session (`.claude/rules/ftps-poisoning.md`).
             Err(e) if self.poisoned => Err(e),

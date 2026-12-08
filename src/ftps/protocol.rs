@@ -430,24 +430,23 @@ pub(crate) fn parse_pasv_port(text: &str) -> Result<u16, Error> {
 
     let p1 = parts
         .next()
-        .and_then(|p| p.parse::<u16>().ok())
+        .and_then(|p| p.parse::<u8>().ok())
         .ok_or(Error::ProtocolViolation(
             "Failed to parse PORT_1 in PASV".into(),
         ))?;
     let p2 = parts
         .next()
-        .and_then(|p| p.parse::<u16>().ok())
+        .and_then(|p| p.parse::<u8>().ok())
         .ok_or(Error::ProtocolViolation(
             "Failed to parse PORT_2 in PASV".into(),
         ))?;
 
-    let port = (p1 as u32) * (FTPS_PASV_PORT_MULTIPLIER as u32) + (p2 as u32);
-    if port > u16::MAX as u32 {
-        return Err(Error::ProtocolViolation(
-            "PASV port value out of range".into(),
-        ));
+    // Each component is one byte (RFC 959), so the product fits `u16` without overflow.
+    let port = u16::from(p1) * FTPS_PASV_PORT_MULTIPLIER + u16::from(p2);
+    if port == 0 {
+        return Err(Error::ProtocolViolation("PASV port value is zero".into()));
     }
-    Ok(port as u16)
+    Ok(port)
 }
 
 /// Rejects control characters in a path or filename, whichever direction it came from.

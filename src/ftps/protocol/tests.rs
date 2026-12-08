@@ -399,9 +399,29 @@ fn test_valid_pasv_response() {
 }
 
 #[test]
-fn test_pasv_port_zero() {
+fn test_pasv_low_port() {
     let port = parse_pasv_port("Entering Passive Mode (127,0,0,1,0,21).").expect("valid PASV");
     assert_eq!(port, 21);
+}
+
+#[test]
+fn test_pasv_port_zero() {
+    let result = parse_pasv_port("Entering Passive Mode (127,0,0,1,0,0).");
+    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
+}
+
+#[test]
+fn test_pasv_component_over_255_rejected() {
+    // `0,300` and `1,300` used to sum to a valid port (300, 556); each component is one byte.
+    for text in [
+        "Entering Passive Mode (127,0,0,1,0,300).",
+        "Entering Passive Mode (127,0,0,1,1,300).",
+    ] {
+        assert!(matches!(
+            parse_pasv_port(text),
+            Err(Error::ProtocolViolation(_))
+        ));
+    }
 }
 
 #[test]

@@ -86,6 +86,42 @@ fn test_parse_missing_plate_is_an_argument_error() {
 }
 
 #[test]
+fn test_self_closing_plate_opens_nothing() {
+    // A `<plate/>` has no closing tag. Tags after it, outside any plate, must not attach to
+    // it: here a non-numeric index and an id-less filament would each be a hard error if they
+    // were read as plate content.
+    let xml = r##"<config>
+        <plate><metadata key="index" value="1"/>
+          <filament id="1" type="PLA" color="#FFFFFF"/></plate>
+        <plate/>
+        <metadata key="index" value="x"/>
+        <filament type="PETG" color="#000000"/>
+    </config>"##;
+    let plate = parse_slice_info(xml, 1).expect("plate 1");
+    assert_eq!(plate.plate, 1);
+    assert_eq!(plate.filaments.len(), 1);
+    assert_eq!(plate.filaments[0].filament_type, "PLA");
+}
+
+#[test]
+fn test_self_closing_plate_between_plates_is_harmless() {
+    let xml = r##"<config>
+        <plate><metadata key="index" value="1"/>
+          <filament id="1" type="PLA" color="#FFFFFF"/></plate>
+        <plate />
+        <plate><metadata key="index" value="2"/>
+          <filament id="2" type="PETG" color="#000000"/></plate>
+    </config>"##;
+    assert_eq!(
+        parse_slice_info(xml, 1).expect("plate 1").filaments.len(),
+        1
+    );
+    let two = parse_slice_info(xml, 2).expect("plate 2");
+    assert_eq!(two.plate, 2);
+    assert_eq!(two.filaments[0].id, 2);
+}
+
+#[test]
 fn test_parse_without_filament_maps_has_none() {
     let xml = r##"<config><plate><metadata key="index" value="1"/>
         <metadata key="filament_maps" value=""/>

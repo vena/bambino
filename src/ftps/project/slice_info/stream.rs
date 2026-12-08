@@ -1049,7 +1049,6 @@ fn descriptor_at(
     None
 }
 
-/// Extends a CRC-32, as `crc32` returns it, over more bytes.
 /// What limits a kept member: the arena's room, and the member's own cap.
 struct Room {
     /// Bytes of the arena not yet taken by kept members.

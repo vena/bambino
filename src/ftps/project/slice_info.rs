@@ -507,13 +507,16 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
             }
             continue;
         }
+        let self_closing = tag.ends_with('/');
         let tag = tag.strip_suffix('/').unwrap_or(tag);
         let name_end = tag
             .find(|c: char| c.is_ascii_whitespace())
             .unwrap_or(tag.len());
         let (name, attrs) = tag.split_at(name_end);
         match name {
-            "plate" => {
+            // A `<plate/>` has no body and no closing tag, so opening one would attach the
+            // tags after it to a plate that never closes.
+            "plate" if !self_closing => {
                 in_plate = true;
                 current = empty_plate();
                 hints.clear();
