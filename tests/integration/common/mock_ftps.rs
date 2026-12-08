@@ -1007,6 +1007,8 @@ pub enum Step {
     /// Accepts `STOR path` and reads the data channel until the client closes it, answering
     /// nothing more: the client gave up mid-transfer, so no `226` is owed.
     StorAbandoned(String),
+    /// Answers `STOR path` with this reply (for example `553`), opening no transfer.
+    StorRefused(String, String),
 }
 
 impl Step {
@@ -1079,6 +1081,14 @@ pub async fn run_script(
                 let mut sink = Vec::new();
                 let _ = server_data.read_to_end(&mut sink).await;
                 return;
+            }
+            Step::StorRefused(path, reply) => {
+                let _server_data = ctl.pasv().await;
+                ctl.expect(
+                    &format!("STOR {path}\r\n"),
+                    format!("{reply}\r\n").as_bytes(),
+                )
+                .await;
             }
             Step::Stor(path, len) => {
                 let mut server_data = ctl.pasv().await;

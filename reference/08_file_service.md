@@ -205,9 +205,11 @@ Not exercised on the H2C: `result 19` on re-upload, uploads over 255 KiB, the `-
 **Failed or cancelled uploads** (checked 2026-12-08, GitHub issue #766; FTPS side in [REF-FTPS-PARTIAL-UPLOAD]):
 
 - **No rename request.** The `cmdtype` set in `PrinterFileSystem.h` has none. `FILE_RENAME_ERR` (24) and `MD5_COMPARE_ERR` (23) appear only as result codes, in `PrinterFileSystem` and `SendToPrinterDialog`'s shared result enum. That fits a printer that writes an upload aside, checks the MD5 and renames it into place, but no source shows it: inferred, unverified.
-- **Cancel.** OBN (`src/tunnel_upload.cpp` `run_chunked_upload`, `897716a`) stops sending chunks and returns; it sends neither `FILE_DEL` nor `TASK_CANCEL`. Studio's cancel (`FileTransferJob::cancel` → `ft_job_cancel`) is inside the closed plugin.
+- **Cancel and failure: nobody cleans up.** OBN (`09e98c8`) stops sending chunks and returns: `run_chunked_upload` (`src/tunnel_upload.cpp`) answers `cancelled` between chunks, and `run_upload_job` (`src/abi_ft.cpp`) reports `FT_ECANCELLED`, or `FT_EIO` with the printer's result for any other failure. Nothing in its `src/` sends `TASK_CANCEL`, and its `FILE_DEL` builder (`build_file_delete_abi`, `src/tunnel_local.cpp`) has no caller; only its `tools/` proxies delete, on an FTP client's request. BambuStudio's own layer (`SendToPrinterDialog` in `src/slic3r/GUI/SendToPrinter.cpp`, `23a33758`) cancels the job on its timeout and when the dialog closes, and `UploadFileRessultCallback` only shows the error and drops the job: no delete, no listing. What the closed plugin does under `ft_job_cancel` (`FileTransferJob::cancel`) is unknown.
 - **Resume.** OBN honours a non-zero init `reply.offset`: it hashes the file's first `offset` bytes and sends from there. Every observed init answered `offset` 0, and no source records what the printer keeps from an interrupted upload, whether a later init for the same name resumes it, or whether a partial upload is visible in `LIST_INFO`.
 - **Delete.** `FILE_DEL` above is the only removal request. OBN advises against sending it before an upload.
+
+bambino follows them: `upload_file` never deletes, and reports a failure after the printer accepted the upload as `Error::UploadIncomplete` (§8.6).
 
 #### `FILE_DEL` (3)
 

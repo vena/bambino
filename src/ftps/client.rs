@@ -635,6 +635,16 @@ where
         verb: &'static str,
         path: &str,
     ) -> Result<DataChannel<RawIO, Tls::Stream>, Error> {
+        self.open_transfer_noting(verb, path, &mut false).await
+    }
+
+    /// [`open_transfer`](Self::open_transfer) that sets `accepted` once the server answered the command with `150`/`125`.
+    async fn open_transfer_noting(
+        &mut self,
+        verb: &'static str,
+        path: &str,
+        accepted: &mut bool,
+    ) -> Result<DataChannel<RawIO, Tls::Stream>, Error> {
         self.check_poisoned()?;
         // Validated before PASV as well as inside `command`, so a bad path never opens a data
         // connection.
@@ -644,6 +654,7 @@ where
         let raw_data_socket = self.data_factory.dial(&self.ip, port).await?;
         let reply = self.command(verb, Some(path)).await?;
         expect_reply(verb, reply, &[FTP_TRANSFER_OPENING, FTP_TRANSFER_STARTING])?;
+        *accepted = true;
 
         // From here on, the server has committed to sending a final reply once the data
         // transfer concludes. Any error before that reply is read off the control channel
@@ -904,7 +915,8 @@ where
     /// 3. Unconditionally verify the uploaded size via the `SIZE` command on both a `226` and a
     ///    transient `426` reply — this guards against silent SD card write truncation on every
     ///    model, not only the P2S/X2D TLS 1.3 close race [REF-FTPS-CONN]. A size mismatch is
-    ///    [`Error::DiskWriteFailure`]; a final reply other than `226`/`426` is [`Error::FtpReply`].
+    ///    [`Error::DiskWriteFailure`]; a final reply other than `226`/`426` is [`Error::FtpReply`];
+    ///    both arrive wrapped in [`Error::UploadIncomplete`] (below).
     ///
     /// A source larger than [`MAX_TRANSFER_BYTES`](crate::ftps::MAX_TRANSFER_BYTES) is refused
     /// with [`Error::InvalidArgument`] before anything is sent: `download_file` would refuse to
@@ -914,6 +926,11 @@ where
     /// [`len`](UploadSource::len), or returns more than asked for fails the upload mid-transfer,
     /// with the data channel half written and the final reply still owed. The client is poisoned,
     /// and `PrinterClient::ftps()` reconnects.
+    ///
+    /// **Nothing is deleted after a failure.** Any error after the printer answered `STOR` with
+    /// `150` is [`Error::UploadIncomplete`] wrapping the cause: a file may remain at
+    /// `remote_path`, and an earlier file there is gone. An error before that (the size limit,
+    /// `PASV`, a refused `STOR`) is returned as it is, and the card is unchanged.
     ///
     /// The source is read into one heap buffer of `FTPS_UPLOAD_CHUNK_SIZE` bytes (64 KiB).
     pub async fn upload_from(
@@ -933,8 +950,26 @@ where
     pub(crate) async fn upload_from_with(
         &mut self,
         remote_path: &str,
+        source: impl UploadSource,
+        hook: &mut impl TransferHook,
+    ) -> Result<(), Error> {
+        let mut accepted = false;
+        match self
+            .upload_accepting(remote_path, source, hook, &mut accepted)
+            .await
+        {
+            Err(cause) if accepted => Err(Error::upload_incomplete(remote_path, true, cause)),
+            result => result,
+        }
+    }
+
+    /// The upload behind [`upload_from_with`](Self::upload_from_with), setting `accepted` once the printer answered `STOR`.
+    async fn upload_accepting(
+        &mut self,
+        remote_path: &str,
         mut source: impl UploadSource,
         hook: &mut impl TransferHook,
+        accepted: &mut bool,
     ) -> Result<(), Error> {
         let total = source.len();
         if total > FTPS_MAX_TRANSFER_BYTES as u64 {
@@ -945,7 +980,9 @@ where
                 .into(),
             ));
         }
-        let mut data_channel = self.open_transfer("STOR", remote_path).await?;
+        let mut data_channel = self
+            .open_transfer_noting("STOR", remote_path, accepted)
+            .await?;
 
         // One `write_all` per chunk, each with its own fresh write deadline.
         let mut buf = vec![0u8; FTPS_UPLOAD_CHUNK_SIZE];

@@ -834,6 +834,13 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// back without reading between them: open-bamboo-networking found that a P2S answers a
     /// per-chunk read with `-9203`.
     ///
+    /// **Nothing is deleted after a failure**, as neither BambuStudio's send dialog nor
+    /// open-bamboo-networking does (`reference/08_file_service.md` §8.4 `FILE_UPLOAD`). Any error
+    /// after the init was answered `CONTINUE` or `FILE_EXIST` is [`Error::UploadIncomplete`]
+    /// wrapping the cause: the printer may hold part of the file under `name`, and with
+    /// `FILE_EXIST` the earlier file may be gone. An error before that is returned as it is, and
+    /// storage is unchanged.
+    ///
     /// **Not yet run against a printer.** The pipelining rests on open-bamboo-networking's P2S
     /// captures alone. Which print URL finds a file uploaded to a storage other than `emmc`
     /// (`udisk`) is also unchecked.
@@ -859,8 +866,31 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         timer: &T,
         storage: &str,
         name: &str,
+        source: impl UploadSource,
+        hook: &mut impl TransferHook,
+    ) -> Result<(), Error> {
+        let mut accepted = None;
+        match self
+            .upload_accepting(timer, storage, name, source, hook, &mut accepted)
+            .await
+        {
+            Err(cause) => match accepted {
+                Some(existed) => Err(Error::upload_incomplete(name, existed, cause)),
+                None => Err(cause),
+            },
+            Ok(()) => Ok(()),
+        }
+    }
+
+    /// The upload behind [`upload_with`](Self::upload_with), setting `accepted` once the init is answered: `Some(true)` for `FILE_EXIST`.
+    async fn upload_accepting<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        storage: &str,
+        name: &str,
         mut source: impl UploadSource,
         hook: &mut impl TransferHook,
+        accepted: &mut Option<bool>,
     ) -> Result<(), Error> {
         self.check_poisoned()?;
         if storage.is_empty() || name.is_empty() {
@@ -898,7 +928,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         };
         // Anything but CONTINUE or FILE_EXIST ends the request before a chunk is sent.
         match env.result {
-            Some(result::CONTINUE | result::FILE_EXIST) => {}
+            Some(result::CONTINUE) => *accepted = Some(false),
+            Some(result::FILE_EXIST) => *accepted = Some(true),
             Some(result::SUCCESS) => {
                 return Err(Error::ProtocolViolation(
                     "file tunnel FILE_UPLOAD init finished without asking for data".into(),
@@ -2070,16 +2101,64 @@ mod tests {
             reply(r#"{"cmdtype":4096,"result":0,"sequence":2,"reply":{"tasks":[1]}}"#),
         ])
         .await;
-        assert!(matches!(
-            client
-                .upload(&DummyTimer, "emmc", "a.3mf", &b"data"[..])
-                .await,
-            Err(Error::ProtocolViolation(_))
-        ));
+        // The printer accepted a new name (`CONTINUE`), so a file may remain, but none was replaced.
+        let err = client
+            .upload(&DummyTimer, "emmc", "a.3mf", &b"data"[..])
+            .await
+            .unwrap_err();
+        match &err {
+            Error::UploadIncomplete {
+                path,
+                may_have_replaced: false,
+                cause,
+            } if path == "a.3mf" => {
+                assert!(matches!(**cause, Error::ProtocolViolation(_)), "{cause:?}")
+            }
+            other => panic!("expected UploadIncomplete for a new name, got {other:?}"),
+        }
         let sent = written_frames(client.stream());
         assert_eq!(
             core::str::from_utf8(&sent[3].1).unwrap(),
             r#"{"mtype":12289,"cmdtype":4096,"sequence":2,"req":{"tasks":[1]}}"#
+        );
+        // Neither TASK_CANCEL's frames nor anything after it is a FILE_DEL: nothing is deleted.
+        assert_eq!(sent.len(), 4, "init, cancel and nothing else: {sent:?}");
+        assert!(!client.is_poisoned());
+    }
+
+    #[tokio::test]
+    async fn failed_upload_over_an_existing_name_may_have_replaced_it() {
+        let mut client = connected(&[
+            reply(
+                r#"{"cmdtype":5,"result":19,"sequence":1,"reply":{"chunk_size":255,"offset":0}}"#,
+            ),
+            reply(r#"{"cmdtype":5,"result":23,"sequence":1}"#),
+        ])
+        .await;
+        let err = client
+            .upload(&DummyTimer, "emmc", "a.3mf", &b"data"[..])
+            .await
+            .unwrap_err();
+        match &err {
+            Error::UploadIncomplete {
+                may_have_replaced: true,
+                cause,
+                ..
+            } => assert!(
+                matches!(**cause, Error::TunnelReply { result: 23, .. }),
+                "{cause:?}"
+            ),
+            other => panic!("expected UploadIncomplete over FILE_EXIST, got {other:?}"),
+        }
+        assert!(matches!(err.upload_cause(), Error::TunnelReply { .. }));
+        // Handshake (two frames), init, the one chunk, and no FILE_DEL after the failure.
+        let sent = written_frames(client.stream());
+        assert_eq!(sent.len(), 4, "{sent:?}");
+        assert!(
+            !sent
+                .iter()
+                .any(|(_, payload)| payload.windows(11).any(|w| w == br#""cmdtype":3"#)),
+            "no FILE_DEL"
         );
         assert!(!client.is_poisoned());
     }

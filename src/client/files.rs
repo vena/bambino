@@ -830,10 +830,11 @@ where
     /// Closes the file tunnel session when `result` is an error that may have left it unusable.
     ///
     /// A [`Error::TunnelReply`] is a refusal the printer sent in full and leaves the session
-    /// working; any other error is taken as poisoned, and the next tunnel call redials.
+    /// working, also as an [`Error::UploadIncomplete`]'s cause; any other error is taken as
+    /// poisoned, and the next tunnel call redials.
     pub(super) async fn settle_file_tunnel<R>(&mut self, result: &Result<R, Error>) {
         if let Err(e) = result
-            && !matches!(e, Error::TunnelReply { .. })
+            && !matches!(e.upload_cause(), Error::TunnelReply { .. })
         {
             self.disconnect_file_tunnel().await;
         }
@@ -958,6 +959,15 @@ where
     /// [`list_files`](Self::list_files)`(FileKind::Model)` lists. A name that fails is
     /// [`Error::InvalidArgument`], with nothing sent. The file is overwritten if it exists.
     ///
+    /// **Nothing is ever deleted after a failure**, on either storage, as no upstream client
+    /// does outside its own cancel (`reference/02_ftps.md` [REF-FTPS-PARTIAL-UPLOAD], #766). A
+    /// failure after the printer accepted the upload is [`Error::UploadIncomplete`]: a file may
+    /// remain under `name` (partial, or even complete when the final reply was lost), and
+    /// `may_have_replaced` says whether an earlier file of that name may be gone. A cancel, by
+    /// returning an error from [`UploadSource::read_at`], is one of these. To remove what is
+    /// left, list the storage and call [`delete_file`](Self::delete_file). A failure before
+    /// the printer accepted the upload is returned unwrapped, and its storage is unchanged.
+    ///
     /// To print it, build a
     /// [`PrintJobConfig`](crate::mqtt::PrintJobConfig) whose `job_filename` is `file.name`
     /// (`PrintJobConfig::new`'s first argument; a card-root file is its bare name) and call
@@ -979,7 +989,8 @@ where
     /// external storage without FTPS and for internal storage without a file tunnel to use
     /// (above), and whatever [`FtpsClient::upload_from`] (external) or
     /// [`FileTunnelClient::upload`](crate::file_tunnel::FileTunnelClient::upload) (internal)
-    /// returns, and the tunnel's connect error.
+    /// returns (wrapped in [`Error::UploadIncomplete`] once the printer accepted the upload;
+    /// [`Error::upload_cause`] unwraps it), and the tunnel's connect error.
     ///
     /// [`Error::ModelMismatch`] under [`ModelCheck::Enforce`] when the file's `printer_model_id`
     /// isn't one this printer accepts

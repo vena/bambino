@@ -1007,8 +1007,8 @@ async fn test_ftps_upload_size_mismatch_returns_disk_failure() {
 
     let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
     assert!(
-        matches!(result, Err(bambino::error::Error::DiskWriteFailure)),
-        "Expected DiskWriteFailure on SIZE mismatch, got {:?}",
+        matches!(&result, Err(e @ Error::UploadIncomplete { .. }) if matches!(e.upload_cause(), Error::DiskWriteFailure)),
+        "Expected UploadIncomplete(DiskWriteFailure) on SIZE mismatch, got {:?}",
         result
     );
 
@@ -1057,7 +1057,8 @@ async fn test_ftps_upload_data_failure_keeps_its_error_kind() {
 
         let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
         assert!(
-            matches!(&result, Err(Error::Network(e)) if *e == expected),
+            matches!(&result, Err(e @ Error::UploadIncomplete { .. })
+                if matches!(e.upload_cause(), Error::Network(s) if *s == expected)),
             "write {write_error:?}, flush {flush_error:?}: {result:?}"
         );
 
@@ -1548,8 +1549,14 @@ async fn test_ftps_upload_from_a_source_ending_early_poisons_the_client() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let result = client.upload_from("/model/job.3mf", source).await;
-    match result {
-        Err(Error::InvalidArgument(msg)) => {
+    // The printer answered STOR, so the error says a file may remain.
+    let err = result.expect_err("a short source fails");
+    assert!(
+        matches!(&err, Error::UploadIncomplete { path, may_have_replaced: true, .. } if path == "/model/job.3mf"),
+        "{err:?}"
+    );
+    match err.upload_cause() {
+        Error::InvalidArgument(msg) => {
             assert!(msg.contains("offset 100"), "names the offset: {msg}")
         }
         other => panic!("expected InvalidArgument, got {other:?}"),
@@ -1579,6 +1586,64 @@ async fn test_ftps_upload_from_over_the_limit_sends_nothing() {
         "{result:?}"
     );
     assert!(!client.is_poisoned());
+    client.disconnect().await;
+    server_handle.await.expect("Mock server panicked");
+}
+
+/// A `STOR` the printer refuses never opened the file, so the error is not wrapped and the
+/// session stays usable (#766).
+#[tokio::test]
+async fn test_ftps_upload_refused_stor_is_returned_unwrapped() {
+    let (client_control, server_control, data_container, factory) = setup();
+    let server_handle = tokio::spawn(mock_ftps::run_script(
+        server_control,
+        data_container.clone(),
+        vec![mock_ftps::Step::StorRefused(
+            "/model/job.3mf".into(),
+            "553 Could not create file.".into(),
+        )],
+    ));
+    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
+
+    let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
+    assert!(
+        matches!(&result, Err(Error::FtpReply { code: 553, .. })),
+        "{result:?}"
+    );
+    assert!(!client.is_poisoned());
+    client.disconnect().await;
+    server_handle.await.expect("Mock server panicked");
+}
+
+/// A failure after `STOR` was accepted, on a session that survives it, sends no `DELE`: the next
+/// command the server sees is the caller's own (#766).
+#[tokio::test]
+async fn test_ftps_upload_failure_deletes_nothing() {
+    let (client_control, server_control, data_container, factory) = setup();
+    let server_handle = tokio::spawn(mock_ftps::run_script(
+        server_control,
+        data_container.clone(),
+        vec![
+            mock_ftps::Step::Stor("/model/job.3mf".into(), 9),
+            mock_ftps::Step::expect("SIZE /model/job.3mf", "213 4"),
+            // A DELE here would fail the script.
+            mock_ftps::Step::expect("SIZE /model/job.3mf", "213 4"),
+        ],
+    ));
+    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
+
+    let err = client
+        .upload_file("/model/job.3mf", b"TEST_DATA")
+        .await
+        .expect_err("a short SIZE fails the upload");
+    assert!(
+        matches!(&err, Error::UploadIncomplete { path, may_have_replaced: true, .. } if path == "/model/job.3mf"),
+        "{err:?}"
+    );
+    assert!(matches!(err.upload_cause(), Error::DiskWriteFailure));
+    assert!(err.to_string().contains("may remain"), "{err}");
+    assert!(!client.is_poisoned());
+    assert_eq!(client.get_file_size("/model/job.3mf").await.unwrap(), 4);
     client.disconnect().await;
     server_handle.await.expect("Mock server panicked");
 }

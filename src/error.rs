@@ -11,12 +11,12 @@
 use std::borrow::Cow;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
-use alloc::borrow::Cow;
+use alloc::{borrow::Cow, boxed::Box, string::String};
 
 /// Unified error type for the `bambino` crate.
 ///
 /// This enum wraps all protocol, serialization, and transport-level failures. `Network` and
-/// `TimerFailure` return the wrapped I/O error from `source()`.
+/// `TimerFailure` return the wrapped I/O error from `source()`, and `UploadIncomplete` its cause.
 #[derive(Debug, Clone)]
 pub enum Error {
     /// Encapsulates direct socket-level failures on TCP, UDP, or TLS streams.
@@ -122,6 +122,51 @@ pub enum Error {
     /// the last `poll_telemetry()`. A caller that has not polled recently can be refused on a
     /// stale reading; poll and retry rather than treating it as final.
     InvalidState(Cow<'static, str>),
+
+    /// An upload failed after the printer accepted it, so a file may remain under `path`.
+    ///
+    /// Over FTPS the printer accepted it by answering `STOR` with `150`; over the file tunnel, by
+    /// answering the init with `CONTINUE` or `FILE_EXIST`. What the printer holds under `path`
+    /// afterwards is unknown: nothing, part of the file, or all of it (a final reply that never
+    /// came may hide a complete write). bambino never deletes it, as no upstream client does
+    /// outside its own cancel (`reference/02_ftps.md` [REF-FTPS-PARTIAL-UPLOAD]); remove it with
+    /// [`PrinterClient::delete_file`](crate::client::PrinterClient::delete_file) if wanted. A
+    /// failure before the printer accepted the upload is returned unwrapped, and the printer's
+    /// storage is unchanged.
+    ///
+    /// [`upload_cause`](Error::upload_cause) returns `cause` for matching on what went wrong.
+    UploadIncomplete {
+        /// The name the upload wrote to: the FTPS path (`/<name>`), or the bare name on the tunnel.
+        path: String,
+        /// Whether an earlier file of the same name may be gone.
+        ///
+        /// Always `true` over FTPS: the printer's server truncates the target when it answers
+        /// `STOR` (vsFTPd behaviour, inferred, not observed on a printer). Over the tunnel `true`
+        /// only when the init answered `FILE_EXIST`, meaning a file of that name existed; when
+        /// it was replaced is unknown.
+        may_have_replaced: bool,
+        /// The error that ended the upload.
+        cause: Box<Error>,
+    },
+}
+
+impl Error {
+    /// Returns the error that ended an upload: `cause` for an [`Error::UploadIncomplete`], else `self`.
+    pub fn upload_cause(&self) -> &Error {
+        match self {
+            Error::UploadIncomplete { cause, .. } => cause,
+            other => other,
+        }
+    }
+
+    /// Wraps a failure after the printer accepted an upload of `path` in [`Error::UploadIncomplete`].
+    pub(crate) fn upload_incomplete(path: &str, may_have_replaced: bool, cause: Error) -> Self {
+        Error::UploadIncomplete {
+            path: String::from(path),
+            may_have_replaced,
+            cause: Box::new(cause),
+        }
+    }
 }
 
 impl From<crate::io::SocketError> for Error {
@@ -176,6 +221,19 @@ impl core::fmt::Display for Error {
             }
             Error::InvalidArgument(s) => write!(f, "Invalid argument: {s}"),
             Error::InvalidState(s) => write!(f, "Invalid printer state: {s}"),
+            Error::UploadIncomplete {
+                path,
+                may_have_replaced,
+                cause,
+            } => {
+                write!(f, "Upload to {path} failed after the printer accepted it; ")?;
+                if *may_have_replaced {
+                    f.write_str("a partial file may remain there and an earlier file of that name may be gone")?;
+                } else {
+                    f.write_str("a partial file may remain there")?;
+                }
+                write!(f, ": {cause}")
+            }
         }
     }
 }
@@ -185,6 +243,7 @@ impl core::error::Error for Error {
         match self {
             Error::Network(e) => Some(e),
             Error::TimerFailure(e) => Some(e),
+            Error::UploadIncomplete { cause, .. } => Some(cause.as_ref()),
             _ => None,
         }
     }
