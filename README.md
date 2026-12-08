@@ -1,6 +1,6 @@
 # bambino
 
-Async Rust library for talking to Bambu Lab 3D printers over your local network. No Bambu Cloud, just direct MQTT, FTPS, and camera access from one codebase that compiles to desktop, ESP32 (ESP-IDF), and bare-metal (Embassy) targets.
+Async Rust library for talking to Bambu Lab 3D printers over your local network. No Bambu Cloud, just direct MQTT, FTPS, file tunnel and camera access from one codebase that compiles to desktop, ESP32 (ESP-IDF), and bare-metal (Embassy) targets.
 
 This project is still in development. The API may radically change from commit to commit.
 
@@ -15,19 +15,19 @@ Huge shout-out to the projects in [Acknowledgements](#acknowledgements), without
 - **Discovery**: find printers on your LAN via SSDP (ports 2021/1990)
 - **MQTT control**: connect to the printer's local broker (port 8883), send commands, receive telemetry
 - **File transfer**: implicit FTPS (port 990) for listing, uploading, downloading, and managing files on the SD card
-- **Internal storage**: the port-6000 file tunnel newer printers (X1, X2D, P2S, H2 series) serve, for listing and downloading files FTPS can't see and reading the running job's files without knowing where the job is stored
-- **Camera**: binary JPEG streaming client (port 6000, A1/P1 series, A2L); RTSPS helpers for proxy integration and timestamp correction (port 322, X1/X2/H2/P2S series)
+- **Internal storage**: the port-6000 file tunnel newer printers (X1, X2D, H2, H3C, P2S, P3C) serve, for listing, uploading, downloading and deleting files on internal storage as well as the SD card, and reading the running job's files without knowing where the job is stored
+- **Camera**: binary JPEG streaming client (port 6000, A1/P1 series, A2L); RTSPS helpers for proxy integration and timestamp correction (port 322, X1/X2D/H2/H3C/P2S/P3C)
 - **Model quirks**: per-model differences handled polymorphically: FTPS TLS requirements, fan step resolution, Z-axis homing safety, door sensors, camera protocols, nozzle counts (single/IDEX/tool changer), temperature limits, and chamber heater capabilities
 
 ## Two levels of API
 
-`PrinterClient` is the high-level interface; it wraps MQTT (and optionally FTPS, the JPEG "chamber image" camera, and the file tunnel) with model-aware safety checks: temperature clamping to hardware limits in the typed setters, raw G-code rejected when it homes unsafely or targets a heater past its limit, chamber heater capability guards, fan routing to the right controller, and automatic K-profile priming. Most users should start here.
+`PrinterClient` is the high-level interface and the entry point for every channel: it wraps MQTT (and optionally FTPS, the JPEG "chamber image" camera, and the file tunnel), routes each file call to the file tunnel or FTPS by printer and storage, and applies model-aware safety checks: temperature clamping to hardware limits in the typed setters, raw G-code rejected when it homes unsafely or targets a heater past its limit, chamber heater capability guards, fan routing to the right controller, and automatic K-profile priming. Most users should start here.
 
-Its camera channel is the binary JPEG "chamber image" stream on port 6000 (A1, P1 series, A2L). The RTSPS video on port 322 (X1, X2, H2, P2S series) is left to the consumer: this crate provides URL, proxy and timestamp helpers for it but no RTSP client or video decoding (see [Camera](#camera)).
+Its camera channel is the binary JPEG "chamber image" stream on port 6000 (A1, P1 series, A2L). The RTSPS video on port 322 (X1, X2D, H2, H3C, P2S, P3C) is left to the consumer: this crate provides URL, proxy and timestamp helpers for it but no RTSP client or video decoding (see [Camera](#camera)).
 
-For advanced use cases, `PrinterClient::mqtt().await?`, `ftps().await?`, `camera().await?` and `file_tunnel().await?` provide direct access to the underlying `MqttClient`, `FtpsClient`, `BinaryCameraStream` and `FileTunnel`, auto-connecting if needed. Use `mqtt()` to send custom MQTT payloads, manage zombie detection, or inspect in-flight state. Note that raw payloads bypass `PrinterClient`'s model-aware safety checks.
+For advanced use cases, `PrinterClient::mqtt().await?`, `ftps().await?`, `camera().await?` and `file_tunnel().await?` provide direct access to the underlying `MqttClient`, `FtpsClient`, `BinaryCameraStream` and `FileTunnel`, auto-connecting if needed. Use `mqtt()` to send custom MQTT payloads, manage zombie detection, or inspect in-flight state. Note that these clients bypass `PrinterClient`'s model-aware safety checks and its storage routing: a raw payload skips the safety checks, and an upload through `ftps()` or `file_tunnel()` skips the sliced-for-model check.
 
-The underlying modules (`mqtt`, `ftps`, `file_tunnel`, `discovery`, `camera`) are also public if you need direct protocol access; useful for custom integrations, firmware exploration, or when `PrinterClient` doesn't cover your use case.
+The underlying modules (`mqtt`, `ftps`, `file_tunnel`, `discovery`, `camera`) are also public if you need direct protocol access. They are lower-level building blocks and do none of `PrinterClient`'s routing or checking; useful for custom integrations, firmware exploration, or when `PrinterClient` doesn't cover your use case.
 
 ## Quick start
 
@@ -512,7 +512,7 @@ unbounded allocation. Constrained (`no_std`/Embassy) targets should lower it wit
 `BinaryCameraStream::new(stream).with_max_frame_size(64 * 1024)` to match their actual
 buffer budget as the 10MB default can exceed an embedded target's entire SRAM.
 
-**RTSPS (X1, X2, H2, P2S series), port 322.** RTSP behind implicit TLS with Digest auth. This library provides helpers for integrating with external media players. `bambino` does not include an RTSP client.
+**RTSPS (X1, X2D, H2, H3C, P2S, P3C), port 322.** RTSP behind implicit TLS with Digest auth. This library provides helpers for integrating with external media players. `bambino` does not include an RTSP client.
 
 ```rust
 use bambino::camera::rtsps::build_rtsps_url;
