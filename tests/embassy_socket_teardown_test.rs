@@ -348,6 +348,37 @@ fn cancelled_dial_returns_its_socket() {
     assert_eq!(saw, (0, PeerSaw::Fin));
 }
 
+/// A dial cancelled while `lease` flushes a socket's RST (#729) hands the socket back: the
+/// one-socket pool can dial again instead of every later dial waiting out its timeout.
+///
+/// The slot is put into `Aborting` by an `abort_on_drop` stream, so the next dial's `lease` runs
+/// `settle_pass` -> `send_rst`. Straight after `abort()` the socket is `Closed` with a remote
+/// endpoint, so `flush()` is `Pending` until the stack runner sends the RST, and `select` drops
+/// the dial there. This is the `Aborting` route into `send_rst`; the `Closing`-past-`DRAIN_BOUND_MS`
+/// route (`reset`) is not reached, as it would need a 10 s real-time wait, but it calls the same
+/// `send_rst`.
+#[test]
+fn dial_cancelled_inside_rst_flush_returns_its_socket() {
+    let saw = with_two_stacks(|dialer, listener| {
+        let factory = one_socket_factory(dialer);
+        async move {
+            let mut first = tcp_socket(listener);
+            let (accepted, mut stream) =
+                embassy_futures::join::join(first.accept(PORT), dial(factory)).await;
+            accepted.expect("listener accepts the first dial");
+            factory.abort_on_drop(&mut stream);
+            drop(stream);
+            let cancelled = select(try_dial(factory), core::future::ready(())).await;
+            assert!(
+                matches!(cancelled, Either::Second(())),
+                "dial was not cancelled inside the RST flush"
+            );
+            peer_view_of_drop(listener, async move { drop(dial(factory).await) }).await
+        }
+    });
+    assert_eq!(saw, (0, PeerSaw::Fin));
+}
+
 /// With its only socket held by a live stream, the pool fails a dial at once instead of waiting.
 #[test]
 fn dial_with_every_socket_leased_is_resource_exhausted() {

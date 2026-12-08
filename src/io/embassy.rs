@@ -485,6 +485,63 @@ enum SlotUsage {
     Aborting,
 }
 
+/// A socket out of its slot for a settle step, put back if the future holding it is dropped.
+///
+/// Dropping a `TcpSocket` removes it from the stack, which the pool exists to prevent, and a
+/// dial can be cancelled at any await inside `lease`. Without this, a cancel inside `drain` or
+/// `send_rst` would drop the socket and leave its slot closing with no socket for good.
+struct TakenSocket<'a> {
+    pool: &'a EmbassySocketPool,
+    index: usize,
+    socket: Option<::embassy_net::tcp::TcpSocket<'static>>,
+    /// The slot's usage when the guard restores the socket on drop; `None` leaves it as it is.
+    usage_on_drop: Option<SlotUsage>,
+}
+
+impl<'a> TakenSocket<'a> {
+    /// Takes slot `index`'s socket, or returns `None` if the slot has none.
+    fn take(
+        pool: &'a EmbassySocketPool,
+        index: usize,
+        usage_on_drop: Option<SlotUsage>,
+    ) -> Option<Self> {
+        let socket = pool.slots.borrow_mut()[index].socket.take()?;
+        Some(Self {
+            pool,
+            index,
+            socket: Some(socket),
+            usage_on_drop,
+        })
+    }
+
+    /// The held socket.
+    fn socket(&mut self) -> &mut ::embassy_net::tcp::TcpSocket<'static> {
+        // `socket` is `Some` from `take` until `put_back` consumes `self` or `drop` runs.
+        self.socket.as_mut().expect("socket held until put back")
+    }
+
+    /// Returns the socket to its slot, setting `usage` if given, and defuses the guard.
+    fn put_back(mut self, usage: Option<SlotUsage>) {
+        self.restore(usage);
+    }
+
+    fn restore(&mut self, usage: Option<SlotUsage>) {
+        if let Some(socket) = self.socket.take() {
+            let mut slots = self.pool.slots.borrow_mut();
+            slots[self.index].socket = Some(socket);
+            if let Some(usage) = usage {
+                slots[self.index].usage = usage;
+            }
+        }
+    }
+}
+
+impl Drop for TakenSocket<'_> {
+    fn drop(&mut self) {
+        self.restore(self.usage_on_drop);
+    }
+}
+
 impl Slot {
     fn view(&self) -> SlotView {
         match (self.usage, self.socket.is_some()) {
@@ -578,19 +635,21 @@ impl EmbassySocketPool {
 
     /// Discards whatever socket `i` has received, without waiting for more.
     async fn drain(&self, i: usize) {
-        let Some(mut socket) = self.slots.borrow_mut()[i].socket.take() else {
+        let Some(mut taken) = TakenSocket::take(self, i, None) else {
             return;
         };
         // `read_with` resolves at once while `can_recv` holds, so this never waits on the peer.
         // The socket is out of its slot all the same, so no `RefCell` borrow spans the `.await`.
+        // If the dial running this is cancelled at the await, `taken` puts the socket back with
+        // its usage untouched, so the next settle pass picks it up again.
         let mut drained = 0usize;
-        while socket.can_recv() {
-            match socket.read_with(|buf| (buf.len(), buf.len())).await {
+        while taken.socket().can_recv() {
+            match taken.socket().read_with(|buf| (buf.len(), buf.len())).await {
                 Ok(n) if n > 0 => drained += n,
                 _ => break,
             }
         }
-        self.slots.borrow_mut()[i].socket = Some(socket);
+        taken.put_back(None);
         if drained > 0 {
             log::trace!("embassy socket {i} discarded {drained} B received while closing");
         }
@@ -609,22 +668,22 @@ impl EmbassySocketPool {
 
     /// Sends socket `i` an RST, waits a bounded time for it to leave, and marks the slot idle.
     async fn send_rst(&self, i: usize) {
-        let Some(mut socket) = self.slots.borrow_mut()[i].socket.take() else {
+        // A dial cancelled at the flush leaves the RST queued but unconfirmed, so `taken` puts
+        // the socket back as `Aborting` and the next settle pass flushes it before reuse.
+        let Some(mut taken) = TakenSocket::take(self, i, Some(SlotUsage::Aborting)) else {
             return;
         };
-        socket.abort();
+        taken.socket().abort();
         // `abort()` only queues the RST; `flush()` waits for the stack to send it.
         let flushed = ::embassy_time::with_timeout(
             ::embassy_time::Duration::from_millis(RST_FLUSH_BOUND_MS),
-            socket.flush(),
+            taken.socket().flush(),
         )
         .await;
         if flushed.is_err() {
             log::warn!("embassy socket {i}: RST not confirmed sent within {RST_FLUSH_BOUND_MS} ms");
         }
-        let mut slots = self.slots.borrow_mut();
-        slots[i].socket = Some(socket);
-        slots[i].usage = SlotUsage::Idle;
+        taken.put_back(Some(SlotUsage::Idle));
     }
 
     /// Takes a free socket, first waiting for every closing connection of the pool to settle.
