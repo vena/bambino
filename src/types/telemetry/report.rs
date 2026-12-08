@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use super::ams::{AmsStatusReport, VirtualTray};
 use super::device::DeviceTelemetry;
 use super::diagnostics::{HmsEntry, IpcamTelemetry};
-use super::refill::RefillInfo;
+use super::refill::{RefillInfo, deserialize_string_only};
 use super::stage::PrintStage;
 use super::xcam::XcamTelemetry;
 use super::{HeaterTemps, bits, unpack_temperature};
@@ -239,6 +239,7 @@ pub struct PrinterTelemetry {
     pub home_flag: Option<u32>,
 
     /// State field used in newer enclosed printer lines to track sensors (e.g., door status hex strings).
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub stat: Option<String>,
 
     /// Stage currently executing, drawn from the same ID space as [`Self::stg`].
@@ -358,6 +359,7 @@ pub struct PrinterTelemetry {
     pub device: Option<Box<DeviceTelemetry>>,
 
     /// Developer LAN Mode bitmask field (hex string) nested inside `print` [REF-MQTT-ENV §3.2.1].
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub fun: Option<String>,
 
     /// Second capability bitfield (hex string), distinct from [`fun`](Self::fun).
@@ -367,7 +369,7 @@ pub struct PrinterTelemetry {
     /// BambuStudio notes this string "may have infinite length" (`DeviceManager.cpp`) and
     /// reads it with a no-border bit extractor, so it must not be parsed into a fixed-width
     /// integer the way `fun` is.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub fun2: Option<String>,
 
     /// Print source identifier (e.g. `"cloud"`, `"local"`, `"idle"`).
@@ -457,7 +459,7 @@ pub struct PrinterTelemetry {
     /// `filament_backup_enabled`, `door_open_check`, ...): they prefer `cfg`, fall back to
     /// `home_flag`, and cache across frames, since one frame can't tell `cfg` absent from
     /// unsent.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub cfg: Option<String>,
 
     /// Auxiliary state hex string, sent only by firmware using BambuStudio's "np" payload format.
@@ -465,7 +467,7 @@ pub struct PrinterTelemetry {
     /// Its *presence* is one quarter of BambuStudio's `check_enable_np` probe
     /// (`DeviceManager.cpp`) — see [`Self::reports_np_format`]. BambuStudio reads it
     /// as a string (`DeviceManager.cpp`).
-    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub aux: Option<String>,
 
     /// Third capability bitfield.

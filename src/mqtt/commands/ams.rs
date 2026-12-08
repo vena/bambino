@@ -169,7 +169,7 @@ impl AmsFilamentSettingRequest {
     /// Confirmed against BambuStudio's `command_ams_filament_settings`
     /// (`DeviceManager.cpp`), whose `tag_tray_id` maps either
     /// `VIRTUAL_TRAY_MAIN_ID`/`VIRTUAL_TRAY_DEPUTY_ID` to `254` and whose own call sites pass
-    /// `slot_id: 0` for a virtual tray (`:4853`, `:4877`); and against bambuddy's
+    /// `slot_id: 0` for a virtual tray (`MachineObject::check_ams_filament_valid`); and against bambuddy's
     /// `ams_set_filament_setting`, which sends `ams_id: 255`, `tray_id: 254`, `slot_id: 0` for
     /// a single external slot.
     ///

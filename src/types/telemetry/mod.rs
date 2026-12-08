@@ -85,6 +85,7 @@ pub struct TelemetryReport {
     /// Developer LAN Mode bitmask field (hex string), when sent at the top level.
     /// Drifts between top-level and `print.fun` depending on firmware version [REF-MQTT-ENV §3.2.1];
     /// use [`fun()`](Self::fun).
+    #[serde(default, deserialize_with = "refill::deserialize_string_only")]
     pub(crate) fun: Option<String>,
 
     /// Second capability bitfield (hex string) — see [`PrinterTelemetry::fun2`]; use
@@ -94,7 +95,7 @@ pub struct TelemetryReport {
     /// `fun`. BambuStudio itself reads only `print.fun2`
     /// (`DeviceManager.cpp`); the top-level slot mirrors `fun`'s documented drift rather
     /// than a location observed carrying `fun2`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "refill::deserialize_string_only")]
     pub(crate) fun2: Option<String>,
 }
 

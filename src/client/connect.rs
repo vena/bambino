@@ -324,7 +324,8 @@ where
     /// Firmware broadcasts carry only *changed* fields [REF-MQTT-TELEMETRY], so a value that
     /// happens not to change across the reconnect may never be re-sent on its own — a full
     /// state dump is the only thing that reliably repopulates the cache. Every reference client
-    /// does this from its own connect handler: BambuStudio (`GUI_App.cpp`, `:2209`,
+    /// does this from its own connect handler: BambuStudio (`GUI_App.cpp`,
+    /// `GUI_App::init_networking_callbacks`, `command_request_push_all(true)`,
     /// with `request_now = true` to bypass its own `REQUEST_PUSH_MIN_TIME` anti-burst floor),
     /// ha-bambulab (`pybambu/bambu_client.py`), and bambuddy
     /// (`services/bambu_mqtt.py`). None of them gates it on cache age, and none

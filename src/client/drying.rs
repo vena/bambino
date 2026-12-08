@@ -343,9 +343,11 @@ where
     /// Names the drying zone to start, for a unit that has several (the AMS 3H). Defaults to `0`.
     ///
     /// `0` is what BambuStudio sends for a unit without zones (`m_dry_zone_id.value_or(0)` in
-    /// `AMSDryControl.cpp`). On an AMS 3H or AMS 3P, [`send()`](Self::send) checks the zone against
+    /// `AMSDryControl.cpp`). On an AMS 3H, [`send()`](Self::send) checks the zone against
     /// the unit's reported `zone_info` and refuses one that does not exist or cannot dry (a zone
-    /// dries only with exactly two slots). On any other unit the value is sent as set.
+    /// dries only with exactly two slots). An AMS 3P runs the same zone check but is then refused
+    /// with [`Error::ModelMismatch`], because no temperature range is recorded for it. On any
+    /// other unit the value is sent as set.
     pub fn with_zone(mut self, zone_id: u8) -> Self {
         self.zone_id = zone_id;
         self
@@ -370,7 +372,7 @@ where
             .filter(|zones| !zones.is_empty())
         else {
             return Err(Error::ModelMismatch(
-                "AMS drying zones have not been reported yet — poll telemetry before drying on an AMS 3H"
+                "AMS drying zones have not been reported yet — poll telemetry before drying on an AMS 3H or AMS 3P"
                     .into(),
             ));
         };
@@ -426,8 +428,10 @@ where
     /// On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
     /// [`Error::ModelMismatch`] when its `zone_info` has not been reported yet (this includes an
     /// unobserved unit `32` or `33`), or when the [`with_zone()`](Self::with_zone) zone cannot dry;
-    /// [`Error::InvalidArgument`] when no reported zone has that id. No temperature range is
-    /// enforced for these units, because none is recorded.
+    /// [`Error::InvalidArgument`] when no reported zone has that id. An AMS 3H then has its
+    /// temperature checked against `45..=85` (`AMS_DRY_TEMP_MIN..=AMS_3H_DRY_TEMP_MAX`). An AMS 3P
+    /// has no recorded range, so once the zone check passes it is refused with
+    /// [`Error::ModelMismatch`] rather than sent an unbounded heater target.
     ///
     /// [`Error::InvalidArgument`] when the temperature falls outside the unit's
     /// [`dry_temp_range`](AmsUnitModel::dry_temp_range). **Both bounds are rejected, not

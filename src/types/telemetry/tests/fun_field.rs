@@ -82,3 +82,30 @@ fn test_supports_remote_dry_reads_bit_five() {
     // A printer reporting bit 5 clear is a real "no", distinct from never reporting fun2.
     assert_ne!(off.supports_remote_dry(), None);
 }
+
+#[test]
+fn test_numeric_hex_string_fields_read_none_and_keep_the_frame() {
+    // A bare number would read as decimal text, then parse as hex: the wrong bits. It reads
+    // `None` instead, and the rest of the frame still decodes.
+    for field in ["aux", "fun", "fun2", "cfg", "stat"] {
+        let json = format!(r#"{{"print":{{"{field}":4096,"mc_percent":42}}}}"#);
+        let print = parse_print(&json);
+        let value = match field {
+            "aux" => print.aux,
+            "fun" => print.fun,
+            "fun2" => print.fun2,
+            "cfg" => print.cfg,
+            _ => print.stat,
+        };
+        assert_eq!(value, None, "{field}");
+        assert_eq!(print.mc_percent, Some(42), "{field}");
+    }
+    assert_eq!(
+        parse_print(r#"{"print":{"aux":4096}}"#).sdcard_status(),
+        None
+    );
+    assert_eq!(
+        parse_print(r#"{"print":{"aux":4096}}"#).air_purifier_present(),
+        None
+    );
+}

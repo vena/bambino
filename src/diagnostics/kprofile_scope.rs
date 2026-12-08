@@ -39,7 +39,7 @@ use crate::types::telemetry::{
     AmsStatusReport, AmsTray, AmsUnit, AmsUnitModel, DeviceTelemetry, NozzleFlow, NozzleInfo,
 };
 
-/// The highest extruder index a unit's `info` can name: its field is four bits, `0xE` is "not fixed".
+/// The right (main) extruder, index 0, as `info` bits 8-11 and BambuStudio's `MAIN_EXTRUDER_ID` name it.
 const EXTRUDER_MAIN: u8 = 0;
 /// The left (deputy) extruder, as `info` bits 8-11 and BambuStudio's `DEPUTY_EXTRUDER_ID` name it.
 const EXTRUDER_DEPUTY: u8 = 1;

@@ -363,14 +363,22 @@ impl DryingMaterial {
     /// temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet
     /// three raw profile values break that rule (TPU idle on both units, PVA idle on the AMS-HT).
     /// The value returned is the one BambuStudio would let a loaded tray start with. It also
-    /// floors the printing column at the softening temperature
+    /// caps the printing column at the softening temperature
     /// (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`);
     /// no published printing value exceeds [`softening_temp`](Self::softening_temp), so that
-    /// half is a no-op here.
+    /// cap changes nothing today. The idle column is not capped at softening: PETG's idle 65 °C
+    /// on the AMS 2 Pro exceeds its 60 °C softening temperature.
     #[must_use]
     pub fn default_temp(self, unit: AmsUnitModel, printing: bool) -> Option<u32> {
-        Self::row_index(unit, printing)
-            .map(|i| self.spec().temp[i].min(self.heat_distortion_temp()))
+        Self::row_index(unit, printing).map(|i| {
+            let spec = self.spec();
+            let temp = spec.temp[i].min(self.heat_distortion_temp());
+            if printing {
+                temp.min(spec.softening)
+            } else {
+                temp
+            }
+        })
     }
 
     /// Vendor default drying duration in whole hours for this material on this unit.
@@ -400,8 +408,8 @@ impl DryingMaterial {
     /// from `fdm_filament_common.json:108-110`; BambuStudio reads the merged parent+child config
     /// (`PresetBundle.cpp`). BambuStudio refuses to start a cycle above this on a
     /// loaded tray (`AMSDryControl.cpp`), and it is one of the three inputs to the
-    /// while-printing clamp (`min(printing_temp, softening_temp, heat_distortion_temp)`,
-    /// `AMSDryControl.cpp`).
+    /// cap [`default_temp`](Self::default_temp) applies
+    /// (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`).
     #[must_use]
     pub fn heat_distortion_temp(self) -> u32 {
         self.spec().heat_distortion
@@ -614,6 +622,19 @@ mod tests {
                 );
             }
             assert!(!DryingMaterial::Pla.fully_dryable_by(unit));
+        }
+    }
+
+    #[test]
+    fn test_printing_default_temp_never_exceeds_softening_temp() {
+        for &material in DryingMaterial::all() {
+            for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::AmsHt] {
+                let temp = material.default_temp(unit, true).unwrap();
+                assert!(
+                    temp <= material.softening_temp(),
+                    "{material:?} on {unit:?} (printing) defaults to {temp}"
+                );
+            }
         }
     }
 
