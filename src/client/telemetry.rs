@@ -152,6 +152,15 @@ pub(crate) struct TelemetryCache {
     pub(crate) lights_list_complete: bool,
 }
 
+/// Maps a command outcome that is known before its reply arrived to the error `await_reply` returns.
+fn reply_error_for(outcome: CommandOutcome) -> Error {
+    match outcome {
+        CommandOutcome::TimedOut => Error::Timeout,
+        CommandOutcome::ConnectionLost => Error::Network(crate::io::SocketError::NotConnected),
+        _ => Error::InvalidArgument("reply already delivered".into()),
+    }
+}
+
 impl<
     MqttRawIO,
     MqttTls,
@@ -282,7 +291,10 @@ where
     /// [`Error::InvalidArgument`] for a handle whose outcome this client no longer holds — it
     /// was delivered more than 32 outcomes ago, or already returned by an earlier `await_ack`.
     /// Transport errors from reading the wire are returned as-is; the command then resolves as
-    /// [`CommandOutcome::ConnectionLost`] once the session is re-established.
+    /// [`CommandOutcome::ConnectionLost`] once the session is re-established. If the session is
+    /// redialed by this call (the old one was poisoned), the wait ends at once with
+    /// `Ok(CommandOutcome::ConnectionLost)`, which is then not delivered again by
+    /// `poll_telemetry()`.
     pub async fn await_ack(&mut self, handle: &CommandHandle) -> Result<CommandOutcome, Error> {
         if handle.ack() == AckExpectation::SettlesOnPublish {
             return Ok(CommandOutcome::SettledOnPublish);
@@ -297,6 +309,14 @@ where
                 "no outcome held for this command handle".into(),
             ));
         }
+        // Dial a poisoned session here, not inside `poll_until`: the redial resolves this
+        // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
+        // the new session, so the wait would only run out its timeout (#730).
+        let connected = self.ensure_mqtt().await;
+        if let Some(outcome) = self.core.commands.take_known(handle) {
+            return Ok(outcome);
+        }
+        connected?;
         let result = self
             .poll_until_command_timeout(|msg| {
                 let echo = parse_command_echo(&msg.payload)?;
@@ -313,11 +333,18 @@ where
                 self.core.commands.forget(handle);
                 Ok(outcome)
             }
-            Err(Error::Timeout) => {
-                self.core.commands.forget(handle);
-                Ok(CommandOutcome::TimedOut)
+            Err(e) => {
+                if let Some(outcome) = self.core.commands.take_known(handle) {
+                    return Ok(outcome);
+                }
+                match e {
+                    Error::Timeout => {
+                        self.core.commands.forget(handle);
+                        Ok(CommandOutcome::TimedOut)
+                    }
+                    e => Err(e),
+                }
             }
-            Err(e) => Err(e),
         }
     }
 
@@ -333,7 +360,9 @@ where
     /// - [`Error::Timeout`] when no reply arrives within the command timeout.
     /// - [`Error::InvalidArgument`] for a handle that settles on publish, or one whose outcome is
     ///   already known and so whose message was delivered elsewhere.
-    /// - [`Error::Network`] with `NotConnected` when the session ended before the reply.
+    /// - [`Error::Network`] with `NotConnected` when the session ended before the reply,
+    ///   including a redial of a poisoned session by this call. The outcome is consumed, so
+    ///   `poll_telemetry()` does not deliver it again.
     pub(crate) async fn await_reply(
         &mut self,
         handle: &CommandHandle,
@@ -344,19 +373,19 @@ where
             ));
         }
         if let Some(outcome) = self.core.commands.take_known(handle) {
-            return Err(match outcome {
-                CommandOutcome::TimedOut => Error::Timeout,
-                CommandOutcome::ConnectionLost => {
-                    Error::Network(crate::io::SocketError::NotConnected)
-                }
-                _ => Error::InvalidArgument("reply already delivered".into()),
-            });
+            return Err(reply_error_for(outcome));
         }
         if !self.core.commands.is_pending(handle) {
             return Err(Error::InvalidArgument(
                 "no outcome held for this command handle".into(),
             ));
         }
+        // As in `await_ack`: redial here so a lost command ends the wait at once (#730).
+        let connected = self.ensure_mqtt().await;
+        if let Some(outcome) = self.core.commands.take_known(handle) {
+            return Err(reply_error_for(outcome));
+        }
+        connected?;
         let result = self
             .poll_until_command_timeout(|msg| {
                 let echo = parse_command_echo(&msg.payload)?;
@@ -371,11 +400,15 @@ where
                 self.core.commands.forget(handle);
                 Ok(msg)
             }
-            Err(Error::Timeout) => {
-                self.core.commands.forget(handle);
-                Err(Error::Timeout)
+            Err(e) => {
+                if let Some(outcome) = self.core.commands.take_known(handle) {
+                    return Err(reply_error_for(outcome));
+                }
+                if matches!(e, Error::Timeout) {
+                    self.core.commands.forget(handle);
+                }
+                Err(e)
             }
-            Err(e) => Err(e),
         }
     }
 

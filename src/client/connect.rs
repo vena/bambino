@@ -793,9 +793,10 @@ where
     /// only when it is configured and applicable, and is otherwise reported as `None`
     /// (not attempted) rather than as an error:
     ///
-    /// - **MQTT** — attempted unless already connected.
+    /// - **MQTT** — attempted unless already connected. A poisoned session counts as not
+    ///   connected: it is disconnected and redialed.
     /// - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
-    ///   connected. A consumer that never configured FTPS simply gets `None`.
+    ///   connected (a poisoned session is disconnected and redialed). A consumer that never configured FTPS simply gets `None`.
     /// - **Camera** — attempted only if `.with_camera()` supplied a config *and* the model's
     ///   [`CameraProtocol`] is `BinaryJpeg`. Note the deliberate difference from
     ///   [`connect_camera()`](Self::connect_camera), which returns
@@ -841,6 +842,24 @@ where
     /// term directly, but the printer declines to resume its own session IDs, so overlapping
     /// the waits is the available lever.
     pub async fn connect_all(&mut self) -> ConnectAllOutcome {
+        // A poisoned session can never recover, so drop it first, as `ensure_mqtt()` and
+        // `ensure_ftps()` do; otherwise it would count as connected and nothing would redial
+        // it (#739). `disconnect_ftps()` returns the connector to `ftps_config`.
+        if self
+            .mqtt
+            .as_ref()
+            .is_some_and(|client| client.is_poisoned())
+        {
+            self.disconnect_mqtt().await;
+        }
+        if self
+            .ftps
+            .as_ref()
+            .is_some_and(|client| client.is_poisoned())
+        {
+            self.disconnect_ftps().await;
+        }
+
         let timer = &self.timer;
         let timeout = self.core.connect_timeout;
         let identity = &self.core.identity;

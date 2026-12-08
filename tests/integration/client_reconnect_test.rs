@@ -407,6 +407,86 @@ async fn test_disconnect_ftps_clears_ftps_for_clean_reconnect() {
 }
 
 #[tokio::test]
+async fn test_connect_all_redials_a_poisoned_ftps_session() {
+    // `connect_all()` used to count a poisoned FTPS session as connected and report the channel
+    // as not attempted (#739). It now disconnects it first, as `ensure_ftps()` does.
+    let (client_control, server_control) = tokio::io::duplex(8192);
+    let (factory, data_container) =
+        MockDataStreamFactory::with_stream(TokioIo::new(client_control));
+    let server_handle = tokio::spawn(mock_ftps::run_mock_server_dele_connection_drop(
+        server_control,
+    ));
+    let mut client = PrinterClient::new(
+        DummyTlsConnector,
+        MockDataStreamFactory::empty(),
+        test_identity(PrinterModel::P1S),
+    )
+    .with_ftps(DummyTlsConnector, factory, DummyTimer);
+    let ftps = client.ftps().await.expect("first ftps() call connects");
+    assert!(matches!(
+        ftps.delete_file("/model/job.3mf").await,
+        Err(Error::Network(_))
+    ));
+    assert!(!client.is_ftps_connected(), "poisoned");
+    server_handle.await.expect("Mock server panicked");
+
+    let (fresh_control, fresh_server_control) = tokio::io::duplex(8192);
+    *data_container.lock().await = Some(TokioIo::new(fresh_control));
+    let fresh_handle = tokio::spawn(mock_ftps::run_mock_server_disconnect(fresh_server_control));
+
+    let outcome = client.connect_all().await;
+    assert!(
+        matches!(outcome.ftps, Some(Ok(()))),
+        "the poisoned FTPS session must be redialed, got {:?}",
+        outcome.ftps
+    );
+    assert!(client.is_ftps_connected());
+
+    client.disconnect_ftps().await;
+    fresh_handle.await.expect("Fresh mock server panicked");
+}
+
+#[tokio::test]
+async fn test_connect_all_redials_a_poisoned_mqtt_session() {
+    // The MQTT half of #739.
+    let (stream_a, broker_a) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        let pushall = read_publish_payload(&mut server_stream).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+    });
+    let (factory, container) = MockDataStreamFactory::with_stream(stream_a);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S));
+    client
+        .connect_all()
+        .await
+        .mqtt
+        .unwrap()
+        .expect("first dial");
+    broker_a.await.expect("first broker panicked");
+    assert!(
+        client.pause_print().await.is_err(),
+        "write to a dropped peer must fail"
+    );
+
+    let (stream_b, broker_b) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        let pushall = read_publish_payload(&mut server_stream).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+    });
+    *container.lock().await = Some(stream_b);
+
+    let outcome = client.connect_all().await;
+    assert!(
+        matches!(outcome.mqtt, Some(Ok(()))),
+        "the poisoned MQTT session must be redialed, got {:?}",
+        outcome.mqtt
+    );
+    assert!(client.is_mqtt_connected());
+    broker_b.await.expect("second broker panicked");
+}
+
+#[tokio::test]
 async fn test_attach_ftps_installs_a_connected_session() {
     let (fresh_control, fresh_server_control) = tokio::io::duplex(8192);
     let fresh_container = Arc::new(Mutex::new(None));

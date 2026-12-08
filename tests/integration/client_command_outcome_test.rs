@@ -7,13 +7,16 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use bambino::client::{AckExpectation, CommandOutcome, CommandRefusal, TelemetryEvent};
+use bambino::client::{
+    AckExpectation, CommandOutcome, CommandRefusal, PrinterClient, TelemetryEvent,
+};
 use bambino::error::Error;
-use bambino::io::{TimerError, TimerProvider};
+use bambino::io::{TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
 use tokio::io::DuplexStream;
 
-use crate::common::client::{SERIAL, with_broker};
+use crate::common::client::{SERIAL, spawn_broker, test_identity, with_broker};
+use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
 /// A real-clock timer whose `now_millis()` only moves when a test advances it, so a deadline
@@ -315,4 +318,76 @@ async fn test_pushall_settles_on_publish() {
     );
 
     broker_task.await.expect("broker task panicked");
+}
+
+/// Connects a lazily dialled client, publishes one echoing command, then poisons the MQTT
+/// session with a failed write.
+///
+/// Binds `$client`, `$handle`, and `$container`, the slot the next dial draws its stream from.
+macro_rules! with_pending_command_on_poisoned_session {
+    ($client:ident, $handle:ident, $container:ident) => {
+        let (stream_a, broker_a) = spawn_broker(|mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            read_publish_payload(&mut server_stream).await; // connect-time pushall
+            read_publish_payload(&mut server_stream).await; // the request below
+            read_command(&mut server_stream).await;
+            // Dropping the stream makes the client's next write fail.
+        });
+        let (factory, $container) = MockDataStreamFactory::with_stream(stream_a);
+        let mut $client =
+            PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S));
+        // Dials the session without `connect_all()`, which also primes the firmware version.
+        $client.request_pushall().await.expect("first dial");
+        let $handle = $client.resume_print().await.expect("resume_print failed");
+        broker_a.await.expect("first broker panicked");
+        assert!(
+            $client.pause_print().await.is_err(),
+            "write to a dropped peer must fail"
+        );
+    };
+}
+
+/// A broker that accepts a redial and then idles, so nothing can echo the lost command.
+fn redial_broker() -> (TokioIo<DuplexStream>, tokio::task::JoinHandle<()>) {
+    spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        read_publish_payload(&mut server_stream).await; // connect-time pushall
+        // Hold the session open without echoing anything.
+        let _ = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_publish_payload(&mut server_stream),
+        )
+        .await;
+    })
+}
+
+#[tokio::test]
+async fn test_await_ack_ends_at_once_when_it_redials_a_poisoned_session() {
+    // Regression (#730): the redial inside the wait resolved the command as ConnectionLost, but
+    // the wait kept listening for an echo that cannot arrive and returned TimedOut, and
+    // poll_telemetry() then delivered the ConnectionLost as a second outcome.
+    with_pending_command_on_poisoned_session!(client, handle, container);
+    let (stream_b, broker_b) = redial_broker();
+    *container.lock().await = Some(stream_b);
+
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(2), client.await_ack(&handle))
+            .await
+            .expect(
+                "await_ack must end when the session is redialed, not wait out the command timeout",
+            )
+            .expect("await_ack failed");
+    assert_eq!(outcome, CommandOutcome::ConnectionLost);
+
+    // Exactly one outcome: poll_telemetry() has nothing for this handle.
+    let next = tokio::time::timeout(
+        std::time::Duration::from_millis(200),
+        client.poll_telemetry(),
+    )
+    .await;
+    assert!(
+        !matches!(&next, Ok(Ok(TelemetryEvent::Command(r, _))) if r.handle == handle),
+        "the outcome was delivered a second time: {next:?}"
+    );
+    broker_b.abort();
 }
