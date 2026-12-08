@@ -192,6 +192,16 @@ pub(crate) const fn is_external_spool_id(ams_id: u8) -> bool {
     ams_id == AMS_EXTERNAL_SPOOL_DEPUTY_ID || ams_id == AMS_EXTERNAL_SPOOL_MAIN_ID
 }
 
+/// Returns true for any `ams_mapping2` external entry id: `247..=255`.
+///
+/// **Model-free**: this is the H3C/P3C rack inputs `247..=253` plus the external spools `254`/`255`.
+/// A caller that knows the model narrows it with
+/// [`ModelQuirks::is_external_spool_id`](crate::quirks::ModelQuirks::is_external_spool_id).
+#[must_use]
+pub(crate) const fn is_external_entry_id(ams_id: u8) -> bool {
+    ams_id >= AMS_EXTERNAL_INPUT_ID_MIN
+}
+
 /// Returns true if `ams_id` addresses a physical AMS bus unit: standard, AMS-HT, or an
 /// A2L-attached AMS Lite under either spelling, the AMS 3H, or the AMS 3P. External spools are excluded.
 #[must_use]

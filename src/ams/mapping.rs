@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use super::ids::{
     AMS_3H_SLOTS, AMS_3H_TRAY_BASE, AMS_3H_UNIT_ID, AMS_3P_SLOTS, AMS_3P_TRAY_BASE, AMS_3P_UNIT_ID,
-    AMS_EXTERNAL_INPUT_ID_MIN, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
+    AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
 };
 use serde::{Deserialize, Serialize};
 
@@ -120,8 +120,8 @@ impl MaterialSource {
             // ams_id/slot_id falls back to the same unmapped sentinel entry as
             // MaterialSource::Unmapped, rather than serializing a bogus StandardAms/AmsHt entry.
             MaterialSource::StandardAms { ams_id, slot_id } => {
-                if *ams_id <= super::ids::AMS_MAX_STANDARD_ID
-                    && *slot_id < super::ids::AMS_SLOTS_PER_UNIT
+                if super::ids::is_standard_id(*ams_id)
+                    && super::ids::is_unit_slot(*ams_id, *slot_id)
                 {
                     AmsMapping2Entry {
                         ams_id: *ams_id,
@@ -188,7 +188,7 @@ impl MaterialSource {
                 slot_id: 0,
             },
             MaterialSource::ExternalInput { ams_id } => {
-                if *ams_id >= AMS_EXTERNAL_INPUT_ID_MIN {
+                if super::ids::is_external_entry_id(*ams_id) {
                     AmsMapping2Entry {
                         ams_id: *ams_id,
                         slot_id: 0,
@@ -247,7 +247,9 @@ pub enum AmsEntryKind {
     /// The P3C's seven-slot AMS 3P, carried on the wire as unit id 33 with a local slot `0..=6`.
     Ams3P,
     /// One of the two external-spool sentinel ids (254/255), including the
-    /// `{255, 255}` unmapped sentinel.
+    /// `{255, 255}` unmapped sentinel, or a rack external input `247..=253` with slot `0`.
+    ///
+    /// Model-free: a caller that knows the model narrows the range itself.
     External,
     /// Neither a validly-ranged physical unit nor a recognized sentinel.
     Invalid,
@@ -263,8 +265,11 @@ pub enum AmsEntryKind {
 pub fn classify_mapping2_entry(entry: &AmsMapping2Entry) -> AmsEntryKind {
     if super::ids::is_external_spool_id(entry.ams_id) {
         AmsEntryKind::External
-    } else if entry.ams_id <= super::ids::AMS_MAX_STANDARD_ID
-        && entry.slot_id < super::ids::AMS_SLOTS_PER_UNIT
+    } else if super::ids::is_external_entry_id(entry.ams_id) && entry.slot_id == 0 {
+        // An H3C/P3C rack external input `247..=253`, as `to_mapping2_entry` emits it.
+        AmsEntryKind::External
+    } else if super::ids::is_standard_id(entry.ams_id)
+        && super::ids::is_unit_slot(entry.ams_id, entry.slot_id)
     {
         AmsEntryKind::Standard
     } else if super::ids::is_ams_ht_id(entry.ams_id) {
@@ -628,6 +633,37 @@ mod tests {
             }),
             AmsEntryKind::Invalid
         );
+    }
+
+    #[test]
+    fn test_rack_external_input_classifies_external_and_passes_pool_check() {
+        let h3c_pool = AmsPoolComposition::Independent {
+            max_standard: 0,
+            max_ht: 0,
+        };
+        let allocations = [
+            (1, MaterialSource::Ams3H { slot_id: 0 }),
+            (2, MaterialSource::ExternalInput { ams_id: 247 }),
+            (3, MaterialSource::ExternalInput { ams_id: 253 }),
+        ];
+        let mapping2 = build_ams_mapping2(&allocations);
+        assert!(is_ams_pool_composition_valid(&mapping2, h3c_pool));
+        for id in [247u8, 253] {
+            let entry = AmsMapping2Entry {
+                ams_id: id,
+                slot_id: 0,
+            };
+            assert_eq!(classify_mapping2_entry(&entry), AmsEntryKind::External);
+            // Model-free, so no rack input id here; `from_config` applies the model's rule.
+            assert_eq!(flat_channel_id_for_entry(&entry), -1);
+        }
+        // A rack input with a non-zero slot, and an id below the floor, stay invalid.
+        for (ams_id, slot_id) in [(247u8, 1u8), (246, 0)] {
+            assert_eq!(
+                classify_mapping2_entry(&AmsMapping2Entry { ams_id, slot_id }),
+                AmsEntryKind::Invalid
+            );
+        }
     }
 
     #[test]
