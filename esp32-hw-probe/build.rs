@@ -31,13 +31,18 @@ const REQUIRED_KEYS: [&str; 4] = [
 /// `PROBE_FTPS_PATH` is a file on the printer's card, for probes that read one (#629's
 /// `download_prefix` check).
 ///
+/// `PROBE_LET_IT_PRINT=1` lets #765's print run on instead of stopping it;
+/// `PROBE_EXTERNAL_SPOOL=1` prints it from the external spool instead of mapping to the AMS.
+///
 /// `PROBE_PIN_PROXY` is `<ip>:<port>` of a TLS server with a self-signed certificate on the
 /// LAN, for #642's pinned-connector check.
-const OPTIONAL_KEYS: [&str; 4] = [
+const OPTIONAL_KEYS: [&str; 6] = [
     "PROBE_ACCESS_CODE",
     "PROBE_RESET_LISTENER",
     "PROBE_FTPS_PATH",
     "PROBE_PIN_PROXY",
+    "PROBE_LET_IT_PRINT",
+    "PROBE_EXTERNAL_SPOOL",
 ];
 
 fn main() {
