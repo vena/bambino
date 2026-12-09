@@ -37,10 +37,11 @@ const REQUIRED_KEYS: [&str; 4] = [
 /// FTPS just before it publishes; `PROBE_THREE_SLASH=1` sends the url as `ftp:///cache/<name>`;
 /// `PROBE_URL_SWEEP=1` tries several url forms in turn; `PROBE_FILE_URL=1` sends
 /// `file:///sdcard<listed path>`; `PROBE_PLATE=<n>` starts plate `n` instead of 2.
+/// `PROBE_SILENT=1` runs only #763's silent-link stage, for a printer switched off mid-run.
 ///
 /// `PROBE_PIN_PROXY` is `<ip>:<port>` of a TLS server with a self-signed certificate on the
 /// LAN, for #642's pinned-connector check.
-const OPTIONAL_KEYS: [&str; 11] = [
+const OPTIONAL_KEYS: [&str; 12] = [
     "PROBE_ACCESS_CODE",
     "PROBE_RESET_LISTENER",
     "PROBE_FTPS_PATH",
@@ -50,6 +51,7 @@ const OPTIONAL_KEYS: [&str; 11] = [
     "PROBE_SKIP_MODEL_READ",
     "PROBE_THREE_SLASH",
     "PROBE_URL_SWEEP",
+    "PROBE_SILENT",
     "PROBE_PLATE",
     "PROBE_FILE_URL",
 ];
