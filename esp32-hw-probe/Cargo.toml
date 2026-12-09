@@ -44,6 +44,9 @@ bambino = { path = "..", default-features = false, features = ["esp-idf"] }
 # (the single-task interleave is the only way to share an `EspIdfTimer` — its `RefCell`
 # isn't `Sync`, so `Arc`-ing one across threads doesn't compile).
 embassy-futures = "0.1"
+# For probes that wrap a bambino stream (the #763 MQTT tap). Must match the root crate's
+# `embedded-io-async` so the wrapper implements the same traits bambino's `AsyncIo` names.
+embedded-io-async = "0.7.0"
 
 [build-dependencies]
 embuild = "0.33"
