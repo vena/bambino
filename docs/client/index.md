@@ -1105,6 +1105,64 @@ public, so a file is always reached the way it was found.
 
 - <span id="printerfile-partialeq-eq"></span>`fn eq(&self, other: &PrinterFile) -> bool` — [`PrinterFile`](#printerfile)
 
+### `UploadStorages`
+
+```rust
+struct UploadStorages {
+    pub external: Option<crate::types::SdcardState>,
+    pub internal: bool,
+}
+```
+
+The storages [`PrinterClient::upload_storages`](#printerclient) found, for offering a printer's upload targets.
+
+Neither field names the medium: bambino can't tell a card from a USB stick (see
+[`StorageKind`](#storagekind)).
+
+#### Fields
+
+- **`external`**: `Option<crate::types::SdcardState>`
+
+  External storage's state, as [`PrinterClient::sdcard_status`](#printerclient) reports it; `None` until telemetry has carried it.
+  
+  An H2S has reported `sdcard: true` for its eMMC, so where [`internal`](files/index.md#uploadstorages)
+  is `true` this may describe internal storage instead.
+
+- **`internal`**: `bool`
+
+  Whether the printer has internal storage: the file tunnel's storage list holds `emmc`.
+  
+  `false`, with nothing asked, on a printer that doesn't serve the file tunnel.
+
+#### Implementations
+
+- <span id="uploadstorages-accepts"></span>`fn accepts(&self, storage: StorageKind) -> bool` — [`StorageKind`](#storagekind)
+
+  Whether [`PrinterClient::upload_file`](#printerclient) can send to `storage` now, by BambuStudio's test.
+
+  External storage must read [`SdcardState::Normal`]: BambuStudio's LAN `SendJob` sends to
+  it only when `has_sdcard`, which is `HAS_SDCARD_NORMAL`, and otherwise stops with
+  "Storage needs to be inserted". Its send dialog is looser, greying out the External
+  target only for `NO_SDCARD`. Internal storage must be [`internal`](files/index.md#uploadstorages).
+
+#### Trait Implementations
+
+##### `impl Clone for UploadStorages`
+
+- <span id="uploadstorages-clone"></span>`fn clone(&self) -> UploadStorages` — [`UploadStorages`](#uploadstorages)
+
+##### `impl Copy for UploadStorages`
+
+##### `impl Debug for UploadStorages`
+
+- <span id="uploadstorages-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for UploadStorages`
+
+##### `impl PartialEq for UploadStorages`
+
+- <span id="uploadstorages-partialeq-eq"></span>`fn eq(&self, other: &UploadStorages) -> bool` — [`UploadStorages`](#uploadstorages)
+
 ### `JobImages<'b>`
 
 ```rust
@@ -2335,6 +2393,23 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Deletes a listed file. Deleting one that is already gone succeeds.
 
   Over the file tunnel the printer's `FILE_NO_EXIST` (`10`) counts as gone.
+
+- <span id="superprinterclient-upload-storages"></span>`async fn upload_storages(&mut self) -> Result<UploadStorages, Error>` — [`UploadStorages`](#uploadstorages), [`Error`](../error/index.md#error)
+
+  Reports which storages the printer has, for offering only those as [`upload_file`](#printerclient) targets.
+
+  Internal storage is read from the file tunnel's storage list (`REQUEST_MEDIA_ABILITY`),
+  the list BambuStudio's send dialog builds its targets from, and is present when the list
+  holds `emmc`. On a printer that doesn't serve the tunnel nothing is dialed and it is
+  `false`. Otherwise the tunnel is connected, and the session is left open; see the module
+  doc. External storage is the cached [`sdcard_status`](#printerclient); nothing is
+  asked for it.
+
+  # Errors
+
+  On a printer that serves the file tunnel: [`Error::NotConfigured`](../error/index.md#error) without
+  [`.with_file_tunnel()`](#printerclient), the tunnel's connect error, and the
+  storage list's error. There is no FTPS fallback, since FTPS can't see internal storage.
 
 - <span id="superprinterclient-upload-file"></span>`async fn upload_file(&mut self, storage: StorageKind, name: &str, source: impl UploadSource, model_check: ModelCheck) -> Result<PrinterFile, Error>` — [`StorageKind`](#storagekind), [`UploadSource`](../upload/index.md#uploadsource), [`ModelCheck`](#modelcheck), [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
@@ -5952,11 +6027,29 @@ enum StorageKind {
 
 Where a [`PrinterFile`](#printerfile) is stored.
 
+**Neither kind says which medium it is.** No upstream source tells a microSD card from a USB
+stick, per model or in telemetry, so bambino can't either (`reference/08_file_service.md`,
+"Naming storages to a user"). BambuStudio's send dialog calls the two "External" and
+"Cache". Its file browser calls them "External" and "Internal".
+
+Which storages a printer has is reported live, not per model:
+[`PrinterClient::upload_storages`](#printerclient) reads both.
+
+- Internal storage exists when the file tunnel's storage list
+  ([`FileTunnel::media_ability`](../file_tunnel/index.md)) holds
+  `emmc`. BambuStudio builds its send dialog's targets from that list and shows every
+  other label as "External".
+- External storage's state is [`PrinterClient::sdcard_status`](#printerclient). An H2S has reported
+  `sdcard: true` for its eMMC, so on a printer whose list holds `emmc` the flag may not be
+  about a removable medium.
+
 #### Variants
 
 - **`External`**
 
   The removable card or USB stick: everything FTPS serves [REF-FTPS-OPS].
+  
+  bambino can't tell which of the two a printer has (see [`StorageKind`](#storagekind)).
 
 - **`Internal`**
 
