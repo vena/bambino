@@ -810,6 +810,16 @@ must adapt to.
   will only be effective in the 'Off' position". A slot with no profile uses the printer's
   default compensation.
 
+- <span id="modelquirks-card-mount-path"></span>`fn card_mount_path(&self) -> Option<&'static str>`
+
+  Where the printer mounts its card in its own file system, such as `/sdcard`; `None` where it isn't known.
+
+  [`PrintJobConfig::for_file`](../mqtt/index.md) starts a card file
+  listed over FTPS as `file://` + this + the listed path, because `ftp://<path>` reaches only
+  the card root on a P1S (#765). Where it is `None`, a root file is still sent as
+  `ftp://<name>`, and [`start_print`](../client/index.md#printerclient) refuses a file
+  in a folder.
+
 - <span id="modelquirks-has-buzzer"></span>`fn has_buzzer(&self) -> bool`
 
   Returns true if the model has a fire alarm buzzer module: H2S, H2D, H2D Pro, H2C (per pybambu).

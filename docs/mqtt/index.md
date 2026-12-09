@@ -607,9 +607,12 @@ defaults for calibration flags.
 
   Takes the defaults of [`new`](commands/print_job/index.md#printjobconfig). The file's own address decides the rest:
 
-  - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) sends
-    `url: "ftp://<path without its leading />"`, so `/cache/x.3mf` is `ftp://cache/x.3mf` and
-    `/x.3mf` is `ftp://x.3mf`; `job_filename` is that path.
+  - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) is
+    [`JobFileLocation::CardPath`](commands/print_job/index.md#jobfilelocation), with `job_filename` the listed path. It sends
+    `url: "file://<card mount><path>"`, so on a P1S `/cache/x.3mf` is
+    `file:///sdcard/cache/x.3mf` and `/x.3mf` is `file:///sdcard/x.3mf` (measured, #765).
+    On a model whose card mount isn't known it sends `ftp://<path without its leading />`,
+    which reaches only the card root, so `start_print` refuses a file in a folder there.
   - A file the file tunnel listed, on the card or internal storage, sends
     `url: "file://<listed path>"` ([`JobFileLocation::DevicePath`](commands/print_job/index.md#jobfilelocation), unverified on hardware);
     `job_filename` is the listed absolute path.
@@ -1186,6 +1189,7 @@ enum JobFileLocation {
     Card,
     InternalStorage,
     DevicePath(crate::client::StorageKind),
+    CardPath,
 }
 ```
 
@@ -1222,6 +1226,20 @@ Where the printer finds a job's `.3mf`, which decides the start command's `url` 
   (`bambu_mqtt.py`) saw an H2S screen start echo `file:///userdata/model/history/<name>.gcode.3mf`.
   **Unverified on bambino's own hardware: no printer with the file tunnel was available.**
   The storage decides which tunnel label `start_print`'s model lookup lists.
+
+- **`CardPath`**
+
+  A card file at the absolute path an FTPS listing gave (`/cache/x.3mf`): `file://<card mount><path>`.
+  
+  [`PrintJobConfig::for_file`](commands/print_job/index.md#printjobconfig) sets it for a file listed over FTPS, with `job_filename` the
+  listed path. The card's mount point is the model's
+  [`card_mount_path`](../quirks/index.md#modelquirks), so on a P1S the url is
+  `file:///sdcard/cache/x.3mf`. Measured on a P1S (`01.10.00.00`, #765): that form starts
+  a file in `/cache` and one at the root, while `ftp://cache/x.3mf` and `ftp:///cache/x.3mf`
+  raise `0500_4003` or `0500_C010` seconds after a `success` ack, because `ftp://` reaches
+  only the card root. On a model without a known mount the url falls back to
+  `ftp://<path>`, which is right only for a root file, so
+  [`start_print`](../client/index.md#printerclient) refuses a file in a folder there.
 
 #### Trait Implementations
 

@@ -3279,6 +3279,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   ([`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) and
   [`model_unchecked`](../mqtt/commands/print_job/index.md#printjobconfig)), and nothing is published.
 
+  [`Error::ModelMismatch`](../error/index.md#error), before anything is read, for a
+  [`for_file`](../mqtt/commands/print_job/index.md#printjobconfig) job in a card folder on a model whose
+  [`card_mount_path`](../quirks/index.md#modelquirks) isn't known: its url would
+  be `ftp://<path>`, which reaches only the card root (#765). Nothing is published.
+
   [`Error::InvalidArgument`](../error/index.md#error), before anything is read, when the job's AMS routing is
   unsafe to send. Nothing is published. BambuStudio keeps Send disabled until the mapping
   is valid (`SelectMachineDialog::update_show_status`; `DevMappingUtil::is_valid_mapping_result`,
