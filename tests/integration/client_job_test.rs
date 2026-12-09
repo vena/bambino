@@ -229,6 +229,27 @@ async fn test_job_file_from_the_start_command_url() {
 }
 
 #[tokio::test]
+async fn test_job_file_from_a_file_url_under_the_card_mount() {
+    // #765: `for_file` starts a P1S card file as `file:///sdcard/<card path>`.
+    let echo = format!(
+        r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"file:///sdcard/cache/{FILE}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"20003","reason":"success","result":"success"}}}}"#
+    )
+    .into_bytes();
+    let path = format!("/cache/{FILE}");
+    let file = job_file_after(
+        vec![echo, status("RUNNING", FILE)],
+        vec![
+            Step::expect(&format!("SIZE {path}"), "213 75230"),
+            Step::expect(&format!("MDTM {path}"), "213 20251016093015"),
+        ],
+    )
+    .await
+    .expect("file");
+    assert_eq!(file.path(), path);
+    assert_eq!(file.name, FILE);
+}
+
+#[tokio::test]
 async fn test_job_file_from_a_bare_gcode_file_at_the_root_without_mdtm() {
     // A screen start: no echo, and `gcode_file` is the bare name. This firmware has no `MDTM`.
     let file = job_file_after(

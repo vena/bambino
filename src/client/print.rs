@@ -548,6 +548,11 @@ where
     /// ([`sliced_for`](PrintJobConfig::sliced_for) and
     /// [`model_unchecked`](PrintJobConfig::model_unchecked)), and nothing is published.
     ///
+    /// [`Error::ModelMismatch`], before anything is read, for a
+    /// [`for_file`](PrintJobConfig::for_file) job in a card folder on a model whose
+    /// [`card_mount_path`](crate::quirks::ModelQuirks::card_mount_path) isn't known: its url would
+    /// be `ftp://<path>`, which reaches only the card root (#765). Nothing is published.
+    ///
     /// [`Error::InvalidArgument`], before anything is read, when the job's AMS routing is
     /// unsafe to send. Nothing is published. BambuStudio keeps Send disabled until the mapping
     /// is valid (`SelectMachineDialog::update_show_status`; `DevMappingUtil::is_valid_mapping_result`,
@@ -601,6 +606,7 @@ where
             }
         }
         // Before the sliced-for check, which can read the file: a config this refuses reads nothing.
+        self.check_card_path_reachable(config)?;
         check_mapping_choice(config)?;
         self.check_mapping_against_telemetry(config)?;
         let model = self.core.identity.model;
@@ -815,6 +821,30 @@ where
         sliced_for_of_read(read)
     }
 
+    /// Refuses a [`JobFileLocation::CardPath`] job in a card folder on a model whose card mount isn't known.
+    ///
+    /// Its url would then be `ftp://<path>`, and `ftp://` reaches only the card root: on a P1S
+    /// `ftp://cache/x.3mf` raised `0500_4003` with a same-named file at the root and `0500_C010`
+    /// without one (#765). A root file is sent, since `ftp://<name>` is what the slicers send for one.
+    fn check_card_path_reachable(&self, config: &PrintJobConfig) -> Result<(), Error> {
+        let in_folder = config.job_filename.trim_start_matches('/').contains('/');
+        if config.file_location != JobFileLocation::CardPath
+            || !in_folder
+            || self.quirks().card_mount_path().is_some()
+        {
+            return Ok(());
+        }
+        Err(Error::ModelMismatch(
+            format!(
+                "{} is in a card folder, and this printer's ({}) card mount isn't known, so it \
+                 can only be started as ftp://, which reaches the card root alone; move the file \
+                 to the root",
+                config.job_filename, self.core.identity.model
+            )
+            .into(),
+        ))
+    }
+
     /// Refuses a mapping the cached telemetry can't confirm: no AMS report yet, or a mapped entry naming a unit and slot (or external spool) the printer doesn't report.
     fn check_mapping_against_telemetry(&self, config: &PrintJobConfig) -> Result<(), Error> {
         let Some(ams) = self.ams() else {
@@ -884,7 +914,9 @@ where
         // Studio's file browser sends no storage for the External tab and the printer's label for
         // the Internal one (reference/08_file_service.md, `REQUEST_MEDIA_ABILITY`).
         let storage = match config.file_location {
-            JobFileLocation::Card | JobFileLocation::DevicePath(StorageKind::External) => None,
+            JobFileLocation::Card
+            | JobFileLocation::CardPath
+            | JobFileLocation::DevicePath(StorageKind::External) => None,
             JobFileLocation::InternalStorage
             | JobFileLocation::DevicePath(StorageKind::Internal) => Some(INTERNAL_STORAGE_LABEL),
         };

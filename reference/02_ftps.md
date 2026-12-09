@@ -54,7 +54,19 @@ The physical storage architecture utilizes a flat folder structure under the roo
 *   **Started from the printer's screen:** no `project_file` frame appears on the report topic. On this P1S, `gcode_file` and `subtask_name` are both the file's bare name, extension included, **with no folder** (X2D and H2C report differently; see `03_mqtt_telemetry.md` on `subtask_name`): a file at `/test632/deeper/level/multi2.gcode.3mf` reported `gcode_file: "multi2.gcode.3mf"`. The screen's file list shows every folder except `cache` flattened into one list, so the folder is gone there too.
 *   The screen's file list also persisted a deleted file for minutes, across leaving and re-entering the list, until a power cycle.
 
-So `/` + `gcode_file` names the job's file whenever it is at the root, which is where both slicers put it. A file placed in a folder by hand has no telemetry route to its path. `PrinterClient::job_file` uses the start command's `url` when it saw one, else `/` + `gcode_file`, confirmed with one `SIZE`, and `None` otherwise; an `MDTM` then gives the file's time, with no listing. It deliberately doesn't search the card: one `LIST` per folder (0.47 s for `/`, 2.13 s for `/cache` on this card) to cover hand-placed files only. If a hand-placed file is printed while a different file with the same name sits at the root, `job_file` returns the root file.
+**Starting a file already on the card.** Measured on a P1S (firmware `01.10.00.00`, 2026-12-09, #765), with a two-plate file in `/cache` and plate 2 started each time. The printer acks every form below with `result: "success"`; a failure shows only seconds later as `print_error`:
+
+| `url` | Result |
+|---|---|
+| `ftp://cache/<name>`, `ftp:///cache/<name>`, with a same-named file at the root | `0500_4003` ("unable to parse the file"); the root file has no plate 2 |
+| `ftp://cache/<name>`, no root file of that name | `0500_C010` (the absent-file error, [REF-FTPS-FLUSH]) |
+| `ftp://sdcard/cache/<name>`, `ftp:///sdcard/cache/<name>` | `0500_C010` |
+| `file:///sdcard/cache/<name>` | started plate 2 |
+| `file:///sdcard/<name>` (a root file) | started |
+
+So `ftp://` reaches only the card root, whatever folder the url names, and the printer's own path to the card is `/sdcard`. The `0500_4003`/`0500_C010` split suggests `ftp://cache/<name>` resolves to the root file of that name, but no run showed that file being opened. A start from the screen of the same `/cache` file worked. `PrintJobConfig::for_file` sends `file://` + the model's card mount + the listed path (`ModelQuirks::card_mount_path`, `/sdcard` on the P1P, P1S, A1 mini, A1 and A2L, the models whose BambuStudio `resources/printers/<id>.json` sets `"ftp_folder": "sdcard/"`; only the P1S has been run). A bambino FTPS read of the file just before the start was ruled out as a cause: the failing forms failed the same with the card idle for 30 s first. *(Verification source: `esp32-hw-probe` runs on an ESP32-C6, #765.)*
+
+So `/` + `gcode_file` names the job's file whenever it is at the root, which is where both slicers put it. A file placed in a folder by hand has no telemetry route to its path. `PrinterClient::job_file` uses the start command's `url` when it saw one (`ftp://<path>`, or `file://` under the model's card mount), else `/` + `gcode_file`, confirmed with one `SIZE`, and `None` otherwise; an `MDTM` then gives the file's time, with no listing. It deliberately doesn't search the card: one `LIST` per folder (0.47 s for `/`, 2.13 s for `/cache` on this card) to cover hand-placed files only. If a hand-placed file is printed while a different file with the same name sits at the root, `job_file` returns the root file.
 
 ---
 

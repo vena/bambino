@@ -105,7 +105,7 @@ pub struct JobImages<'b> {
 pub(crate) struct JobStart {
     /// Last path segment of the echoed `file` (or `url`), matched against `gcode_file`'s.
     file: String,
-    /// The card path an `ftp://` `url` names; `None` for any other scheme or no `url`.
+    /// The card path the `url` names: an `ftp://` url's path, or a `file://` url's path under the model's card mount; `None` otherwise.
     path: Option<String>,
     plate: u32,
     /// `PrinterClient::connection_generation` when it was seen: a job can end and another start
@@ -128,6 +128,8 @@ struct StartEchoFields {
 
 /// The `url` scheme of a start command whose file is on the card (`ftp://<name>`, the card root).
 const FTP_URL_SCHEME: &str = "ftp://";
+/// The `url` scheme of a start command naming a path in the printer's file system (`file:///sdcard/cache/<name>`).
+const FILE_URL_SCHEME: &str = "file://";
 /// The extension of a job file `job_file` accepts from a bare `gcode_file` name.
 const PROJECT_FILE_EXTENSION: &str = ".3mf";
 
@@ -460,6 +462,21 @@ where
         Some(ranges)
     }
 
+    /// The card path a start command's `url` names, for `job_file`.
+    ///
+    /// `ftp://<path>` is `/<path>`. `file://<mount>/<path>` is `/<path>` when `<mount>` is this
+    /// model's card mount (`file:///sdcard/cache/x.3mf` on a P1S is `/cache/x.3mf`, #765). Any
+    /// other url names nothing FTPS can reach.
+    fn card_path_of_start_url(&self, url: &str) -> Option<String> {
+        if let Some(rest) = url.strip_prefix(FTP_URL_SCHEME) {
+            return Some(format!("/{}", rest.trim_start_matches('/')));
+        }
+        let path = url
+            .strip_prefix(FILE_URL_SCHEME)?
+            .strip_prefix(self.quirks().card_mount_path()?)?;
+        (path.starts_with('/') && path.len() > 1).then(|| String::from(path))
+    }
+
     /// Records an accepted `project_file` echo as the start of the job it names.
     pub(super) fn record_job_start(&mut self, payload: &[u8]) {
         let Ok(echo) = serde_json::from_slice::<StartEcho>(payload) else {
@@ -475,8 +492,7 @@ where
         let path = fields
             .url
             .as_deref()
-            .and_then(|url| url.strip_prefix(FTP_URL_SCHEME))
-            .map(|rest| format!("/{}", rest.trim_start_matches('/')));
+            .and_then(|url| self.card_path_of_start_url(url));
         self.core.cache.last_job_start = Some(JobStart {
             file: String::from(last_segment(file)),
             path,

@@ -301,9 +301,10 @@ impl PrinterFile {
 
     /// The `job_filename` and location [`PrintJobConfig::for_file`](crate::mqtt::PrintJobConfig::for_file) gives a job for this file.
     ///
-    /// A card path over FTPS is the path without its leading `/` (the card root the start
-    /// command's `ftp://<job_filename>` names); a tunnel listing is its absolute `path` on
-    /// [`JobFileLocation::DevicePath`]. Anything else is refused.
+    /// A card path over FTPS is that absolute path on [`JobFileLocation::CardPath`], which the
+    /// start command sends under the model's card mount (`file:///sdcard/cache/x.3mf`, #765); a
+    /// tunnel listing is its absolute `path` on [`JobFileLocation::DevicePath`]. Anything else is
+    /// refused.
     pub(crate) fn job_target(&self) -> Result<(String, JobFileLocation), Error> {
         let refuse = |why: &str| {
             Error::InvalidArgument(
@@ -319,11 +320,10 @@ impl PrinterFile {
         }
         match &self.address {
             FileAddress::Ftps { path } => {
-                let relative = path
-                    .strip_prefix('/')
+                path.strip_prefix('/')
                     .filter(|rest| !rest.is_empty() && !rest.ends_with('/'))
                     .ok_or_else(|| refuse("its card path isn't an absolute file path"))?;
-                Ok((String::from(relative), JobFileLocation::Card))
+                Ok((path.clone(), JobFileLocation::CardPath))
             }
             FileAddress::Tunnel { file } => {
                 let path = file
@@ -1724,12 +1724,12 @@ mod tests {
         PrinterFile::from_ftps_path(String::from(path), 1, FileTime::Unknown, FileKind::Model)
     }
 
-    /// The start command `for_file` gives a file: its `file` and `url`.
+    /// The start command `for_file` gives a file on a P1S: its `file` and `url`.
     fn start_of(file: &PrinterFile) -> (String, String) {
         use crate::models::PrinterModel;
         use crate::mqtt::{PrintJobConfig, ProjectFileRequest};
         let config = PrintJobConfig::for_file(file, "Metadata/plate_1.gcode").unwrap();
-        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
         (request.print.file, request.print.url)
     }
 
@@ -1763,14 +1763,21 @@ mod tests {
     }
 
     #[test]
-    fn for_file_sends_the_card_path_without_its_leading_slash_over_ftps() {
+    fn for_file_sends_an_ftps_listed_path_under_the_card_mount() {
+        // #765: a P1S starts these; `ftp://cache/x.3mf` reaches only the card root.
         let (file, url) = start_of(&ftps_model("/cache/x.3mf"));
         assert_eq!(
             (file.as_str(), url.as_str()),
-            ("x.3mf", "ftp://cache/x.3mf")
+            ("x.3mf", "file:///sdcard/cache/x.3mf")
         );
         let (file, url) = start_of(&ftps_model("/x.3mf"));
-        assert_eq!((file.as_str(), url.as_str()), ("x.3mf", "ftp://x.3mf"));
+        assert_eq!(
+            (file.as_str(), url.as_str()),
+            ("x.3mf", "file:///sdcard/x.3mf")
+        );
+        let config = PrintJobConfig::for_file(&ftps_model("/cache/x.3mf"), "p").unwrap();
+        assert_eq!(config.file_location, JobFileLocation::CardPath);
+        assert_eq!(config.job_filename, "/cache/x.3mf");
     }
 
     #[test]

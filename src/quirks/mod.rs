@@ -414,6 +414,15 @@ pub(crate) struct SafetyLimits {
 /// each lists the other four, so each model accepts all five ids.
 pub(crate) const X1_P1_SLICED_FOR: &[&str] = &["BL-P001", "BL-P002", "C11", "C12", "C13"];
 
+/// Where the P1 and A1 lines mount the card in their own file system, for a start command's `file://` url.
+///
+/// Measured on a P1S (firmware `01.10.00.00`, #765): `file:///sdcard/cache/<name>` and
+/// `file:///sdcard/<name>` start those files, while `ftp://cache/<name>` reaches only the card
+/// root. BambuStudio sets `"ftp_folder": "sdcard/"` for exactly the P1P (`C11`), P1S (`C12`),
+/// A1 mini (`N1`), A1 (`N2S`) and A2L (`N9`) in `resources/printers/<id>.json`, which is why
+/// those rows carry it; only the P1S has been run.
+pub(crate) const SDCARD_MOUNT: Option<&str> = Some("/sdcard");
+
 /// One printer model's hardware variations and transport exceptions, as data.
 ///
 /// Get one from [`PrinterModel::quirks()`]. Every model is one `const` row in
@@ -457,6 +466,7 @@ pub struct ModelQuirks {
     pa_calibration_bits_trusted: bool,
     auto_flow_calibration: bool,
     sliced_for: &'static [&'static str],
+    card_mount_path: Option<&'static str>,
 }
 
 impl ModelQuirks {
@@ -504,6 +514,7 @@ impl ModelQuirks {
             pa_calibration_bits_trusted: true,
             auto_flow_calibration: false,
             sliced_for: &[],
+            card_mount_path: None,
         }
     }
 
@@ -1272,6 +1283,18 @@ impl ModelQuirks {
             .map_or(Support::Inferred(true), |min| {
                 firmware_gate(ctx, min, Support::Assumed(true))
             })
+    }
+
+    /// Where the printer mounts its card in its own file system, such as `/sdcard`; `None` where it isn't known.
+    ///
+    /// [`PrintJobConfig::for_file`](crate::mqtt::PrintJobConfig::for_file) starts a card file
+    /// listed over FTPS as `file://` + this + the listed path, because `ftp://<path>` reaches only
+    /// the card root on a P1S (#765). Where it is `None`, a root file is still sent as
+    /// `ftp://<name>`, and [`start_print`](crate::client::PrinterClient::start_print) refuses a file
+    /// in a folder.
+    #[must_use]
+    pub fn card_mount_path(&self) -> Option<&'static str> {
+        self.card_mount_path
     }
 
     /// Returns true if the model has a fire alarm buzzer module: H2S, H2D, H2D Pro, H2C (per pybambu).

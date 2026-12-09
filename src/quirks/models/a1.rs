@@ -9,7 +9,8 @@
 use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
-    BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SafetyLimits,
+    BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SDCARD_MOUNT,
+    SafetyLimits,
 };
 
 /// A1 build volume Z depth (mm), per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -36,6 +37,7 @@ pub const A1_MINI_BED_TEMP_MAX: u16 = 80;
 const fn a1(side: f32, bed_max: u16, sliced_for: &'static [&'static str]) -> ModelQuirks {
     ModelQuirks {
         sliced_for,
+        card_mount_path: SDCARD_MOUNT,
         plaintext_ftps_data_channel: true,
         prompt_sound: true,
         auxiliary_fan: false,

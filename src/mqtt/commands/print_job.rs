@@ -373,6 +373,18 @@ pub enum JobFileLocation {
     /// **Unverified on bambino's own hardware: no printer with the file tunnel was available.**
     /// The storage decides which tunnel label `start_print`'s model lookup lists.
     DevicePath(StorageKind),
+    /// A card file at the absolute path an FTPS listing gave (`/cache/x.3mf`): `file://<card mount><path>`.
+    ///
+    /// [`PrintJobConfig::for_file`] sets it for a file listed over FTPS, with `job_filename` the
+    /// listed path. The card's mount point is the model's
+    /// [`card_mount_path`](crate::quirks::ModelQuirks::card_mount_path), so on a P1S the url is
+    /// `file:///sdcard/cache/x.3mf`. Measured on a P1S (`01.10.00.00`, #765): that form starts
+    /// a file in `/cache` and one at the root, while `ftp://cache/x.3mf` and `ftp:///cache/x.3mf`
+    /// raise `0500_4003` or `0500_C010` seconds after a `success` ack, because `ftp://` reaches
+    /// only the card root. On a model without a known mount the url falls back to
+    /// `ftp://<path>`, which is right only for a root file, so
+    /// [`start_print`](crate::client::PrinterClient::start_print) refuses a file in a folder there.
+    CardPath,
 }
 
 /// Which printer model a job's `.3mf` was sliced for, as [`PrinterClient::start_print`](crate::client::PrinterClient::start_print) checks it.
@@ -588,9 +600,12 @@ impl PrintJobConfig {
     ///
     /// Takes the defaults of [`new`](Self::new). The file's own address decides the rest:
     ///
-    /// - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) sends
-    ///   `url: "ftp://<path without its leading />"`, so `/cache/x.3mf` is `ftp://cache/x.3mf` and
-    ///   `/x.3mf` is `ftp://x.3mf`; `job_filename` is that path.
+    /// - A card file listed over FTPS (a P1 or A1, or any printer without the file tunnel) is
+    ///   [`JobFileLocation::CardPath`], with `job_filename` the listed path. It sends
+    ///   `url: "file://<card mount><path>"`, so on a P1S `/cache/x.3mf` is
+    ///   `file:///sdcard/cache/x.3mf` and `/x.3mf` is `file:///sdcard/x.3mf` (measured, #765).
+    ///   On a model whose card mount isn't known it sends `ftp://<path without its leading />`,
+    ///   which reaches only the card root, so `start_print` refuses a file in a folder there.
     /// - A file the file tunnel listed, on the card or internal storage, sends
     ///   `url: "file://<listed path>"` ([`JobFileLocation::DevicePath`], unverified on hardware);
     ///   `job_filename` is the listed absolute path.
@@ -997,7 +1012,7 @@ pub struct ProjectFilePayload {
     pub task_id: String,
     /// The job's `.3mf` file name (e.g., "job.3mf"); `url` says where it is stored.
     pub file: String,
-    /// Where the printer finds the file: `ftp://<name>` on the card, or `brtc://emmc/<name>` on internal storage ([`JobFileLocation`]) [REF-MQTT-LIFECYCLE].
+    /// Where the printer finds the file: `ftp://<name>` at the card root, `file://<path>` at a path, or `brtc://emmc/<name>` on internal storage ([`JobFileLocation`]) [REF-MQTT-LIFECYCLE].
     pub url: String,
     /// Whether timelapse capture is enabled for this job.
     pub timelapse: bool,
@@ -1076,12 +1091,21 @@ impl ProjectFileRequest {
                 "{DEVICE_PATH_URL_PREFIX}/{}",
                 config.job_filename.trim_start_matches('/')
             ),
+            JobFileLocation::CardPath => {
+                let path = config.job_filename.trim_start_matches('/');
+                match model.quirks().card_mount_path() {
+                    Some(mount) => format!("{DEVICE_PATH_URL_PREFIX}{mount}/{path}"),
+                    None => format!("{CARD_URL_PREFIX}{path}"),
+                }
+            }
         };
         // A path-addressed job sends the base name as `file`, as BambuStudio does, whether
         // `for_file` built the config or a caller set `DevicePath` on one from `new`.
         let file = if config.from_listed_file
-            || matches!(config.file_location, JobFileLocation::DevicePath(_))
-        {
+            || matches!(
+                config.file_location,
+                JobFileLocation::DevicePath(_) | JobFileLocation::CardPath
+            ) {
             String::from(
                 config
                     .job_filename
@@ -1827,6 +1851,32 @@ mod tests {
         );
         assert_eq!(internal.print.url, "brtc://emmc/job.gcode.3mf");
         assert_eq!(internal.print.file, "job.gcode.3mf");
+    }
+
+    #[test]
+    fn a_card_path_is_a_file_url_under_the_models_card_mount() {
+        let mut config = PrintJobConfig::new("x.3mf", "Metadata/plate_2.gcode");
+        config.file_location = JobFileLocation::CardPath;
+        config.job_filename = String::from("/cache/x.3mf");
+        // #765: a P1S starts `file:///sdcard/cache/x.3mf`; `ftp://cache/x.3mf` reaches the root.
+        let p1s = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
+        assert_eq!(p1s.print.url, "file:///sdcard/cache/x.3mf");
+        assert_eq!(p1s.print.file, "x.3mf");
+        for model in [
+            PrinterModel::P1P,
+            PrinterModel::A1,
+            PrinterModel::A1Mini,
+            PrinterModel::A2L,
+        ] {
+            let request = ProjectFileRequest::from_config(&config, 1u64, model);
+            assert_eq!(request.print.url, "file:///sdcard/cache/x.3mf", "{model:?}");
+        }
+        config.job_filename = String::from("/x.3mf");
+        let root = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
+        assert_eq!(root.print.url, "file:///sdcard/x.3mf");
+        // No known mount: `ftp://` names the root file, which is all it can reach.
+        let unknown = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
+        assert_eq!(unknown.print.url, "ftp://x.3mf");
     }
 
     #[test]

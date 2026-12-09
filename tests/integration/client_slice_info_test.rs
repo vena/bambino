@@ -21,10 +21,10 @@ use bambino::error::Error;
 use bambino::ftps::project::{ImageKind, ImageKinds, PlateSelection, ProjectReadOptions};
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
-use bambino::mqtt::{BedType, PrintJobConfig};
+use bambino::mqtt::{BedType, JobFileLocation, PrintJobConfig};
 
 use crate::client_negative_test::{assert_nothing_published, publish_ready_report};
-use crate::common::client::{SERIAL, spawn_broker, test_identity};
+use crate::common::client::{SERIAL, connect_idle_client, spawn_broker, test_identity};
 use crate::common::io::{DataContainer, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_ftps::{self, Step};
 use crate::common::mock_mqtt::{handle_mqtt_handshake, read_publish_payload};
@@ -836,7 +836,30 @@ async fn test_start_print_for_file_prints_the_cache_file_not_the_root_file_of_th
 
     session.await.expect("session");
     let json = broker.await.expect("broker");
-    assert_eq!(json["print"]["url"], "ftp://cache/x.3mf");
+    // #765: a P1S starts a card file in a folder only from `file:///sdcard/<path>`.
+    assert_eq!(json["print"]["url"], "file:///sdcard/cache/x.3mf");
     assert_eq!(json["print"]["file"], "x.3mf");
     assert_eq!(json["print"]["subtask_name"], "x");
+}
+
+#[tokio::test]
+async fn test_start_print_refuses_a_card_folder_file_where_the_card_mount_is_unknown() {
+    // Without a known mount the url would be `ftp://cache/x.3mf`, which reaches only the card
+    // root (#765): refused before anything is read or published.
+    let (mut client, broker) = connect_idle_client(PrinterModel::P2S).await;
+    let mut config = PrintJobConfig::new("x.3mf", "Metadata/plate_1.gcode")
+        .external_spool()
+        .sliced_for(Some(String::from("N7")));
+    config.file_location = JobFileLocation::CardPath;
+    config.job_filename = String::from("/cache/x.3mf");
+    let result = client.start_print(&config).await;
+    let Err(Error::ModelMismatch(message)) = result else {
+        panic!("expected ModelMismatch, got {result:?}");
+    };
+    assert!(
+        message.contains("/cache/x.3mf") && message.contains("root"),
+        "{message}"
+    );
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
+    drop(client);
 }

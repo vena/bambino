@@ -5,7 +5,8 @@
 use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
-    BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SafetyLimits,
+    BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SDCARD_MOUNT,
+    SafetyLimits,
 };
 
 /// A2L build volume Z depth (mm), per `MODEL_MATRIX.csv`'s Build Volume row (330×320×325mm).
@@ -31,6 +32,7 @@ pub(crate) const A2L: ModelQuirks = ModelQuirks {
     auxiliary_fan: false,
     auto_flow_calibration: true,
     sliced_for: &["N9"],
+    card_mount_path: SDCARD_MOUNT,
     ..ModelQuirks::new(
         SafetyLimits {
             volume: BuildVolume {
