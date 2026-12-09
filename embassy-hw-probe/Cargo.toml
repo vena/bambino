@@ -54,6 +54,8 @@ embassy-net = { version = "0.9.1", features = [
 ] }
 embassy-time = "0.5.1"
 embassy-executor = "0.10.0"
+# `select`, to drop a dial after its first poll (the #762 cancel in the RST flush).
+embassy-futures = "0.1"
 
 # The bare-metal stack. These four versions are one coherent set and cannot be bumped
 # individually: esp-rtos 0.3 and esp-radio 0.18 both pin `esp-hal ~1.1`, and the whole

@@ -88,6 +88,12 @@ without resetting the board. Pipe through `tee` to keep the transcript:
 cargo espflash flash --release --monitor 2>&1 | tee run.log
 ```
 
+Or unattended: `./run-probe.sh <log-name>` builds, flashes and monitors, stops at
+the probe's closing banner (a line of 40 or more `=`), a panic, a setup stop or
+`PROBE_TIMEOUT` seconds (default 1200), and scrubs the serial, access code, Wi-Fi
+password and `PROBE_FTPS_PATH` from the transcript. It is a port of
+`esp32-hw-probe/run-probe.sh`; its header lists the exit codes.
+
 ## Build-only check
 
 From the repo root:
