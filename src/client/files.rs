@@ -39,6 +39,7 @@ use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::JobFileLocation;
+use crate::types::SdcardState;
 use crate::upload::UploadSource;
 
 use super::PrinterClient;
@@ -103,10 +104,28 @@ const MIN_HOST_CLOCK_YEAR: i32 = 2000;
 const NO_REFERENCE: CurrentDateTime = CurrentDateTime::new(2024, 12, 31, 23, 59);
 
 /// Where a [`PrinterFile`] is stored.
+///
+/// **Neither kind says which medium it is.** No upstream source tells a microSD card from a USB
+/// stick, per model or in telemetry, so bambino can't either (`reference/08_file_service.md`,
+/// "Naming storages to a user"). BambuStudio's send dialog calls the two "External" and
+/// "Cache". Its file browser calls them "External" and "Internal".
+///
+/// Which storages a printer has is reported live, not per model:
+/// [`PrinterClient::upload_storages`] reads both.
+///
+/// - Internal storage exists when the file tunnel's storage list
+///   ([`FileTunnel::media_ability`](crate::file_tunnel::FileTunnel::media_ability)) holds
+///   `emmc`. BambuStudio builds its send dialog's targets from that list and shows every
+///   other label as "External".
+/// - External storage's state is [`PrinterClient::sdcard_status`]. An H2S has reported
+///   `sdcard: true` for its eMMC, so on a printer whose list holds `emmc` the flag may not be
+///   about a removable medium.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum StorageKind {
     /// The removable card or USB stick: everything FTPS serves [REF-FTPS-OPS].
+    ///
+    /// bambino can't tell which of the two a printer has (see [`StorageKind`]).
     External,
     /// The printer's internal storage, which only the port-6000 file tunnel reaches.
     ///
@@ -129,6 +148,40 @@ pub struct FileListing {
     ///
     /// Always empty from an FTPS listing, which can't tell a missing card from an empty one.
     pub unavailable: Vec<StorageKind>,
+}
+
+/// The storages [`PrinterClient::upload_storages`] found, for offering a printer's upload targets.
+///
+/// Neither field names the medium: bambino can't tell a card from a USB stick (see
+/// [`StorageKind`]).
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UploadStorages {
+    /// External storage's state, as [`PrinterClient::sdcard_status`] reports it; `None` until telemetry has carried it.
+    ///
+    /// An H2S has reported `sdcard: true` for its eMMC, so where [`internal`](Self::internal)
+    /// is `true` this may describe internal storage instead.
+    pub external: Option<SdcardState>,
+    /// Whether the printer has internal storage: the file tunnel's storage list holds `emmc`.
+    ///
+    /// `false`, with nothing asked, on a printer that doesn't serve the file tunnel.
+    pub internal: bool,
+}
+
+impl UploadStorages {
+    /// Whether [`PrinterClient::upload_file`] can send to `storage` now, by BambuStudio's test.
+    ///
+    /// External storage must read [`SdcardState::Normal`]: BambuStudio's LAN `SendJob` sends to
+    /// it only when `has_sdcard`, which is `HAS_SDCARD_NORMAL`, and otherwise stops with
+    /// "Storage needs to be inserted". Its send dialog is looser, greying out the External
+    /// target only for `NO_SDCARD`. Internal storage must be [`internal`](Self::internal).
+    #[must_use]
+    pub fn accepts(&self, storage: StorageKind) -> bool {
+        match storage {
+            StorageKind::External => self.external == Some(SdcardState::Normal),
+            StorageKind::Internal => self.internal,
+        }
+    }
 }
 
 /// Whether [`PrinterClient::upload_file`] checks the model a `.3mf` was sliced for against the printer's.
@@ -909,6 +962,37 @@ where
         }
     }
 
+    /// Reports which storages the printer has, for offering only those as [`upload_file`](Self::upload_file) targets.
+    ///
+    /// Internal storage is read from the file tunnel's storage list (`REQUEST_MEDIA_ABILITY`),
+    /// the list BambuStudio's send dialog builds its targets from, and is present when the list
+    /// holds `emmc`. On a printer that doesn't serve the tunnel nothing is dialed and it is
+    /// `false`. Otherwise the tunnel is connected, and the session is left open; see the module
+    /// doc. External storage is the cached [`sdcard_status`](Self::sdcard_status); nothing is
+    /// asked for it.
+    ///
+    /// # Errors
+    ///
+    /// On a printer that serves the file tunnel: [`Error::NotConfigured`] without
+    /// [`.with_file_tunnel()`](Self::with_file_tunnel), the tunnel's connect error, and the
+    /// storage list's error. There is no FTPS fallback, since FTPS can't see internal storage.
+    pub async fn upload_storages(&mut self) -> Result<UploadStorages, Error> {
+        let external = self.sdcard_status();
+        if !self.capabilities().file_tunnel_support().is_supported() {
+            return Ok(UploadStorages {
+                external,
+                internal: false,
+            });
+        }
+        let labels = match self.file_tunnel().await {
+            Ok(mut tunnel) => tunnel.media_ability().await,
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&labels).await;
+        let internal = labels?.iter().any(|label| label == INTERNAL_STORAGE_LABEL);
+        Ok(UploadStorages { external, internal })
+    }
+
     /// Uploads a `.3mf` to the printer's storage and returns the file, ready for [`start_print`](Self::start_print).
     ///
     /// `source` is read a chunk at a time, so a file larger than RAM can be sent from a card or
@@ -1647,6 +1731,35 @@ mod tests {
         let config = PrintJobConfig::for_file(file, "Metadata/plate_1.gcode").unwrap();
         let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
         (request.print.file, request.print.url)
+    }
+
+    #[test]
+    fn upload_storages_accept_external_storage_only_in_normal_state() {
+        let with = |external| UploadStorages {
+            external,
+            internal: false,
+        };
+        assert!(with(Some(SdcardState::Normal)).accepts(StorageKind::External));
+        for external in [
+            None,
+            Some(SdcardState::NoSdcard),
+            Some(SdcardState::Abnormal),
+            Some(SdcardState::ReadOnly),
+        ] {
+            assert!(
+                !with(external).accepts(StorageKind::External),
+                "{external:?}"
+            );
+            assert!(
+                !with(external).accepts(StorageKind::Internal),
+                "{external:?}"
+            );
+        }
+        let internal = UploadStorages {
+            external: None,
+            internal: true,
+        };
+        assert!(internal.accepts(StorageKind::Internal));
     }
 
     #[test]

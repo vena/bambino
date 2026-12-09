@@ -121,6 +121,19 @@ Studio reads `reply.storage`, an array of storage labels. **(OBN only)**: a P2S 
 
 **The labels don't select the storage their names suggest.** **(OBN only)**: on an X2D, `LIST_INFO` `type:model` lists the USB stick only for an absent, `""` or `"external"` label; `"internal"`, `"emmc"`, **`"udisk"`** and **`"sdcard"`** all list internal storage (`/userdata/model/history/…`, `/userdata/model/bbl/<model>/…`). With the stick removed, the external labels answer `17` (`STORAGE_UNAVAILABLE`) while the internal ones keep listing. An H2C on `01.02.00.00` also lists internal storage for `"udisk"`, but without a stick it answers `17` for every label, internal ones included. For `type:timelapse` the X2D differs again: `""` lists `/media/usb0/timelapse/…`, `"internal"` returns an empty list, and `"emmc"`/`"udisk"` answer `17`. An earlier version of this section classed `udisk` and `sdcard` as external. bambino sends no label for the card and `"emmc"` for internal storage, which these results support.
 
+**Naming storages to a user.** No upstream tells a user whether external storage is a microSD card or a USB stick, and none exposes it to a client: there is no per-model field and no field in the reply above that reliably says so. Checked 2026-12-08:
+
+- **BambuStudio** (authoritative):
+  - `SendToPrinterDialog::update_storage_list` builds the send targets from this reply's `storage` list. It shows `emmc` as "Cache" and every other label as "External", and greys out "External" when `DevStorage::get_sdcard_state()` is `NO_SDCARD`.
+  - `SendToPrinterDialog::CreateMediaAbilityJob` reports "no SD card" instead when that list has one entry and no card is present.
+  - `MediaFilePanel` shows "External" and "Internal" tabs. `CameraPopup` shows "External Storage".
+  - `DevStorage::ParseV1_0` reads only the `sdcard` boolean, plus the `tl_{internal,external}_{free,total}_kb` counters under `device.cam`.
+  - The machine profiles (`resources/printers/*.json`) carry only the booleans `support_send_to_sd`, `support_print_without_sd` and `support_save_remote_print_file_to_storage`, which don't name a medium.
+- **bambuddy**: offers no storage choice. It uploads over FTPS only and words its storage errors as "SD card or USB drive" (`describe_upload_failure`, `services/bambu_ftp.py`).
+- **ha-bambulab** (supporting only): `HomeFlag.usb_connected` (`pybambu/models.py`) reads a `device.storage` list whose entries carry `name` (`"usb"`), `total` and `used`. Its H3C and P3C mocks carry it. Neither BambuStudio nor bambuddy reads that list, and no capture in this repo has it, so bambino doesn't decode it. `media_sources.py` groups `udisk`, `sdcard` and `usb` as external labels.
+
+Whether a printer *has* internal storage is answerable live: this reply's list holds `emmc`. Studio's print path separately gates printing from eMMC on `fun2` bit 0 (`is_support_print_with_emmc`). External presence is the `sdcard` state (`03_mqtt_telemetry.md`), with the H2S caveat there. bambino reads both in `PrinterClient::upload_storages`, whose `UploadStorages::accepts` applies Studio's send-job test: external storage must be `HAS_SDCARD_NORMAL`.
+
 #### `LIST_INFO` (1): list files
 
 ```json

@@ -1,7 +1,7 @@
 //! # File operations routed through the port-6000 tunnel
 //!
 //! `list_files`, `download_file`, `delete_file`, `read_thumbnail`, `read_plate_images`,
-//! `read_gcode_plates`, `job_file` and `upload_file(Internal)` against a scripted tunnel server on
+//! `read_gcode_plates`, `job_file`, `upload_file(Internal)` and `upload_storages` against a scripted tunnel server on
 //! an in-memory duplex. **Synthetic frames:** no printer has been run against these routes
 //! (#637), so the tests check bambino's side: the request JSON it sends and what it makes of the
 //! replies. Each test asserts the requests the mock received, not only the results.
@@ -14,6 +14,7 @@ use tokio::task::JoinHandle;
 
 use bambino::client::{
     DummyFactory, DummyTimer, DummyTls, FileKind, FileTime, ModelCheck, PrinterClient, StorageKind,
+    UploadStorages,
 };
 use bambino::error::Error;
 use bambino::models::PrinterModel;
@@ -837,6 +838,63 @@ pub(crate) fn upload_init_reply() -> Step {
 /// The upload's one chunk, answered with the final reply.
 pub(crate) fn upload_final_reply() -> Step {
     Step::json(r#"{"cmdtype":5,"result":0,"sequence":@SEQ@}"#)
+}
+
+/// A `REQUEST_MEDIA_ABILITY` reply listing `storages`, a JSON array.
+fn media_ability(storages: &str) -> Step {
+    Step::json(&format!(
+        r#"{{"cmdtype":7,"result":0,"sequence":@SEQ@,"reply":{{"storage":{storages}}}}}"#
+    ))
+}
+
+#[tokio::test]
+async fn test_upload_storages_reads_internal_storage_from_the_storage_list() {
+    let (factory, server) = serve(vec![
+        media_ability(r#"["emmc","udisk"]"#),
+        media_ability(r#"["udisk"]"#),
+    ]);
+    let mut printer = p2s!(factory);
+
+    let storages = printer.upload_storages().await.expect("storage list");
+    assert!(storages.internal);
+    assert_eq!(storages.external, None, "no telemetry yet");
+    assert!(storages.accepts(StorageKind::Internal));
+    assert!(
+        !storages.accepts(StorageKind::External),
+        "unknown is not accepted"
+    );
+
+    // The session stays open: the second call reuses it.
+    let storages = printer.upload_storages().await.expect("storage list");
+    assert!(!storages.internal, "no emmc in the list");
+    assert!(!storages.accepts(StorageKind::Internal));
+
+    let seen = requests(server).await;
+    assert_eq!(seen.len(), 2);
+    assert!(seen.iter().all(|r| r["cmdtype"] == 7), "{seen:?}");
+}
+
+#[tokio::test]
+async fn test_upload_storages_without_the_tunnel() {
+    // A chamber-image printer: no internal storage reachable, and nothing dialed.
+    let factory = MockDataStreamFactory::empty();
+    let dialed = factory.dialed.clone();
+    let mut p1s = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S))
+        .with_file_tunnel(DummyTlsConnector, factory);
+    let storages: UploadStorages = p1s.upload_storages().await.expect("no tunnel to ask");
+    assert!(!storages.internal);
+    assert!(dialed.lock().await.is_empty());
+
+    // A printer that serves the tunnel, with it not configured: an error, not a guess.
+    let mut unconfigured =
+        PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P2S));
+    let result = unconfigured.upload_storages().await;
+    assert!(matches!(result, Err(Error::NotConfigured(_))), "{result:?}");
+
+    // A failed connect is returned too.
+    let mut printer = p2s!(MockDataStreamFactory::empty());
+    let result = printer.upload_storages().await;
+    assert!(matches!(result, Err(Error::Network(_))), "{result:?}");
 }
 
 #[tokio::test]
