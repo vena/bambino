@@ -20,7 +20,10 @@
 //! 3. `read_print_dialog` of the `/cache` file: its G-code plates (plate 2 must be among them)
 //!    and plate 2's filaments, mapped to the loaded AMS trays with `derive_ams_mapping` (or the
 //!    external spool with `PROBE_EXTERNAL_SPOOL=1`). Stops if a filament is unmatched.
-//! 4. `PrintJobConfig::for_file(&cache_row, "Metadata/plate_2.gcode")`, then the `project_file`
+//! 4. `PrintJobConfig::for_file(&cache_row, "Metadata/plate_2.gcode")`. With
+//!    `PROBE_SKIP_MODEL_READ=1` the job carries the file's sliced-for id, so `start_print` doesn't
+//!    stream the file over FTPS just before publishing; FTPS is closed and the card left idle for
+//!    `QUIET_BEFORE_START` first. Then the `project_file`
 //!    request built from it: its `url` and `file` are logged (expected `ftp://cache/<name>` and
 //!    `<name>`).
 //! 5. `start_print`, then telemetry until the start's echo resolves; logs the outcome and the
@@ -32,6 +35,15 @@
 //! 7. `stop_print`, unless `PROBE_LET_IT_PRINT=1`, then telemetry until the state leaves RUNNING
 //!    (or `STOP_WATCH`).
 //! 8. A summary, then the closing banner.
+//!
+//! **Controls added after the first runs** (all optional, read with `option_env!`):
+//! `PROBE_SKIP_MODEL_READ=1` supplies the file's sliced-for id so `start_print` reads nothing over
+//! FTPS, then closes FTPS and leaves the card idle for `QUIET_BEFORE_START`. With it,
+//! `PROBE_THREE_SLASH=1` sends `ftp:///<path>`, `PROBE_URL_SWEEP=1` tries `ftp://sdcard/...`,
+//! `ftp:///sdcard/...` and four `file://` paths in turn (clearing each error) until one starts,
+//! and `PROBE_FILE_URL=1` sends `file:///sdcard<listed path>`. `PROBE_PLATE=<n>` starts plate `n`.
+//! A root file of the same name is optional. The watch ignores a FAILED state or `print_error`
+//! left over from before the start.
 //!
 //! **Passes when** the request and the echo carry `url: ftp://cache/<name>`, the printer reaches
 //! RUNNING on plate 2 with no `print_error`, and `total_layer_num`, once reported, matches the
@@ -61,7 +73,8 @@ use bambino::io::TimerProvider;
 use bambino::io::esp_idf::{
     EspIdfRawStreamFactory, EspIdfTcpStream, EspIdfTimer, EspIdfTlsConnector,
 };
-use bambino::mqtt::{PrintJobConfig, ProjectFileRequest};
+use bambino::client::StorageKind;
+use bambino::mqtt::{JobFileLocation, PrintJobConfig, ProjectFileRequest};
 use embassy_futures::select::{Either, select};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
@@ -81,10 +94,28 @@ const FTPS_PATH: Option<&str> = option_env!("PROBE_FTPS_PATH");
 const LET_IT_PRINT: Option<&str> = option_env!("PROBE_LET_IT_PRINT");
 /// `1` to print from the external spool instead of mapping to the AMS.
 const EXTERNAL_SPOOL: Option<&str> = option_env!("PROBE_EXTERNAL_SPOOL");
+/// `1` to supply the file's sliced-for id to the job, so `start_print` doesn't read the file over
+/// FTPS just before it publishes; the probe then also closes FTPS and waits `QUIET_BEFORE_START`.
+const SKIP_MODEL_READ: Option<&str> = option_env!("PROBE_SKIP_MODEL_READ");
+/// `1` to send the url as `ftp:///cache/<name>` (empty host, absolute path) instead of
+/// `ftp://cache/<name>`. Needs `PROBE_SKIP_MODEL_READ=1`: the job filename gains a leading `/`,
+/// which `start_print`'s own model read would prefix with another.
+const THREE_SLASH: Option<&str> = option_env!("PROBE_THREE_SLASH");
+/// `1` to try `SWEEP` url forms in turn instead of `for_file`'s, stopping at the first that starts.
+/// Needs `PROBE_SKIP_MODEL_READ=1`.
+const URL_SWEEP: Option<&str> = option_env!("PROBE_URL_SWEEP");
+/// How long a sweep candidate gets to raise an error or start, and for its error to clear.
+const CANDIDATE_WATCH: Duration = Duration::from_secs(30);
+const CLEAR_WATCH: Duration = Duration::from_secs(15);
+/// With `PROBE_SKIP_MODEL_READ=1`, how long the link to the card stays idle before the start.
+const QUIET_BEFORE_START: Duration = Duration::from_secs(30);
 
 /// The plate started: the root file of the same name has none.
-const PLATE: u32 = 2;
-const PLATE_GCODE: &str = "Metadata/plate_2.gcode";
+const DEFAULT_PLATE: u32 = 2;
+/// The plate to start, when not the default: `PROBE_PLATE=1` for a one-plate file.
+const PLATE_ENV: Option<&str> = option_env!("PROBE_PLATE");
+/// `1` to send `file:///sdcard<listed path>` instead of `for_file`'s url. Needs `PROBE_SKIP_MODEL_READ=1`.
+const FILE_URL: Option<&str> = option_env!("PROBE_FILE_URL");
 /// States the printer may be in for the probe to start a job.
 const STARTABLE: [&str; 3] = ["IDLE", "FINISH", "FAILED"];
 /// How long the probe watches for the print to start, and for the stop to take.
@@ -312,6 +343,172 @@ async fn settle(
     Ok(())
 }
 
+/// Reads telemetry for up to `limit`, stopping early once `done` holds.
+async fn watch_until(
+    printer: &mut Client,
+    timer: &EspIdfTimer,
+    job: &mut Job,
+    redact: &Redact,
+    handle: Option<&CommandHandle>,
+    echo: &mut Echo,
+    limit: Duration,
+    done: impl Fn(&Job) -> bool,
+) -> Result<bool, String> {
+    let started = Instant::now();
+    while started.elapsed() < limit {
+        if done(job) {
+            return Ok(true);
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        if let Either::First(result) = select(
+            Box::pin(read_one(printer, job, redact, handle, echo)),
+            Box::pin(timer.sleep(left)),
+        )
+        .await
+        {
+            result?;
+        }
+    }
+    Ok(done(job))
+}
+
+/// Starts `base` under each candidate url in turn; returns the handle of the first that starts.
+///
+/// A candidate that raises a new `print_error` has it cleared with `clear_print_error` before the
+/// next one, so each error is its own. The sweep stops if an error won't clear.
+#[allow(clippy::too_many_arguments)]
+async fn sweep(
+    printer: &mut Client,
+    timer: &EspIdfTimer,
+    job: &mut Job,
+    redact: &Redact,
+    base: &PrintJobConfig,
+    name: &str,
+    results: &mut Vec<(String, String)>,
+) -> Result<Option<CommandHandle>, String> {
+    // An error left over from an earlier start would hide a candidate raising the same code.
+    if job.has_error() {
+        let code = job.print_error;
+        printer
+            .clear_print_error()
+            .await
+            .map_err(|e| format!("clearing the standing error {code:?} failed: {e:?}"))?;
+        let mut ignored = Echo::default();
+        let cleared =
+            watch_until(printer, timer, job, redact, None, &mut ignored, CLEAR_WATCH, |j| {
+                !j.has_error()
+            })
+            .await?;
+        results.push((
+            String::from("standing error before the sweep"),
+            format!("{code:?}, cleared: {cleared}"),
+        ));
+        if !cleared {
+            return Err(String::from("the standing print_error didn't clear"));
+        }
+    }
+    let external = JobFileLocation::DevicePath(StorageKind::External);
+    let candidates = [
+        (JobFileLocation::Card, format!("sdcard/cache/{name}")),
+        (JobFileLocation::Card, format!("/sdcard/cache/{name}")),
+        (external.clone(), format!("/sdcard/cache/{name}")),
+        (external.clone(), format!("/mnt/sdcard/cache/{name}")),
+        (external.clone(), format!("/media/usb0/cache/{name}")),
+        (external, format!("/cache/{name}")),
+    ];
+    for (n, (location, job_filename)) in candidates.into_iter().enumerate() {
+        let mut config = base.clone();
+        config.file_location = location;
+        config.job_filename = job_filename;
+        let url = redact.apply(
+            &ProjectFileRequest::from_config(&config, 1u64, printer.model())
+                .print
+                .url,
+        );
+        let label = format!("candidate {} {url}", n + 1);
+        log::info!("{label}: starting");
+        let state_before = job.gcode_state.clone();
+        let error_before = job.print_error;
+        let handle = match printer.start_print(&config).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                results.push((label, format!("bambino refused before publishing: {e:?}")));
+                continue;
+            }
+        };
+        let mut echo = Echo::default();
+        let reacted = watch_until(
+            printer,
+            timer,
+            job,
+            redact,
+            Some(&handle),
+            &mut echo,
+            CANDIDATE_WATCH,
+            |j| {
+                (j.has_error() && j.print_error != error_before)
+                    || (j.gcode_state != state_before
+                        && !STARTABLE.contains(&j.state()))
+            },
+        )
+        .await?;
+        let echoed = format!(
+            "echo result {:?} reason {:?} url {:?}",
+            echo.result, echo.reason, echo.url
+        );
+        if !reacted {
+            results.push((
+                label,
+                format!(
+                    "no error and no start in {} s (state {:?}); {echoed}",
+                    CANDIDATE_WATCH.as_secs(),
+                    job.gcode_state
+                ),
+            ));
+            continue;
+        }
+        if !(job.has_error() && job.print_error != error_before) {
+            results.push((
+                label,
+                format!("STARTED: state {:?}; {echoed}", job.gcode_state),
+            ));
+            return Ok(Some(handle));
+        }
+        let code = job.print_error;
+        if let Err(e) = printer.clear_print_error().await {
+            results.push((label, format!("error {code:?}; clearing it FAILED {e:?}")));
+            return Ok(None);
+        }
+        let mut ignored = Echo::default();
+        let cleared = watch_until(
+            printer,
+            timer,
+            job,
+            redact,
+            None,
+            &mut ignored,
+            CLEAR_WATCH,
+            |j| !j.has_error(),
+        )
+        .await?;
+        results.push((
+            label,
+            format!(
+                "error {code:?} (0x{:08X}); cleared: {cleared}; {echoed}",
+                code.unwrap_or(0)
+            ),
+        ));
+        if !cleared {
+            results.push((
+                String::from("sweep"),
+                String::from("STOPPED: the error didn't clear, so later candidates couldn't be told apart"),
+            ));
+            return Ok(None);
+        }
+    }
+    Ok(None)
+}
+
 async fn run(
     access_code: &str,
     path: &str,
@@ -335,6 +532,13 @@ async fn run(
     );
 
     let name = path.rsplit('/').next().unwrap_or(path);
+    let plate: u32 = match PLATE_ENV {
+        Some(p) => p
+            .parse()
+            .map_err(|_| format!("PROBE_PLATE {p:?} isn't a plate number"))?,
+        None => DEFAULT_PLATE,
+    };
+    results.push((String::from("plate"), format!("{plate}")));
     let redact = Redact::new(name);
     let mut job = Job::default();
 
@@ -380,7 +584,7 @@ async fn run(
             )),
         root_row
             .as_ref()
-            .map_or(String::from("MISSING"), |f| format!(
+            .map_or(String::from("none of that name"), |f| format!(
                 "{} ({} B)",
                 redact.apply(f.path()),
                 f.size
@@ -389,18 +593,22 @@ async fn run(
     log::info!("list_files: {listed}");
     results.push((String::from("list_files"), listed));
     drop(listing);
-    let (Some(cache_row), Some(_root_row)) = (cache_row, root_row) else {
-        return Err(String::from(
-            "the card needs both the /cache file and a root file of the same name",
-        ));
+    // A root file of the same name is optional: without one, a printer that ignored the folder
+    // would find nothing rather than the wrong file.
+    let Some(cache_row) = cache_row else {
+        return Err(String::from("PROBE_FTPS_PATH is not among the listed print files"));
     };
+    results.push((
+        String::from("root file of the same name"),
+        String::from(if root_row.is_some() { "present" } else { "none" }),
+    ));
 
     // 3. Plate 2's filaments, and where they come from.
     // SAFETY: a plain read of the allocator's counters.
     let largest = unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_8BIT) };
     let len = DIALOG_BUF_MAX.min(largest.saturating_sub(HEAP_HEADROOM));
     let mut buf = buffer(len)?;
-    let filaments = {
+    let (filaments, sliced_for) = {
         let read = printer
             .read_print_dialog(&cache_row, &mut buf)
             .await
@@ -411,18 +619,20 @@ async fn run(
             String::from("/cache file"),
             format!("plates with G-code {plates:?}, sliced for {sliced_for:?}"),
         ));
-        if !plates.contains(&PLATE) {
+        if !plates.contains(&plate) {
             return Err(format!(
-                "the /cache file has no G-code for plate {PLATE} (plates {plates:?}): use a two-plate file"
+                "the file has no G-code for plate {plate} (plates {plates:?})"
             ));
         }
-        read.plate_filaments(PLATE)
-            .map_err(|e| format!("plate {PLATE} filaments: {e:?}"))?
+        let filaments = read
+            .plate_filaments(plate)
+            .map_err(|e| format!("plate {plate} filaments: {e:?}"))?;
+        (filaments, sliced_for)
     };
     drop(buf);
     for f in &filaments.filaments {
         log::info!(
-            "plate {PLATE} filament {}: {} {} preset {:?}",
+            "plate {plate} filament {}: {} {} preset {:?}",
             f.id,
             f.filament_type,
             f.color,
@@ -431,7 +641,8 @@ async fn run(
     }
 
     // 4. The job, and the request it becomes.
-    let mut config = PrintJobConfig::for_file(&cache_row, PLATE_GCODE)
+    let plate_gcode = format!("Metadata/plate_{plate}.gcode");
+    let mut config = PrintJobConfig::for_file(&cache_row, &plate_gcode)
         .map_err(|e| format!("for_file refused the /cache row: {e:?}"))?;
     if EXTERNAL_SPOOL == Some("1") {
         config = config.external_spool();
@@ -441,7 +652,7 @@ async fn run(
         let unmatched: Vec<u32> = mapping.unmatched().map(|m| m.filament_id).collect();
         if !unmatched.is_empty() {
             return Err(format!(
-                "filaments {unmatched:?} of plate {PLATE} match no loaded AMS tray: load them, or set PROBE_EXTERNAL_SPOOL=1"
+                "filaments {unmatched:?} of plate {plate} match no loaded AMS tray: load them, or set PROBE_EXTERNAL_SPOOL=1"
             ));
         }
         results.push((
@@ -450,9 +661,67 @@ async fn run(
         ));
         config = config.with_ams_mapping_result(mapping);
     }
+    if SKIP_MODEL_READ == Some("1") {
+        let id = sliced_for
+            .map_err(|e| format!("the file's sliced-for id: {e:?}"))?
+            .ok_or_else(|| String::from("the file records no sliced-for id"))?;
+        results.push((
+            String::from("model check"),
+            format!(
+                "sliced-for {id:?} supplied, so start_print reads nothing over FTPS; FTPS closed and the card left idle {} s before the start",
+                QUIET_BEFORE_START.as_secs()
+            ),
+        ));
+        config = config.sliced_for(Some(id));
+        printer.disconnect_ftps().await;
+        // Keep reading telemetry meanwhile: a bare sleep would skip the MQTT keep-alive.
+        let quiet = Instant::now();
+        let mut ignored = Echo::default();
+        while quiet.elapsed() < QUIET_BEFORE_START {
+            let left = QUIET_BEFORE_START.saturating_sub(quiet.elapsed());
+            if let Either::First(result) = select(
+                Box::pin(read_one(
+                    &mut printer,
+                    &mut job,
+                    &redact,
+                    None,
+                    &mut ignored,
+                )),
+                Box::pin(timer.sleep(left)),
+            )
+            .await
+            {
+                result?;
+            }
+        }
+    }
+    if FILE_URL == Some("1") {
+        if SKIP_MODEL_READ != Some("1") {
+            return Err(String::from("PROBE_FILE_URL=1 needs PROBE_SKIP_MODEL_READ=1"));
+        }
+        config.file_location = JobFileLocation::DevicePath(StorageKind::External);
+        config.job_filename = format!("/sdcard{}", cache_row.path());
+        results.push((
+            String::from("url form"),
+            String::from("file:///sdcard<listed path>"),
+        ));
+    }
+    if THREE_SLASH == Some("1") {
+        if SKIP_MODEL_READ != Some("1") {
+            return Err(String::from(
+                "PROBE_THREE_SLASH=1 needs PROBE_SKIP_MODEL_READ=1",
+            ));
+        }
+        // `from_config` builds `ftp://` + `job_filename`, so a leading `/` gives `ftp:///cache/<name>`.
+        config.job_filename = format!("/{}", config.job_filename);
+        results.push((
+            String::from("url form"),
+            String::from("three slashes: ftp:///cache/<name>"),
+        ));
+    }
     let request = ProjectFileRequest::from_config(&config, 1u64, printer.model());
     let sent = format!(
-        "url {:?}, file {:?}, param {:?} (expected url \"ftp://cache/<name>\", file \"<name>\")",
+        "url {:?}, file {:?}, param {:?} (expected url \"ftp://cache/<name>\", or \"ftp:///cache/<name>\" with PROBE_THREE_SLASH=1; file \"<name>\")",
         redact.apply(&request.print.url),
         redact.apply(&request.print.file),
         request.print.param
@@ -461,28 +730,50 @@ async fn run(
     results.push((String::from("request"), sent));
 
     // 5. Start, and the echo.
-    let started = Instant::now();
-    let handle = match printer.start_print(&config).await {
-        Ok(handle) => handle,
-        Err(e) => {
-            return Err(format!(
-                "start_print refused before publishing after {} ms (a failure of the FTPS read of /cache, or a bambino check): {e:?}",
-                started.elapsed().as_millis()
-            ));
+    let handle = if URL_SWEEP == Some("1") {
+        if SKIP_MODEL_READ != Some("1") {
+            return Err(String::from("PROBE_URL_SWEEP=1 needs PROBE_SKIP_MODEL_READ=1"));
         }
+        let base = config.clone();
+        match sweep(&mut printer, &timer, &mut job, &redact, &base, name, results).await? {
+            Some(handle) => handle,
+            None => {
+                results.push((String::from("sweep"), String::from("no candidate started")));
+                results.push((String::from("job at the end"), job.describe(&redact)));
+                printer.disconnect_mqtt().await;
+                return Ok(());
+            }
+        }
+    } else {
+        let started = Instant::now();
+        let handle = match printer.start_print(&config).await {
+            Ok(handle) => handle,
+            Err(e) => {
+                return Err(format!(
+                    "start_print refused before publishing after {} ms (a failure of the FTPS read of /cache, or a bambino check): {e:?}",
+                    started.elapsed().as_millis()
+                ));
+            }
+        };
+        results.push((
+            String::from("start_print"),
+            format!(
+                "published after {} ms (includes the FTPS sliced-for read), seq {}",
+                started.elapsed().as_millis(),
+                handle.sequence_id()
+            ),
+        ));
+        handle
     };
-    results.push((
-        String::from("start_print"),
-        format!(
-            "published after {} ms (includes the FTPS sliced-for read), seq {}",
-            started.elapsed().as_millis(),
-            handle.sequence_id()
-        ),
-    ));
 
     // 6. Watch the start.
     let mut echo = Echo::default();
     let watching = Instant::now();
+    // What the printer reported before the start: a FAILED or an error left over from an earlier
+    // job is not this job's verdict.
+    let state_before = job.gcode_state.clone();
+    let error_before = job.print_error;
+    let mut state_changed = false;
     let verdict = loop {
         if watching.elapsed() > WATCH_CAP {
             break format!("NOT STARTED within {} min", WATCH_CAP.as_secs() / 60);
@@ -491,10 +782,11 @@ async fn run(
         if let Err(e) = read_one(&mut printer, &mut job, &redact, Some(&handle), &mut echo).await {
             break format!("WATCH ENDED: {e}");
         }
-        if job.has_error() {
+        state_changed |= job.gcode_state != state_before;
+        if job.has_error() && job.print_error != error_before {
             break format!("PRINT ERROR {:?}", job.print_error);
         }
-        if job.state() == "FAILED" {
+        if state_changed && job.state() == "FAILED" {
             break String::from("FAILED state");
         }
         if job.state() == "RUNNING" && job.layer_num.is_some_and(|l| l >= 1) {
@@ -527,7 +819,8 @@ async fn run(
             Ok(_) => {
                 let stopping = Instant::now();
                 while stopping.elapsed() < STOP_WATCH && job.state() == "RUNNING" {
-                    if let Err(e) = read_one(&mut printer, &mut job, &redact, None, &mut echo).await {
+                    if let Err(e) = read_one(&mut printer, &mut job, &redact, None, &mut echo).await
+                    {
                         log::warn!("after the stop: {e}");
                         break;
                     }
@@ -562,8 +855,10 @@ fn main() {
         );
         park();
     };
-    if !path.starts_with("/cache/") || path[7..].contains('/') {
-        log::error!("STOPPED: set PROBE_FTPS_PATH to a file directly in /cache/, rebuild and flash.");
+    if !path.starts_with('/') || path.ends_with('/') {
+        log::error!(
+            "STOPPED: set PROBE_FTPS_PATH to an absolute file path, rebuild and flash."
+        );
         park();
     }
 
