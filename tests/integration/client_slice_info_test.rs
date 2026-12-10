@@ -296,7 +296,7 @@ async fn test_read_slice_info_of_a_file_without_the_member_keeps_the_session() {
     let mut buf = vec![0u8; READ_BUFFER_BYTES];
     let result = client.read_slice_info(&listed, &mut buf).await;
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
+        matches!(&result, Err(Error::NotSliced(m)) if m.contains("no Metadata/slice_info.config")),
         "{result:?}"
     );
     session.await.expect("session");

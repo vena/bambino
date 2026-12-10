@@ -299,17 +299,14 @@ fn test_stream_reports_a_missing_member_at_the_central_directory() {
     for chunk in CHUNKS {
         let result = read(&bytes, chunk.min(bytes.len()), 4096);
         assert!(
-            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
+            matches!(&result, Err(Error::NotSliced(m)) if m.contains("no Metadata/slice_info.config")),
             "chunk {chunk}: {result:?}"
         );
     }
     // An archive with no entries is just the end record.
     let mut empty = b"PK\x05\x06".to_vec();
     empty.extend_from_slice(&[0; 18]);
-    assert!(matches!(
-        read(&empty, 5, 64),
-        Err(Error::InvalidArgument(_))
-    ));
+    assert!(matches!(read(&empty, 5, 64), Err(Error::NotSliced(_))));
 }
 
 #[test]
@@ -712,7 +709,7 @@ fn test_stream_settles_absent_parts_at_the_central_directory() {
     let (_, stream) = run(&options, &none, 4096);
     assert!(matches!(
         stream.finish(),
-        Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")
+        Err(Error::NotSliced(m)) if m.contains("no Metadata/slice_info.config")
     ));
     let (_, stream) = run(&ProjectReadOptions::default().gcode_plates(), &none, 4096);
     assert_eq!(stream.finish().unwrap().0.gcode_plates, Some(Vec::new()));

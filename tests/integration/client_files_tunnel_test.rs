@@ -748,7 +748,7 @@ async fn test_tunnel_read_project_without_slice_info_is_not_a_sliced_file() {
         .map(|_| ());
 
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("no Metadata/slice_info.config")),
+        matches!(&result, Err(Error::NotSliced(m)) if m.contains("no Metadata/slice_info.config")),
         "{result:?}"
     );
     drop(server);

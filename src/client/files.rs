@@ -1080,7 +1080,8 @@ where
     /// isn't one this printer accepts
     /// ([`ModelQuirks::accepts_sliced_for`](crate::quirks::ModelQuirks::accepts_sliced_for)), or
     /// it records none. Nothing is sent. An A1 file started on a P1S drove the carriage into the
-    /// frame (#657). Other errors from reading the file's `slice_info.config`
+    /// frame (#657). [`Error::NotSliced`] under [`ModelCheck::Enforce`] for an unsliced project,
+    /// with nothing sent. Other errors from reading the file's `slice_info.config`
     /// ([`read_sliced_for`]) also refuse the upload: a file that can't be read can't be checked.
     /// [`ModelCheck::Skip`] sends the file anyway.
     ///
@@ -1366,10 +1367,10 @@ where
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] for a file that isn't a [`FileKind::Model`], a member over
-    ///   its cap or what is left of `buf` (the message names it and its size when the header
-    ///   gives one), or an archive with no `slice_info.config` when it was asked for: not a
-    ///   sliced file.
+    /// - [`Error::InvalidArgument`] for a file that isn't a [`FileKind::Model`], or a member
+    ///   over its cap or what is left of `buf` (the message names it and its size when the
+    ///   header gives one).
+    /// - [`Error::NotSliced`] for an archive with no `slice_info.config` when it was asked for.
     /// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows, a
     ///   member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
     /// - Whatever connecting FTPS returns, and the transfer's own errors.
@@ -1477,8 +1478,9 @@ where
     ///
     /// # Errors
     ///
-    /// As [`read_project`](Self::read_project): a file that isn't a [`FileKind::Model`] or has
-    /// no `slice_info.config`, or one that doesn't fit `buf`, is [`Error::InvalidArgument`].
+    /// As [`read_project`](Self::read_project): a file that isn't a [`FileKind::Model`], or a
+    /// `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`]; a file with no
+    /// `slice_info.config` is [`Error::NotSliced`].
     pub async fn read_slice_info<'b>(
         &mut self,
         file: &PrinterFile,

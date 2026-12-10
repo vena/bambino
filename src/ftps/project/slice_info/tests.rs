@@ -70,19 +70,25 @@ fn test_parse_missing_plate_is_an_argument_error() {
         matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("[1, 2]")),
         "{result:?}"
     );
-    // An unsliced project (a header and no plate, as OrcaSlicer 2.4.2 saves one) says so.
+    // An unsliced project (a header and no plate, as OrcaSlicer 2.4.2 saves one) is NotSliced.
     let unsliced = "<config><header><header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/></header></config>";
     let result = parse_slice_info(unsliced, 1);
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("unsliced")),
+        matches!(&result, Err(Error::NotSliced(m)) if m.contains("unsliced")),
         "{result:?}"
     );
-    // A plate with the right number but no closing tag is not returned.
+    // A plate with the right number but no closing tag is a damaged file, not an unsliced one.
     let open = "<config><plate><metadata key=\"index\" value=\"1\"/>";
-    assert!(matches!(
-        parse_slice_info(open, 1),
-        Err(Error::InvalidArgument(_))
-    ));
+    let result = parse_slice_info(open, 1);
+    assert!(
+        matches!(result, Err(Error::ProtocolViolation(_))),
+        "{result:?}"
+    );
+    let result = parse_sliced_for(open);
+    assert!(
+        matches!(result, Err(Error::ProtocolViolation(_))),
+        "{result:?}"
+    );
 }
 
 #[test]
@@ -298,10 +304,7 @@ async fn test_read_plate_filaments_missing_plate_and_missing_member() {
 
     let no_member = zip(&[("Metadata/plate_1.png", 0, b"x")], b"");
     let result = read_plate_filaments(&no_member[..], 1).await;
-    assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
-        "{result:?}"
-    );
+    assert!(matches!(result, Err(Error::NotSliced(_))), "{result:?}");
 }
 
 #[tokio::test]
@@ -423,10 +426,7 @@ fn test_parse_sliced_for() {
         "{mixed:?}"
     );
     let unsliced = parse_sliced_for("<config><header/></config>");
-    assert!(
-        matches!(unsliced, Err(Error::InvalidArgument(_))),
-        "{unsliced:?}"
-    );
+    assert!(matches!(unsliced, Err(Error::NotSliced(_))), "{unsliced:?}");
 }
 
 #[tokio::test]
@@ -460,6 +460,15 @@ async fn test_read_sliced_for_from_a_zip() {
         read_sliced_for(&file[..]).await,
         Err(Error::ProtocolViolation(_))
     ));
+    // An archive with no slice_info.config at all is an unsliced project too.
+    let file = zip(&[("3D/3dmodel.model", ZIP_METHOD_STORED, b"x")], b"");
+    let result = read_sliced_for(&file[..]).await;
+    assert!(
+        matches!(&result, Err(Error::NotSliced(m)) if m.contains("no Metadata/slice_info.config")),
+        "{result:?}"
+    );
+    let result = read_plate_filaments(&file[..], 1).await;
+    assert!(matches!(result, Err(Error::NotSliced(_))), "{result:?}");
 }
 
 /// Nozzle elements come after the filaments in one plate and before them in the other.

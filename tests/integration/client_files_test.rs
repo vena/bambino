@@ -779,6 +779,16 @@ async fn test_upload_file_refuses_internal_storage_and_bad_names_without_sending
 
 /// A stored-member ZIP holding `Metadata/slice_info.config`, enough for `read_sliced_for`.
 fn sliced_3mf(printer_model_id: Option<&str>) -> Vec<u8> {
+    let id = printer_model_id
+        .map(|id| format!("<metadata key=\"printer_model_id\" value=\"{id}\"/>"))
+        .unwrap_or_default();
+    slice_info_3mf(&format!(
+        "<config><plate><metadata key=\"index\" value=\"1\"/>{id}</plate></config>"
+    ))
+}
+
+/// A stored-member ZIP whose only member is a `Metadata/slice_info.config` holding `xml`.
+fn slice_info_3mf(xml: &str) -> Vec<u8> {
     fn crc32(bytes: &[u8]) -> u32 {
         let mut crc = !0u32;
         for &b in bytes {
@@ -789,10 +799,6 @@ fn sliced_3mf(printer_model_id: Option<&str>) -> Vec<u8> {
         }
         !crc
     }
-    let id = printer_model_id
-        .map(|id| format!("<metadata key=\"printer_model_id\" value=\"{id}\"/>"))
-        .unwrap_or_default();
-    let xml = format!("<config><plate><metadata key=\"index\" value=\"1\"/>{id}</plate></config>");
     let name = b"Metadata/slice_info.config";
     let crc = crc32(xml.as_bytes());
     let size = xml.len() as u32;
@@ -855,6 +861,41 @@ async fn test_upload_file_refuses_a_file_for_another_model_before_any_transfer()
             "{id:?}: {result:?}"
         );
     }
+    assert!(!fx.client.is_ftps_connected());
+}
+
+#[tokio::test]
+async fn test_upload_file_refuses_an_unsliced_project_as_not_sliced() {
+    // The script has no steps, and no session is queued: any FTPS use fails the test.
+    let mut fx = Fixture::new();
+    // A project saved unsliced: a header and no plate, as OrcaSlicer 2.4.2 saves one (#769).
+    let file = slice_info_3mf(
+        "<config><header><header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/></header></config>",
+    );
+    let result = fx
+        .client
+        .upload_file(
+            StorageKind::External,
+            "job.3mf",
+            &file[..],
+            ModelCheck::Enforce,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::NotSliced(_))), "{result:?}");
+    // A bad name is still refused as one, before the file is read.
+    let result = fx
+        .client
+        .upload_file(
+            StorageKind::External,
+            "job.gcode",
+            &file[..],
+            ModelCheck::Enforce,
+        )
+        .await;
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "{result:?}"
+    );
     assert!(!fx.client.is_ftps_connected());
 }
 

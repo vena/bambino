@@ -76,9 +76,12 @@ pub(crate) const PROJECT_SETTINGS_MAX_BYTES: usize = 1024 * 1024;
 /// renders stay well under 1 MiB, which bounds what a file can make the reader allocate per image.
 pub(crate) const PROJECT_IMAGE_MAX_BYTES: usize = 1024 * 1024;
 
+/// What an [`Error::NotSliced`] tells the caller to do.
+const EXPORT_SLICED: &str = "export it sliced (Bambu Studio's \"Export plate sliced file\")";
+
 /// The error for a `.3mf` with no `slice_info.config`: it was never sliced.
 pub(crate) fn no_slice_info() -> Error {
-    Error::InvalidArgument(format!("the .3mf has no {SLICE_INFO_MEMBER}: not a sliced file").into())
+    Error::NotSliced(format!("the .3mf has no {SLICE_INFO_MEMBER}: {EXPORT_SLICED}").into())
 }
 
 /// ZIP end of central directory signature (`PK\x05\x06`).
@@ -231,19 +234,20 @@ impl PlateFilaments {
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidArgument`] when `slice_info.config` has no plate `plate`, or `source` fails
-///   its own length.
+/// - [`Error::NotSliced`] when there is no `Metadata/slice_info.config`, or it lists no plate:
+///   an unsliced project.
+/// - [`Error::InvalidArgument`] when `slice_info.config` lists plates but not `plate`, or
+///   `source` fails its own length.
 /// - [`Error::ProtocolViolation`] when the bytes aren't a ZIP this reader follows: no end of
 ///   central directory, a Zip64 or multi-disk archive, an encrypted or oversized member, a
-///   method other than stored or deflate, a failed inflate or CRC-32, or no
-///   `Metadata/slice_info.config` at all, or XML it can't read.
+///   method other than stored or deflate, a failed inflate or CRC-32, or XML it can't read.
 ///
 /// Whatever `source`'s own read fails with.
 pub async fn read_plate_filaments(
     mut source: impl UploadSource,
     plate: u32,
 ) -> Result<PlateFilaments, Error> {
-    let bytes = read_member(&mut source, SLICE_INFO_MEMBER).await?;
+    let bytes = read_slice_info_member(&mut source).await?;
     let text = core::str::from_utf8(&bytes)
         .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
     parse_slice_info(text, plate)
@@ -258,13 +262,14 @@ pub async fn read_plate_filaments(
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidArgument`] when `slice_info.config` lists no plate: an unsliced project.
+/// - [`Error::NotSliced`] when there is no `slice_info.config`, or it lists no plate: an
+///   unsliced project.
 /// - [`Error::ProtocolViolation`] when two plates name different ids, or for the unreadable
 ///   archives [`read_plate_filaments`] refuses.
 ///
 /// Whatever `source`'s own read fails with.
 pub async fn read_sliced_for(mut source: impl UploadSource) -> Result<Option<String>, Error> {
-    let bytes = read_member(&mut source, SLICE_INFO_MEMBER).await?;
+    let bytes = read_slice_info_member(&mut source).await?;
     let text = core::str::from_utf8(&bytes)
         .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
     parse_sliced_for(text)
@@ -340,7 +345,8 @@ pub fn parse_filament_sequence(text: &str, plate: u32) -> Result<Vec<u32>, Error
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidArgument`] when no plate has index `plate`.
+/// - [`Error::NotSliced`] when the file lists no plate at all: an unsliced project.
+/// - [`Error::InvalidArgument`] when it lists plates but none has index `plate`.
 /// - [`Error::ProtocolViolation`] for markup it can't scan, a `<filament>` with no valid positive
 ///   `id`, or a `filament_maps` with a value that isn't a number.
 pub fn parse_slice_info(text: &str, plate: u32) -> Result<PlateFilaments, Error> {
@@ -367,7 +373,7 @@ pub fn parse_slice_info(text: &str, plate: u32) -> Result<PlateFilaments, Error>
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidArgument`] when the file lists no sliced plate: an unsliced project.
+/// - [`Error::NotSliced`] when the file lists no sliced plate: an unsliced project.
 /// - [`Error::ProtocolViolation`] when two plates name different ids (or one has none), or for
 ///   markup [`parse_slice_info`] can't scan.
 pub fn parse_sliced_for(text: &str) -> Result<Option<String>, Error> {
@@ -381,11 +387,12 @@ pub fn parse_sliced_for(text: &str) -> Result<Option<String>, Error> {
         false
     })?;
     let first = first.ok_or_else(|| {
-        Error::InvalidArgument(
-            "slice_info.config lists no sliced plate, so the .3mf is an unsliced project and \
-             records no printer_model_id: export it sliced (Bambu Studio's \"Export plate sliced \
-             file\")"
-                .into(),
+        Error::NotSliced(
+            format!(
+                "slice_info.config lists no sliced plate, so the .3mf is an unsliced project and \
+                 records no printer_model_id: {EXPORT_SLICED}"
+            )
+            .into(),
         )
     })?;
     if disagreement {
@@ -461,15 +468,19 @@ pub(super) fn parse_plate_bed_overrides(text: &str) -> Result<Vec<(u32, Option<S
 
 /// The error for a `slice_info.config` with no plate `plate`, given the plates it does list.
 fn no_such_plate(plate: u32, plates_seen: &[u32]) -> Error {
-    let message = if plates_seen.is_empty() {
-        format!(
-            "slice_info.config lists no sliced plate, so the .3mf is an unsliced project: export \
-             it sliced (Bambu Studio's \"Export plate sliced file\") to read plate {plate}"
-        )
-    } else {
+    if plates_seen.is_empty() {
+        return Error::NotSliced(
+            format!(
+                "slice_info.config lists no sliced plate, so the .3mf is an unsliced project: \
+                 {EXPORT_SLICED} to read plate {plate}"
+            )
+            .into(),
+        );
+    }
+    Error::InvalidArgument(
         format!("slice_info.config has no plate {plate}; its sliced plates are {plates_seen:?}")
-    };
-    Error::InvalidArgument(message.into())
+            .into(),
+    )
 }
 
 /// Hands each `<plate>` of `text` to `visit` as it closes, in file order, until `visit` returns `true`.
@@ -598,6 +609,10 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
             }
             _ => {}
         }
+    }
+    // A plate cut off before `</plate>` is a damaged file, not an unsliced one.
+    if in_plate {
+        return Err(violation("unterminated <plate> in slice_info.config"));
     }
     Ok(())
 }
@@ -855,14 +870,14 @@ struct MemberLocation {
     local_header_offset: u32,
 }
 
-/// Returns the bytes of the archive member `name`, inflated if it is deflated and checked against its CRC-32.
-async fn read_member<S: UploadSource>(source: &mut S, name: &str) -> Result<Vec<u8>, Error> {
-    read_member_opt(source, name)
+/// Returns `slice_info.config`'s bytes as [`read_member_opt`] does, or [`Error::NotSliced`] when the archive has no such member.
+async fn read_slice_info_member<S: UploadSource>(source: &mut S) -> Result<Vec<u8>, Error> {
+    read_member_opt(source, SLICE_INFO_MEMBER)
         .await?
-        .ok_or_else(|| Error::ProtocolViolation(format!("the .3mf has no {name}").into()))
+        .ok_or_else(no_slice_info)
 }
 
-/// Returns the bytes of the archive member `name` as [`read_member`] does, or `None` when the archive has no such member.
+/// Returns the bytes of the archive member `name`, inflated if it is deflated and checked against its CRC-32, or `None` when the archive has no such member.
 async fn read_member_opt<S: UploadSource>(
     source: &mut S,
     name: &str,

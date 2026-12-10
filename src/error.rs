@@ -17,7 +17,11 @@ use alloc::{borrow::Cow, boxed::Box, string::String};
 ///
 /// This enum wraps all protocol, serialization, and transport-level failures. `Network` and
 /// `TimerFailure` return the wrapped I/O error from `source()`, and `UploadIncomplete` its cause.
+///
+/// It is `#[non_exhaustive]`: a `match` on it needs a wildcard arm, so a new variant isn't a
+/// breaking change (#769).
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum Error {
     /// Encapsulates direct socket-level failures on TCP, UDP, or TLS streams.
     Network(crate::io::SocketError),
@@ -109,6 +113,15 @@ pub enum Error {
     /// Emitted when a caller-supplied argument fails client-side validation (e.g. an unknown
     /// axis name) before any command is sent to the printer.
     InvalidArgument(Cow<'static, str>),
+
+    /// The `.3mf` is not a sliced file: it has no `Metadata/slice_info.config`, or that member
+    /// lists no sliced plate.
+    ///
+    /// A project saved with the slicer's Save holds no G-code, so there is nothing to print and no
+    /// `printer_model_id` to check. Export it sliced instead (Bambu Studio's "Export plate sliced
+    /// file"). Distinct from [`Error::InvalidArgument`] (a bad name or buffer) and from
+    /// [`Error::ProtocolViolation`] (a `slice_info.config` that can't be read).
+    NotSliced(Cow<'static, str>),
 
     /// Emitted when a command is refused because the printer's observed print state cannot
     /// act on it (e.g. skipping objects with no job loaded).
@@ -220,6 +233,7 @@ impl core::fmt::Display for Error {
                 f.write_str("Command queue saturated with unacknowledged commands")
             }
             Error::InvalidArgument(s) => write!(f, "Invalid argument: {s}"),
+            Error::NotSliced(s) => write!(f, "Not a sliced file: {s}"),
             Error::InvalidState(s) => write!(f, "Invalid printer state: {s}"),
             Error::UploadIncomplete {
                 path,

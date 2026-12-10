@@ -205,7 +205,7 @@ impl ProjectReadOptions {
 
     /// Wants `Metadata/slice_info.config`: per-plate filaments and the printer model the file was sliced for.
     ///
-    /// A file without it is an error: not a sliced file.
+    /// A file without it is [`Error::NotSliced`].
     #[must_use]
     pub fn slice_info(mut self) -> Self {
         self.slice_info = true;
@@ -539,8 +539,8 @@ impl<'b> ProjectRead<'b> {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when [`slice_info`](ProjectReadOptions::slice_info) wasn't
-    /// asked for, or the file has no plate `plate`; [`Error::ProtocolViolation`] for markup
-    /// [`parse_slice_info`] can't read.
+    /// asked for, or the file lists plates but not `plate`; [`Error::NotSliced`] when it lists
+    /// no plate; [`Error::ProtocolViolation`] for markup [`parse_slice_info`] can't read.
     pub fn plate_filaments(&self, plate: u32) -> Result<PlateFilaments, Error> {
         parse_slice_info(self.slice_info_asked()?, plate)
     }
@@ -552,8 +552,8 @@ impl<'b> ProjectRead<'b> {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when [`slice_info`](ProjectReadOptions::slice_info) wasn't
-    /// asked for, or the file lists no sliced plate; [`Error::ProtocolViolation`] when two
-    /// plates name different ids.
+    /// asked for; [`Error::NotSliced`] when the file lists no sliced plate;
+    /// [`Error::ProtocolViolation`] when two plates name different ids.
     pub fn sliced_for(&self) -> Result<Option<String>, Error> {
         parse_sliced_for(self.slice_info_asked()?)
     }
