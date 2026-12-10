@@ -4,8 +4,9 @@
 //! its keys; `Metadata/plate_<N>.json` is small but carries a bounding box per object. Neither is
 //! kept: [`KeyScan`] takes the bytes as they come out of the inflater, a byte at a time so chunk
 //! and window boundaries don't matter, and records the value of each wanted key of the top-level
-//! object. A value is a string, a bare scalar (a number or `true`), or an array of those; nested
-//! objects and arrays, and every key not asked for, are passed over without being kept.
+//! object. A value is a string, a bare scalar (a number or `true`), or an array of those; every
+//! key not asked for is passed over without being kept, and a wanted key whose value is an
+//! object, or an array holding an array or object, is unknown.
 //!
 //! **Bounds.** A scalar or array element longer than [`SCAN_VALUE_MAX`] bytes, an array of more
 //! than [`SCAN_LIST_MAX`] elements, or a string holding an escape makes that key's value unknown
@@ -166,6 +167,13 @@ impl KeyScan {
                 self.lex = Lex::String(false);
             }
             b'{' | b'[' => {
+                // An element that is itself an array or object isn't kept, so the list would
+                // come out short: it is unknown instead.
+                if self.depth == 2 {
+                    if let Some((_, _, ok)) = self.list.as_mut() {
+                        *ok = false;
+                    }
+                }
                 if self.depth == 1 && self.expect == Expect::Value {
                     if let (b'[', Some(k)) = (byte, self.pending) {
                         self.list = Some((k, Vec::new(), true));
@@ -318,6 +326,14 @@ mod tests {
         let s = scan(&text, 5);
         for k in 0..KEYS.len() {
             assert_eq!(s.value(k), None, "key {}", KEYS[k]);
+        }
+        // A nested element would shift every later index: the list is unknown, not short.
+        let text = "{\"filament_type\": [\"PLA\", [\"PETG\"], \"ABS\"], \"filament_ids\": [{\"a\": 1}, 2], \"printer_model\": \"P\"}";
+        for chunk in [1, 3, text.len()] {
+            let s = scan(text, chunk);
+            assert_eq!(s.value(1), None, "chunk {chunk}");
+            assert_eq!(s.value(2), None, "chunk {chunk}");
+            assert_eq!(s.scalar(0), Some("P"), "chunk {chunk}");
         }
     }
 
