@@ -105,11 +105,11 @@ fn find_listed_model(
     Ok(first)
 }
 
-/// Reads the `printer_model_id` out of a `slice_info.config` read, or says why it can't be read.
+/// Reads the sliced-for model id out of a read, or says why it can't be read.
 fn sliced_for_of_read(read: Result<ProjectRead, Error>) -> Result<Option<String>, String> {
     let read = read.map_err(|e| format!("{e}"))?;
     read.sliced_for()
-        .map_err(|e| format!("Metadata/slice_info.config can't be read: {e}"))
+        .map_err(|e| format!("the model the file was sliced for can't be read: {e}"))
 }
 
 /// What a refusal of an unchecked file tells the caller to do.
@@ -765,7 +765,7 @@ where
         let model = self.core.identity.model;
         if !self.capabilities().file_tunnel_support().is_supported() {
             let read = self.read_sliced_for_over_ftps(config).await;
-            return lookup_outcome(model, config, "FTPS, reading the whole file up to it", read);
+            return lookup_outcome(model, config, "FTPS", read);
         }
         // A printer that reports it doesn't serve these reads answers the member read with `2`,
         // so refuse now, before any tunnel traffic. Nothing reported: try, as before.
@@ -790,7 +790,12 @@ where
         lookup_outcome(model, config, "the file tunnel", read)
     }
 
-    /// Streams the job's card file over FTPS until its `slice_info.config` has passed, and parses the model id out of it.
+    /// Streams the job's card file over FTPS until the model it was sliced for is known.
+    ///
+    /// `project_settings.config`'s `printer_model`, before the G-code, answers when a supported
+    /// model carries that name, and the transfer stops at the first G-code; otherwise the read goes
+    /// on to `slice_info.config`'s `printer_model_id` (#770). Both name the preset the file was
+    /// exported with, so the check is the same either way.
     ///
     /// For a printer without the file tunnel (P1 and A1). The path is the one the start command
     /// will name: `url: "ftp://<job_filename>"` is the card root, so `/` + `job_filename`
@@ -814,7 +819,7 @@ where
         let read = self
             .read_project_over_ftps(
                 &path,
-                &ProjectReadOptions::default().slice_info(),
+                &ProjectReadOptions::default().sliced_for(),
                 VecArena::new(SLICE_INFO_MAX_BYTES),
             )
             .await;

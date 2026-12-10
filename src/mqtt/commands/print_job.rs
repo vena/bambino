@@ -293,6 +293,24 @@ impl BedType {
             _ => None,
         }
     }
+
+    /// Parses a plate type in its wire spelling, as `Metadata/plate_<N>.json` records a plate's `bed_type`.
+    ///
+    /// BambuStudio writes it with `bed_type_to_gcode_string` (`Plater::priv::generate_first_layer_bbox`),
+    /// the spelling [`as_wire`](Self::as_wire) gives. `"auto"` names no plate, so it is `None`, as
+    /// is any other string.
+    pub(crate) fn from_plate_name(name: &str) -> Option<Self> {
+        [
+            Self::CoolPlate,
+            Self::EngineeringPlate,
+            Self::HighTempPlate,
+            Self::TexturedPeiPlate,
+            Self::SupertackPlate,
+            Self::Effect3dPlate,
+        ]
+        .into_iter()
+        .find(|bed| bed.as_wire() == name)
+    }
 }
 
 /// The print queue label for a file: its name without a trailing `.gcode.3mf`, else without a trailing `.3mf`, else unchanged.

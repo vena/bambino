@@ -8,7 +8,7 @@ use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_20_MM_S, FEEDRATE_500_MM_S, ModelQuirks,
-    SafetyLimits, X1_P1_SLICED_FOR,
+    SafetyLimits, SlicerModel, X1_P1_SLICED_FOR,
 };
 
 /// Build volume Z depth (mm) shared by X1, X1C and X1E, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -77,6 +77,10 @@ pub(crate) const X1C: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     first_layer_inspect: true,
     sliced_for: X1_P1_SLICED_FOR,
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab X1 Carbon",
+        printer_model_id: "BL-P001",
+    }],
     ..ModelQuirks::new(
         SafetyLimits {
             volume: BuildVolume::cube(X1_Z_MAX),
@@ -103,6 +107,10 @@ pub(crate) const X1C: ModelQuirks = ModelQuirks {
 /// present.
 pub(crate) const X1: ModelQuirks = ModelQuirks {
     auxiliary_fan: false,
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab X1",
+        printer_model_id: "BL-P002",
+    }],
     ..X1C
 };
 
@@ -120,6 +128,10 @@ pub(crate) const X1E: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     first_layer_inspect: true,
     sliced_for: X1_P1_SLICED_FOR,
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab X1E",
+        printer_model_id: "C13",
+    }],
     ..ModelQuirks::new(
         SafetyLimits {
             volume: BuildVolume::cube(X1_Z_MAX),

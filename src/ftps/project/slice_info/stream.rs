@@ -10,12 +10,12 @@
 //! inflated with `miniz_oxide`'s non-wrapping core) one after another into an [`Arena`]: a slice
 //! the caller owns, or a `Vec` that grows to what the members need.
 //!
-//! **`project_settings.config` is the one member that is not kept.** It is about 64 KB inflated
-//! and only its `curr_bed_type` is wanted, so it is inflated in `miniz_oxide`'s wrapping mode
+//! **`project_settings.config` and `plate_<N>.json` are not kept.** The first is about 64 KB
+//! inflated and only a few of its keys are wanted, so each is inflated in `miniz_oxide`'s wrapping mode
 //! (no `TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF`; the output slice is a power of two,
 //! `TINFL_LZ_DICT_SIZE` = 32 KiB, which `decompress` wraps `out_pos` within, `inflate/core.rs`)
 //! in a window the [`Arena`] lends from its end, and each inflated byte goes straight to a
-//! [`BedScan`] and the running CRC-32. The window is released when the member ends, so the
+//! [`KeyScan`] and the running CRC-32. The window is released when the member ends, so the
 //! members after it reuse the space. Its size and CRC-32 are checked like a kept member's.
 //!
 //! One pass serves every part of a read: the plates that hold G-code (from the names of the
@@ -61,7 +61,7 @@ use miniz_oxide::inflate::TINFLStatus;
 use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 
 use super::super::arena::INFLATE_WINDOW;
-use super::super::read::{BedScan, group_digits};
+use super::super::read::group_digits;
 use super::{
     MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
     PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER,
@@ -69,8 +69,9 @@ use super::{
 };
 use crate::error::Error;
 use crate::ftps::project::{
-    Arena, ImageKind, OutputFull, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX, PlateSelection,
-    ProjectParts, ProjectReadOptions, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
+    Arena, ImageKind, KeyScan, OutputFull, PLATE_GCODE_MD5_SUFFIX, PLATE_GCODE_SUFFIX,
+    PLATE_JSON_KEYS, PLATE_JSON_SUFFIX, PROJECT_KEYS, PlateFront, PlateSelection, ProjectParts,
+    ProjectReadOptions, ProjectSettings, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
     ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG,
     ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, crc32_extend,
     find_extra, le_u16, le_u32, le_u64, plate_of, violation,
@@ -127,6 +128,8 @@ enum Slot {
     SliceInfo,
     ModelSettings,
     ProjectSettings,
+    /// `Metadata/plate_<N>.json`, scanned like `project_settings.config`.
+    PlateJson(u32),
     Image(ImageKind, u32),
 }
 
@@ -195,8 +198,8 @@ pub(crate) struct ProjectStream<A> {
     out_crc: u32,
     /// Where the next inflated byte lands in the scanned member's wrapping window.
     win_pos: usize,
-    /// Finds `curr_bed_type` in the member being scanned.
-    bed_scan: BedScan,
+    /// Takes the wanted keys out of the member being scanned.
+    key_scan: KeyScan,
     state: State,
     hdr: [u8; ZIP_LOCAL_HEADER_LEN],
     name: [u8; NAME_KEEP],
@@ -232,7 +235,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             out_pos: 0,
             out_crc: 0,
             win_pos: 0,
-            bed_scan: BedScan::new(),
+            key_scan: KeyScan::new(&[]),
             state: State::Fixed { have: 0 },
             hdr: [0; ZIP_LOCAL_HEADER_LEN],
             name: [0; NAME_KEEP],
@@ -274,7 +277,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     pub(crate) fn finish(self) -> Result<(ProjectParts, A), Error> {
         match self.state {
             State::Done => Ok((self.parts, self.arena)),
-            State::Absent if self.options.slice_info && self.parts.slice_info.is_none() => {
+            State::Absent if self.needs_slice_info() && self.parts.slice_info.is_none() => {
                 Err(no_slice_info())
             }
             State::Absent => Ok((self.parts, self.arena)),
@@ -296,14 +299,38 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         }
     }
 
+    /// Whether the read needs `slice_info.config`: asked for itself, or for a part the front didn't answer.
+    ///
+    /// The front answers only once it has ended at the first plate G-code: `project_settings.config`,
+    /// every `plate_<N>.json` and the G-code list come before it, and a file with no G-code is
+    /// unsliced however its project reads.
+    fn needs_slice_info(&self) -> bool {
+        let options = &self.options;
+        let front = |answered: bool| self.front_ended && answered;
+        options.slice_info
+            || (options.sliced_for && !front(self.parts.front_sliced_for().is_some()))
+            || (options.plate_filaments && !front(self.parts.front_filaments(options).is_some()))
+    }
+
+    /// Whether the bed types are settled: from the single plate's own record, or the two config members.
+    fn beds_settled(&self) -> bool {
+        let parts = &self.parts;
+        (self.front_ended && parts.front_bed().is_some())
+            || (parts.model_settings.is_some() && parts.project.is_some())
+    }
+
     /// Whether every part the read asked for is captured, or known absent so far.
     fn settled(&self) -> bool {
         let options = &self.options;
         let parts = &self.parts;
+        // The front's answers count only once the front has ended: before the first plate
+        // G-code a second plate may still be listed.
+        let slice_info_wanted = options.slice_info || options.sliced_for || options.plate_filaments;
+        let slice_info_settled =
+            !slice_info_wanted || parts.slice_info.is_some() || !self.needs_slice_info();
         (!options.gcode_plates || self.front_ended)
-            && (!options.slice_info || parts.slice_info.is_some())
-            && (!options.bed_types
-                || (parts.model_settings.is_some() && parts.project_bed.is_some()))
+            && slice_info_settled
+            && (!options.bed_types || self.beds_settled())
             && options.images.as_ref().is_none_or(|(plates, kinds)| {
                 self.images_settled
                     || match plates {
@@ -514,15 +541,22 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         let options = &self.options;
         let parts = &self.parts;
         let is = |member: &str| name.eq_ignore_ascii_case(member.as_bytes());
-        if options.slice_info && parts.slice_info.is_none() && is(SLICE_INFO_MEMBER) {
+        // Past the front, a member is wanted only for what the front left unanswered.
+        if parts.slice_info.is_none() && is(SLICE_INFO_MEMBER) && self.needs_slice_info() {
             return Some(Slot::SliceInfo);
         }
-        if options.bed_types {
-            if parts.model_settings.is_none() && is(MODEL_SETTINGS_MEMBER) {
-                return Some(Slot::ModelSettings);
-            }
-            if parts.project_bed.is_none() && is(PROJECT_SETTINGS_MEMBER) {
-                return Some(Slot::ProjectSettings);
+        if options.bed_types && parts.model_settings.is_none() && is(MODEL_SETTINGS_MEMBER) {
+            return Some(Slot::ModelSettings);
+        }
+        let fronts = options.bed_types || options.sliced_for || options.plate_filaments;
+        if fronts && parts.project.is_none() && is(PROJECT_SETTINGS_MEMBER) {
+            return Some(Slot::ProjectSettings);
+        }
+        if (options.bed_types || options.plate_filaments) && !self.front_ended {
+            if let Some(plate) = plate_of(name, PLATE_JSON_SUFFIX) {
+                if parts.plate_fronts.iter().all(|(p, _)| *p != plate) {
+                    return Some(Slot::PlateJson(plate));
+                }
             }
         }
         let (plates, kinds) = options.images.as_ref()?;
@@ -536,7 +570,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         match slot {
             Slot::SliceInfo => self.caps.slice_info,
             Slot::ModelSettings => self.caps.model_settings,
-            Slot::ProjectSettings => self.caps.project_settings,
+            Slot::ProjectSettings | Slot::PlateJson(_) => self.caps.project_settings,
             Slot::Image(..) => self.caps.image,
         }
     }
@@ -593,7 +627,11 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         self.out_pos = 0;
         self.out_crc = 0;
         self.win_pos = 0;
-        self.bed_scan = BedScan::new();
+        self.key_scan = KeyScan::new(match slot {
+            Slot::ProjectSettings => PROJECT_KEYS,
+            Slot::PlateJson(_) => PLATE_JSON_KEYS,
+            _ => &[],
+        });
         self.in_total = 0;
         self.inflater = None;
         let scanned = self.scanned();
@@ -616,8 +654,9 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
                 let total = self.arena.limit();
                 Error::InvalidArgument(
                     format!(
-                        "{PROJECT_SETTINGS_MEMBER} needs a {} KiB inflate window to scan the bed type, \
+                        "{} needs a {} KiB inflate window to be scanned, \
                          but only {} of the {}-byte buffer are left",
+                        self.member(),
                         INFLATE_WINDOW / 1024,
                         group_digits(total.saturating_sub(used) as u64),
                         group_digits(total as u64),
@@ -657,7 +696,10 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
 
     /// Whether the member being read is scanned as it passes rather than kept.
     fn scanned(&self) -> bool {
-        matches!(self.entry.slot, Some(Slot::ProjectSettings))
+        matches!(
+            self.entry.slot,
+            Some(Slot::ProjectSettings | Slot::PlateJson(_))
+        )
     }
 
     /// The CRC-32 of the member's bytes: the running one for a scanned member, else computed over its output.
@@ -696,7 +738,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             return Ok(());
         }
         if self.scanned() {
-            self.bed_scan.feed(bytes);
+            self.key_scan.feed(bytes);
             self.out_crc = crc32_extend(self.out_crc, bytes);
             self.out_pos += bytes.len();
             if self.out_pos > self.member_cap {
@@ -757,7 +799,12 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             Some(Slot::SliceInfo) => self.parts.slice_info = Some(span),
             Some(Slot::ModelSettings) => self.parts.model_settings = Some(span),
             Some(Slot::ProjectSettings) => {
-                self.parts.project_bed = Some(self.bed_scan.bed_type());
+                self.parts.project = Some(ProjectSettings::from_scan(&self.key_scan));
+                self.arena.return_window(self.parts.used);
+            }
+            Some(Slot::PlateJson(plate)) => {
+                let front = PlateFront::from_scan(&self.key_scan);
+                self.parts.plate_fronts.push((plate, front));
                 self.arena.return_window(self.parts.used);
             }
             Some(Slot::Image(kind, plate)) => self.parts.images.push((plate, kind, span)),
@@ -839,7 +886,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             let (status, used, wrote) =
                 decompress(&mut inflater, &data[used_total..], window, pos, FLAGS);
             let fresh = &window[pos..pos + wrote];
-            self.bed_scan.feed(fresh);
+            self.key_scan.feed(fresh);
             self.out_crc = crc32_extend(self.out_crc, fresh);
             used_total += used;
             self.in_total += used as u64;

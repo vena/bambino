@@ -24,11 +24,13 @@
 
 mod arena;
 mod read;
+mod scan;
 mod slice_info;
 
 pub(crate) use arena::{Arena, OutputFull, SliceArena, VecArena};
-pub(crate) use read::{BedScan, ProjectParts};
 pub use read::{ImageKind, ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions};
+pub(crate) use read::{PLATE_JSON_KEYS, PROJECT_KEYS, PlateFront, ProjectParts, ProjectSettings};
+pub(crate) use scan::KeyScan;
 pub(crate) use slice_info::{
     MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
     PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, ProjectStream, SLICE_INFO_MAX_BYTES,
@@ -229,6 +231,8 @@ const PLATE_GCODE_PREFIX: &str = "Metadata/plate_";
 const PLATE_GCODE_SUFFIX: &str = ".gcode";
 /// Suffix of the checksum member both slicers write for each plate's G-code.
 const PLATE_GCODE_MD5_SUFFIX: &str = ".gcode.md5";
+/// Suffix of a plate's summary member, `Metadata/plate_<N>.json` (filaments, bed type, bounding boxes).
+const PLATE_JSON_SUFFIX: &str = ".json";
 
 /// Returns the plates whose G-code a `.3mf` holds, read from the start of the file, in archive order.
 ///

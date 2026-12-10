@@ -253,7 +253,7 @@ async fn test_start_print_refuses_a_file_for_another_model_without_publishing() 
     let refused = client.start_print(&model_job()).await;
     assert!(
         matches!(&refused, Err(Error::ModelMismatch(m))
-            if m.contains("FTPS, reading the whole file up to it") && m.contains("with_ftps()")),
+            if m.contains("through FTPS failed") && m.contains("with_ftps()")),
         "{refused:?}"
     );
     broker_task.await.expect("P1S broker task panicked");

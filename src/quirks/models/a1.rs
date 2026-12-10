@@ -10,7 +10,7 @@ use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SDCARD_MOUNT,
-    SafetyLimits,
+    SafetyLimits, SlicerModel,
 };
 
 /// A1 build volume Z depth (mm), per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -34,9 +34,15 @@ pub const A1_MINI_BED_TEMP_MAX: u16 = 80;
 /// series takes AMS 2 Pro and AMS-HT units from a shared pool of 4 (`MODEL_MATRIX.csv`,
 /// `reference/05_materials_ams.md`). The A1 family sends no `fun2`, so the reported-bit stage
 /// never engages, but it is honored like every other model's.
-const fn a1(side: f32, bed_max: u16, sliced_for: &'static [&'static str]) -> ModelQuirks {
+const fn a1(
+    side: f32,
+    bed_max: u16,
+    sliced_for: &'static [&'static str],
+    slicer_models: &'static [SlicerModel],
+) -> ModelQuirks {
     ModelQuirks {
         sliced_for,
+        slicer_models,
         card_mount_path: SDCARD_MOUNT,
         plaintext_ftps_data_channel: true,
         prompt_sound: true,
@@ -64,6 +70,22 @@ const fn a1(side: f32, bed_max: u16, sliced_for: &'static [&'static str]) -> Mod
 }
 
 /// Full-size A1 bed-slinger.
-pub(crate) const A1: ModelQuirks = a1(A1_Z_MAX, A1_BED_TEMP_MAX, &["N2S"]);
+pub(crate) const A1: ModelQuirks = a1(
+    A1_Z_MAX,
+    A1_BED_TEMP_MAX,
+    &["N2S"],
+    &[SlicerModel {
+        name: "Bambu Lab A1",
+        printer_model_id: "N2S",
+    }],
+);
 /// A1 Mini bed-slinger (same family, smaller build volume and bed ceiling).
-pub(crate) const A1_MINI: ModelQuirks = a1(A1_MINI_Z_MAX, A1_MINI_BED_TEMP_MAX, &["N1"]);
+pub(crate) const A1_MINI: ModelQuirks = a1(
+    A1_MINI_Z_MAX,
+    A1_MINI_BED_TEMP_MAX,
+    &["N1"],
+    &[SlicerModel {
+        name: "Bambu Lab A1 mini",
+        printer_model_id: "N1",
+    }],
+);

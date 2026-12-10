@@ -16,7 +16,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_50_MM_S,
-    FEEDRATE_1000_MM_S, ModelQuirks, NozzleLayout, SafetyLimits,
+    FEEDRATE_1000_MM_S, ModelQuirks, NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// H2S build volume Z depth (mm) — single-nozzle-only platform, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -76,10 +76,12 @@ const fn h2(
     nozzles: NozzleLayout,
     min_dry_firmware: &'static str,
     sliced_for: &'static [&'static str],
+    slicer_models: &'static [SlicerModel],
     max_feedrate_e: u32,
 ) -> ModelQuirks {
     ModelQuirks {
         sliced_for,
+        slicer_models,
         door: DoorSensor::Stat,
         chamber_temperature_sensor: true,
         nozzles,
@@ -129,6 +131,10 @@ pub(crate) const H2S: ModelQuirks = h2(
     NozzleLayout::Single,
     H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
     &["O1S"],
+    &[SlicerModel {
+        name: "Bambu Lab H2S",
+        printer_model_id: "O1S",
+    }],
     FEEDRATE_30_MM_S,
 );
 /// H2D: dual-nozzle (IDEX) CoreXY.
@@ -137,6 +143,10 @@ pub(crate) const H2D: ModelQuirks = h2(
     NozzleLayout::Dual,
     H2D_MIN_REMOTE_DRY_FIRMWARE,
     &["O1D", "O1E"],
+    &[SlicerModel {
+        name: "Bambu Lab H2D",
+        printer_model_id: "O1D",
+    }],
     FEEDRATE_50_MM_S,
 );
 /// H2D Pro: same kinematics as H2D.
@@ -145,6 +155,10 @@ pub(crate) const H2D_PRO: ModelQuirks = h2(
     NozzleLayout::Dual,
     H2D_PRO_MIN_REMOTE_DRY_FIRMWARE,
     &["O1E", "O1D"],
+    &[SlicerModel {
+        name: "Bambu Lab H2D Pro",
+        printer_model_id: "O1E",
+    }],
     FEEDRATE_50_MM_S,
 );
 /// H2C: Vortek tool-changer platform (6 rack nozzles + 1 fixed nozzle).
@@ -156,5 +170,9 @@ pub(crate) const H2C: ModelQuirks = h2(
     },
     H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
     &["O1C", "O1C2"],
+    &[SlicerModel {
+        name: "Bambu Lab H2C",
+        printer_model_id: "O1C2",
+    }],
     FEEDRATE_50_MM_S,
 );

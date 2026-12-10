@@ -9,7 +9,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits,
+    NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// H3C build volume X (mm), `printable_area` of BambuStudio's `Bambu Lab H3C 0.4 nozzle.json`.
@@ -43,6 +43,10 @@ pub const H3C_RACK_DOCKS: u8 = 9;
 ///   `FanTarget`.
 pub(crate) const H3C: ModelQuirks = ModelQuirks {
     sliced_for: &["N10"],
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab H3C",
+        printer_model_id: "N10",
+    }],
     door: DoorSensor::Stat,
     chamber_temperature_sensor: true,
     nozzles: NozzleLayout::Rack {

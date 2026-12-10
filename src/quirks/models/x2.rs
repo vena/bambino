@@ -9,7 +9,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_20_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits,
+    NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// Build volume Z depth (mm) — uses the conservative aux/dual-nozzle value, not the main-nozzle value; see module docs.
@@ -89,6 +89,10 @@ pub(crate) const X2D: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     auto_flow_calibration: true,
     sliced_for: &["N6"],
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab X2D",
+        printer_model_id: "N6",
+    }],
     ..ModelQuirks::new(
         SafetyLimits {
             volume: BuildVolume {

@@ -6,7 +6,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_20_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    SafetyLimits,
+    SafetyLimits, SlicerModel,
 };
 
 /// Build volume Z depth (mm), per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -65,6 +65,10 @@ pub(crate) const P2S: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     auto_flow_calibration: true,
     sliced_for: &["N7"],
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab P2S",
+        printer_model_id: "N7",
+    }],
     ..ModelQuirks::new(
         SafetyLimits {
             volume: BuildVolume::cube(P2S_Z_MAX),

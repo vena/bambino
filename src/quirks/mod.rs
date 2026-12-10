@@ -423,6 +423,31 @@ pub(crate) const X1_P1_SLICED_FOR: &[&str] = &["BL-P001", "BL-P002", "C11", "C12
 /// those rows carry it; only the P1S has been run.
 pub(crate) const SDCARD_MOUNT: Option<&str> = Some("/sdcard");
 
+/// A name the slicers give this model in a project's `printer_model`, with the printer type id it stands for.
+///
+/// BambuStudio's and OrcaSlicer's `resources/profiles/BBL/machine/<name>.json` pair a machine
+/// model's `name` with its `model_id`, and `Preset::get_printer_type` (`src/libslic3r/Preset.cpp`)
+/// turns a preset's `printer_model` into `slice_info.config`'s `printer_model_id` by that pairing.
+/// `Metadata/project_settings.config`, which the slicers write before the G-code, carries the name
+/// but not the id (`reference/02_ftps.md`, "What else the front holds").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SlicerModel {
+    /// The `printer_model` value, such as `"Bambu Lab P1S"`.
+    pub(crate) name: &'static str,
+    /// The printer type id `slice_info.config` writes for it, such as `"C12"`.
+    pub(crate) printer_model_id: &'static str,
+}
+
+/// The printer type id a slicer's `printer_model` name stands for, or `None` for a name no supported model carries.
+///
+/// Compared exactly: the slicers match the name exactly too (`Preset::get_printer_type`).
+pub(crate) fn printer_model_id_for_slicer_name(name: &str) -> Option<&'static str> {
+    crate::models::supported_models()
+        .flat_map(|model| model.quirks().slicer_models.iter())
+        .find(|known| known.name == name)
+        .map(|known| known.printer_model_id)
+}
+
 /// One printer model's hardware variations and transport exceptions, as data.
 ///
 /// Get one from [`PrinterModel::quirks()`]. Every model is one `const` row in
@@ -466,6 +491,7 @@ pub struct ModelQuirks {
     pa_calibration_bits_trusted: bool,
     auto_flow_calibration: bool,
     sliced_for: &'static [&'static str],
+    slicer_models: &'static [SlicerModel],
     card_mount_path: Option<&'static str>,
 }
 
@@ -514,6 +540,7 @@ impl ModelQuirks {
             pa_calibration_bits_trusted: true,
             auto_flow_calibration: false,
             sliced_for: &[],
+            slicer_models: &[],
             card_mount_path: None,
         }
     }
@@ -1646,6 +1673,39 @@ mod tests {
                     "{model}: {id} is no model's dev token"
                 );
             }
+        }
+    }
+
+    /// Every model is known by a slicer name whose id its own row accepts, and no name stands for two models (#770).
+    #[test]
+    fn test_every_model_has_a_slicer_name_its_row_accepts() {
+        #[cfg(not(feature = "std"))]
+        use alloc::vec::Vec;
+        let mut names = Vec::new();
+        for model in crate::models::supported_models() {
+            let known = model.quirks().slicer_models;
+            assert!(!known.is_empty(), "{model} has no slicer name");
+            for slicer in known {
+                assert!(
+                    model.quirks().accepts_sliced_for(slicer.printer_model_id),
+                    "{model} rejects its own {}",
+                    slicer.printer_model_id
+                );
+                assert!(!names.contains(&slicer.name), "{} twice", slicer.name);
+                names.push(slicer.name);
+            }
+        }
+        // `resources/profiles/BBL/machine/<name>.json`, BambuStudio and OrcaSlicer.
+        for (name, id) in [
+            ("Bambu Lab P1S", "C12"),
+            ("Bambu Lab X1 Carbon", "BL-P001"),
+            ("Bambu Lab A1 mini", "N1"),
+            ("Bambu Lab H2C", "O1C2"),
+        ] {
+            assert_eq!(printer_model_id_for_slicer_name(name), Some(id), "{name}");
+        }
+        for name in ["Bambu Lab P1s", "P1S", "Bambu Lab P1S 0.4 nozzle", ""] {
+            assert_eq!(printer_model_id_for_slicer_name(name), None, "{name}");
         }
     }
 

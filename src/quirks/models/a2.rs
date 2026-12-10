@@ -6,7 +6,7 @@ use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DryRule, FEEDRATE_30_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SDCARD_MOUNT,
-    SafetyLimits,
+    SafetyLimits, SlicerModel,
 };
 
 /// A2L build volume Z depth (mm), per `MODEL_MATRIX.csv`'s Build Volume row (330×320×325mm).
@@ -32,6 +32,10 @@ pub(crate) const A2L: ModelQuirks = ModelQuirks {
     auxiliary_fan: false,
     auto_flow_calibration: true,
     sliced_for: &["N9"],
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab A2L",
+        printer_model_id: "N9",
+    }],
     card_mount_path: SDCARD_MOUNT,
     ..ModelQuirks::new(
         SafetyLimits {

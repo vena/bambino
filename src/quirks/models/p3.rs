@@ -11,7 +11,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits,
+    NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// P3C build volume X (mm), `printable_area` that `Bambu Lab P3C 0.4 nozzle.json` inherits from `fdm_bbl_3dp_001_common.json`.
@@ -59,6 +59,10 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 /// - **`buzzer`** is false: no source records one.
 pub(crate) const P3C: ModelQuirks = ModelQuirks {
     sliced_for: &["N11"],
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab P3C",
+        printer_model_id: "N11",
+    }],
     door: DoorSensor::Stat,
     chamber_temperature_sensor: true,
     nozzles: NozzleLayout::Rack {

@@ -603,7 +603,10 @@ fn test_stream_reads_a_whole_print_dialog_in_one_pass() {
         assert_eq!(kept.slice_info(), Some(XML.as_bytes()));
         assert_eq!(kept.model_settings(), Some(MODEL_SETTINGS_XML.as_bytes()));
         // The member is scanned, not kept: only its bed type is recorded.
-        assert_eq!(parts.project_bed, Some(Some(BedType::TexturedPeiPlate)));
+        assert_eq!(
+            parts.project.as_ref().map(|p| p.bed),
+            Some(Some(BedType::TexturedPeiPlate))
+        );
         let kinds: Vec<_> = parts.images.iter().map(|(p, k, _)| (*p, *k)).collect();
         assert_eq!(
             kinds,
@@ -700,7 +703,7 @@ fn test_stream_settles_absent_parts_at_the_central_directory() {
         let (_, stream) = run(&options, &bytes, chunk);
         let (parts, _) = stream.finish().unwrap();
         assert_eq!(parts.gcode_plates, Some(vec![1]));
-        assert!(parts.model_settings.is_none() && parts.project_bed.is_none());
+        assert!(parts.model_settings.is_none() && parts.project.as_ref().map(|p| p.bed).is_none());
         assert!(parts.slice_info.is_some());
         assert!(parts.images.is_empty());
     }
@@ -860,7 +863,11 @@ fn test_project_settings_is_scanned_past_the_window_without_being_kept() {
         assert!(buf.len() < json.len());
         let parts = read_into(&bed_options(), &mut buf, &bytes, chunk.min(bytes.len()))
             .unwrap_or_else(|e| panic!("chunk {chunk}: {e:?}"));
-        assert_eq!(parts.project_bed, Some(Some(BedType::CoolPlate)), "{chunk}");
+        assert_eq!(
+            parts.project.as_ref().map(|p| p.bed),
+            Some(Some(BedType::CoolPlate)),
+            "{chunk}"
+        );
         assert_eq!(parts.used, MODEL_SETTINGS_XML.len(), "{chunk}");
         let span = parts.model_settings.clone().unwrap();
         assert_eq!(&buf[span], MODEL_SETTINGS_XML.as_bytes(), "{chunk}");
@@ -883,7 +890,10 @@ fn test_project_settings_window_is_released_for_the_members_after_it() {
     // Only the window's worth: the two kept members reuse its space.
     let mut buf = buffer_for_window(0);
     let parts = read_into(&options, &mut buf, &bytes, 33).unwrap();
-    assert_eq!(parts.project_bed, Some(Some(BedType::CoolPlate)));
+    assert_eq!(
+        parts.project.as_ref().map(|p| p.bed),
+        Some(Some(BedType::CoolPlate))
+    );
     assert_eq!(parts.model_settings, Some(0..MODEL_SETTINGS_XML.len()));
     let slice_info = parts.slice_info.clone().unwrap();
     assert_eq!(slice_info.start, MODEL_SETTINGS_XML.len());
@@ -917,7 +927,7 @@ fn test_project_settings_needs_its_window_in_the_buffer() {
     assert_eq!(stream.feed(&bytes).unwrap(), Flow::Done);
     let kept = finish(stream).unwrap();
     assert_eq!(
-        kept.parts.project_bed,
+        kept.parts.project.as_ref().map(|p| p.bed),
         Some(Some(BedType::TexturedPeiPlate))
     );
     assert_eq!(kept.bytes.len(), MODEL_SETTINGS_XML.len());
@@ -972,7 +982,7 @@ fn test_project_settings_stored_needs_no_window() {
             let mut buf = vec![0; 4];
             let parts = read_into(&bed_options(), &mut buf, &bytes, chunk).unwrap();
             assert_eq!(
-                parts.project_bed,
+                parts.project.as_ref().map(|p| p.bed),
                 Some(Some(BedType::TexturedPeiPlate)),
                 "bit3 {bit3}, chunk {chunk}"
             );
@@ -1076,4 +1086,166 @@ fn test_over_buffer_messages_for_an_inflated_member() {
         refused(&options, 1000, &archive(&[one(), sized_member])),
         "Metadata/slice_info.config (inflated, 5 017 bytes) doesn't fit: 233 of the 1 000-byte buffer are left"
     );
+}
+
+// ---- The front answers a single-plate file (#770) ----
+
+/// `project_settings.config` as both slicers write the keys the front read takes.
+const FRONT_PROJECT: &str = "{\n\t\"curr_bed_type\": \"Cool Plate\",\n\t\
+    \"filament_colour\": [\n\t\t\"#BCBCBC\",\n\t\t\"#FFFB5E\"\n\t],\n\t\
+    \"filament_ids\": [\n\t\t\"GFA00\",\n\t\t\"GFG01\"\n\t],\n\t\
+    \"filament_is_support\": [\n\t\t\"0\",\n\t\t\"0\"\n\t],\n\t\
+    \"filament_type\": [\n\t\t\"PLA\",\n\t\t\"PETG\"\n\t],\n\t\
+    \"machine_start_gcode\": \";\\\"printer_model\\\"\\nM17\",\n\t\
+    \"printer_model\": \"Bambu Lab P1S\"\n}";
+
+/// A one-plate export of plate 3 that prints project filament 1 (0-based), with `printer_model` set to `model`.
+fn front_archive(model: &str, plate_ids: &str) -> (Vec<u8>, usize) {
+    plates_archive(model, plate_ids, &[3])
+}
+
+/// [`front_archive`] with a `.gcode.md5` for each of `plates` (G-code for the first).
+fn plates_archive(model: &str, plate_ids: &str, plates: &[u32]) -> (Vec<u8>, usize) {
+    let project = FRONT_PROJECT.replace("Bambu Lab P1S", model);
+    let plate_json = format!(
+        "{{\"bbox_all\":[1,2,3,4],\"bbox_objects\":[{{\"id\":7,\"name\":\"filament_ids\"}}],\
+         \"bed_type\":\"hot_plate\",\"filament_colors\":[\"#FFFB5E\"],\
+         \"filament_ids\":{plate_ids},\"first_extruder\":0,\"nozzle_diameter\":0.4000000059604645,\
+         \"version\":2}}"
+    );
+    let gcode = noise(5000);
+    let mut bytes = Vec::new();
+    for m in [
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new(
+            "Metadata/plate_3.json",
+            ZIP_METHOD_DEFLATE,
+            plate_json.as_bytes(),
+        ),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new(
+            "Metadata/project_settings.config",
+            ZIP_METHOD_DEFLATE,
+            project.as_bytes(),
+        ),
+    ] {
+        entry(&mut bytes, &m);
+    }
+    for plate in plates {
+        let name = format!("Metadata/plate_{plate}.gcode.md5");
+        entry(
+            &mut bytes,
+            &M::new(&name, ZIP_METHOD_STORED, b"0123456789abcdef"),
+        );
+    }
+    let gcode_name_end = bytes.len() + 30 + "Metadata/plate_3.gcode".len();
+    for m in [
+        M::new("Metadata/plate_3.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new(
+            "Metadata/model_settings.config",
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::target(ZIP_METHOD_DEFLATE),
+    ] {
+        entry(&mut bytes, &m);
+    }
+    bytes.extend_from_slice(b"PK\x01\x02");
+    bytes.extend_from_slice(&[0; 42]);
+    bytes.extend_from_slice(b"PK\x05\x06");
+    bytes.extend_from_slice(&[0; 18]);
+    (bytes, gcode_name_end)
+}
+
+/// Reads `bytes` with `options` in `chunk`-byte pieces into a [`ProjectRead`], with how much was fed.
+fn front_read(
+    options: &ProjectReadOptions,
+    bytes: &[u8],
+    chunk: usize,
+) -> (usize, crate::ftps::project::ProjectRead<'static>) {
+    let (fed, stream) = run(options, bytes, chunk);
+    let (parts, arena) = stream.finish().unwrap();
+    let read = crate::ftps::project::ProjectRead::from_parts(options, parts, arena).unwrap();
+    (fed, read)
+}
+
+#[test]
+fn test_print_dialog_of_a_single_plate_file_stops_at_the_first_gcode() {
+    let (bytes, gcode_name_end) = front_archive("Bambu Lab P1S", "[1]");
+    for chunk in [1, 7, 4096] {
+        let (fed, read) = front_read(&ProjectReadOptions::print_dialog(), &bytes, chunk);
+        assert!(fed < gcode_name_end + chunk, "chunk {chunk}: {fed}");
+        if chunk == 1 {
+            assert_eq!(fed, gcode_name_end);
+        }
+        assert_eq!(read.gcode_plates, Some(vec![3]));
+        assert_eq!(read.slice_info_text(), None, "chunk {chunk}");
+        assert_eq!(read.sliced_for().unwrap().as_deref(), Some("C12"));
+        let plate = read.plate_filaments(3).unwrap();
+        assert_eq!(plate.plate, 3);
+        assert_eq!(plate.printer_model_id.as_deref(), Some("C12"));
+        let [filament] = plate.filaments.as_slice() else {
+            panic!("{plate:?}");
+        };
+        // 0-based 1 in the front is slice_info.config's 1-based 2.
+        assert_eq!(filament.id, 2);
+        assert_eq!(filament.filament_type, "PETG");
+        assert_eq!(filament.color, "#FFFB5E");
+        assert_eq!(filament.tray_info_idx, "GFG01");
+        assert_eq!(filament.nozzle_diameter, Some(0.4));
+        assert!(plate.filament_maps.is_none() && plate.nozzles.is_empty());
+        // The plate's own record, not the project's Cool Plate.
+        assert_eq!(read.bed_type(3), Some(BedType::HighTempPlate));
+        assert!(matches!(
+            read.plate_filaments(1),
+            Err(Error::InvalidArgument(_))
+        ));
+    }
+}
+
+#[test]
+fn test_front_that_cannot_answer_reads_on_to_slice_info() {
+    let dialog = ProjectReadOptions::print_dialog();
+    // A model name no row carries: the model comes from slice_info.config (N7 in XML).
+    let (bytes, gcode_name_end) = front_archive("Some Other Printer", "[1]");
+    let (fed, read) = front_read(&ProjectReadOptions::default().sliced_for(), &bytes, 1);
+    assert!(fed > gcode_name_end, "{fed}");
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some("N7"));
+    // A filament named twice is the exporter's merged list: not trusted.
+    let (bytes, gcode_name_end) = front_archive("Bambu Lab P1S", "[1,1]");
+    let (fed, read) = front_read(&dialog, &bytes, 1);
+    assert!(fed > gcode_name_end, "{fed}");
+    assert!(read.slice_info_text().is_some());
+    // A printer with more than one nozzle needs slice_info.config's nozzle data.
+    let (bytes, gcode_name_end) = front_archive("Bambu Lab P1S", "[1]");
+    let multi = ProjectReadOptions {
+        multi_nozzle: true,
+        ..dialog.clone()
+    };
+    let (fed, read) = front_read(&multi, &bytes, 1);
+    assert!(fed > gcode_name_end, "{fed}");
+    assert!(read.slice_info_text().is_some());
+    // A project that names no model at all reads on too.
+    let two_plates = dialog_archive();
+    let (fed, read) = front_read(
+        &ProjectReadOptions::default().sliced_for(),
+        &two_plates.bytes,
+        1,
+    );
+    assert!(fed > two_plates.gcode_name_end, "{fed}");
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some("N7"));
+}
+
+#[test]
+fn test_sliced_for_alone_stops_at_the_first_gcode_of_a_multi_plate_file() {
+    let (bytes, gcode_name_end) = plates_archive("Bambu Lab X1 Carbon", "[1]", &[3, 4]);
+    let (fed, read) = front_read(&ProjectReadOptions::default().sliced_for(), &bytes, 1);
+    assert_eq!(fed, gcode_name_end);
+    assert_eq!(read.sliced_for().unwrap().as_deref(), Some("BL-P001"));
+    assert!(read.slice_info_text().is_none());
+    // The filaments of a file with two plates come from slice_info.config.
+    let (fed, read) = front_read(&ProjectReadOptions::print_dialog(), &bytes, 1);
+    assert!(fed > gcode_name_end, "{fed}");
+    assert_eq!(read.gcode_plates, Some(vec![3, 4]));
+    assert!(read.slice_info_text().is_some());
 }

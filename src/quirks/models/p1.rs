@@ -6,7 +6,7 @@ use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DryRule, FEEDRATE_20_MM_S, FEEDRATE_500_MM_S, ModelQuirks, SDCARD_MOUNT,
-    SafetyLimits, X1_P1_SLICED_FOR,
+    SafetyLimits, SlicerModel, X1_P1_SLICED_FOR,
 };
 
 /// Build volume Z depth (mm) shared by P1P and P1S, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -32,6 +32,10 @@ pub const P1_BED_TEMP_MAX: u16 = 100;
 pub(crate) const P1S: ModelQuirks = ModelQuirks {
     pa_calibration_bits_trusted: false,
     sliced_for: X1_P1_SLICED_FOR,
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab P1S",
+        printer_model_id: "C12",
+    }],
     card_mount_path: SDCARD_MOUNT,
     ..P1S_BASE
 };
@@ -61,5 +65,9 @@ const P1S_BASE: ModelQuirks = ModelQuirks::new(
 /// vs. P1S's `Yes`; reporting `true` would over-report on a P1P without the fan installed.
 pub(crate) const P1P: ModelQuirks = ModelQuirks {
     auxiliary_fan: false,
+    slicer_models: &[SlicerModel {
+        name: "Bambu Lab P1P",
+        printer_model_id: "C11",
+    }],
     ..P1S
 };
