@@ -159,8 +159,8 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   # Errors
 
   [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
-  asked for, or the file has no plate `plate`; [`Error::ProtocolViolation`](../../error/index.md#error) for markup
-  [`parse_slice_info`](#parse-slice-info) can't read.
+  asked for, or the file lists plates but not `plate`; [`Error::NotSliced`](../../error/index.md#error) when it lists
+  no plate; [`Error::ProtocolViolation`](../../error/index.md#error) for markup [`parse_slice_info`](#parse-slice-info) can't read.
 
 - <span id="projectread-sliced-for"></span>`fn sliced_for(&self) -> Result<Option<String>, Error>` — [`Error`](../../error/index.md#error)
 
@@ -171,8 +171,8 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   # Errors
 
   [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
-  asked for, or the file lists no sliced plate; [`Error::ProtocolViolation`](../../error/index.md#error) when two
-  plates name different ids.
+  asked for; [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate;
+  [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids.
 
 - <span id="projectread-bed-type"></span>`fn bed_type(&self, plate: u32) -> Option<BedType>` — [`BedType`](../../mqtt/commands/print_job/index.md#bedtype)
 
@@ -235,7 +235,7 @@ Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
 
   Wants `Metadata/slice_info.config`: per-plate filaments and the printer model the file was sliced for.
 
-  A file without it is an error: not a sliced file.
+  A file without it is [`Error::NotSliced`](../../error/index.md#error).
 
 - <span id="projectreadoptions-bed-types"></span>`fn bed_types(self) -> Self`
 
@@ -687,7 +687,8 @@ filament the plate uses. `<mixed_filament>` elements are not filaments here. The
 
 # Errors
 
-- [`Error::InvalidArgument`](../../error/index.md#error) when no plate has index `plate`.
+- [`Error::NotSliced`](../../error/index.md#error) when the file lists no plate at all: an unsliced project.
+- [`Error::InvalidArgument`](../../error/index.md#error) when it lists plates but none has index `plate`.
 - [`Error::ProtocolViolation`](../../error/index.md#error) for markup it can't scan, a `<filament>` with no valid positive
   `id`, or a `filament_maps` with a value that isn't a number.
 
@@ -706,7 +707,7 @@ plates carry no id or an empty one.
 
 # Errors
 
-- [`Error::InvalidArgument`](../../error/index.md#error) when the file lists no sliced plate: an unsliced project.
+- [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate: an unsliced project.
 - [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids (or one has none), or for
   markup [`parse_slice_info`](#parse-slice-info) can't scan.
 
@@ -749,12 +750,13 @@ a cap of 2 MiB.
 
 # Errors
 
-- [`Error::InvalidArgument`](../../error/index.md#error) when `slice_info.config` has no plate `plate`, or `source` fails
-  its own length.
+- [`Error::NotSliced`](../../error/index.md#error) when there is no `Metadata/slice_info.config`, or it lists no plate:
+  an unsliced project.
+- [`Error::InvalidArgument`](../../error/index.md#error) when `slice_info.config` lists plates but not `plate`, or
+  `source` fails its own length.
 - [`Error::ProtocolViolation`](../../error/index.md#error) when the bytes aren't a ZIP this reader follows: no end of
   central directory, a Zip64 or multi-disk archive, an encrypted or oversized member, a
-  method other than stored or deflate, a failed inflate or CRC-32, or no
-  `Metadata/slice_info.config` at all, or XML it can't read.
+  method other than stored or deflate, a failed inflate or CRC-32, or XML it can't read.
 
 Whatever `source`'s own read fails with.
 
@@ -775,7 +777,8 @@ pass it to [`PrintJobConfig::sliced_for`](../../mqtt/index.md).
 
 # Errors
 
-- [`Error::InvalidArgument`](../../error/index.md#error) when `slice_info.config` lists no plate: an unsliced project.
+- [`Error::NotSliced`](../../error/index.md#error) when there is no `slice_info.config`, or it lists no plate: an
+  unsliced project.
 - [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids, or for the unreadable
   archives [`read_plate_filaments`](#read-plate-filaments) refuses.
 
