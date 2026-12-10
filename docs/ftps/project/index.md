@@ -132,8 +132,9 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
 
   The plates the file holds G-code for, in archive order.
   
-  `Some` when [`gcode_plates`](read/index.md#projectreadoptions) was asked for, and then
-  possibly empty.
+  `Some` when [`gcode_plates`](read/index.md#projectreadoptions) was asked for, or the read
+  needed it to judge the front ([`plate_filaments`](read/index.md#projectreadoptions),
+  [`bed_types`](read/index.md#projectreadoptions)), and then possibly empty.
   
   Exactly one plate is the plate a print of this file runs; with several the file can't say
   which (`.claude/rules/job-plate-resolution.md`).
@@ -148,30 +149,41 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
 
 - <span id="projectread-slice-info-text"></span>`fn slice_info_text(&self) -> Option<&str>`
 
-  The text of `Metadata/slice_info.config`, or `None` when [`slice_info`](read/index.md#projectreadoptions) wasn't asked for.
+  The text of `Metadata/slice_info.config`, or `None` when the read didn't reach it.
 
-  What [`parse_slice_info`](#parse-slice-info) and [`parse_sliced_for`](#parse-sliced-for) take.
+  Always there when [`slice_info`](read/index.md#projectreadoptions) was asked for; a read that
+  asked only for what the front can answer has it only when the front couldn't. What
+  [`parse_slice_info`](#parse-slice-info) and [`parse_sliced_for`](#parse-sliced-for) take.
 
 - <span id="projectread-plate-filaments"></span>`fn plate_filaments(&self, plate: u32) -> Result<PlateFilaments, Error>` — [`PlateFilaments`](#platefilaments), [`Error`](../../error/index.md#error)
 
-  Plate `plate`'s filaments, from `slice_info.config` ([`parse_slice_info`](#parse-slice-info)).
+  Plate `plate`'s filaments: from `slice_info.config` ([`parse_slice_info`](#parse-slice-info)) when the read reached it, else from the front.
+
+  The front gives them for a file with one plate of G-code
+  ([`plate_filaments`](read/index.md#projectreadoptions)). They then carry no nozzle
+  groups, `filament_maps` or `<nozzle>` elements, and `tray_info_idx` is the project's preset
+  id: BambuStudio writes the same value to `slice_info.config`, while OrcaSlicer writes its
+  own preset ids to the project and a `GF…` id to `slice_info.config`, so for an OrcaSlicer
+  file the AMS match falls back from preset class to colour within the material.
 
   # Errors
 
-  [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
-  asked for, or the file lists plates but not `plate`; [`Error::NotSliced`](../../error/index.md#error) when it lists
-  no plate; [`Error::ProtocolViolation`](../../error/index.md#error) for markup [`parse_slice_info`](#parse-slice-info) can't read.
+  [`Error::InvalidArgument`](../../error/index.md#error) when neither source is in this read (nothing asked for the
+  filaments, or `plate` isn't the single plate the front answered for), or the file lists
+  plates but not `plate`; [`Error::NotSliced`](../../error/index.md#error) when it lists no plate;
+  [`Error::ProtocolViolation`](../../error/index.md#error) for markup [`parse_slice_info`](#parse-slice-info) can't read.
 
 - <span id="projectread-sliced-for"></span>`fn sliced_for(&self) -> Result<Option<String>, Error>` — [`Error`](../../error/index.md#error)
 
-  The printer type id the file was sliced for, from `slice_info.config` ([`parse_sliced_for`](#parse-sliced-for)).
+  The printer type id the file was sliced for: from `slice_info.config` ([`parse_sliced_for`](#parse-sliced-for)) when the read reached it, else from the front's `printer_model`.
 
   Pass it to [`PrintJobConfig::sliced_for`](../../mqtt/index.md).
 
   # Errors
 
-  [`Error::InvalidArgument`](../../error/index.md#error) when [`slice_info`](read/index.md#projectreadoptions) wasn't
-  asked for; [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate;
+  [`Error::InvalidArgument`](../../error/index.md#error) when neither [`sliced_for`](read/index.md#projectreadoptions)
+  nor [`slice_info`](read/index.md#projectreadoptions) was asked for;
+  [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate;
   [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids.
 
 - <span id="projectread-bed-type"></span>`fn bed_type(&self, plate: u32) -> Option<BedType>` — [`BedType`](../../mqtt/commands/print_job/index.md#bedtype)
@@ -233,22 +245,43 @@ Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
 
 - <span id="projectreadoptions-slice-info"></span>`fn slice_info(self) -> Self`
 
-  Wants `Metadata/slice_info.config`: per-plate filaments and the printer model the file was sliced for.
+  Wants `Metadata/slice_info.config` itself ([`ProjectRead::slice_info_text`](read/index.md#projectread)), which is after the G-code.
 
-  A file without it is [`Error::NotSliced`](../../error/index.md#error).
+  A file without it is [`Error::NotSliced`](../../error/index.md#error). For the model or a plate's filaments alone,
+  [`sliced_for`](read/index.md#projectreadoptions) and [`plate_filaments`](read/index.md#projectreadoptions) can stop at
+  the front of the file instead.
+
+- <span id="projectreadoptions-sliced-for"></span>`fn sliced_for(self) -> Self`
+
+  Wants the printer type id the file was sliced for ([`ProjectRead::sliced_for`](read/index.md#projectread)).
+
+  Taken from `project_settings.config`'s `printer_model` when a supported model carries that
+  name, which needs only the front of the file; otherwise from `slice_info.config`, after the
+  G-code. A file with neither is [`Error::NotSliced`](../../error/index.md#error).
+
+- <span id="projectreadoptions-plate-filaments"></span>`fn plate_filaments(self) -> Self`
+
+  Wants each plate's filaments ([`ProjectRead::plate_filaments`](read/index.md#projectread)).
+
+  For a file with one plate of G-code they come from the front: that plate's
+  `plate_<N>.json` and `project_settings.config`. A file with several plates, or a front that
+  doesn't list them, is read on to `slice_info.config`. A file with neither is
+  [`Error::NotSliced`](../../error/index.md#error).
 
 - <span id="projectreadoptions-bed-types"></span>`fn bed_types(self) -> Self`
 
   Wants what the file records of each plate's bed type ([`ProjectRead::bed_type`](read/index.md#projectread)).
 
-  Reads `Metadata/model_settings.config` and `Metadata/project_settings.config`. A file
-  lacking either is not an error: the plates it can't say anything about have no bed type.
+  For a file with one plate of G-code, that plate's `Metadata/plate_<N>.json` gives it, at the
+  front of the file. Otherwise the read goes on to `Metadata/model_settings.config` and uses
+  `Metadata/project_settings.config` with it. A file lacking them is not an error: the plates
+  it can't say anything about have no bed type.
 
-  **Memory:** `model_settings.config` (about 16 KB) is kept whole in the buffer.
-  `project_settings.config` (about 64 KB inflated) is never kept: its one key,
-  `curr_bed_type`, is scanned out as it inflates, in a 32 KiB window borrowed from the end of
-  the buffer (the caller's slice, or a `Vec` grown for the read) and released when the member
-  ends. So the bed types cost a transient 32 KiB plus the 16 KB kept.
+  **Memory:** `model_settings.config` (about 16 KB), when read, is kept whole in the buffer.
+  `project_settings.config` (about 64 KB inflated) and `plate_<N>.json` are never kept: the
+  keys wanted are scanned out as they inflate, in a 32 KiB window borrowed from the end of the
+  buffer (the caller's slice, or a `Vec` grown for the read) and released when the member
+  ends. So the bed types cost a transient 32 KiB, plus 16 KB kept for a multi-plate file.
 
 - <span id="projectreadoptions-images"></span>`fn images(self, plates: PlateSelection, kinds: ImageKinds) -> Self` — [`PlateSelection`](#plateselection), [`ImageKinds`](#imagekinds)
 
@@ -256,7 +289,13 @@ Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
 
 - <span id="projectreadoptions-print-dialog"></span>`fn print_dialog() -> Self`
 
-  What a print dialog needs: the G-code plates, `slice_info.config`, the bed types, and every plate's `plate_<N>_small.png`.
+  What a print dialog needs: the G-code plates, the model the file was sliced for, each plate's filaments, the bed types, and every plate's `plate_<N>_small.png`.
+
+  For a file with one plate of G-code whose model a supported row names, all of it comes from
+  the front of the file, a few hundred KB however long the G-code is. A file with several
+  plates is read on to `slice_info.config` and `model_settings.config`, after the G-code.
+  [`ProjectRead::slice_info_text`](read/index.md#projectread) is `None` unless that happened; chain
+  [`slice_info`](read/index.md#projectreadoptions) to always have it.
 
   The images default to the 128×128 thumbnail ([`ImageKinds::SMALL`](read/index.md#imagekinds)), about 3 KB a plate
   against about 15 KB for the 512×512 `plate_<N>.png`: a C6 with MQTT and FTPS open had

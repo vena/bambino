@@ -2569,9 +2569,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   plates and images alone stops in the file's front section, about 50 KB. Images are
   settled at the first entry that isn't in the front section, so a project with no G-code
   stops before its meshes; **the G-code list is settled only at the first plate G-code**, so
-  a file that holds none is read to its end. Anything from `slice_info.config` or the bed
-  types costs about a whole download of a file that is mostly G-code, because the slicers
-  write those members after it and FTPS has no `REST`. The bytes are parsed as they arrive
+  a file that holds none is read to its end. The sliced-for model, and for a file with one
+  plate of G-code its filaments and bed type, are answered by members before the G-code
+  ([`ProjectReadOptions::sliced_for`](../ftps/project/read/index.md#projectreadoptions), [`ProjectReadOptions::plate_filaments`](../ftps/project/read/index.md#projectreadoptions),
+  [`ProjectReadOptions::bed_types`](../ftps/project/read/index.md#projectreadoptions)), so such a read also stops at the first G-code. Anything
+  the front can't answer, and `slice_info.config` itself, costs about a whole download of a
+  file that is mostly G-code, because the slicers write those members after it and FTPS has
+  no `REST`. On a printer with more than one nozzle the plate filaments always come from
+  `slice_info.config`, which alone records their nozzle assignment. The bytes are parsed as they arrive
   and only the wanted members are kept. The MQTT session stays alive meanwhile, as in
   [`download_file`](#printerclient) (`.claude/rules/transfer-keepalive.md`). **Once the
   last wanted part is in, the transfer is stopped, which ends the FTPS session** (see
@@ -2601,14 +2606,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Reads what a print dialog needs from a print file's `.3mf` in one pass: [`read_project`](#printerclient) with [`ProjectReadOptions::print_dialog`](../ftps/project/read/index.md#projectreadoptions).
 
-  The plates with G-code, `slice_info.config` (per-plate filaments and the model the file
-  was sliced for), each plate's bed type, and every plate's `plate_<N>_small.png`, kept in
-  `buf`. This costs about a whole download over FTPS, which has no tunnel to ask for one
-  member.
+  The plates with G-code, the model the file was sliced for, per-plate filaments, each
+  plate's bed type, and every plate's `plate_<N>_small.png`, kept in `buf`. Over FTPS a file
+  with one plate of G-code, sliced for a model a supported row names, is read only up to its
+  first G-code, a few hundred KB however long the file; a file with several plates costs
+  about a whole download, for `slice_info.config` (#770, `reference/02_ftps.md`, "What else
+  the front holds").
 
-  **Sizing `buf`:** the bed types cost a transient 32 KiB (the scan window for
-  `project_settings.config`, which is not kept) plus `model_settings.config` (about 16 KB);
-  `slice_info.config` a few KB per plate; the images about 3 KB per plate for the default
+  **Sizing `buf`:** the scanned members cost a transient 32 KiB (the window
+  `project_settings.config` and `plate_<N>.json` are inflated through; neither is kept);
+  a multi-plate file adds `model_settings.config` (about 16 KB) and `slice_info.config` (a
+  few KB per plate); the images about 3 KB per plate for the default
   `plate_<N>_small.png` (128×128), against about 15 KB for `plate_<N>.png` (512×512)
   (offsets in `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). The small kind is the default
   because a C6 with MQTT and FTPS open had about 85 KB to spare in the measured run, which
