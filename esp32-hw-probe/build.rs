@@ -39,11 +39,12 @@ const REQUIRED_KEYS: [&str; 4] = [
 /// `file:///sdcard<listed path>`; `PROBE_PLATE=<n>` starts plate `n` instead of 2.
 /// `PROBE_SILENT=1` runs only #763's silent-link stage, for a printer switched off mid-run.
 /// `PROBE_STAGE=<0-3>` picks which fields #770's probe removes from its `project_file` start;
-/// `PROBE_MULTI_PLATE=1` lets it start a file with several plates.
+/// `PROBE_MULTI_PLATE=1` lets it start a file with several plates; `PROBE_READ_ONLY=1` stops it
+/// after timing the print-dialog read, starting nothing.
 ///
 /// `PROBE_PIN_PROXY` is `<ip>:<port>` of a TLS server with a self-signed certificate on the
 /// LAN, for #642's pinned-connector check.
-const OPTIONAL_KEYS: [&str; 14] = [
+const OPTIONAL_KEYS: [&str; 15] = [
     "PROBE_ACCESS_CODE",
     "PROBE_RESET_LISTENER",
     "PROBE_FTPS_PATH",
@@ -58,6 +59,7 @@ const OPTIONAL_KEYS: [&str; 14] = [
     "PROBE_FILE_URL",
     "PROBE_STAGE",
     "PROBE_MULTI_PLATE",
+    "PROBE_READ_ONLY",
 ];
 
 fn main() {

@@ -113,6 +113,8 @@ const MULTI_PLATE: Option<&str> = option_env!("PROBE_MULTI_PLATE");
 /// With `PROBE_MULTI_PLATE=1`, the plate `param` names and the AMS mapping is built for, instead
 /// of the lowest-numbered one.
 const PLATE_ENV: Option<&str> = option_env!("PROBE_PLATE");
+/// `1` to stop after timing `read_print_dialog` and logging what it returned: nothing is started.
+const READ_ONLY: Option<&str> = option_env!("PROBE_READ_ONLY");
 
 /// Each `<plate>` of a `slice_info.config`: its `index`, `prediction` (seconds) and `weight`.
 fn plate_predictions(xml: Option<&str>) -> Vec<(String, String, String)> {
@@ -488,11 +490,30 @@ async fn run(
     let largest = unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_8BIT) };
     let len = DIALOG_BUF_MAX.min(largest.saturating_sub(HEAP_HEADROOM));
     let mut buf = buffer(len)?;
-    let (plate, filaments, sliced_for) = {
+    let read_started = Instant::now();
+    let (plate, filaments, sliced_for, bed) = {
         let read = printer
             .read_print_dialog(&row, &mut buf)
             .await
             .map_err(|e| format!("read_print_dialog failed: {e:?}"))?;
+        let timing = format!(
+            "{} ms for a {} B file; slice_info.config {}; {} image(s); FTPS session {}",
+            read_started.elapsed().as_millis(),
+            row.size,
+            if read.slice_info_text().is_some() {
+                "read (the front didn't answer)"
+            } else {
+                "not read (the front answered)"
+            },
+            read.images().count(),
+            if printer.is_ftps_connected() {
+                "kept (read to the end)"
+            } else {
+                "ended (stopped early)"
+            }
+        );
+        log::info!("read_print_dialog: {timing}");
+        results.push((String::from("read_print_dialog"), timing));
         let plates = read.gcode_plates.clone().unwrap_or_default();
         let sliced_for = read
             .sliced_for()
@@ -534,8 +555,27 @@ async fn run(
         let filaments = read
             .plate_filaments(plate)
             .map_err(|e| format!("plate {plate} filaments: {e:?}"))?;
-        (plate, filaments, sliced_for)
+        (plate, filaments, sliced_for, read.bed_type(plate))
     };
+    if READ_ONLY == Some("1") {
+        for f in &filaments.filaments {
+            results.push((
+                format!("plate {plate} filament {}", f.id),
+                format!(
+                    "{} {} preset {:?} nozzle {:?}",
+                    f.filament_type, f.color, f.tray_info_idx, f.nozzle_diameter
+                ),
+            ));
+        }
+        results.push((String::from("bed type"), format!("{bed:?}")));
+        results.push((
+            String::from("read only"),
+            String::from("PROBE_READ_ONLY=1: nothing was started"),
+        ));
+        heap("at the end");
+        printer.disconnect_mqtt().await;
+        return Ok(());
+    }
     drop(buf);
     let model = printer.model();
     if !model.quirks().accepts_sliced_for(&sliced_for) {
