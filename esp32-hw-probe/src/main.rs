@@ -1,61 +1,94 @@
-//! Current investigation: whether ping-bounded MQTT reads keep an idle session alive on an ESP32 (GitHub issue #763).
+//! Current investigation: what a P1S does with a `project_file` start that leaves out what the sliced file already records (GitHub issue #770).
 //!
-//! #734 changed how `MqttClient::poll_wire` reads. It used to check the keep-alive once, then
-//! read for up to `MQTT_READ_TIMEOUT_SECS` (30 s), so a poll that started 15-20 s after the last
-//! outbound frame on a link with nothing inbound left the client silent past the broker's 45 s
-//! deadline (1.5 x `MQTT_KEEP_ALIVE_SECS`). Now each read is bounded by the time until the next
-//! ping falls due (`MQTT_PING_INTERVAL_SECS`, 20 s), the ping goes out, and the read resumes with
-//! any partial frame kept. That changes read granularity on a working wire path, which
-//! `.claude/rules/wire-framing-hardware-verification.md` says only hardware can confirm.
+//! The printer's own screen starts a card file without being told its plate, AMS mapping or bed
+//! type, so the firmware can take them from the file. No source shows whether an MQTT start can ask
+//! it to: BambuStudio, bambuddy, ha-bambulab, bambu-printer-manager and open-bamboo-networking all
+//! send `param`, and the P1S firmware image is encrypted. This probe sends bambino's own
+//! `project_file` request (`ProjectFileRequest::from_config`) with fields removed, one stage per
+//! run, chosen with `PROBE_STAGE`:
 //!
-//! The client doesn't expose its keep-alive clock, so the MQTT TLS stream is wrapped in a tap
-//! (`Tap`) that follows the MQTT framing of the bytes in each direction and time-stamps every
-//! frame it completes. PINGREQ, PINGRESP and every other outbound frame are logged with the gap
-//! since the previous outbound frame. In order:
+//! | Stage | Removed from the request |
+//! |---|---|
+//! | `0` | nothing (the baseline, as `start_print` would send it) |
+//! | `1` | `use_ams`, `ams_mapping`, `ams_mapping2` |
+//! | `2` | `bed_type` |
+//! | `3` | `bed_type` and `param` |
 //!
-//! 1. MQTT only (`connect_mqtt`, then `request_pushall`), with a real `EspIdfTimer`, and
-//!    telemetry read until quiet.
-//! 2. **Stage A, the #734 case**, `STAGE_A_RUNS` times: poll until the last outbound frame is a
-//!    target age old (15.0 s rising to 18.6 s across the runs), then one `poll_telemetry` call,
-//!    not raced against anything. Logs the age it started at, what it returned and after how
-//!    long, and every PINGREQ and PINGRESP during it.
-//! 3. **Stage B, idle soak**: `poll_telemetry` continuously for `STAGE_B_SECS` with no
-//!    commands. Logs the largest outbound and inbound gaps and the ping counts.
-//! 4. A summary, then the closing banner.
+//! Stage 1 on a P1S (`01.10.00.00`), 2026-12-10: accepted (echo `result: success`), RUNNING, then
+//! HMS `07FF_2000_0002_0002` and `print_error` `0x07FFC006` at the filament load, `tray_now` `255`
+//! throughout: without the AMS fields the printer feeds from the external spool. Stages 2 and 3
+//! therefore keep them. Stages 2 and 3 on a one-plate file (its plate 3): both started (RUNNING,
+//! 1215 layers, as with `param` named), stopped while heating.
 //!
-//! A Stage A run **hit the #734 case** when the poll started 15-20 s after the last outbound
-//! frame and returned nothing until the start age plus the time to its first message (or its
-//! `TimedOut`) reached 45 s: the old code would have left the client silent past the broker's
-//! deadline there. The summary counts such runs. None means this printer's telemetry never left
-//! the link quiet long enough, and the run is weaker evidence.
+//! `PROBE_MULTI_PLATE=1` accepts a file with several plates, for stage 3: which plate the printer
+//! runs without `param`. Each plate's `prediction` and `weight` from `slice_info.config` is
+//! logged, to compare with the `mc_remaining_time` the printer reports after the start; the AMS
+//! mapping comes from the lowest-numbered plate, or `PROBE_PLATE=<n>` (the stop comes before any
+//! tray loads).
 //!
-//! **Passes when** the largest outbound gap is under 25 s, every PINGREQ is answered, no
-//! reconnect happens (MQTT TLS handshakes stay at 1), every Stage A ping goes out at about 20 s
-//! of outbound silence, a poll that receives nothing returns `TimedOut` at about 30 s, and no
-//! poll returns a decode error.
+//! Stage 3 on a four-plate file, right after the one-plate runs (all of which named plate 3): it
+//! ran plate 3 (`mc_remaining_time` 134 min, that plate's prediction). Whether it chose plate 3
+//! from the file or reused the previous job's is the next pair: stage 0 with `PROBE_PLATE=2`, then
+//! stage 3.
 //!
-//! **Running it.** Set `PROBE_ACCESS_CODE` in `.env`, leave the printer idle with no AMS activity
-//! (no other client sending it commands), then:
+//! **This probe prints for real.** `PROBE_FTPS_PATH` must name a card file with exactly one plate
+//! of G-code, sliced for this printer. In order:
+//!
+//! 1. MQTT connect and `request_pushall()`, then telemetry until quiet. Refuses unless
+//!    `gcode_state` is IDLE, FINISH or FAILED.
+//! 2. `list_files(Model)`; stops if `PROBE_FTPS_PATH` isn't listed.
+//! 3. `read_print_dialog`: the file must have exactly one G-code plate, and its sliced-for id must
+//!    pass `accepts_sliced_for` for this printer (the #657 check `start_print` makes; this probe
+//!    publishes raw, so it makes the check itself). The plate's filaments are mapped to the loaded
+//!    AMS trays with `derive_ams_mapping`; an unmatched filament stops the run. Stages 1-3 still
+//!    build the mapping, so the tray the printer chooses can be compared with it.
+//! 4. FTPS closed, and the card left idle `QUIET_BEFORE_START`.
+//! 5. The request, with the stage's fields removed, published through `PrinterClient::mqtt()`.
+//!    The sent JSON is logged. The `sequence_id` and the shared task id are random in
+//!    `[30000, 2^31-1)`, fresh per run (a reused task id is the #1042 continuation trap).
+//! 6. Telemetry until `gcode_state` is RUNNING with a `total_layer_num` reported (then `GRACE`
+//!    more, for an error raised at once), or `tray_now` leaves its value before the start, or
+//!    FAILED, or a new `print_error`, or `NO_REACTION` with no echo and no state change, or
+//!    `WATCH_CAP`. The stop therefore comes while the printer heats, before anything is extruded
+//!    (stage 1 reached RUNNING about 6 s after the start, and its filament load about 280 s
+//!    after). The echo of
+//!    the start is logged whole. Every change of `gcode_state`, `mc_print_stage`, `layer_num`,
+//!    `total_layer_num`, `gcode_file`, `subtask_name`, `print_error`, HMS, the reported
+//!    `ams_mapping` and the AMS `tray_now` is logged.
+//! 7. `stop_print`, unless `PROBE_LET_IT_PRINT=1`, then telemetry until the state leaves RUNNING
+//!    (or `STOP_WATCH`); a print error still standing is cleared with `clear_print_error`.
+//! 8. A summary, then the closing banner.
+//!
+//! **What to read from it.** Each stage: whether the printer starts, refuses (echo
+//! `result`/`reason`, `print_error`), or ignores the request. Stage 3: whether it starts the file's
+//! only plate on its own (`gcode_file`, `total_layer_num` against the plate in Bambu Studio) or
+//! refuses or wedges. Run the stages in order and stop at the first that misbehaves; stage 3 risks
+//! the wedge a `param` naming a missing plate causes (bambuddy #2947).
+//!
+//! **Running it.** Put a one-plate file sliced for this printer on the card, load its filaments in
+//! the AMS, set `PROBE_ACCESS_CODE` and `PROBE_FTPS_PATH` in `.env`, make sure the bed is clear and
+//! the printer idle, close other FTPS clients, then:
 //!
 //! ```sh
-//! cd esp32-hw-probe && PROBE_TIMEOUT=1500 ./run-probe.sh 763-test1.log
+//! cd esp32-hw-probe && PROBE_STAGE=2 PROBE_TIMEOUT=1500 ./run-probe.sh 770-stage2.log
 //! ```
 //!
-//! The transcript never logs the serial or the access code.
+//! The transcript shows the file's name as `<name>` (and its stem as `<stem>`), never the serial
+//! or the access code.
 //!
 //! Prior investigations are recoverable via `git log -- esp32-hw-probe/src/main.rs`.
 
 use core::time::Duration;
-use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
-use bambino::client::{PrinterClient, TelemetryEvent};
+use bambino::client::{FileKind, PrinterClient, PrinterFile, TelemetryEvent};
 use bambino::io::esp_idf::{
     EspIdfRawStreamFactory, EspIdfTcpStream, EspIdfTimer, EspIdfTlsConnector,
 };
-use bambino::io::{SocketError, TimerProvider, TlsConnector, TlsVersion};
-use bambino::{Error, PrinterIdentity};
-use embassy_futures::select::{Either, select};
+use bambino::io::TimerProvider;
+use bambino::mqtt::{PrintJobConfig, ProjectFileRequest};
+use bambino::PrinterIdentity;
+use embassy_futures::select::{select, Either};
 
 use esp_idf_svc::eventloop::EspSystemEventLoop;
 use esp_idf_svc::hal::peripherals::Peripherals;
@@ -69,682 +102,352 @@ const WIFI_PASS: &str = env!("PROBE_WIFI_PASS");
 const PRINTER_IP: &str = env!("PROBE_PRINTER_IP");
 const PRINTER_SERIAL: &str = env!("PROBE_SERIAL");
 const ACCESS_CODE: Option<&str> = option_env!("PROBE_ACCESS_CODE");
-/// `1` to run only the silent-link stage: polls go on while the printer is switched off.
-const SILENT: Option<&str> = option_env!("PROBE_SILENT");
-/// The silent stage ends after this many `TimedOut` returns, or `SILENT_CAP`.
-const SILENT_TIMEOUTS: usize = 3;
-const SILENT_CAP: Duration = Duration::from_secs(10 * 60);
+const FTPS_PATH: Option<&str> = option_env!("PROBE_FTPS_PATH");
+/// Which fields to remove: `0` to `3`, see the table above.
+const STAGE: Option<&str> = option_env!("PROBE_STAGE");
+/// `1` to let the print run on instead of stopping it.
+const LET_IT_PRINT: Option<&str> = option_env!("PROBE_LET_IT_PRINT");
+/// `1` to accept a file with several plates of G-code: each plate's predicted time is logged, and
+/// the AMS mapping is built from the lowest-numbered plate's filaments.
+const MULTI_PLATE: Option<&str> = option_env!("PROBE_MULTI_PLATE");
+/// With `PROBE_MULTI_PLATE=1`, the plate `param` names and the AMS mapping is built for, instead
+/// of the lowest-numbered one.
+const PLATE_ENV: Option<&str> = option_env!("PROBE_PLATE");
 
-/// Stage A runs, each starting its poll at a different outbound age.
-const STAGE_A_RUNS: u32 = 10;
-/// The first run's target outbound age; each later run adds `STAGE_A_STEP_MS`, so the last is 18.6 s.
-const STAGE_A_FIRST_AGE_MS: u64 = 15_000;
-const STAGE_A_STEP_MS: u64 = 400;
-/// How far past its target a run's start may be; an age beyond it waits for the next ping instead.
-const STAGE_A_TOLERANCE_MS: u64 = 500;
-/// How long Stage B polls.
-const STAGE_B_SECS: u64 = 300;
-/// The broker drops a client silent outbound for longer than this: 1.5 x the 30 s keep-alive.
-const BROKER_DEADLINE_MS: u64 = 45_000;
-/// The #734 fix makes a ping go out at this much outbound silence.
-const PING_INTERVAL_MS: u64 = 20_000;
-/// The caller-visible read timeout, `MQTT_READ_TIMEOUT_SECS`.
-const READ_TIMEOUT_MS: u64 = 30_000;
-/// The pass bar for the largest outbound gap.
-const OUTBOUND_GAP_BAR_MS: u64 = 25_000;
-/// The settle read after connect ends after this long with no event, or after `DRAIN_CAP` in all.
+/// Each `<plate>` of a `slice_info.config`: its `index`, `prediction` (seconds) and `weight`.
+fn plate_predictions(xml: Option<&str>) -> Vec<(String, String, String)> {
+    let Some(xml) = xml else {
+        return Vec::new();
+    };
+    let value = |block: &str, key: &str| {
+        let pat = format!("key=\"{key}\" value=\"");
+        block
+            .find(&pat)
+            .and_then(|i| block[i + pat.len()..].split('"').next())
+            .unwrap_or("?")
+            .to_string()
+    };
+    xml.split("<plate>")
+        .skip(1)
+        .map(|block| {
+            let block = block.split("</plate>").next().unwrap_or(block);
+            (
+                value(block, "index"),
+                value(block, "prediction"),
+                value(block, "weight"),
+            )
+        })
+        .collect()
+}
+
+/// The keys each stage removes from the request's `print` object.
+const STAGE_REMOVALS: [&[&str]; 4] = [
+    &[],
+    &["use_ams", "ams_mapping", "ams_mapping2"],
+    &["bed_type"],
+    &["bed_type", "param"],
+];
+/// After RUNNING with a layer count, how long to keep watching for an error before the stop.
+const GRACE: Duration = Duration::from_secs(10);
+/// States the printer may be in for the probe to start a job.
+const STARTABLE: [&str; 3] = ["IDLE", "FINISH", "FAILED"];
+/// How long the link to the card stays idle before the start.
+const QUIET_BEFORE_START: Duration = Duration::from_secs(30);
+/// How long the probe watches for the print to start, and for the stop to take.
+const WATCH_CAP: Duration = Duration::from_secs(15 * 60);
+const STOP_WATCH: Duration = Duration::from_secs(120);
+const CLEAR_WATCH: Duration = Duration::from_secs(15);
+/// With no echo and no change of `gcode_state` for this long, the printer ignored the request.
+const NO_REACTION: Duration = Duration::from_secs(120);
+/// The task ids the probe draws from: above the client's own counter floor, below `TASK_ID_MAX`.
+const ID_FLOOR: u32 = 30_000;
+const ID_CEILING: u32 = 2_147_483_647;
+/// The longest stretch of an echo payload logged.
+const ECHO_LOG_MAX: usize = 2000;
+/// The largest dialog buffer the probe asks for, and the heap it leaves beside it (as in #724).
+const DIALOG_BUF_MAX: usize = 256 * 1024;
+const HEAP_HEADROOM: usize = 56 * 1024;
+/// A telemetry read ends after this long with no event, or after `DRAIN_CAP` in all.
 const QUIET: Duration = Duration::from_secs(3);
 const DRAIN_CAP: Duration = Duration::from_secs(20);
 /// The client runs on its own thread: the main task's 8 KB stack (`sdkconfig.defaults`) is too
 /// small for a `PrinterClient` (`.claude/rules/io-esp-idf.md`). The run future itself is boxed.
 const WORKER_STACK: usize = 48 * 1024;
 
-/// MQTT control packet types, from the high nibble of a frame's first byte.
-const CONNECT: u8 = 1;
-const PUBLISH: u8 = 3;
-const PINGREQ: u8 = 12;
-const PINGRESP: u8 = 13;
-
-fn packet_name(ty: u8) -> &'static str {
-    match ty {
-        1 => "CONNECT",
-        2 => "CONNACK",
-        3 => "PUBLISH",
-        4 => "PUBACK",
-        8 => "SUBSCRIBE",
-        9 => "SUBACK",
-        12 => "PINGREQ",
-        13 => "PINGRESP",
-        14 => "DISCONNECT",
-        _ => "other",
-    }
-}
-
-/// Milliseconds since the probe first asked.
-fn now_ms() -> u64 {
-    static EPOCH: OnceLock<Instant> = OnceLock::new();
-    EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
-}
-
-/// Follows MQTT framing over the bytes of one direction, whatever the read or write sizes.
-#[derive(Clone, Copy)]
-enum Framer {
-    Header,
-    Length {
-        ty: u8,
-        value: usize,
-        multiplier: usize,
-    },
-    Payload {
-        ty: u8,
-        left: usize,
-    },
-}
-
-impl Framer {
-    /// Consumes `bytes` and calls `done` with the type of each frame they complete.
-    fn feed(&mut self, mut bytes: &[u8], desyncs: &mut u32, mut done: impl FnMut(u8)) {
-        while !bytes.is_empty() {
-            *self = match *self {
-                Framer::Header => {
-                    let ty = bytes[0] >> 4;
-                    bytes = &bytes[1..];
-                    Framer::Length {
-                        ty,
-                        value: 0,
-                        multiplier: 1,
-                    }
-                }
-                Framer::Length {
-                    ty,
-                    value,
-                    multiplier,
-                } => {
-                    let b = bytes[0];
-                    bytes = &bytes[1..];
-                    let value = value + usize::from(b & 127) * multiplier;
-                    if b & 128 != 0 {
-                        if multiplier >= 128 * 128 * 128 {
-                            *desyncs += 1;
-                            Framer::Header
-                        } else {
-                            Framer::Length {
-                                ty,
-                                value,
-                                multiplier: multiplier * 128,
-                            }
-                        }
-                    } else if value == 0 {
-                        done(ty);
-                        Framer::Header
-                    } else {
-                        Framer::Payload { ty, left: value }
-                    }
-                }
-                Framer::Payload { ty, left } => {
-                    let take = left.min(bytes.len());
-                    bytes = &bytes[take..];
-                    if take == left {
-                        done(ty);
-                        Framer::Header
-                    } else {
-                        Framer::Payload {
-                            ty,
-                            left: left - take,
-                        }
-                    }
-                }
-            };
-        }
-    }
-}
-
-/// Per-stage figures the tap collects.
-#[derive(Clone, Default)]
-struct Stats {
-    max_out_gap_ms: u64,
-    max_in_gap_ms: u64,
-    /// The outbound gap before each PINGREQ.
-    ping_gaps_ms: Vec<u64>,
-    /// How long each PINGRESP took after its PINGREQ.
-    pong_delays_ms: Vec<u64>,
-    in_publishes: u32,
-}
-
-/// What the tap knows about the current MQTT connection.
-struct TapState {
-    out: Framer,
-    inb: Framer,
-    last_out_ms: Option<u64>,
-    last_in_ms: Option<u64>,
-    last_ping_ms: Option<u64>,
-    desyncs: u32,
-    stats: Stats,
-}
-
-static TAP: Mutex<TapState> = Mutex::new(TapState {
-    out: Framer::Header,
-    inb: Framer::Header,
-    last_out_ms: None,
-    last_in_ms: None,
-    last_ping_ms: None,
-    desyncs: 0,
-    stats: Stats {
-        max_out_gap_ms: 0,
-        max_in_gap_ms: 0,
-        ping_gaps_ms: Vec::new(),
-        pong_delays_ms: Vec::new(),
-        in_publishes: 0,
-    },
-});
-
-fn tap() -> std::sync::MutexGuard<'static, TapState> {
-    TAP.lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-impl TapState {
-    fn outbound(&mut self, bytes: &[u8]) {
-        let mut framer = self.out;
-        let mut done = Vec::new();
-        framer.feed(bytes, &mut self.desyncs, |ty| done.push(ty));
-        self.out = framer;
-        for ty in done {
-            let now = now_ms();
-            let gap = self.last_out_ms.map(|last| now - last);
-            if let Some(gap) = gap {
-                self.stats.max_out_gap_ms = self.stats.max_out_gap_ms.max(gap);
-            }
-            if ty == PINGREQ {
-                self.last_ping_ms = Some(now);
-                if let Some(gap) = gap {
-                    self.stats.ping_gaps_ms.push(gap);
-                }
-            }
-            if ty != PUBLISH || gap.is_none_or(|g| g >= 1000) {
-                log::info!(
-                    "tap: {} out at +{now} ms, {} after the previous outbound frame",
-                    packet_name(ty),
-                    gap.map_or(String::from("first"), |g| format!("{g} ms"))
-                );
-            }
-            self.last_out_ms = Some(now);
-        }
-    }
-
-    fn inbound(&mut self, bytes: &[u8]) {
-        let mut framer = self.inb;
-        let mut done = Vec::new();
-        framer.feed(bytes, &mut self.desyncs, |ty| done.push(ty));
-        self.inb = framer;
-        for ty in done {
-            let now = now_ms();
-            if let Some(last) = self.last_in_ms {
-                self.stats.max_in_gap_ms = self.stats.max_in_gap_ms.max(now - last);
-            }
-            self.last_in_ms = Some(now);
-            match ty {
-                PUBLISH => self.stats.in_publishes += 1,
-                PINGRESP => {
-                    let delay = self.last_ping_ms.take().map(|ping| now - ping);
-                    if let Some(delay) = delay {
-                        self.stats.pong_delays_ms.push(delay);
-                    }
-                    log::info!(
-                        "tap: PINGRESP in at +{now} ms, {} after the PINGREQ",
-                        delay.map_or(String::from("no PINGREQ pending"), |d| format!("{d} ms"))
-                    );
-                }
-                CONNECT..=2 | 9 => log::info!("tap: {} in at +{now} ms", packet_name(ty)),
-                _ => {}
-            }
-        }
-    }
-
-    /// Starts a stage: clears the figures, keeping the connection's clocks.
-    fn begin_stage(&mut self) {
-        self.stats = Stats::default();
-    }
-
-    /// Ends a stage, counting the gaps still open now.
-    fn end_stage(&mut self) -> Stats {
-        let now = now_ms();
-        let mut stats = core::mem::take(&mut self.stats);
-        if let Some(last) = self.last_out_ms {
-            stats.max_out_gap_ms = stats.max_out_gap_ms.max(now - last);
-        }
-        if let Some(last) = self.last_in_ms {
-            stats.max_in_gap_ms = stats.max_in_gap_ms.max(now - last);
-        }
-        stats
-    }
-}
-
-/// How long ago the last outbound MQTT frame was written, if one has been.
-fn outbound_age_ms() -> Option<u64> {
-    tap().last_out_ms.map(|last| now_ms() - last)
-}
-
-/// The MQTT TLS stream, with every byte read or written passed to `TAP`.
-struct Tap<S>(S);
-
-impl<S: embedded_io_async::ErrorType> embedded_io_async::ErrorType for Tap<S> {
-    type Error = S::Error;
-}
-
-impl<S: embedded_io_async::Read> embedded_io_async::Read for Tap<S> {
-    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
-        let n = self.0.read(buf).await?;
-        tap().inbound(&buf[..n]);
-        Ok(n)
-    }
-}
-
-impl<S: embedded_io_async::Write> embedded_io_async::Write for Tap<S> {
-    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
-        let n = self.0.write(buf).await?;
-        tap().outbound(&buf[..n]);
-        Ok(n)
-    }
-
-    async fn flush(&mut self) -> Result<(), Self::Error> {
-        self.0.flush().await
-    }
-}
-
-/// MQTT TLS handshakes so far; more than one means the session was redialed.
-static MQTT_DIALS: Mutex<u32> = Mutex::new(0);
-
-fn dials() -> u32 {
-    *MQTT_DIALS
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-}
-
-/// `EspIdfTlsConnector` whose streams are tapped, with every `connect` counted.
-struct TappingTls(EspIdfTlsConnector);
-
-type TlsStream = <EspIdfTlsConnector as TlsConnector<EspIdfTcpStream>>::Stream;
-
-impl TlsConnector<EspIdfTcpStream> for TappingTls {
-    type Stream = Tap<TlsStream>;
-
-    async fn connect(
-        &self,
-        host: &str,
-        raw: EspIdfTcpStream,
-    ) -> Result<Tap<TlsStream>, SocketError> {
-        let n = {
-            let mut dials = MQTT_DIALS
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            *dials += 1;
-            *dials
-        };
-        log::info!("MQTT TLS handshake #{n}");
-        {
-            // A new connection starts a new byte stream; gaps aren't measured across it.
-            let mut t = tap();
-            t.out = Framer::Header;
-            t.inb = Framer::Header;
-            t.last_out_ms = None;
-            t.last_in_ms = None;
-            t.last_ping_ms = None;
-        }
-        self.0.connect(host, raw).await.map(Tap)
-    }
-
-    async fn close(&self, stream: &mut Tap<TlsStream>) -> Result<(), SocketError> {
-        self.0.close(&mut stream.0).await
-    }
-
-    fn negotiated_version(&self, stream: &Tap<TlsStream>) -> Option<TlsVersion> {
-        self.0.negotiated_version(&stream.0)
-    }
-
-    fn peer_chain_der(&self, stream: &Tap<TlsStream>) -> Option<Vec<Vec<u8>>> {
-        self.0.peer_chain_der(&stream.0)
-    }
-
-    fn raw_stream_mut<'s>(
-        &self,
-        stream: &'s mut Tap<TlsStream>,
-    ) -> Option<&'s mut EspIdfTcpStream> {
-        self.0.raw_stream_mut(&mut stream.0)
-    }
-}
-
-/// MQTT only: the FTPS and camera slots keep their dummy defaults.
-type Client = PrinterClient<EspIdfTcpStream, TappingTls, EspIdfRawStreamFactory, EspIdfTimer>;
+type Client = PrinterClient<
+    EspIdfTcpStream,
+    EspIdfTlsConnector,
+    EspIdfRawStreamFactory,
+    EspIdfTimer,
+    EspIdfTcpStream,
+    EspIdfTlsConnector,
+    EspIdfRawStreamFactory,
+    EspIdfTimer,
+>;
 
 fn heap(label: &str) {
     // SAFETY: plain reads of the allocator's counters.
-    let (free, min) = unsafe {
+    let (free, largest) = unsafe {
         (
             sys::esp_get_free_heap_size(),
-            sys::esp_get_minimum_free_heap_size(),
+            sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_8BIT),
         )
     };
-    log::info!("heap {label}: free {free} B, lowest ever {min} B");
+    log::info!("heap {label}: free {free} B, largest block {largest} B");
 }
 
-/// What the polls of a stage returned.
-#[derive(Default)]
-struct Polls {
-    reports: u32,
-    commands: u32,
-    unknown: u32,
-    /// Elapsed time of each `TimedOut` return.
-    timed_out_ms: Vec<u64>,
-    /// Every other error, as text.
-    errors: Vec<String>,
+/// A zeroed buffer of `len` bytes, or why it couldn't be had.
+fn buffer(len: usize) -> Result<Vec<u8>, String> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len)
+        .map_err(|e| format!("could not allocate a {len}-byte buffer: {e}"))?;
+    buf.resize(len, 0);
+    Ok(buf)
 }
 
-impl Polls {
-    fn count(&mut self, event: &TelemetryEvent) {
-        match event {
-            TelemetryEvent::Report(..) => self.reports += 1,
-            TelemetryEvent::Command(..) => self.commands += 1,
-            TelemetryEvent::Unknown(_) => self.unknown += 1,
+/// A fresh task id in `[ID_FLOOR, ID_CEILING)`.
+fn fresh_id() -> u64 {
+    // SAFETY: `esp_random` has no preconditions; with Wi-Fi up its output is hardware random.
+    let r = unsafe { sys::esp_random() };
+    u64::from(ID_FLOOR + r % (ID_CEILING - ID_FLOOR))
+}
+
+/// A JSON string or number field's value from a raw payload, as text.
+fn json_field<'a>(payload: &'a [u8], key: &str) -> Option<&'a str> {
+    let s = core::str::from_utf8(payload).ok()?;
+    let pat = format!("\"{key}\":");
+    let rest = s[s.find(&pat)? + pat.len()..].trim_start();
+    match rest.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => rest.split(|c: char| !c.is_ascii_digit() && c != '-').next(),
+    }
+}
+
+/// The raw MQTT payload an event came from, when it carries one.
+fn raw_payload(event: &TelemetryEvent) -> Option<&[u8]> {
+    match event {
+        TelemetryEvent::Report(_, m) | TelemetryEvent::Unknown(m) => Some(m.payload.as_slice()),
+        TelemetryEvent::Command(_, m) => m.as_ref().map(|m| m.payload.as_slice()),
+    }
+}
+
+/// Replaces the file's name and stem in text bound for the transcript.
+struct Redact {
+    name: String,
+    stem: String,
+}
+
+impl Redact {
+    fn new(name: &str) -> Self {
+        let stem = name
+            .strip_suffix(".gcode.3mf")
+            .or_else(|| name.strip_suffix(".3mf"))
+            .unwrap_or(name);
+        Self {
+            name: String::from(name),
+            stem: String::from(stem),
         }
     }
 
-    /// Records a failed poll; `true` for a plain `TimedOut`.
-    fn fail(&mut self, e: Error, elapsed_ms: u64) -> bool {
-        if matches!(e, Error::Network(SocketError::TimedOut)) {
-            log::info!("poll_telemetry: TimedOut after {elapsed_ms} ms");
-            self.timed_out_ms.push(elapsed_ms);
-            true
+    fn apply(&self, text: &str) -> String {
+        let out = text.replace(&self.name, "<name>");
+        if self.stem.len() >= 3 {
+            out.replace(&self.stem, "<stem>")
         } else {
-            log::warn!("poll_telemetry FAILED after {elapsed_ms} ms: {e:?}");
-            self.errors.push(format!("{e:?} after {elapsed_ms} ms"));
-            false
+            out
+        }
+    }
+}
+
+/// The job fields watched in telemetry, as last reported.
+#[derive(Default, Clone, PartialEq)]
+struct Job {
+    gcode_state: Option<String>,
+    mc_print_stage: Option<String>,
+    mc_remaining_time: Option<i32>,
+    layer_num: Option<i32>,
+    total_layers: Option<i32>,
+    gcode_file: Option<String>,
+    subtask_name: Option<String>,
+    print_error: Option<u32>,
+    hms: Vec<String>,
+    ams_mapping: Vec<i32>,
+    tray_now: Option<String>,
+}
+
+impl Job {
+    /// Takes in what a report carries; a field the report leaves out keeps its value.
+    fn update(&mut self, event: &TelemetryEvent) {
+        let Some(print) = event.report().and_then(|r| r.print.as_deref()) else {
+            return;
+        };
+        macro_rules! take {
+            ($field:ident) => {
+                if print.$field.is_some() {
+                    self.$field = print.$field.clone();
+                }
+            };
+        }
+        take!(gcode_state);
+        take!(mc_print_stage);
+        take!(mc_remaining_time);
+        take!(layer_num);
+        take!(total_layers);
+        take!(gcode_file);
+        take!(subtask_name);
+        take!(print_error);
+        if let Some(hms) = &print.hms {
+            self.hms = hms.iter().map(|h| format!("{h:?}")).collect();
+        }
+        if !print.ams_mapping.is_empty() {
+            self.ams_mapping = print.ams_mapping.clone();
+        }
+        if let Some(tray_now) = print.ams.as_ref().and_then(|a| a.tray_now.clone()) {
+            self.tray_now = Some(tray_now);
         }
     }
 
-    fn line(&self) -> String {
-        format!(
-            "{} reports, {} command outcomes, {} unknown; TimedOut {} {:?} ms; {} other errors {:?}",
-            self.reports,
-            self.commands,
-            self.unknown,
-            self.timed_out_ms.len(),
-            self.timed_out_ms,
-            self.errors.len(),
-            self.errors
-        )
+    fn describe(&self, redact: &Redact) -> String {
+        redact.apply(&format!(
+            "gcode_state {:?}, mc_print_stage {:?}, layer {:?}/{:?}, remaining {:?} min, gcode_file {:?}, subtask_name {:?}, print_error {:?}, hms {:?}, ams_mapping {:?}, tray_now {:?}",
+            self.gcode_state,
+            self.mc_print_stage,
+            self.layer_num,
+            self.total_layers,
+            self.mc_remaining_time,
+            self.gcode_file,
+            self.subtask_name,
+            self.print_error,
+            self.hms,
+            self.ams_mapping,
+            self.tray_now
+        ))
     }
+
+    fn state(&self) -> &str {
+        self.gcode_state.as_deref().unwrap_or("")
+    }
+
+    fn has_error(&self) -> bool {
+        self.print_error.is_some_and(|e| e != 0)
+    }
+}
+
+/// Reads one event, logging a job change and the start's echo; `false` when nothing came.
+///
+/// `seq` is the start's `sequence_id`; an event whose payload is a `project_file` with that id is
+/// the echo, and is logged whole (redacted) and kept in `echo`.
+async fn read_one(
+    printer: &mut Client,
+    job: &mut Job,
+    redact: &Redact,
+    seq: Option<&str>,
+    echo: &mut Option<String>,
+) -> Result<bool, String> {
+    let event = match printer.poll_telemetry().await {
+        Ok(event) => event,
+        Err(bambino::Error::Network(bambino::io::SocketError::TimedOut)) => return Ok(false),
+        Err(e) => return Err(format!("poll_telemetry failed: {e:?}")),
+    };
+    if let (Some(seq), Some(payload)) = (seq, raw_payload(&event)) {
+        if json_field(payload, "command") == Some("project_file")
+            && json_field(payload, "sequence_id") == Some(seq)
+        {
+            let text = redact.apply(&String::from_utf8_lossy(payload));
+            let shown: String = text.chars().take(ECHO_LOG_MAX).collect();
+            log::info!("project_file echo: {shown}");
+            *echo = Some(shown);
+        }
+    }
+    let before = job.clone();
+    job.update(&event);
+    if *job != before {
+        log::info!("job: {}", job.describe(redact));
+    }
+    Ok(true)
 }
 
 /// Reads telemetry until `QUIET` passes with no event, or `DRAIN_CAP`.
-async fn settle(printer: &mut Client, timer: &EspIdfTimer, polls: &mut Polls) {
+async fn settle(
+    printer: &mut Client,
+    timer: &EspIdfTimer,
+    job: &mut Job,
+    redact: &Redact,
+) -> Result<(), String> {
     let started = Instant::now();
+    let mut echo = None;
     while started.elapsed() < DRAIN_CAP {
         match select(
-            Box::pin(printer.poll_telemetry()),
+            Box::pin(read_one(printer, job, redact, None, &mut echo)),
             Box::pin(timer.sleep(QUIET)),
         )
         .await
         {
-            Either::First(Ok(event)) => polls.count(&event),
-            Either::First(Err(e)) => {
-                polls.fail(e, started.elapsed().as_millis() as u64);
-                break;
+            Either::First(result) => {
+                result?;
             }
             Either::Second(_) => break,
         }
     }
+    Ok(())
 }
 
-/// One Stage A run's result.
-struct RunA {
-    target_ms: u64,
-    start_age_ms: u64,
-    elapsed_ms: u64,
-    outcome: String,
-    ping_gaps_ms: Vec<u64>,
-    pong_delays_ms: Vec<u64>,
-    hit: bool,
-}
-
-/// Polls, consuming telemetry and sending nothing of its own, until the outbound age is within `STAGE_A_TOLERANCE_MS` past `target_ms`.
-///
-/// Below the target the poll is raced against a sleep to the target: no ping can be due
-/// before 20 s, so the cancelled poll is never mid-write. Past the window it polls without a
-/// race, and the ping it sends at 20 s restarts the age.
-async fn wait_for_age(
+/// Reads telemetry for `span`, keeping the MQTT session serviced.
+async fn idle_for(
     printer: &mut Client,
     timer: &EspIdfTimer,
-    target_ms: u64,
-    polls: &mut Polls,
-) -> Result<u64, String> {
+    job: &mut Job,
+    redact: &Redact,
+    span: Duration,
+) -> Result<(), String> {
     let started = Instant::now();
-    loop {
-        if started.elapsed() > Duration::from_secs(120) {
-            return Err(format!(
-                "outbound age never reached {target_ms} ms in 120 s"
-            ));
-        }
-        let Some(age) = outbound_age_ms() else {
-            return Err(String::from("no outbound frame recorded"));
-        };
-        if age >= target_ms && age < target_ms + STAGE_A_TOLERANCE_MS {
-            return Ok(age);
-        }
-        let t0 = now_ms();
-        if age < target_ms {
-            let wait = Duration::from_millis(target_ms - age);
-            match select(
-                Box::pin(printer.poll_telemetry()),
-                Box::pin(timer.sleep(wait)),
-            )
-            .await
-            {
-                Either::First(Ok(event)) => polls.count(&event),
-                Either::First(Err(e)) => {
-                    polls.fail(e, now_ms() - t0);
-                }
-                Either::Second(_) => {}
-            }
-        } else {
-            match printer.poll_telemetry().await {
-                Ok(event) => polls.count(&event),
-                Err(e) => {
-                    polls.fail(e, now_ms() - t0);
-                }
-            }
+    let mut ignored = None;
+    while started.elapsed() < span {
+        let left = span.saturating_sub(started.elapsed());
+        if let Either::First(result) = select(
+            Box::pin(read_one(printer, job, redact, None, &mut ignored)),
+            Box::pin(timer.sleep(left)),
+        )
+        .await
+        {
+            result?;
         }
     }
+    Ok(())
 }
 
-async fn stage_a(
-    printer: &mut Client,
-    timer: &EspIdfTimer,
-    runs: &mut Vec<RunA>,
-    polls: &mut Polls,
-) -> Result<Stats, String> {
-    tap().begin_stage();
-    for i in 0..STAGE_A_RUNS {
-        let target_ms = STAGE_A_FIRST_AGE_MS + u64::from(i) * STAGE_A_STEP_MS;
-        let mut wait_polls = Polls::default();
-        let start_age_ms = wait_for_age(printer, timer, target_ms, &mut wait_polls).await?;
-        polls.reports += wait_polls.reports;
-        polls.commands += wait_polls.commands;
-        polls.unknown += wait_polls.unknown;
-        polls.errors.append(&mut wait_polls.errors);
-
-        let (gaps_before, pongs_before) = {
-            let t = tap();
-            (t.stats.ping_gaps_ms.len(), t.stats.pong_delays_ms.len())
-        };
-        log::info!(
-            "Stage A run {}/{STAGE_A_RUNS}: poll starts at outbound age {start_age_ms} ms (target {target_ms} ms)",
-            i + 1
-        );
-        let t0 = now_ms();
-        let result = printer.poll_telemetry().await;
-        let elapsed_ms = now_ms() - t0;
-        let outcome = match result {
-            Ok(event) => {
-                polls.count(&event);
-                let kind = match &event {
-                    TelemetryEvent::Report(..) => "report",
-                    TelemetryEvent::Command(..) => "command outcome",
-                    TelemetryEvent::Unknown(_) => "unknown message",
-                };
-                format!("{kind} after {elapsed_ms} ms")
-            }
-            Err(e) => {
-                if polls.fail(e.clone(), elapsed_ms) {
-                    format!("TimedOut after {elapsed_ms} ms")
-                } else {
-                    format!("FAILED {e:?} after {elapsed_ms} ms")
-                }
-            }
-        };
-        // The ping the poll's own wait sends lands in the stage figures; a PINGRESP read by a
-        // later poll is still counted in the stage totals.
-        let (ping_gaps_ms, pong_delays_ms) = {
-            let t = tap();
-            (
-                t.stats.ping_gaps_ms[gaps_before..].to_vec(),
-                t.stats.pong_delays_ms[pongs_before..].to_vec(),
-            )
-        };
-        let hit = (15_000..=20_000).contains(&start_age_ms)
-            && start_age_ms + elapsed_ms.min(READ_TIMEOUT_MS) >= BROKER_DEADLINE_MS;
-        log::info!(
-            "Stage A run {}: {outcome}; PINGREQ gaps {ping_gaps_ms:?} ms, PINGRESP delays {pong_delays_ms:?} ms; #734 case {}",
-            i + 1,
-            if hit { "HIT" } else { "not hit" }
-        );
-        runs.push(RunA {
-            target_ms,
-            start_age_ms,
-            elapsed_ms,
-            outcome,
-            ping_gaps_ms,
-            pong_delays_ms,
-            hit,
-        });
-    }
-    Ok(tap().end_stage())
-}
-
-async fn stage_b(printer: &mut Client, timer: &EspIdfTimer, polls: &mut Polls) -> Stats {
-    tap().begin_stage();
-    let started = Instant::now();
-    let mut last_progress = 0u64;
-    while started.elapsed() < Duration::from_secs(STAGE_B_SECS) {
-        let t0 = now_ms();
-        match printer.poll_telemetry().await {
-            Ok(event) => polls.count(&event),
-            Err(e) => {
-                if !polls.fail(e, now_ms() - t0) {
-                    // Don't spin on a dead link; the next poll redials.
-                    let _ = timer.sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-        let secs = started.elapsed().as_secs();
-        if secs >= last_progress + 30 {
-            last_progress = secs;
-            log::info!(
-                "Stage B: {secs} s, {} reports so far, MQTT dials {}",
-                polls.reports,
-                dials()
-            );
-        }
-    }
-    tap().end_stage()
-}
-
-/// Polls without a race while the printer is switched off, logging what each poll returns and every ping during it.
-///
-/// With the printer off nothing comes back: each poll should return `TimedOut` about 30 s after
-/// it starts, with a PINGREQ written at about 20 s of outbound silence in the middle of that
-/// read, and never a PINGRESP. Ends after `SILENT_TIMEOUTS` timeouts, any other error (the link
-/// failing at the TCP level once retransmits give up), or `SILENT_CAP`.
-async fn stage_silent(printer: &mut Client, results: &mut Vec<(String, String)>) -> Stats {
-    tap().begin_stage();
-    // Dashes, not `=`: run-probe.sh ends the run at a line of 40 or more `=`.
-    log::warn!("------------ SWITCH THE PRINTER OFF NOW ------------");
-    let started = Instant::now();
-    let mut reports = 0u32;
-    let mut timeouts = 0usize;
-    while timeouts < SILENT_TIMEOUTS && started.elapsed() < SILENT_CAP {
-        let (gaps_before, pongs_before) = {
-            let t = tap();
-            (t.stats.ping_gaps_ms.len(), t.stats.pong_delays_ms.len())
-        };
-        let start_age = outbound_age_ms();
-        let t0 = now_ms();
-        let result = printer.poll_telemetry().await;
-        let elapsed = now_ms() - t0;
-        let (pings, pongs) = {
-            let t = tap();
-            (
-                t.stats.ping_gaps_ms[gaps_before..].to_vec(),
-                t.stats.pong_delays_ms[pongs_before..].to_vec(),
-            )
-        };
-        match result {
-            Ok(_) => reports += 1,
-            Err(Error::Network(SocketError::TimedOut)) => {
-                timeouts += 1;
-                let line = format!(
-                    "TimedOut after {elapsed} ms; started at outbound age {start_age:?} ms; PINGREQ gaps during it {pings:?} ms; PINGRESP {pongs:?}"
-                );
-                log::info!("silent poll {timeouts}: {line}");
-                results.push((format!("silent poll {timeouts}"), line));
-            }
-            Err(e) => {
-                let line = format!(
-                    "{e:?} after {elapsed} ms; PINGREQ gaps during it {pings:?} ms; PINGRESP {pongs:?}"
-                );
-                log::warn!("silent stage ended: {line}");
-                results.push((String::from("silent stage ended by"), line));
-                break;
-            }
-        }
-    }
-    results.push((
-        String::from("silent stage"),
-        format!(
-            "{reports} reports before the link went quiet, {timeouts} TimedOut, {} s in all, MQTT dials {}",
-            started.elapsed().as_secs(),
-            dials()
-        ),
-    ));
-    tap().end_stage()
-}
-
-fn stats_line(s: &Stats) -> String {
-    let unanswered = s.ping_gaps_ms.len().saturating_sub(s.pong_delays_ms.len());
-    format!(
-        "largest outbound gap {} ms, largest inbound gap {} ms, {} PINGREQ (gaps {:?} ms), {} PINGRESP (delays {:?} ms), {unanswered} unanswered, {} inbound PUBLISH",
-        s.max_out_gap_ms,
-        s.max_in_gap_ms,
-        s.ping_gaps_ms.len(),
-        s.ping_gaps_ms,
-        s.pong_delays_ms.len(),
-        s.pong_delays_ms,
-        s.in_publishes
-    )
-}
-
-async fn run(access_code: &str, results: &mut Vec<(String, String)>) -> Result<(), String> {
+async fn run(
+    access_code: &str,
+    path: &str,
+    stage: usize,
+    results: &mut Vec<(String, String)>,
+) -> Result<(), String> {
     let timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
     let client_timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
+    let ftps_timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
     let identity = PrinterIdentity::new(PRINTER_IP, PRINTER_SERIAL, access_code);
     log::info!("model resolved from the serial: {:?}", identity.model);
     let mut printer: Client = PrinterClient::new(
-        TappingTls(EspIdfTlsConnector::unverified()),
+        EspIdfTlsConnector::unverified(),
         EspIdfRawStreamFactory,
         identity,
     )
-    .with_timer(client_timer);
+    .with_timer(client_timer)
+    .with_ftps(
+        EspIdfTlsConnector::unverified(),
+        EspIdfRawStreamFactory,
+        ftps_timer,
+    );
 
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let redact = Redact::new(name);
+    let mut job = Job::default();
+    results.push((
+        String::from("stage"),
+        format!("{stage}: removes {:?}", STAGE_REMOVALS[stage]),
+    ));
+
+    // 1. MQTT, and a state that allows a start.
     heap("before MQTT connect");
     printer
         .connect_mqtt()
@@ -754,110 +457,294 @@ async fn run(access_code: &str, results: &mut Vec<(String, String)>) -> Result<(
         .request_pushall()
         .await
         .map_err(|e| format!("request_pushall: {e:?}"))?;
-    let mut settle_polls = Polls::default();
-    settle(&mut printer, &timer, &mut settle_polls).await;
-    log::info!("after connect: {}", settle_polls.line());
-
-    if SILENT == Some("1") {
-        let stats = stage_silent(&mut printer, results).await;
-        results.push((String::from("silent stage wire"), stats_line(&stats)));
-        return Ok(());
-    }
-
-    // Stage A.
-    let mut runs = Vec::new();
-    let mut polls_a = Polls::default();
-    let dials_a = dials();
-    let stats_a = stage_a(&mut printer, &timer, &mut runs, &mut polls_a).await;
-    for (i, r) in runs.iter().enumerate() {
-        results.push((
-            format!("A{} target {} ms", i + 1, r.target_ms),
-            format!(
-                "start age {} ms, {} (elapsed {} ms), PINGREQ gaps {:?} ms, PINGRESP delays {:?} ms, #734 case {}",
-                r.start_age_ms,
-                r.outcome,
-                r.elapsed_ms,
-                r.ping_gaps_ms,
-                r.pong_delays_ms,
-                if r.hit { "HIT" } else { "not hit" }
-            ),
+    settle(&mut printer, &timer, &mut job, &redact).await?;
+    results.push((String::from("state before"), job.describe(&redact)));
+    if !STARTABLE.contains(&job.state()) {
+        return Err(format!(
+            "gcode_state is {:?}, not one of {STARTABLE:?}: the printer isn't idle, so nothing was started",
+            job.gcode_state
         ));
     }
-    let stats_a = match stats_a {
-        Ok(stats) => stats,
-        Err(e) => {
-            results.push((String::from("Stage A"), format!("STOPPED: {e}")));
-            tap().end_stage()
+
+    // 2. The file's row.
+    let listing = printer
+        .list_files(FileKind::Model)
+        .await
+        .map_err(|e| format!("list_files failed: {e:?}"))?;
+    let row: Option<PrinterFile> = listing.files.iter().find(|f| f.path() == path).cloned();
+    drop(listing);
+    let Some(row) = row else {
+        return Err(String::from(
+            "PROBE_FTPS_PATH is not among the listed print files",
+        ));
+    };
+    results.push((
+        String::from("file"),
+        format!("{} ({} B)", redact.apply(row.path()), row.size),
+    ));
+
+    // 3. One plate, sliced for this printer, and its filaments.
+    // SAFETY: a plain read of the allocator's counters.
+    let largest = unsafe { sys::heap_caps_get_largest_free_block(sys::MALLOC_CAP_8BIT) };
+    let len = DIALOG_BUF_MAX.min(largest.saturating_sub(HEAP_HEADROOM));
+    let mut buf = buffer(len)?;
+    let (plate, filaments, sliced_for) = {
+        let read = printer
+            .read_print_dialog(&row, &mut buf)
+            .await
+            .map_err(|e| format!("read_print_dialog failed: {e:?}"))?;
+        let plates = read.gcode_plates.clone().unwrap_or_default();
+        let sliced_for = read
+            .sliced_for()
+            .map_err(|e| format!("the file's sliced-for id: {e:?}"))?
+            .ok_or_else(|| String::from("the file records no sliced-for id"))?;
+        results.push((
+            String::from("file contents"),
+            format!("plates with G-code {plates:?}, sliced for {sliced_for:?}"),
+        ));
+        let plate = match plates.as_slice() {
+            [only] => *only,
+            [first, ..] if MULTI_PLATE == Some("1") => {
+                // Which plate the printer runs without `param` is the question; each plate's
+                // predicted time is what the printer's `mc_remaining_time` is compared against.
+                for (index, prediction, weight) in plate_predictions(read.slice_info_text()) {
+                    let line = format!(
+                        "plate {index}: prediction {prediction} s ({} min), weight {weight} g",
+                        prediction.parse::<u32>().map_or(0, |s| s / 60)
+                    );
+                    log::info!("{line}");
+                    results.push((String::from("plate"), line));
+                }
+                match PLATE_ENV.map(str::parse::<u32>) {
+                    None => *first,
+                    Some(Ok(p)) if plates.contains(&p) => p,
+                    Some(_) => {
+                        return Err(format!(
+                            "PROBE_PLATE {PLATE_ENV:?} isn't one of the file's plates {plates:?}"
+                        ));
+                    }
+                }
+            }
+            _ => {
+                return Err(format!(
+                    "the file must have exactly one plate of G-code (or set PROBE_MULTI_PLATE=1), and has {plates:?}"
+                ));
+            }
+        };
+        let filaments = read
+            .plate_filaments(plate)
+            .map_err(|e| format!("plate {plate} filaments: {e:?}"))?;
+        (plate, filaments, sliced_for)
+    };
+    drop(buf);
+    let model = printer.model();
+    if !model.quirks().accepts_sliced_for(&sliced_for) {
+        return Err(format!(
+            "the file was sliced for {sliced_for:?}, which this printer ({model}) doesn't accept: nothing was started"
+        ));
+    }
+    for f in &filaments.filaments {
+        log::info!(
+            "plate {plate} filament {}: {} {} preset {:?}",
+            f.id,
+            f.filament_type,
+            f.color,
+            f.tray_info_idx
+        );
+    }
+    let mapping = printer.derive_ams_mapping(&filaments);
+    let unmatched: Vec<u32> = mapping.unmatched().map(|m| m.filament_id).collect();
+    if !unmatched.is_empty() {
+        return Err(format!(
+            "filaments {unmatched:?} of plate {plate} match no loaded AMS tray: load them"
+        ));
+    }
+    results.push((
+        String::from("mapping bambino derives"),
+        format!("AMS mapping2 {:?}", mapping.mapping2()),
+    ));
+
+    // 4. The request, and the stage's removals.
+    let plate_gcode = format!("Metadata/plate_{plate}.gcode");
+    let config = PrintJobConfig::for_file(&row, &plate_gcode)
+        .map_err(|e| format!("for_file refused the row: {e:?}"))?
+        .with_ams_mapping_result(mapping);
+    let seq = fresh_id();
+    let request = ProjectFileRequest::from_config(&config, seq, model);
+    let mut value =
+        serde_json::to_value(&request).map_err(|e| format!("serialising the request: {e}"))?;
+    let print = value
+        .get_mut("print")
+        .and_then(|p| p.as_object_mut())
+        .ok_or_else(|| String::from("the request has no print object"))?;
+    let mut removed = Vec::new();
+    for key in STAGE_REMOVALS[stage] {
+        if print.remove(*key).is_some() {
+            removed.push(*key);
+        }
+    }
+    let seq_text = print
+        .get("sequence_id")
+        .and_then(|s| s.as_str())
+        .map(String::from)
+        .ok_or_else(|| String::from("the request has no string sequence_id"))?;
+    let bytes = serde_json::to_vec(&value).map_err(|e| format!("serialising the request: {e}"))?;
+    let sent = redact.apply(&String::from_utf8_lossy(&bytes));
+    log::info!("project_file to send (removed {removed:?}): {sent}");
+    results.push((String::from("removed"), format!("{removed:?}")));
+    results.push((String::from("sent"), sent));
+
+    printer.disconnect_ftps().await;
+    idle_for(&mut printer, &timer, &mut job, &redact, QUIET_BEFORE_START).await?;
+    if !STARTABLE.contains(&job.state()) {
+        return Err(format!(
+            "gcode_state became {:?} while waiting: nothing was started",
+            job.gcode_state
+        ));
+    }
+
+    // 5. Start.
+    let state_before = job.gcode_state.clone();
+    let error_before = job.print_error;
+    printer
+        .mqtt()
+        .await
+        .map_err(|e| format!("mqtt(): {e:?}"))?
+        .publish_command(&bytes, &timer)
+        .await
+        .map_err(|e| format!("publish failed: {e:?}"))?;
+    log::info!("published, sequence_id {seq_text}");
+
+    // 6. Watch.
+    let mut echo = None;
+    let watching = Instant::now();
+    let mut state_changed = false;
+    let tray_before = job.tray_now.clone();
+    let mut running_since: Option<Instant> = None;
+    let verdict = loop {
+        if watching.elapsed() > WATCH_CAP {
+            break format!("NOT STARTED within {} min", WATCH_CAP.as_secs() / 60);
+        }
+        if !state_changed && echo.is_none() && watching.elapsed() > NO_REACTION {
+            break format!(
+                "IGNORED: no echo and no change of gcode_state in {} s",
+                NO_REACTION.as_secs()
+            );
+        }
+        let left = WATCH_CAP.saturating_sub(watching.elapsed());
+        let read = select(
+            Box::pin(read_one(
+                &mut printer,
+                &mut job,
+                &redact,
+                Some(&seq_text),
+                &mut echo,
+            )),
+            Box::pin(timer.sleep(left.min(QUIET))),
+        )
+        .await;
+        // A failed read still goes on to the stop below: the printer may be heating.
+        if let Either::First(Err(e)) = read {
+            break format!("WATCH ENDED: {e}");
+        }
+        state_changed |= job.gcode_state != state_before;
+        if job.has_error() && job.print_error != error_before {
+            break format!(
+                "PRINT ERROR {:?} (0x{:08X})",
+                job.print_error,
+                job.print_error.unwrap_or(0)
+            );
+        }
+        if state_changed && job.state() == "FAILED" {
+            break String::from("FAILED state");
+        }
+        if job.tray_now != tray_before {
+            break format!(
+                "TRAY LOADED: tray_now {:?} (was {:?}) after {} s",
+                job.tray_now,
+                tray_before,
+                watching.elapsed().as_secs()
+            );
+        }
+        if running_since.is_none()
+            && job.state() == "RUNNING"
+            && job.total_layers.is_some_and(|t| t > 0)
+        {
+            log::info!(
+                "RUNNING with {:?} layers after {} s; watching {} s more for an error",
+                job.total_layers,
+                watching.elapsed().as_secs(),
+                GRACE.as_secs()
+            );
+            running_since = Some(Instant::now());
+        }
+        if running_since.is_some_and(|t| t.elapsed() >= GRACE) {
+            break format!(
+                "STARTED: RUNNING, {:?} layers, no error {} s later ({} s after the start)",
+                job.total_layers,
+                GRACE.as_secs(),
+                watching.elapsed().as_secs()
+            );
         }
     };
-    let hits = runs.iter().filter(|r| r.hit).count();
-    results.push((String::from("Stage A wire"), stats_line(&stats_a)));
-    results.push((String::from("Stage A polls"), polls_a.line()));
+    log::info!("start: {verdict}");
     results.push((
-        String::from("Stage A #734 case"),
-        if hits == 0 {
-            format!(
-                "hit in 0 of {} runs: telemetry never left the link quiet long enough, so this run is WEAKER evidence",
-                runs.len()
-            )
-        } else {
-            format!("hit in {hits} of {} runs", runs.len())
-        },
+        String::from("echo"),
+        echo.clone().unwrap_or_else(|| String::from("none seen")),
     ));
-    results.push((
-        String::from("Stage A reconnects"),
-        format!("{}", dials() - dials_a),
-    ));
+    results.push((String::from("start"), verdict));
+    results.push((String::from("job at the verdict"), job.describe(&redact)));
 
-    // Stage B.
-    let mut polls_b = Polls::default();
-    let dials_b = dials();
-    let stats_b = stage_b(&mut printer, &timer, &mut polls_b).await;
-    results.push((
-        format!("Stage B wire ({STAGE_B_SECS} s idle)"),
-        stats_line(&stats_b),
-    ));
-    results.push((String::from("Stage B polls"), polls_b.line()));
-    results.push((
-        String::from("Stage B reconnects"),
-        format!("{}", dials() - dials_b),
-    ));
-
-    // Verdict inputs.
-    let max_out = stats_a.max_out_gap_ms.max(stats_b.max_out_gap_ms);
-    let pings = stats_a.ping_gaps_ms.len() + stats_b.ping_gaps_ms.len();
-    let pongs = stats_a.pong_delays_ms.len() + stats_b.pong_delays_ms.len();
-    let late_pings: Vec<u64> = stats_a
-        .ping_gaps_ms
-        .iter()
-        .chain(&stats_b.ping_gaps_ms)
-        .copied()
-        .filter(|&g| g > PING_INTERVAL_MS + 2_000)
-        .collect();
-    let decode_errors = polls_a.errors.len() + polls_b.errors.len();
-    let desyncs = tap().desyncs;
-    results.push((
-        String::from("largest outbound gap"),
-        format!(
-            "{max_out} ms (bar {OUTBOUND_GAP_BAR_MS} ms, broker deadline {BROKER_DEADLINE_MS} ms): {}",
-            if max_out < OUTBOUND_GAP_BAR_MS { "ok" } else { "OVER" }
-        ),
-    ));
-    results.push((
-        String::from("PINGREQ / PINGRESP"),
-        format!(
-            "{pings} / {pongs}; pings sent later than {} ms of silence: {late_pings:?}",
-            PING_INTERVAL_MS + 2_000
-        ),
-    ));
-    results.push((
-        String::from("MQTT TLS handshakes"),
-        format!("{} in all (1 = never reconnected)", dials()),
-    ));
-    results.push((
-        String::from("poll errors other than TimedOut"),
-        format!("{decode_errors}; tap framing desyncs {desyncs}"),
-    ));
+    // 7. Stop, unless asked not to, and clear an error left standing.
+    let mut ignored = None;
+    if LET_IT_PRINT == Some("1") {
+        results.push((
+            String::from("stop"),
+            String::from("not sent (PROBE_LET_IT_PRINT=1)"),
+        ));
+    } else if state_changed || job.has_error() {
+        match printer.stop_print().await {
+            Ok(_) => {
+                let stopping = Instant::now();
+                while stopping.elapsed() < STOP_WATCH && job.state() == "RUNNING" {
+                    if let Err(e) =
+                        read_one(&mut printer, &mut job, &redact, None, &mut ignored).await
+                    {
+                        log::warn!("after the stop: {e}");
+                        break;
+                    }
+                }
+                results.push((
+                    String::from("stop"),
+                    format!(
+                        "sent; state {:?} after {} s",
+                        job.gcode_state,
+                        stopping.elapsed().as_secs()
+                    ),
+                ));
+            }
+            Err(e) => results.push((String::from("stop"), format!("FAILED {e:?}"))),
+        }
+    } else {
+        results.push((
+            String::from("stop"),
+            String::from("not sent: the printer never left its idle state"),
+        ));
+    }
+    if job.has_error() && LET_IT_PRINT != Some("1") {
+        let code = job.print_error;
+        match printer.clear_print_error().await {
+            Ok(_) => {
+                idle_for(&mut printer, &timer, &mut job, &redact, CLEAR_WATCH).await?;
+                results.push((
+                    String::from("clear error"),
+                    format!("{code:?}; standing afterwards: {:?}", job.print_error),
+                ));
+            }
+            Err(e) => results.push((String::from("clear error"), format!("FAILED {e:?}"))),
+        }
+    }
+    results.push((String::from("job at the end"), job.describe(&redact)));
     heap("at the end");
     printer.disconnect_mqtt().await;
     Ok(())
@@ -865,23 +752,25 @@ async fn run(access_code: &str, results: &mut Vec<(String, String)>) -> Result<(
 
 fn main() {
     sys::link_patches();
+    let _logger = esp_idf_svc::log::init_from_esp_idf();
 
-    let logger = esp_idf_svc::log::init_from_esp_idf();
-    // `init_from_esp_idf` caps the `log` crate at CONFIG_LOG_MAXIMUM_LEVEL (debug); lift it so
-    // the one tag below can pass trace. Every other tag stays at ESP-IDF's default level. Exact
-    // tag: ESP-IDF matches a tag whole, not by prefix.
-    log::set_max_level(log::LevelFilter::Trace);
-    if let Err(e) = logger
-        .filter()
-        .set_target_level("bambino::mqtt::client", log::LevelFilter::Trace)
-    {
-        log::warn!("could not raise bambino::mqtt::client to trace: {e:?}");
+    log::info!("esp32-hw-probe: project_file with fields removed, on a P1S (#770)");
+
+    let (Some(access_code), Some(path)) = (ACCESS_CODE, FTPS_PATH) else {
+        log::error!(
+            "STOPPED: set PROBE_ACCESS_CODE and PROBE_FTPS_PATH (a one-plate card file) in esp32-hw-probe/.env, rebuild and flash."
+        );
+        park();
+    };
+    if !path.starts_with('/') || path.ends_with('/') {
+        log::error!("STOPPED: set PROBE_FTPS_PATH to an absolute file path, rebuild and flash.");
+        park();
     }
-
-    log::info!("esp32-hw-probe: ping-bounded MQTT reads on an idle session (#763)");
-
-    let Some(access_code) = ACCESS_CODE else {
-        log::error!("STOPPED: set PROBE_ACCESS_CODE in esp32-hw-probe/.env, rebuild and flash.");
+    let Some(stage) = STAGE
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|s| *s < STAGE_REMOVALS.len())
+    else {
+        log::error!("STOPPED: set PROBE_STAGE to 0, 1, 2 or 3, rebuild and flash.");
         park();
     };
 
@@ -899,7 +788,7 @@ fn main() {
         .stack_size(WORKER_STACK)
         .spawn(move || {
             let mut results = Vec::new();
-            if let Err(e) = block_on(Box::pin(run(access_code, &mut results))) {
+            if let Err(e) = block_on(Box::pin(run(access_code, path, stage, &mut results))) {
                 log::error!("STOPPED: {e}");
                 results.push((String::from("STOPPED"), e));
             }
@@ -911,11 +800,11 @@ fn main() {
         Err(e) => vec![(String::from("worker"), format!("could not start: {e}"))],
     };
 
-    log::info!("============ ping-bounded MQTT reads on an idle session (#763) ============");
+    log::info!("============ project_file with fields removed (#770) ============");
     for (step, result) in &results {
         log::info!("  {step}: {result}");
     }
-    log::info!("============================================================================");
+    log::info!("=================================================================");
     park();
 }
 
