@@ -658,14 +658,20 @@ Enumeration of possible physical feed locations for loaded spools.
 - **`ExternalSpoolLeft`**
 
   Left external spool holder (specifically used on dual-nozzle IDEX systems).
+  
+  `ams_id` 254, BambuStudio's `VIRTUAL_TRAY_DEPUTY_ID`, which feeds extruder 1
+  (`DEPUTY_EXTRUDER_ID`), the left nozzle on the H2D and the X2D alike. The X2D's own
+  screen calls that nozzle "Main" (`resources/printers/N6.json`, `tool_head_display_names`).
 
 - **`ExternalSpoolRight`**
 
   Right external spool holder (specifically used on dual-nozzle IDEX systems).
   
-  Same wire address as [`ExternalSpool`](mapping/index.md#materialsource) (`ams_id` 255): the IDEX
-  right carriage is the main one. Only [`ExternalSpoolLeft`](mapping/index.md#materialsource)
-  (254) differs.
+  Same wire address as [`ExternalSpool`](mapping/index.md#materialsource): `ams_id` 255, BambuStudio's
+  `VIRTUAL_TRAY_MAIN_ID`, which feeds extruder 0 (`MAIN_EXTRUDER_ID`), the right nozzle on
+  the H2D and the X2D alike. "Main" is BambuStudio's name for extruder 0, not the
+  printer's: the X2D's own screen calls the right nozzle "Auxiliary". Only
+  [`ExternalSpoolLeft`](mapping/index.md#materialsource) (254) differs.
 
 - **`ExternalInput`**
 
