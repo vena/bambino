@@ -102,7 +102,7 @@ impl ServerCertVerifier for NoCertificateVerification {
 ///   caller-supplied trusted root's public key or runs out of intermediates, verifying each
 ///   issuer/subject match and signature link along the way, with an unexpired validity period
 ///   on the leaf. (`verify_server_cert`, via `X509Certificate::verify_signature` — real
-///   `ring`-backed verification, not hand-rolled crypto.)
+///   aws-lc-rs-backed verification, not hand-rolled crypto.)
 /// - **Handshake-signature check**: does the live TLS handshake signature verify under the
 ///   leaf's own public key? (`verify_tls12_signature`/`verify_tls13_signature`, via
 ///   `rustls_pki_types::SignatureVerificationAlgorithm::verify_signature` directly — this is
@@ -451,7 +451,7 @@ pub(super) fn check_ca_capable(
 /// therefore unreachable from here. The `rustls-webpki` free functions this verifier replaces
 /// open with that gate (`rustls/src/webpki/verify.rs`); omitting it let a peer sign the
 /// CertificateVerify with `RSA_PKCS1_SHA1` (or any other PKCS#1/SHA-1 scheme) and be accepted in
-/// a TLS 1.3 handshake. `supported_verify_schemes` advertises the full ring mapping including
+/// a TLS 1.3 handshake. `supported_verify_schemes` advertises the provider's full mapping, including
 /// PKCS#1 — legal for TLS 1.2, which is what makes it reachable — so the gate has to live on the
 /// 1.3 side rather than in the advertised list.
 ///

@@ -13,7 +13,7 @@
 //! capturing verifier as it used to. That makes this command an exercise of the exact code
 //! path a consumer pinning a certificate would use, instead of a parallel implementation that
 //! could drift from it — and it costs nothing, because `TokioTlsConnector::unverified` already
-//! builds the identical config (ring provider, `DEFAULT_VERSIONS`, `NoCertificateVerification`
+//! builds the identical config (the backend's crypto provider, `DEFAULT_VERSIONS`, `NoCertificateVerification`
 //! advertising the provider's signature schemes) that the local verifier was duplicating.
 //!
 //! The **whole** chain is captured, not just the leaf, because whether a printer sends its

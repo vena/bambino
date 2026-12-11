@@ -11,6 +11,24 @@ fn test_build_unsafe_client_config() {
 }
 
 #[test]
+fn crypto_provider_offers_ring_s_classical_groups_and_no_post_quantum_share() {
+    // #771: aws-lc-rs's default would lead the ClientHello with an X25519MLKEM768 key share.
+    let groups: Vec<_> = crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|g| g.name())
+        .collect();
+    assert_eq!(
+        groups,
+        [
+            rustls::NamedGroup::secp384r1,
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+        ]
+    );
+}
+
+#[test]
 fn test_build_verified_client_config_empty_roots_fails_fast() {
     // An empty root store can never validate a chain — CnFallbackServerVerifier::new fails
     // immediately (NoRootAnchors) rather than deferring to a confusing handshake-time error.

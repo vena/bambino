@@ -103,18 +103,22 @@ tokio = { version = "1.52.3", features = [
     "macros",
     "rt-multi-thread",
 ], optional = true }
-tokio-rustls = { version = "0.26.4", features = [
-    "ring",
+# aws_lc_rs is the one crypto provider (`crypto_provider` in src/io/tokio.rs): rustls 0.23.48
+# deprecated ring's `default_provider` (#771). Listed explicitly, with tokio-rustls's other
+# defaults, so a change to its defaults can't swap or drop the provider.
+tokio-rustls = { version = "0.26.4", default-features = false, features = [
+    "aws_lc_rs",
+    "logging",
     "tls12",
 ], optional = true }
 rustls-pki-types = { version = "1.14", optional = true }
 
 # X.509 parsing for the "verified" TLS path's CnFallbackServerVerifier (src/io/tokio.rs).
 # Unlike rustls-webpki, this does not enforce a v3-only policy (real Bambu printer certs are
-# X.509 v1) — see commit 8b80acc46817786dca8801daa38d85d02d3104f0. "verify" feature pulls in
-#`ring`-backed cert-signature verification (X509Certificate::verify_signature), reusing the
-# same crypto backend already used elsewhere via rustls's ring provider.
-x509-parser = { version = "0.18", features = ["verify"], optional = true }
+# X.509 v1) — see commit 8b80acc46817786dca8801daa38d85d02d3104f0. "verify-aws" pulls in
+# aws-lc-rs-backed cert-signature verification (X509Certificate::verify_signature), the same
+# crypto backend as rustls's provider. Its "verify" feature would bring ring back in.
+x509-parser = { version = "0.18", features = ["verify-aws"], optional = true }
 
 # ESP-IDF system services binding for hardware transport
 esp-idf-svc = { version = "0.53.0", optional = true }

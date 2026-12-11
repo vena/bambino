@@ -205,8 +205,17 @@ pub use cert_verify::{
 };
 
 /// The crypto provider every config and verifier in this backend uses.
+///
+/// It is aws-lc-rs's provider with only the classical key-exchange groups, offered in the order
+/// ring's provider offered them (#771). aws-lc-rs's default leads with `X25519MLKEM768`, which
+/// adds a ~1.2 KB key share to the ClientHello. No printer firmware has been tested against
+/// that, and Bambu printers aren't known to support post-quantum key exchange.
 pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    use rustls::crypto::aws_lc_rs::{self, kx_group};
+    Arc::new(rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1],
+        ..aws_lc_rs::default_provider()
+    })
 }
 
 /// The shared start of every config builder: [`crypto_provider`], `versions`, custom verifier.
@@ -219,7 +228,7 @@ fn dangerous_builder(
     };
     rustls::ClientConfig::builder_with_provider(crypto_provider())
         .with_protocol_versions(versions)
-        .expect("the ring provider supports every rustls protocol version")
+        .expect("the aws-lc-rs provider supports every rustls protocol version")
         .dangerous()
 }
 
