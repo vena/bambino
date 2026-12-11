@@ -50,6 +50,7 @@ enum Error {
     NotSliced(std::borrow::Cow<'static, str>),
     MappingMismatch(Vec<crate::ams::MappingFinding>),
     InvalidState(std::borrow::Cow<'static, str>),
+    Cancelled,
     UploadIncomplete {
         path: String,
         may_have_replaced: bool,
@@ -194,6 +195,18 @@ breaking change (#769).
   These gates read `PrinterClient`'s *cached* `gcode_state`, so they are only as fresh as
   the last `poll_telemetry()`. A caller that has not polled recently can be refused on a
   stale reading; poll and retry rather than treating it as final.
+
+- **`Cancelled`**
+
+  The caller stopped the call through the progress callback it passed.
+  
+  Returned by [`read_project_with_progress`](../client/index.md#printerclient)
+  when its `progress` returns [`ControlFlow::Break`](core::ops::ControlFlow::Break). The
+  client stays usable; that method's docs say what the stop left behind.
+  
+  A sink or [`UploadSource`](../upload/index.md#uploadsource) of the caller's may return it
+  too, to stop a download or upload of its own: over the file tunnel it then keeps the
+  session, which the cancel left working, where another error closes it.
 
 - **`UploadIncomplete`**
 

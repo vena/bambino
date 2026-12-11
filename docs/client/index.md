@@ -2407,7 +2407,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
   ends the FTPS session** (see [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the next FTPS call
   reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
-  is closed with the error.
+  is closed with the error, unless the error is [`Error::Cancelled`](../error/index.md#error), which keeps it.
 
   **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
   keep-alive when one is due and reads the frames already waiting into the buffer
@@ -2599,8 +2599,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   last wanted part is settled** (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A read of
   plates and images alone stops in the file's front section, about 50 KB. Images are
   settled at the first entry that isn't in the front section, so a project with no G-code
-  stops before its meshes; **the G-code list is settled only at the first plate G-code**, so
-  a file that holds none is read to its end. The sliced-for model, and for a file with one
+  stops before its meshes; **the G-code list is settled only at the first plate G-code, or
+  at the first member the slicers write after the G-code step** (`model_settings.config`),
+  so a file that holds none is read past its meshes, which come first: about the whole
+  file (#775). A file another tool rewrote is read to its end for the list (#776). The
+  sliced-for model, and for a file with one
   plate of G-code its filaments and bed type, are answered by members before the G-code
   ([`ProjectReadOptions::sliced_for`](../ftps/project/read/index.md#projectreadoptions), [`ProjectReadOptions::plate_filaments`](../ftps/project/read/index.md#projectreadoptions),
   [`ProjectReadOptions::bed_types`](../ftps/project/read/index.md#projectreadoptions)), so such a read also stops at the first G-code. Anything
@@ -2632,6 +2635,32 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - [`Error::ProtocolViolation`](../error/index.md#error) for bytes that aren't a `.3mf` this reader follows, a
     member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
   - Whatever connecting FTPS returns, and the transfer's own errors.
+
+- <span id="superprinterclient-read-project-with-progress"></span>`async fn read_project_with_progress<'b>(&mut self, file: &PrinterFile, options: &ProjectReadOptions, buf: &'b mut [u8], progress: impl FnMut(u64) -> ControlFlow<()>) -> Result<ProjectRead<'b>, Error>` — [`PrinterFile`](#printerfile), [`ProjectReadOptions`](../ftps/project/index.md#projectreadoptions), [`ProjectRead`](../ftps/project/index.md#projectread), [`Error`](../error/index.md#error)
+
+  [`read_project`](#printerclient) that reports how far the read has got, and that its caller can stop.
+
+  `progress` is called with the bytes of the file read so far after each chunk of the
+  transfer: each read over FTPS, each fragment of the file tunnel's front download. It runs
+  on the reading task between chunks, so it is also where a caller on that task updates an
+  elapsed time or a progress bar, or checks a Cancel flag another task sets. Return
+  `ControlFlow::Break` to stop. Over the file tunnel the members read alone with
+  `SUB_FILE` are quick and are not reported. A read that needs no transfer never calls it.
+
+  **A stopped read returns [`Error::Cancelled`](../error/index.md#error), and the client stays usable.** Over FTPS
+  the transfer is stopped with an RST, as when the read settles early, which ends the FTPS
+  session: the next FTPS call reconnects (`src/ftps/CLAUDE.md`). Over the file tunnel the
+  rest of the download is cancelled with `TASK_CANCEL`, which leaves the session working.
+  Nothing is kept.
+
+  **Stop a read this way, not by dropping its future.** A future dropped mid-transfer can
+  leave the FTPS session waiting for a reply it will misread, or the tunnel with frames
+  of the abandoned download in flight, and neither is recorded for the next call to
+  recover from.
+
+  # Errors
+
+  As [`read_project`](#printerclient), and [`Error::Cancelled`](../error/index.md#error) when `progress` stopped it.
 
 - <span id="superprinterclient-read-print-dialog"></span>`async fn read_print_dialog<'b>(&mut self, file: &PrinterFile, buf: &'b mut [u8]) -> Result<ProjectRead<'b>, Error>` — [`PrinterFile`](#printerfile), [`ProjectRead`](../ftps/project/index.md#projectread), [`Error`](../error/index.md#error)
 
@@ -2671,8 +2700,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `None` instead: it carries this list.
 
   One FTPS read, which stops in the file's front section (about 50 KB) and so ends the
-  session; a file with no G-code is read to its end, since the list is settled only at the
-  first plate G-code. See [`read_project`](#printerclient).
+  session; a file with no G-code is read past its meshes to `model_settings.config`, the
+  first member written after the G-code step, which is about the whole file. See
+  [`read_project`](#printerclient).
 
   # Errors
 
