@@ -32,8 +32,8 @@
 //! - **The G-code list** at the first `Metadata/plate_<N>.gcode`, at the first member the
 //!   slicers write only after the G-code (`Metadata/model_settings.config` in every file), or at
 //!   the central directory. A file with no G-code settles it only past its meshes, which come
-//!   first. The two early ends hold only while every entry carries the slicers'
-//!   data-descriptor flag: a file another tool rewrote (bambuddy's `merge_plate_3mfs` appends
+//!   first. The two early ends hold only while every non-empty entry carries the
+//!   slicers' data-descriptor flag: a file another tool rewrote (bambuddy's `merge_plate_3mfs` appends
 //!   other plates' G-code at the end) settles the list at the central directory, and its front
 //!   answers nothing.
 //!
@@ -78,7 +78,8 @@ use crate::ftps::project::{
     ProjectReadOptions, ProjectSettings, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
     ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG,
     ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, crc32_extend,
-    find_extra, le_u16, le_u32, le_u64, plate_of, push_plate, violation, written_after_gcode,
+    find_extra, le_u16, le_u32, le_u64, plate_of, push_plate, slicer_written, violation,
+    written_after_gcode,
 };
 
 /// How much of a local header's extra field is kept, to find the Zip64 record in.
@@ -507,8 +508,8 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     /// it. The first `.gcode` completes the list, ends the front and settles the images too. A
     /// member the slicers write only after the G-code ([`written_after_gcode`]) completes the list
     /// with no G-code, but doesn't end the front: a file with no G-code is unsliced however its
-    /// front reads. Both rely on the slicers' order, so once an entry lacks their data-descriptor
-    /// flag, the list is every checksum and G-code name up to the central directory, and the
+    /// front reads. Both rely on the slicers' order, so once a non-empty entry lacks their
+    /// data-descriptor flag, the list is every checksum and G-code name up to the central directory, and the
     /// front never ends. The images are also settled by the first entry outside the front
     /// section: neither in `Metadata/` nor the leading `[Content_Types].xml`, as `walk_front`
     /// ends it.
@@ -530,7 +531,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
                 }
             }
         }
-        self.slicer_order &= self.entry.descriptor;
+        self.slicer_order &= slicer_written(self.entry.flags, self.entry.compressed_size);
         let whole = self.entry.name_len <= NAME_KEEP;
         if !self.gcode_listed {
             let named = |suffix| if whole { plate_of(seen, suffix) } else { None };

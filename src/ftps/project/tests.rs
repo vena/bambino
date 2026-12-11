@@ -469,3 +469,19 @@ fn test_gcode_plates_of_a_rewritten_file_reads_to_the_central_directory() {
     let short = gcode_plates(&file[..cd_at]);
     assert!(matches!(short, Err(Error::InvalidArgument(_))), "{short:?}");
 }
+
+#[test]
+fn test_an_empty_member_without_the_flag_keeps_the_slicers_order() {
+    // miniz leaves bit 3 clear on an empty member (`mz_zip_writer_add_mem_ex_v2`): the file is
+    // still the slicers', and its list still ends at the first G-code.
+    let mut front = two_plate_front();
+    plain_entry(&mut front, "Metadata/layer_heights_profile.txt", b"");
+    let file = with_gcode(front, &[2]);
+    let name = b"Metadata/plate_2.gcode";
+    let gcode_end = file
+        .windows(name.len())
+        .rposition(|w| w == name)
+        .expect("gcode entry")
+        + name.len();
+    assert_eq!(gcode_plates(&file[..gcode_end]).expect("walk"), [2]);
+}

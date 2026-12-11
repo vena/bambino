@@ -263,13 +263,14 @@ pub(crate) fn written_after_gcode(name: &[u8]) -> bool {
         || AFTER_GCODE_MEMBERS.iter().any(|m| m.as_bytes() == name)
 }
 
-/// Whether a local header's flags carry the data-descriptor bit both slicers set on every entry.
+/// Whether an entry with these header flags and compressed size could be the slicers': it carries the data-descriptor bit, or is empty.
 ///
-/// An entry without it was written by another tool (Python's `zipfile` clears it), and the
-/// slicers' member order is then unproven: bambuddy's `merge_plate_3mfs` appends other plates'
-/// G-code after `_rels/.rels`.
-pub(crate) const fn slicer_written(flags: u16) -> bool {
-    flags & ZIP_FLAG_DATA_DESCRIPTOR != 0
+/// Both slicers' miniz sets the bit on every entry with data (`mz_zip_writer_add_mem_ex_v2`
+/// sets it only when `buf_size` is non-zero). A non-empty entry without it was written by
+/// another tool (Python's `zipfile` clears it), and the slicers' member order is then
+/// unproven: bambuddy's `merge_plate_3mfs` appends other plates' G-code after `_rels/.rels`.
+pub(crate) const fn slicer_written(flags: u16, compressed_size: u64) -> bool {
+    flags & ZIP_FLAG_DATA_DESCRIPTOR != 0 || compressed_size == 0
 }
 
 /// Adds `plate` to `plates` unless it is already there.
@@ -292,8 +293,8 @@ pub(crate) fn push_plate(plates: &mut Vec<u32>, plate: u32) {
 /// The walk ends at the first plate's G-code member, at the first member the slicers write only
 /// after the G-code (`Metadata/model_settings.config` in every file: a file with no G-code is
 /// still read past its meshes, which come first), or at the central directory. Those early ends
-/// rely on the slicers' member order, so they apply only while every entry carries the slicers'
-/// data-descriptor flag. A file another tool rewrote is walked to its central directory, its
+/// rely on the slicers' member order, so they apply only while every non-empty entry carries the
+/// slicers' data-descriptor flag. A file another tool rewrote is walked to its central directory, its
 /// plates taken from every checksum and G-code name.
 ///
 /// # Errors
@@ -349,7 +350,7 @@ pub(crate) fn walk_gcode_plates(buf: &[u8]) -> Result<GcodeWalk, Error> {
         let Some(entry) = LocalHeader::parse(buf, pos)? else {
             return Ok(GcodeWalk::NeedMore);
         };
-        slicer_order &= slicer_written(entry.flags);
+        slicer_order &= slicer_written(entry.flags, entry.compressed_size);
         let gcode = plate_of(entry.name, PLATE_GCODE_SUFFIX);
         if slicer_order && (gcode.is_some() || written_after_gcode(entry.name)) {
             return Ok(GcodeWalk::Done(plates));
