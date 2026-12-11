@@ -81,7 +81,7 @@ parsing, and does two independent things no other code in this crate does:
   caller-supplied trusted root's public key or runs out of intermediates, verifying each
   issuer/subject match and signature link along the way, with an unexpired validity period
   on the leaf. (`verify_server_cert`, via `X509Certificate::verify_signature` — real
-  `ring`-backed verification, not hand-rolled crypto.)
+  aws-lc-rs-backed verification, not hand-rolled crypto.)
 - **Handshake-signature check**: does the live TLS handshake signature verify under the
   leaf's own public key? (`verify_tls12_signature`/`verify_tls13_signature`, via
   `rustls_pki_types::SignatureVerificationAlgorithm::verify_signature` directly — this is
