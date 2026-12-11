@@ -6,7 +6,7 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::StorageKind;
-use super::files::{INTERNAL_STORAGE_LABEL, project_over_tunnel};
+use super::files::{INTERNAL_STORAGE_LABEL, no_progress, project_over_tunnel};
 use super::transfer_keepalive::NoHook;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::ids::normalize_ams_unit_id;
@@ -955,6 +955,7 @@ where
                 &path,
                 &ProjectReadOptions::default().sliced_for(),
                 VecArena::new(SLICE_INFO_MAX_BYTES),
+                &mut no_progress,
             )
             .await;
         sliced_for_of_read(read)
@@ -1074,6 +1075,7 @@ where
             &file,
             &ProjectReadOptions::default().slice_info(),
             &mut NoHook,
+            &mut no_progress,
             VecArena::new(SLICE_INFO_MAX_BYTES),
         )
         .await;

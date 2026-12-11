@@ -144,6 +144,13 @@ pub enum Error {
     /// stale reading; poll and retry rather than treating it as final.
     InvalidState(Cow<'static, str>),
 
+    /// The caller stopped the call through the progress callback it passed.
+    ///
+    /// Returned by [`read_project_with_progress`](crate::client::PrinterClient::read_project_with_progress)
+    /// when its `progress` returns [`ControlFlow::Break`](core::ops::ControlFlow::Break). The
+    /// client stays usable; that method's docs say what the stop left behind.
+    Cancelled,
+
     /// An upload failed after the printer accepted it, so a file may remain under `path`.
     ///
     /// Over FTPS the printer accepted it by answering `STOR` with `150`; over the file tunnel, by
@@ -253,6 +260,7 @@ impl core::fmt::Display for Error {
                 Ok(())
             }
             Error::InvalidState(s) => write!(f, "Invalid printer state: {s}"),
+            Error::Cancelled => f.write_str("Stopped by the caller"),
             Error::UploadIncomplete {
                 path,
                 may_have_replaced,

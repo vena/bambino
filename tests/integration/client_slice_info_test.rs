@@ -863,3 +863,61 @@ async fn test_start_print_refuses_a_card_folder_file_where_the_card_mount_is_unk
     assert_nothing_published(&mut broker.await.expect("broker")).await;
     drop(client);
 }
+
+#[tokio::test]
+async fn test_read_project_stopped_by_its_caller_ends_the_session_and_the_next_read_works() {
+    let dialog = dialog_3mf(true);
+    let mut ftps = FtpsSide::new();
+    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
+    let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
+    let listed = listed_file!(client);
+
+    let mut reports: Vec<u64> = Vec::new();
+    let mut buf = vec![0u8; READ_BUFFER_BYTES];
+    let result = client
+        .read_project_with_progress(
+            &listed,
+            &ProjectReadOptions::print_dialog(),
+            &mut buf,
+            |read| {
+                reports.push(read);
+                // Give up once 20 KB are in: inside the G-code, far from slice_info.config.
+                if read >= 20_000 {
+                    core::ops::ControlFlow::Break(())
+                } else {
+                    core::ops::ControlFlow::Continue(())
+                }
+            },
+        )
+        .await
+        .map(|_| ());
+
+    session.await.expect("one RETR");
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert!(reports.windows(2).all(|w| w[0] < w[1]), "{reports:?}");
+    let last = *reports.last().expect("reports");
+    assert!(last >= 20_000, "{last}");
+    // The transfer stopped there: the G-code and everything after it weren't taken.
+    let taken = written.load(Ordering::SeqCst);
+    assert!(
+        taken < dialog.bytes.len() - 60_000,
+        "{taken} of {}",
+        dialog.bytes.len()
+    );
+    assert!(!client.is_ftps_connected(), "the stop ends the session");
+
+    // The next read dials a new session and runs to its result.
+    let next = ftps
+        .session(vec![Step::RetrCounted(
+            "/job.3mf".into(),
+            dialog.bytes.clone(),
+            Arc::new(AtomicUsize::new(0)),
+        )])
+        .await;
+    let read = client
+        .read_print_dialog(&listed, &mut buf)
+        .await
+        .expect("the next read");
+    next.await.expect("second session");
+    assert_eq!(read.gcode_plates, Some(vec![1, 2]));
+}

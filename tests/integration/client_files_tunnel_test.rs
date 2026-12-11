@@ -1034,3 +1034,57 @@ async fn test_upload_to_internal_storage_returns_a_failed_connect_and_checks_the
     );
     assert!(dialed.lock().await.is_empty());
 }
+
+#[tokio::test]
+async fn test_tunnel_read_stopped_by_its_caller_cancels_and_keeps_the_session() {
+    let file_bytes = plate_2_file();
+    let slice_info = "<config>\n  <plate>\n    <metadata key=\"index\" value=\"2\"/>\n    \
+        <metadata key=\"printer_model_id\" value=\"C12\"/>\n  </plate>\n</config>\n";
+    listed_job!(
+        printer,
+        file,
+        server,
+        [
+            Step::download(&file_bytes, 600),
+            Step::silent(),
+            Step::member(slice_info.as_bytes()),
+        ]
+    );
+
+    let mut reports = Vec::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let result = printer
+        .read_project_with_progress(
+            &file,
+            &bambino::ftps::project::ProjectReadOptions::default().gcode_plates(),
+            &mut buf,
+            |read| {
+                reports.push(read);
+                core::ops::ControlFlow::Break(())
+            },
+        )
+        .await
+        .map(|_| ());
+
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    // One report, for the first fragment: the stop came before the G-code list was settled.
+    assert_eq!(reports, [600]);
+    assert!(
+        printer.is_file_tunnel_connected(),
+        "the cancel keeps the session"
+    );
+    // The next read on the same session works, past the cancelled download's late frames.
+    let read = printer
+        .read_project(
+            &file,
+            &bambino::ftps::project::ProjectReadOptions::default().slice_info(),
+            &mut buf,
+        )
+        .await
+        .expect("the next read");
+    assert_eq!(read.slice_info_text(), Some(slice_info));
+    let seen = requests(server).await;
+    assert_eq!(seen[2]["cmdtype"], 4);
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL, "the rest is cancelled");
+    assert_eq!(seen[4]["cmdtype"], 2);
+}

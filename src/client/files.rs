@@ -24,6 +24,7 @@ use alloc::string::String;
 use alloc::vec;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
+use core::ops::ControlFlow;
 
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
@@ -502,13 +503,36 @@ fn tunnel_storage_label(kind: FileKind, storage: StorageKind) -> Option<&'static
     }
 }
 
+/// The `progress` of a project read its caller can't stop.
+pub(super) fn no_progress(_read: u64) -> ControlFlow<()> {
+    ControlFlow::Continue(())
+}
+
+/// A project read's sink: feeds `chunk` to `stream`, then reports the file's bytes read so far, `read`, to `progress`.
+///
+/// The stream's own stop, once every wanted part is settled, comes first. A stop from
+/// `progress` is [`Error::Cancelled`], which ends the transfer the way any sink error does.
+fn project_sink<'b, A: Arena<'b>>(
+    stream: &mut ProjectStream<A>,
+    read: &mut u64,
+    progress: &mut impl FnMut(u64) -> ControlFlow<()>,
+    chunk: &[u8],
+) -> Result<(), Error> {
+    stream.sink(chunk)?;
+    *read += chunk.len() as u64;
+    match progress(*read) {
+        ControlFlow::Continue(()) => Ok(()),
+        ControlFlow::Break(()) => Err(Error::Cancelled),
+    }
+}
+
 /// Reads the parts `options` asks for of the tunnel `.3mf` `file` into `arena`, over a connected tunnel.
 ///
 /// The G-code plate list and the images of every plate have no `SUB_FILE` source, so they come
 /// from the file's front: the download is fed chunk by chunk into the [`ProjectStream`] an FTPS
 /// read uses, and cancelled (`TASK_CANCEL`) as soon as the stream settles them, with no fixed
-/// buffer. `hook` runs between the download's fragments (`.claude/rules/transfer-keepalive.md`).
-/// Named images and each config member are one `SUB_FILE` request each, copied into `arena`:
+/// buffer. `hook` runs between the download's fragments (`.claude/rules/transfer-keepalive.md`),
+/// and `progress` after each fragment the stream took (see [`project_sink`]). Named images and each config member are one `SUB_FILE` request each, copied into `arena`:
 /// never one multi-entry request, because a failing entry ends it. A member the file lacks is
 /// absent, except `slice_info.config` when it was asked for.
 pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Arena<'b>>(
@@ -516,6 +540,7 @@ pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Are
     file: &TunnelFile,
     options: &ProjectReadOptions,
     hook: &mut impl TransferHook,
+    progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     arena: A,
 ) -> Result<ProjectRead<'b>, Error> {
     let all_images =
@@ -527,9 +552,15 @@ pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Are
             ..ProjectReadOptions::default()
         };
         let mut stream = ProjectStream::new(&front, arena);
+        let mut fed = 0;
         let read = tunnel
             .client
-            .download_with(tunnel.timer, file, |chunk| stream.sink(chunk), hook)
+            .download_with(
+                tunnel.timer,
+                file,
+                |chunk| project_sink(&mut stream, &mut fed, progress, chunk),
+                hook,
+            )
             .await;
         match read {
             Ok(_) => {}
@@ -888,11 +919,16 @@ where
     /// Closes the file tunnel session when `result` is an error that may have left it unusable.
     ///
     /// A [`Error::TunnelReply`] is a refusal the printer sent in full and leaves the session
-    /// working, also as an [`Error::UploadIncomplete`]'s cause; any other error is taken as
-    /// poisoned, and the next tunnel call redials.
+    /// working, also as an [`Error::UploadIncomplete`]'s cause. An [`Error::Cancelled`] is the
+    /// caller's stop, which the tunnel client turned into a `TASK_CANCEL` and poisoned itself
+    /// only if that couldn't be sent (`ensure_file_tunnel` redials a poisoned one). Any other
+    /// error is taken as poisoned, and the next tunnel call redials.
     pub(super) async fn settle_file_tunnel<R>(&mut self, result: &Result<R, Error>) {
         if let Err(e) = result
-            && !matches!(e.upload_cause(), Error::TunnelReply { .. })
+            && !matches!(
+                e.upload_cause(),
+                Error::TunnelReply { .. } | Error::Cancelled
+            )
         {
             self.disconnect_file_tunnel().await;
         }
@@ -1351,8 +1387,11 @@ where
     /// last wanted part is settled** (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A read of
     /// plates and images alone stops in the file's front section, about 50 KB. Images are
     /// settled at the first entry that isn't in the front section, so a project with no G-code
-    /// stops before its meshes; **the G-code list is settled only at the first plate G-code**, so
-    /// a file that holds none is read to its end. The sliced-for model, and for a file with one
+    /// stops before its meshes; **the G-code list is settled only at the first plate G-code, or
+    /// at the first member the slicers write after the G-code step** (`model_settings.config`),
+    /// so a file that holds none is read past its meshes, which come first: about the whole
+    /// file (#775). A file another tool rewrote is read to its end for the list (#776). The
+    /// sliced-for model, and for a file with one
     /// plate of G-code its filaments and bed type, are answered by members before the G-code
     /// ([`ProjectReadOptions::sliced_for`], [`ProjectReadOptions::plate_filaments`],
     /// [`ProjectReadOptions::bed_types`]), so such a read also stops at the first G-code. Anything
@@ -1390,16 +1429,51 @@ where
         options: &ProjectReadOptions,
         buf: &'b mut [u8],
     ) -> Result<ProjectRead<'b>, Error> {
-        self.read_project_into(file, options, SliceArena::new(buf))
+        self.read_project_into(file, options, SliceArena::new(buf), &mut no_progress)
             .await
     }
 
-    /// [`read_project`](Self::read_project) keeping the members in any [`Arena`].
+    /// [`read_project`](Self::read_project) that reports how far the read has got, and that its caller can stop.
+    ///
+    /// `progress` is called with the bytes of the file read so far after each chunk of the
+    /// transfer: each read over FTPS, each fragment of the file tunnel's front download. It runs
+    /// on the reading task between chunks, so it is also where a caller on that task updates an
+    /// elapsed time or a progress bar, or checks a Cancel flag another task sets. Return
+    /// [`ControlFlow::Break`] to stop. Over the file tunnel the members read alone with
+    /// `SUB_FILE` are quick and are not reported. A read that needs no transfer never calls it.
+    ///
+    /// **A stopped read returns [`Error::Cancelled`], and the client stays usable.** Over FTPS
+    /// the transfer is stopped with an RST, as when the read settles early, which ends the FTPS
+    /// session: the next FTPS call reconnects (`src/ftps/CLAUDE.md`). Over the file tunnel the
+    /// rest of the download is cancelled with `TASK_CANCEL`, which leaves the session working.
+    /// Nothing is kept.
+    ///
+    /// **Stop a read this way, not by dropping its future.** A future dropped mid-transfer can
+    /// leave the FTPS session waiting for a reply it will misread, or the tunnel with frames
+    /// of the abandoned download in flight, and neither is recorded for the next call to
+    /// recover from.
+    ///
+    /// # Errors
+    ///
+    /// As [`read_project`](Self::read_project), and [`Error::Cancelled`] when `progress` stopped it.
+    pub async fn read_project_with_progress<'b>(
+        &mut self,
+        file: &PrinterFile,
+        options: &ProjectReadOptions,
+        buf: &'b mut [u8],
+        mut progress: impl FnMut(u64) -> ControlFlow<()>,
+    ) -> Result<ProjectRead<'b>, Error> {
+        self.read_project_into(file, options, SliceArena::new(buf), &mut progress)
+            .await
+    }
+
+    /// [`read_project`](Self::read_project) keeping the members in any [`Arena`], reporting to `progress` as [`read_project_with_progress`](Self::read_project_with_progress) does.
     pub(super) async fn read_project_into<'b, A: Arena<'b>>(
         &mut self,
         file: &PrinterFile,
         options: &ProjectReadOptions,
         arena: A,
+        progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     ) -> Result<ProjectRead<'b>, Error> {
         if file.kind != FileKind::Model {
             return Err(Error::InvalidArgument(
@@ -1416,9 +1490,12 @@ where
             ..options.clone()
         };
         match &file.address {
-            FileAddress::Ftps { path } => self.read_project_over_ftps(path, options, arena).await,
+            FileAddress::Ftps { path } => {
+                self.read_project_over_ftps(path, options, arena, progress)
+                    .await
+            }
             FileAddress::Tunnel { file: tunnel_file } => {
-                self.read_project_through_tunnel(tunnel_file, options, arena)
+                self.read_project_through_tunnel(tunnel_file, options, arena, progress)
                     .await
             }
         }
@@ -1466,8 +1543,9 @@ where
     /// `None` instead: it carries this list.
     ///
     /// One FTPS read, which stops in the file's front section (about 50 KB) and so ends the
-    /// session; a file with no G-code is read to its end, since the list is settled only at the
-    /// first plate G-code. See [`read_project`](Self::read_project).
+    /// session; a file with no G-code is read past its meshes to `model_settings.config`, the
+    /// first member written after the G-code step, which is about the whole file. See
+    /// [`read_project`](Self::read_project).
     ///
     /// # Errors
     ///
@@ -1482,6 +1560,7 @@ where
                 file,
                 &ProjectReadOptions::default().gcode_plates(),
                 SliceArena::new(&mut []),
+                &mut no_progress,
             )
             .await?;
         Ok(read.gcode_plates.unwrap_or_default())
@@ -1520,12 +1599,14 @@ where
     ///
     /// The members are kept in `arena`. The stop ends the FTPS session (`src/ftps/CLAUDE.md`); a
     /// file that ends first keeps it. The MQTT session is serviced between reads
-    /// (`.claude/rules/transfer-keepalive.md`).
+    /// (`.claude/rules/transfer-keepalive.md`), and `progress` is told after each (see
+    /// [`project_sink`]).
     pub(super) async fn read_project_over_ftps<'b, A: Arena<'b>>(
         &mut self,
         path: &str,
         options: &ProjectReadOptions,
         arena: A,
+        progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     ) -> Result<ProjectRead<'b>, Error> {
         self.ensure_ftps().await?;
         let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
@@ -1534,8 +1615,13 @@ where
             .as_mut()
             .expect("ensure_ftps() just verified self.ftps is Some");
         let mut stream = ProjectStream::new(options, arena);
+        let mut fed = 0;
         let read = ftps
-            .download_file_each_with(path, |chunk| stream.sink(chunk), &mut hook)
+            .download_file_each_with(
+                path,
+                |chunk| project_sink(&mut stream, &mut fed, progress, chunk),
+                &mut hook,
+            )
             .await;
         match read {
             Ok(_) => {}
@@ -1556,6 +1642,7 @@ where
         file: &TunnelFile,
         options: &ProjectReadOptions,
         arena: A,
+        progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     ) -> Result<ProjectRead<'b>, Error> {
         let read = match self.ensure_file_tunnel().await {
             Ok(()) => {
@@ -1567,7 +1654,7 @@ where
                         .expect("ensure_file_tunnel() just connected the file tunnel"),
                     timer: &self.timer,
                 };
-                project_over_tunnel(&mut tunnel, file, options, &mut hook, arena).await
+                project_over_tunnel(&mut tunnel, file, options, &mut hook, progress, arena).await
             }
             Err(e) => Err(e),
         };
