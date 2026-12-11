@@ -23,6 +23,7 @@ and the Rustls TLS stack.
   - [`build_pinned_client_config`](#build-pinned-client-config)
   - [`build_unsafe_client_config`](#build-unsafe-client-config)
   - [`build_verified_client_config`](#build-verified-client-config)
+  - [`crypto_provider`](#crypto-provider)
 
 ## Quick Reference
 
@@ -36,6 +37,7 @@ and the Rustls TLS stack.
 | [`build_pinned_client_config`](#build-pinned-client-config) | fn | Builds a `ClientConfig` that trusts exactly `pin`, the printer's DER leaf certificate — see [`PinnedCertVerifier`](cert_verify/index.md#pinnedcertverifier). |
 | [`build_unsafe_client_config`](#build-unsafe-client-config) | fn | Builds a `ClientConfig` that accepts any certificate — see [`NoCertificateVerification`](cert_verify/index.md#nocertificateverification). |
 | [`build_verified_client_config`](#build-verified-client-config) | fn | Builds a `ClientConfig` that verifies the printer's certificate against provided CA certs. |
+| [`crypto_provider`](#crypto-provider) | fn | The crypto provider every config and verifier in this backend uses. |
 | [`TokioFtpsClient`](#tokioftpsclient) | type | An [`FtpsClient`](../../ftps/index.md) on the tokio backend, as `PrinterClient::ftps()` hands it out with `TokioTimer`. |
 
 ## Types
@@ -509,4 +511,22 @@ let ca = CertificateDer::from_pem_file("ca.pem")?;
 
 `client_auth`: pass `Some((cert_chain, key))` for mutual TLS, `None` for server-only verification.
 See [`build_unsafe_client_config`](#build-unsafe-client-config) for when `versions` must be [`TlsVersions::Tls12Only`](../index.md#tlsversions).
+
+### `crypto_provider`
+
+```rust
+fn crypto_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider>
+```
+
+The crypto provider every config and verifier in this backend uses.
+
+It is aws-lc-rs's provider with only the classical key-exchange groups, offered in the order
+ring's provider offered them (#771). aws-lc-rs's default leads with `X25519MLKEM768`, which
+adds a ~1.2 KB key share to the ClientHello. No printer firmware has been tested against
+that, and Bambu printers aren't known to support post-quantum key exchange.
+
+Build any `ClientConfig` you assemble by hand on this backend on it, through
+`rustls::ClientConfig::builder_with_provider(crypto_provider())` with the `rustls`
+re-export. Your connections then offer the printer the same ClientHello as bambino's own,
+and keep doing so when this provider changes.
 
