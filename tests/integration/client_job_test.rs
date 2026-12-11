@@ -100,7 +100,11 @@ async fn test_await_ack_records_the_job_start() {
     let config = PrintJobConfig::new(FILE, "Metadata/plate_2.gcode")
         .external_spool()
         .model_unchecked();
-    let handle = client.start_print(&config).await.expect("start_print");
+    let handle = client
+        .start_print(&config)
+        .await
+        .expect("start_print")
+        .handle;
     assert_eq!(
         client.await_ack(&handle).await.expect("ack"),
         CommandOutcome::Accepted

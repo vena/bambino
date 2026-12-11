@@ -11,7 +11,7 @@
 use std::borrow::Cow;
 
 #[cfg(all(not(feature = "std"), feature = "alloc"))]
-use alloc::{borrow::Cow, boxed::Box, string::String};
+use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 
 /// Unified error type for the `bambino` crate.
 ///
@@ -122,6 +122,14 @@ pub enum Error {
     /// file"). Distinct from [`Error::InvalidArgument`] (a bad name or buffer) and from
     /// [`Error::ProtocolViolation`] (a `slice_info.config` that can't be read).
     NotSliced(Cow<'static, str>),
+
+    /// A job's AMS mapping feeds a filament from a tray that can't print it, and the job asked for the check.
+    ///
+    /// Returned by [`start_print`](crate::client::PrinterClient::start_print) for a config that
+    /// called [`require_matching_materials`](crate::mqtt::PrintJobConfig::require_matching_materials).
+    /// Holds only the blocking findings: an unmapped filament, an unreported or empty tray, or a
+    /// tray of another material. Nothing was published.
+    MappingMismatch(Vec<crate::ams::MappingFinding>),
 
     /// Emitted when a command is refused because the printer's observed print state cannot
     /// act on it (e.g. skipping objects with no job loaded).
@@ -234,6 +242,16 @@ impl core::fmt::Display for Error {
             }
             Error::InvalidArgument(s) => write!(f, "Invalid argument: {s}"),
             Error::NotSliced(s) => write!(f, "Not a sliced file: {s}"),
+            Error::MappingMismatch(findings) => {
+                f.write_str("AMS mapping refused: ")?;
+                for (i, finding) in findings.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str("; ")?;
+                    }
+                    write!(f, "{finding}")?;
+                }
+                Ok(())
+            }
             Error::InvalidState(s) => write!(f, "Invalid printer state: {s}"),
             Error::UploadIncomplete {
                 path,

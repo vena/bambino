@@ -1390,8 +1390,13 @@ async fn run_map(
         config.model_unchecked()
     } else {
         config.sliced_for(file.sliced_for.clone())
-    };
-    let handle = printer.start_print(&config).await?;
+    }
+    .require_matching_materials(plate_filaments);
+    let started = printer.start_print(&config).await?;
+    for finding in &started.findings {
+        eprintln!("warning: {finding}");
+    }
+    let handle = started.handle;
     println!(
         "project_file published (sequence_id {}); waiting for the printer's echo...",
         handle.sequence_id()

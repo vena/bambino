@@ -66,6 +66,7 @@ pub use files::{
 };
 pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;
+pub use print::PrintStarted;
 pub use thermal::PreheatHandles;
 #[doc(inline)]
 pub use types::{PrintProgress, TelemetryEvent};

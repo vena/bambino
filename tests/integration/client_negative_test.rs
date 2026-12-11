@@ -3529,3 +3529,153 @@ async fn test_start_print_checks_the_external_spool_against_the_report() {
     assert!(matches!(&result, Err(Error::InvalidState(_))), "{result:?}");
     assert!(sent.is_none());
 }
+
+// ============================================================================
+// start_print's opt-in material check (#772)
+// ============================================================================
+
+/// Unit 0 with a PLA tray 0 and an empty tray 1, and a single-nozzle external spool set to PLA.
+const MATERIAL_REPORT: &[u8] = br#"{"print":{"command":"push_status","sequence_id":"1","ams":{"ams":[{"id":"0","tray":[{"id":"0","tray_type":"PLA","tray_info_idx":"GFA00"},{"id":"1","tray_type":""}]}]},"vt_tray":{"id":"254","tray_type":"PLA","tray_info_idx":"GFA00"}}}"#;
+
+/// A plate `plate` that uses filament 1, of material `material`.
+fn material_plate(material: &str, plate: u32) -> bambino::ftps::project::PlateFilaments {
+    bambino::ftps::project::parse_slice_info(
+        &format!(
+            r##"<config><plate><metadata key="index" value="{plate}"/>
+            <filament id="1" tray_info_idx="GFG00" type="{material}" color="#FFFFFF"/></plate></config>"##
+        ),
+        plate,
+    )
+    .expect("plate")
+}
+
+/// As [`start_after_report`], keeping what `start_print` returns.
+async fn started_after_report(
+    model: PrinterModel,
+    report: &'static [u8],
+    config: &PrintJobConfig,
+) -> (
+    Result<bambino::client::PrintStarted, Error>,
+    Option<serde_json::Value>,
+) {
+    let (mut client, broker) = with_broker(SERIAL, model, |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        ReportPublisher::new(SERIAL)
+            .publish(&mut server, report)
+            .await;
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            read_publish_payload(&mut server),
+        )
+        .await
+        .ok()
+    })
+    .await;
+    client.poll_telemetry().await.expect("report");
+    let result = client.start_print(config).await;
+    (result, broker.await.expect("broker"))
+}
+
+#[tokio::test]
+async fn test_require_matching_materials_refuses_a_blocking_finding_and_publishes_nothing() {
+    use bambino::ams::MappingIssue;
+    let plate = material_plate("PETG", 1);
+    // PETG on a PLA tray and on an empty tray. (A tray the report lacks is refused earlier, by
+    // the telemetry check, as `InvalidState`.)
+    for (mapping, expect_differs) in [(entry(0, 0), true), (entry(0, 1), false)] {
+        let config = routing_job()
+            .with_ams_mapping2(vec![mapping.clone()])
+            .require_matching_materials(plate.clone());
+        let (result, sent) =
+            started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+        let Err(Error::MappingMismatch(findings)) = result else {
+            panic!("{mapping:?}: {result:?}");
+        };
+        assert_eq!(findings.len(), 1);
+        assert_eq!(findings[0].filament_id, 1);
+        assert_eq!(
+            matches!(findings[0].issue, MappingIssue::MaterialDiffers { .. }),
+            expect_differs,
+            "{findings:?}"
+        );
+        assert!(sent.is_none(), "nothing is published: {sent:?}");
+    }
+
+    // Without the opt-in, the same mismatch is published.
+    let config = routing_job().with_ams_mapping2(vec![entry(0, 0)]);
+    let (result, sent) = started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+    assert!(result.expect("sent as before").findings.is_empty());
+    assert!(sent.is_some());
+
+    // A matching material goes through.
+    let config = routing_job()
+        .with_ams_mapping2(vec![entry(0, 0)])
+        .require_matching_materials(material_plate("PLA", 1));
+    let (result, sent) = started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+    assert!(result.expect("matching").findings.is_empty());
+    assert!(sent.is_some());
+}
+
+#[tokio::test]
+async fn test_require_matching_materials_returns_warnings_from_a_started_job() {
+    use bambino::ams::MappingIssue;
+    // The external spool is set to PLA; the file wants PETG: a warning, not a refusal.
+    let config = routing_job()
+        .with_ams_mapping2(vec![entry(255, 0)])
+        .require_matching_materials(material_plate("PETG", 1));
+    let (result, sent) = started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+    let started = result.expect("a warning doesn't refuse");
+    assert!(sent.is_some());
+    assert_eq!(started.findings.len(), 1);
+    assert_eq!(started.findings[0].filament_id, 1);
+    assert!(matches!(
+        started.findings[0].issue,
+        MappingIssue::ExternalSpoolMaterialDiffers { .. }
+    ));
+
+    // The same through the chosen external spool.
+    let config = routing_job()
+        .external_spool()
+        .require_matching_materials(material_plate("PETG", 1));
+    let (result, _) = started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+    assert_eq!(result.expect("external spool").findings.len(), 1);
+}
+
+#[tokio::test]
+async fn test_require_matching_materials_refuses_another_plates_filaments() {
+    let config = routing_job()
+        .with_ams_mapping2(vec![entry(0, 0)])
+        .require_matching_materials(material_plate("PLA", 2));
+    let (result, sent) = started_after_report(PrinterModel::P1S, MATERIAL_REPORT, &config).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("plate 2")),
+        "{result:?}"
+    );
+    assert!(sent.is_none());
+}
+
+#[tokio::test]
+async fn test_check_ams_mapping_reports_without_sending() {
+    let (mut client, broker) = with_broker(SERIAL, PrinterModel::P1S, |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        ReportPublisher::new(SERIAL)
+            .publish(&mut server, MATERIAL_REPORT)
+            .await;
+    })
+    .await;
+    let config = routing_job().with_ams_mapping2(vec![entry(0, 0)]);
+    let plate = material_plate("PETG", 1);
+    // No report yet.
+    assert!(matches!(
+        client.check_ams_mapping(&plate, &config),
+        Err(Error::InvalidState(_))
+    ));
+    client.poll_telemetry().await.expect("report");
+    let findings = client.check_ams_mapping(&plate, &config).expect("checked");
+    assert_eq!(findings.len(), 1);
+    assert_eq!(
+        findings[0].to_string(),
+        "filament 1: PETG mapped to AMS 0 slot 0, which holds PLA"
+    );
+    broker.await.expect("broker");
+}

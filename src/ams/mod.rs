@@ -10,6 +10,7 @@ pub mod auto_map;
 mod fila_switch;
 pub(crate) mod ids;
 pub mod mapping;
+pub(crate) mod mapping_check;
 pub mod parser;
 
 pub use auto_map::{
@@ -24,6 +25,7 @@ pub use mapping::{
     build_ams_mapping, build_ams_mapping2, classify_mapping2_entry, is_ams_pool_composition_valid,
     is_external_spool_safety_valid, is_external_spool_safety_valid_flat,
 };
+pub use mapping_check::{MappingFinding, MappingIssue};
 pub use parser::{
     clean_stale_tray_data, evaluate_spool_presence, resolve_global_tray_id,
     resolve_global_tray_id_for, resolve_printing_global_id, slot_label,

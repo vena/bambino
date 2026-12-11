@@ -532,6 +532,12 @@ pub struct PrintJobConfig {
     /// `with_ams_mapping_result` without clearing `unmatched_filaments`; the unmatched refusal
     /// applies only while `ams` is still `Structured` with exactly this mapping.
     pub(crate) unmatched_mapping: Vec<AmsMapping2Entry>,
+    /// The plate's filaments [`require_matching_materials`](Self::require_matching_materials) set, or `None` when the job doesn't ask for the material check.
+    ///
+    /// While set, `start_print` compares the mapping with these filaments and the cached trays,
+    /// and refuses on a blocking finding. Not cleared by the mapping builders: the check follows
+    /// whichever mapping the job ends up with.
+    pub(crate) required_filaments: Option<PlateFilaments>,
     /// Tool-changer nozzle routing, set via [`PrintJobConfig::with_nozzle_rack`] or [`PrintJobConfig::with_nozzle_mapping`].
     ///
     /// Only consulted on a model whose quirks report [`has_nozzle_rack`].
@@ -606,6 +612,7 @@ impl PrintJobConfig {
             external_spool_chosen: false,
             unmatched_filaments: Vec::new(),
             unmatched_mapping: Vec::new(),
+            required_filaments: None,
             nozzle_routing: None,
             pa_profile_shared_by_type: None,
             file_location: JobFileLocation::Card,
@@ -704,6 +711,27 @@ impl PrintJobConfig {
         self
     }
 
+    /// Makes [`start_print`](crate::client::PrinterClient::start_print) refuse a mapping that feeds one of `filaments` from a tray that can't print it.
+    ///
+    /// `filaments` is the plate this job prints, from
+    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) or
+    /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments); its
+    /// [`plate`](PlateFilaments::plate) must be the one `plate_gcode_path` names, or `start_print`
+    /// refuses with [`Error::InvalidArgument`]. After its other mapping checks `start_print` runs
+    /// [`check_ams_mapping`](crate::client::PrinterClient::check_ams_mapping)'s comparison and
+    /// refuses with [`Error::MappingMismatch`] on a blocking finding (an unmapped filament, a tray
+    /// the printer doesn't report, an empty tray, a tray of another material), publishing
+    /// nothing. The warnings (an external spool of another type, one spool shared by several
+    /// kinds of filament, a flat channel that names no single tray) are sent and come back in
+    /// [`PrintStarted::findings`](crate::client::PrintStarted::findings).
+    ///
+    /// Without this, a mismatching mapping is sent.
+    #[must_use]
+    pub fn require_matching_materials(mut self, filaments: PlateFilaments) -> Self {
+        self.required_filaments = Some(filaments);
+        self
+    }
+
     /// Supplies the printer type id the file was sliced for, so [`start_print`](crate::client::PrinterClient::start_print) can refuse a file for another model.
     ///
     /// `Some(id)` is the file's `printer_model_id`, from
@@ -761,6 +789,12 @@ impl PrintJobConfig {
     /// (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
     /// wire.
     ///
+    /// A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
+    /// trays. To cover every filament and its material, use
+    /// [`require_matching_materials`](Self::require_matching_materials), or call
+    /// [`check_ams_mapping`](crate::client::PrinterClient::check_ams_mapping) first; both resolve a
+    /// flat channel to its tray where it names one.
+    ///
     /// Replaces any mapping set by [`with_ams_mapping2`](Self::with_ams_mapping2).
     #[must_use]
     pub fn with_ams(mut self, mapping: Vec<i32>) -> Self {
@@ -782,7 +816,11 @@ impl PrintJobConfig {
     /// [`start_print`](crate::client::PrinterClient::start_print) refuses a mapping with nothing
     /// mapped, or one naming a tray the printer doesn't report. **An entry left
     /// [`UNMAPPED`](AmsMapping2Entry::UNMAPPED) is sent**: it can't be told from a filament index
-    /// the plate doesn't use, so you are responsible for mapping every filament the plate uses.
+    /// the plate doesn't use, so you are responsible for mapping every filament the plate uses,
+    /// each to a tray of the file's material. [`require_matching_materials`](Self::require_matching_materials)
+    /// makes `start_print` check both, and
+    /// [`check_ams_mapping`](crate::client::PrinterClient::check_ams_mapping) reports them without
+    /// sending.
     /// For a [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) result use
     /// [`with_ams_mapping_result`](Self::with_ams_mapping_result), which is refused while any
     /// filament is unmatched.

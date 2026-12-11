@@ -545,7 +545,7 @@ fn candidate(order: u16, source: MaterialSource, tray: &AmsTray, material: &str)
 ///
 /// The support-material spellings fold into `PLA-S`, `PA-S` and `ABS-S`; a bare `Support` takes
 /// its kind from the tray's `tray_info_idx` (`GFS01` is PA support, anything else PLA).
-fn tray_filament_type(tray_type: &str, tray_info_idx: &str) -> String {
+pub(crate) fn tray_filament_type(tray_type: &str, tray_info_idx: &str) -> String {
     match tray_type {
         "Sup.PLA" | "Support W" => "PLA-S",
         "Sup.PA" | "Support G" => "PA-S",

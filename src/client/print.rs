@@ -9,12 +9,13 @@ use super::StorageKind;
 use super::files::{INTERNAL_STORAGE_LABEL, project_over_tunnel};
 use super::transfer_keepalive::NoHook;
 use super::{CommandHandle, PrinterClient};
-use crate::ams::AmsMappingResult;
 use crate::ams::ids::normalize_ams_unit_id;
 use crate::ams::mapping::AmsMapping2Entry;
+use crate::ams::mapping_check::{ExternalSpools, check_filament_mapping};
+use crate::ams::{AmsMappingResult, MappingFinding};
 use crate::error::Error;
 use crate::file_tunnel::{FileKind, TunnelFile};
-use crate::ftps::project::PlateFilaments;
+use crate::ftps::project::{PlateFilaments, plate_of_gcode_param};
 use crate::ftps::project::{ProjectRead, ProjectReadOptions, SLICE_INFO_MAX_BYTES, VecArena};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
@@ -26,6 +27,20 @@ use crate::mqtt::commands::{
 use crate::mqtt::{AmsSource, JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
 use crate::quirks::Support;
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
+
+/// What [`PrinterClient::start_print`] returns: the published command and what the material check found.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct PrintStarted {
+    /// The published start command.
+    pub handle: CommandHandle,
+    /// The non-blocking findings of the material check.
+    ///
+    /// Empty unless the config called
+    /// [`require_matching_materials`](PrintJobConfig::require_matching_materials); the blocking
+    /// ones refused the job instead.
+    pub findings: Vec<MappingFinding>,
+}
 
 /// Refuses a config whose AMS routing is not a choice the caller made, before any telemetry or file is read.
 ///
@@ -582,9 +597,29 @@ where
     ///   no external spool.
     ///
     /// A flat [`with_ams`](PrintJobConfig::with_ams) mapping gets the first and the "nothing
-    /// mapped" check only: a flat channel is a bare local slot with no unit, so it can't be
-    /// matched to a reported tray.
-    pub async fn start_print(&mut self, config: &PrintJobConfig) -> Result<CommandHandle, Error> {
+    /// mapped" check only: a flat channel is a bare local slot with no unit, so this check can't
+    /// match it to a reported tray.
+    ///
+    /// **Materials are checked only when the config asks.** A mapping that feeds a PETG filament
+    /// from a tray of PLA, or from an empty tray, is otherwise sent. After the two checks above,
+    /// a config that called
+    /// [`require_matching_materials`](PrintJobConfig::require_matching_materials) runs
+    /// [`check_ams_mapping`](Self::check_ams_mapping)'s comparison, which does resolve a flat
+    /// channel to its tray where it names one:
+    ///
+    /// - [`Error::InvalidArgument`] when the filaments' plate isn't the plate of
+    ///   [`plate_gcode_path`](PrintJobConfig::plate_gcode_path), or that path isn't
+    ///   `Metadata/plate_<N>.gcode`.
+    /// - [`Error::MappingMismatch`] holding the blocking findings (an unmapped filament, a tray
+    ///   the printer doesn't report, an empty tray, a tray of another material). Nothing is
+    ///   published. BambuStudio's tray picker refuses these (`AmsMapingPopup::on_left_down`,
+    ///   `AmsMappingPopup.cpp`).
+    ///
+    /// The non-blocking findings (an external spool of another type, one spool shared by several
+    /// kinds of filament, a flat channel that names no single tray) don't stop the job;
+    /// BambuStudio asks the user to confirm the first two. They come back in
+    /// [`PrintStarted::findings`].
+    pub async fn start_print(&mut self, config: &PrintJobConfig) -> Result<PrintStarted, Error> {
         if config.run_flow_calibration == CalibrationMode::Auto {
             let support = self.capabilities().pa_calibration_auto_support();
             if !support.is_supported() {
@@ -609,6 +644,10 @@ where
         self.check_card_path_reachable(config)?;
         check_mapping_choice(config)?;
         self.check_mapping_against_telemetry(config)?;
+        let findings = match &config.required_filaments {
+            Some(filaments) => self.check_required_materials(filaments, config)?,
+            None => Vec::new(),
+        };
         let model = self.core.identity.model;
         match &config.sliced_for {
             SlicedFor::NotSupplied => {
@@ -625,8 +664,103 @@ where
                 config.job_filename
             ),
         }
-        self.dispatch(|seq| crate::mqtt::ProjectFileRequest::from_config(config, seq, model))
-            .await
+        let handle = self
+            .dispatch(|seq| crate::mqtt::ProjectFileRequest::from_config(config, seq, model))
+            .await?;
+        Ok(PrintStarted { handle, findings })
+    }
+
+    /// Compares a job's AMS mapping with the plate's filaments and the cached trays, returning every finding.
+    ///
+    /// Does what [`PrintJobConfig::require_matching_materials`] makes `start_print` do, without
+    /// sending, and returns the warnings too. Each finding names a filament (1-based, as
+    /// [`PlateFilament::id`](crate::ftps::project::PlateFilament::id)) and what is wrong:
+    /// [`is_blocking`](crate::ams::MappingIssue::is_blocking) separates what BambuStudio refuses
+    /// (an unmapped filament, a tray the printer doesn't report, an empty tray, a tray of another
+    /// material) from what it only asks the user to confirm (an external spool of another type, one
+    /// spool shared by several kinds of filament) or what couldn't be checked (a flat channel that
+    /// names no single tray).
+    ///
+    /// The file's material is compared exactly with the tray's, folded as
+    /// [`derive_ams_mapping`](Self::derive_ams_mapping) folds it (`Sup.PLA` is `PLA-S`). A flat
+    /// [`with_ams`](PrintJobConfig::with_ams) mapping is resolved to trays where its channel names
+    /// one; `0..=3` with an AMS Lite on an A2L and a standard unit 0 both reported is ambiguous
+    /// and reported as unresolved. Only the filaments in `filaments` are checked.
+    ///
+    /// A job that chose [`external_spool`](PrintJobConfig::external_spool) is every filament on
+    /// the single-nozzle printer's external spool. **On a printer with more than one nozzle it
+    /// returns no findings for that choice**, since no spool is named.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when no AMS report has been received. Poll telemetry (or
+    /// `request_pushall`) first.
+    pub fn check_ams_mapping(
+        &self,
+        filaments: &PlateFilaments,
+        config: &PrintJobConfig,
+    ) -> Result<Vec<MappingFinding>, Error> {
+        let Some(ams) = self.ams() else {
+            return Err(Error::InvalidState(
+                "no AMS report has been received, so the job's mapping can't be checked; \
+                 poll telemetry (or request_pushall) first"
+                    .into(),
+            ));
+        };
+        let quirks = self.quirks();
+        let external = if quirks.physical_nozzle_count() == 1 {
+            ExternalSpools::Single(self.vt_tray())
+        } else {
+            ExternalSpools::PerId(self.vir_slot().unwrap_or(&[]))
+        };
+        Ok(check_filament_mapping(
+            filaments,
+            config.ams.as_ref(),
+            config.external_spool_chosen,
+            ams,
+            &external,
+            quirks,
+        ))
+    }
+
+    /// Runs the material check for a job that asked for it: refuses a plate mismatch or a blocking finding, and returns the warnings.
+    fn check_required_materials(
+        &self,
+        filaments: &PlateFilaments,
+        config: &PrintJobConfig,
+    ) -> Result<Vec<MappingFinding>, Error> {
+        match plate_of_gcode_param(&config.plate_gcode_path) {
+            Some(plate) if plate == filaments.plate => {}
+            Some(plate) => {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "require_matching_materials was given the filaments of plate {}, but the \
+                         job prints plate {plate} ({})",
+                        filaments.plate, config.plate_gcode_path
+                    )
+                    .into(),
+                ));
+            }
+            None => {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "require_matching_materials can't tell which plate {:?} prints; it must be \
+                         Metadata/plate_<N>.gcode",
+                        config.plate_gcode_path
+                    )
+                    .into(),
+                ));
+            }
+        }
+        let (blocking, warnings): (Vec<_>, Vec<_>) = self
+            .check_ams_mapping(filaments, config)?
+            .into_iter()
+            .partition(|finding| finding.issue.is_blocking());
+        if blocking.is_empty() {
+            Ok(warnings)
+        } else {
+            Err(Error::MappingMismatch(blocking))
+        }
     }
 
     /// Asks the printer's firmware which nozzle each filament of `plate` should use, as BambuStudio does before it sends a job to a printer with a nozzle rack.
