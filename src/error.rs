@@ -149,6 +149,10 @@ pub enum Error {
     /// Returned by [`read_project_with_progress`](crate::client::PrinterClient::read_project_with_progress)
     /// when its `progress` returns [`ControlFlow::Break`](core::ops::ControlFlow::Break). The
     /// client stays usable; that method's docs say what the stop left behind.
+    ///
+    /// A sink or [`UploadSource`](crate::upload::UploadSource) of the caller's may return it
+    /// too, to stop a download or upload of its own: over the file tunnel it then keeps the
+    /// session, which the cancel left working, where another error closes it.
     Cancelled,
 
     /// An upload failed after the printer accepted it, so a file may remain under `path`.

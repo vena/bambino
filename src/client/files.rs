@@ -941,7 +941,7 @@ where
     /// treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
     /// ends the FTPS session** (see [`FtpsClient::download_file_each`]); the next FTPS call
     /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
-    /// is closed with the error.
+    /// is closed with the error, unless the error is [`Error::Cancelled`], which keeps it.
     ///
     /// **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
     /// keep-alive when one is due and reads the frames already waiting into the buffer
