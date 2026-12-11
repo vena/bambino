@@ -11,7 +11,7 @@ fn test_build_unsafe_client_config() {
 }
 
 #[test]
-fn crypto_provider_offers_ring_s_classical_groups_and_no_post_quantum_share() {
+fn crypto_provider_offers_only_classical_key_exchange_groups() {
     // #771: aws-lc-rs's default would lead the ClientHello with an X25519MLKEM768 key share.
     let groups: Vec<_> = crypto_provider()
         .kx_groups
