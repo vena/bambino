@@ -574,7 +574,7 @@ let connector = TokioTlsConnector::verified(
 ).unwrap();
 ```
 
-To build a `ClientConfig` yourself, use `build_unsafe_client_config` / `build_verified_client_config` (same arguments) and `bambino::io::tokio::rustls`, the version-matched `rustls` re-export; a `TokioTlsConnector` converts from `Arc<ClientConfig>` with `.into()`.
+To build a `ClientConfig` yourself, use `build_unsafe_client_config` / `build_verified_client_config` (same arguments) and `bambino::io::tokio::rustls`, the version-matched `rustls` re-export. To assemble one from scratch, start from `ClientConfig::builder_with_provider(bambino::io::tokio::crypto_provider())` so it offers the printer the same ClientHello as bambino's own connections. A `TokioTlsConnector` converts from `Arc<ClientConfig>` with `.into()`.
 
 `TokioTlsConnector::verified()` validates the printer's certificate against the given CA root(s) and checks its identity against the printer's serial number, falling back to Subject CN when no Subject Alternative Name is present (matching mbedtls's behavior on ESP-IDF/Embassy). `TokioTlsConnector::unverified()` never checks certificate identity.
 

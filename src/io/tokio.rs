@@ -210,7 +210,12 @@ pub use cert_verify::{
 /// ring's provider offered them (#771). aws-lc-rs's default leads with `X25519MLKEM768`, which
 /// adds a ~1.2 KB key share to the ClientHello. No printer firmware has been tested against
 /// that, and Bambu printers aren't known to support post-quantum key exchange.
-pub(crate) fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+///
+/// Build any `ClientConfig` you assemble by hand on this backend on it, through
+/// `rustls::ClientConfig::builder_with_provider(crypto_provider())` with the [`rustls`]
+/// re-export. Your connections then offer the printer the same ClientHello as bambino's own,
+/// and keep doing so when this provider changes.
+pub fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     use rustls::crypto::aws_lc_rs::{self, kx_group};
     Arc::new(rustls::crypto::CryptoProvider {
         kx_groups: vec![kx_group::SECP384R1, kx_group::X25519, kx_group::SECP256R1],
