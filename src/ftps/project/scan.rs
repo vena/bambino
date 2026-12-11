@@ -324,8 +324,8 @@ mod tests {
              \"filament_ids\": [\"a\\\"b\"], \"nozzle_diameter\": {{\"x\": 1}}}}"
         );
         let s = scan(&text, 5);
-        for k in 0..KEYS.len() {
-            assert_eq!(s.value(k), None, "key {}", KEYS[k]);
+        for (k, key) in KEYS.iter().enumerate() {
+            assert_eq!(s.value(k), None, "key {key}");
         }
         // A nested element would shift every later index: the list is unknown, not short.
         let text = "{\"filament_type\": [\"PLA\", [\"PETG\"], \"ABS\"], \"filament_ids\": [{\"a\": 1}, 2], \"printer_model\": \"P\"}";

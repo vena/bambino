@@ -253,6 +253,7 @@ fn resolve(
     external_chosen: bool,
     single_nozzle: bool,
     ams: &AmsStatusReport,
+    quirks: &ModelQuirks,
 ) -> Resolved {
     match source {
         None if external_chosen && single_nozzle => Resolved::Entry(AmsMapping2Entry {
@@ -266,12 +267,22 @@ fn resolve(
         },
         Some(AmsSource::Flat(channels)) => match channels.get(index) {
             None | Some(-1) => Resolved::Unmapped,
-            Some(&channel) => resolve_flat_channel(
+            Some(&channel) => match resolve_flat_channel(
                 channel,
                 ams.unit(AMS_LITE_ON_A2L_NORMALIZED_ID).is_some(),
                 ams.unit(0).is_some(),
-            )
-            .map_or(Resolved::Unresolved(channel), Resolved::Entry),
+            ) {
+                // A rack input this model doesn't have goes out as `-1`
+                // (`ProjectFileRequest::from_config`), so the filament is unmapped on the wire.
+                Some(entry)
+                    if is_external_entry_id(entry.ams_id)
+                        && !quirks.is_external_spool_id(entry.ams_id) =>
+                {
+                    Resolved::Unmapped
+                }
+                Some(entry) => Resolved::Entry(entry),
+                None => Resolved::Unresolved(channel),
+            },
         },
     }
 }
@@ -318,7 +329,7 @@ pub(crate) fn check_filament_mapping(
                 .unwrap_or(usize::MAX);
             (
                 filament,
-                resolve(index, source, external_chosen, single_nozzle, ams),
+                resolve(index, source, external_chosen, single_nozzle, ams, quirks),
             )
         })
         .collect();
@@ -845,6 +856,23 @@ mod tests {
             issues(&check(&plate, Some(&unmapped), &ams))[0],
             (1, &MappingIssue::Unmapped)
         );
+        // A rack input on a model without one is sent as -1, so it is unmapped.
+        let rack_input = AmsSource::Flat(vec![4, 247]);
+        assert_eq!(
+            issues(&check(&plate, Some(&rack_input), &ams)),
+            [(2, &MappingIssue::Unmapped)]
+        );
+        // On the H3C it is that input, found among the vir_slot spools.
+        let h3c_input = [spool("247", "PETG", "GFG00")];
+        let findings = check_filament_mapping(
+            &plate,
+            Some(&AmsSource::Flat(vec![-1, 247])),
+            false,
+            &ams,
+            &ExternalSpools::PerId(&h3c_input),
+            PrinterModel::H3C.quirks(),
+        );
+        assert_eq!(issues(&findings), [(1, &MappingIssue::Unmapped)]);
         let odd = AmsSource::Flat(vec![4, 100]);
         let findings = check(&plate, Some(&odd), &ams);
         assert_eq!(
