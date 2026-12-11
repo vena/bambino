@@ -868,7 +868,12 @@ first `Metadata/plate_<N>.gcode`. A file sent to a printer stores no meshes
 only print G-code the file holds, so when this returns exactly one plate, that is the plate
 being printed. Several mean the file alone can't say which.
 
-The walk ends at the first plate's G-code member, or at the central directory.
+The walk ends at the first plate's G-code member, at the first member the slicers write only
+after the G-code (`Metadata/model_settings.config` in every file: a file with no G-code is
+still read past its meshes, which come first), or at the central directory. Those early ends
+rely on the slicers' member order, so they apply only while every entry carries the slicers'
+data-descriptor flag. A file another tool rewrote is walked to its central directory, its
+plates taken from every checksum and G-code name.
 
 # Errors
 
