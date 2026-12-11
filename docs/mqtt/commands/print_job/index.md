@@ -778,6 +778,24 @@ defaults for calibration flags.
 
   Replaces any other mapping, and any [`external_spool`](#printjobconfig) choice.
 
+- <span id="printjobconfig-require-matching-materials"></span>`fn require_matching_materials(self, filaments: PlateFilaments) -> Self` — [`PlateFilaments`](../../../ftps/project/index.md#platefilaments)
+
+  Makes [`start_print`](../../../client/index.md#printerclient) refuse a mapping that feeds one of `filaments` from a tray that can't print it.
+
+  `filaments` is the plate this job prints, from
+  [`read_plate_filaments`](../../../ftps/project/index.md) or
+  [`ProjectRead::plate_filaments`](../../../ftps/project/index.md); its
+  [`plate`](../../../ftps/project/slice_info/index.md#platefilaments) must be the one `plate_gcode_path` names, or `start_print`
+  refuses with [`Error::InvalidArgument`](../../../error/index.md#error). After its other mapping checks `start_print` runs
+  [`check_ams_mapping`](../../../client/index.md#printerclient)'s comparison and
+  refuses with [`Error::MappingMismatch`](../../../error/index.md#error) on a blocking finding (an unmapped filament, a tray
+  the printer doesn't report, an empty tray, a tray of another material), publishing
+  nothing. The warnings (an external spool of another type, one spool shared by several
+  kinds of filament, a flat channel that names no single tray) are sent and come back in
+  `PrintStarted::findings`.
+
+  Without this, a mismatching mapping is sent.
+
 - <span id="printjobconfig-sliced-for"></span>`fn sliced_for(self, printer_model_id: Option<String>) -> Self`
 
   Supplies the printer type id the file was sliced for, so [`start_print`](../../../client/index.md#printerclient) can refuse a file for another model.
@@ -828,6 +846,12 @@ defaults for calibration flags.
   (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
   wire.
 
+  A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
+  trays. To cover every filament and its material, use
+  [`require_matching_materials`](#printjobconfig), or call
+  [`check_ams_mapping`](../../../client/index.md#printerclient) first; both resolve a
+  flat channel to its tray where it names one.
+
   Replaces any mapping set by [`with_ams_mapping2`](#printjobconfig).
 
 - <span id="printjobconfig-with-ams-mapping2"></span>`fn with_ams_mapping2(self, mapping2: Vec<AmsMapping2Entry>) -> Self` — [`AmsMapping2Entry`](../../../ams/mapping/index.md#amsmapping2entry)
@@ -839,7 +863,11 @@ defaults for calibration flags.
   [`start_print`](../../../client/index.md#printerclient) refuses a mapping with nothing
   mapped, or one naming a tray the printer doesn't report. **An entry left
   [`UNMAPPED`](../../../ams/mapping/index.md#amsmapping2entry) is sent**: it can't be told from a filament index
-  the plate doesn't use, so you are responsible for mapping every filament the plate uses.
+  the plate doesn't use, so you are responsible for mapping every filament the plate uses,
+  each to a tray of the file's material. [`require_matching_materials`](#printjobconfig)
+  makes `start_print` check both, and
+  [`check_ams_mapping`](../../../client/index.md#printerclient) reports them without
+  sending.
   For a [`derive_ams_mapping`](../../../client/index.md#printerclient) result use
   [`with_ams_mapping_result`](#printjobconfig), which is refused while any
   filament is unmatched.

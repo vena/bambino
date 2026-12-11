@@ -231,6 +231,51 @@ Structured object detailing unit and slot coordinates within `ams_mapping2` arra
 
 - <span id="amsmapping2entry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `MappingFinding`
+
+```rust
+struct MappingFinding {
+    pub filament_id: u32,
+    pub issue: MappingIssue,
+}
+```
+
+One problem a mapping has with one filament of the plate.
+
+#### Fields
+
+- **`filament_id`**: `u32`
+
+  The filament, 1-based, as [`PlateFilament::id`](../ftps/project/slice_info/index.md#platefilament) numbers it.
+
+- **`issue`**: `MappingIssue`
+
+  What is wrong with its mapping.
+
+#### Trait Implementations
+
+##### `impl Clone for MappingFinding`
+
+- <span id="mappingfinding-clone"></span>`fn clone(&self) -> MappingFinding` — [`MappingFinding`](#mappingfinding)
+
+##### `impl Debug for MappingFinding`
+
+- <span id="mappingfinding-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for MappingFinding`
+
+- <span id="mappingfinding-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for MappingFinding`
+
+##### `impl PartialEq for MappingFinding`
+
+- <span id="mappingfinding-partialeq-eq"></span>`fn eq(&self, other: &MappingFinding) -> bool` — [`MappingFinding`](#mappingfinding)
+
+##### `impl ToString for MappingFinding`
+
+- <span id="mappingfinding-tostring-to-string"></span>`fn to_string(&self) -> String`
+
 ### `MappingNozzles<'a>`
 
 ```rust
@@ -679,6 +724,93 @@ Enumeration of possible physical feed locations for loaded spools.
 ##### `impl PartialEq for MaterialSource`
 
 - <span id="materialsource-partialeq-eq"></span>`fn eq(&self, other: &MaterialSource) -> bool` — [`MaterialSource`](mapping/index.md#materialsource)
+
+### `MappingIssue`
+
+```rust
+enum MappingIssue {
+    Unmapped,
+    TrayNotReported {
+        entry: super::mapping::AmsMapping2Entry,
+    },
+    EmptyTray {
+        entry: super::mapping::AmsMapping2Entry,
+    },
+    MaterialDiffers {
+        entry: super::mapping::AmsMapping2Entry,
+        file: String,
+        tray: String,
+    },
+    ExternalSpoolMaterialDiffers {
+        entry: super::mapping::AmsMapping2Entry,
+        file: String,
+        spool: String,
+    },
+    ExternalSpoolShared {
+        entry: super::mapping::AmsMapping2Entry,
+    },
+    FlatChannelUnresolved {
+        channel: i32,
+    },
+}
+```
+
+What is wrong with a filament's mapping.
+
+[`is_blocking`](mapping_check/index.md#mappingissue) separates what BambuStudio refuses from what it asks the
+user to confirm.
+
+#### Variants
+
+- **`Unmapped`**
+
+  The filament is mapped to nothing. Blocking.
+
+- **`TrayNotReported`**
+
+  The mapping names a unit and slot (or external spool) the last report doesn't have. Blocking.
+
+- **`EmptyTray`**
+
+  The mapped AMS tray holds no filament. Blocking.
+
+- **`MaterialDiffers`**
+
+  The mapped AMS tray holds another material than the file's. Blocking.
+
+- **`ExternalSpoolMaterialDiffers`**
+
+  The mapped external spool's type differs from the file's. A warning.
+
+- **`ExternalSpoolShared`**
+
+  Filaments of more than one `tray_info_idx` are mapped to this external spool. A warning.
+
+- **`FlatChannelUnresolved`**
+
+  A flat `ams_mapping` channel that can't be resolved to one tray, so it wasn't checked. A warning.
+
+#### Implementations
+
+- <span id="mappingissue-is-blocking"></span>`fn is_blocking(&self) -> bool`
+
+  Returns true when BambuStudio would refuse the send over this, false when it only asks the user to confirm or the check couldn't tell.
+
+#### Trait Implementations
+
+##### `impl Clone for MappingIssue`
+
+- <span id="mappingissue-clone"></span>`fn clone(&self) -> MappingIssue` — [`MappingIssue`](#mappingissue)
+
+##### `impl Debug for MappingIssue`
+
+- <span id="mappingissue-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for MappingIssue`
+
+##### `impl PartialEq for MappingIssue`
+
+- <span id="mappingissue-partialeq-eq"></span>`fn eq(&self, other: &MappingIssue) -> bool` — [`MappingIssue`](#mappingissue)
 
 
 ---

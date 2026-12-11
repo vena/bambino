@@ -1249,6 +1249,37 @@ A running job's plate number and the source that gave it.
 
 - <span id="jobplate-partialeq-eq"></span>`fn eq(&self, other: &JobPlate) -> bool` — [`JobPlate`](#jobplate)
 
+### `PrintStarted`
+
+```rust
+struct PrintStarted {
+    pub handle: super::CommandHandle,
+    pub findings: Vec<crate::ams::MappingFinding>,
+}
+```
+
+What [`PrinterClient::start_print`](#printerclient) returns: the published command and what the material check found.
+
+#### Fields
+
+- **`handle`**: `super::CommandHandle`
+
+  The published start command.
+
+- **`findings`**: `Vec<crate::ams::MappingFinding>`
+
+  The non-blocking findings of the material check.
+  
+  Empty unless the config called
+  [`require_matching_materials`](../mqtt/commands/print_job/index.md#printjobconfig); the blocking
+  ones refused the job instead.
+
+#### Trait Implementations
+
+##### `impl Debug for PrintStarted`
+
+- <span id="printstarted-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
 ### `PreheatHandles`
 
 ```rust
@@ -3228,7 +3259,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Wire observations are P1S firmware `01.10.00.00`. See `reference/03_mqtt_telemetry.md`
   for the wire detail and stage-ID mapping.
 
-- <span id="superprinterclient-start-print"></span>`async fn start_print(&mut self, config: &PrintJobConfig) -> Result<CommandHandle, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-start-print"></span>`async fn start_print(&mut self, config: &PrintJobConfig) -> Result<PrintStarted, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PrintStarted`](#printstarted), [`Error`](../error/index.md#error)
 
   Submits a `.3mf` print job from MicroSD storage for execution [REF-MQTT-LIFECYCLE].
 
@@ -3323,8 +3354,56 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
     no external spool.
 
   A flat [`with_ams`](../mqtt/commands/print_job/index.md#printjobconfig) mapping gets the first and the "nothing
-  mapped" check only: a flat channel is a bare local slot with no unit, so it can't be
-  matched to a reported tray.
+  mapped" check only: a flat channel is a bare local slot with no unit, so this check can't
+  match it to a reported tray.
+
+  **Materials are checked only when the config asks.** A mapping that feeds a PETG filament
+  from a tray of PLA, or from an empty tray, is otherwise sent. After the two checks above,
+  a config that called
+  [`require_matching_materials`](../mqtt/commands/print_job/index.md#printjobconfig) runs
+  [`check_ams_mapping`](#printerclient)'s comparison, which does resolve a flat
+  channel to its tray where it names one:
+
+  - [`Error::InvalidArgument`](../error/index.md#error) when the filaments' plate isn't the plate of
+    [`plate_gcode_path`](../mqtt/commands/print_job/index.md#printjobconfig), or that path isn't
+    `Metadata/plate_<N>.gcode`.
+  - [`Error::MappingMismatch`](../error/index.md#error) holding the blocking findings (an unmapped filament, a tray
+    the printer doesn't report, an empty tray, a tray of another material). Nothing is
+    published. BambuStudio's tray picker refuses these (`AmsMapingPopup::on_left_down`,
+    `AmsMappingPopup.cpp`).
+
+  The non-blocking findings (an external spool of another type, one spool shared by several
+  kinds of filament, a flat channel that names no single tray) don't stop the job;
+  BambuStudio asks the user to confirm the first two. They come back in
+  [`PrintStarted::findings`](print/index.md#printstarted).
+
+- <span id="superprinterclient-check-ams-mapping"></span>`fn check_ams_mapping(&self, filaments: &PlateFilaments, config: &PrintJobConfig) -> Result<Vec<MappingFinding>, Error>` — [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`MappingFinding`](../ams/index.md#mappingfinding), [`Error`](../error/index.md#error)
+
+  Compares a job's AMS mapping with the plate's filaments and the cached trays, returning every finding.
+
+  Does what [`PrintJobConfig::require_matching_materials`](../mqtt/commands/print_job/index.md#printjobconfig) makes `start_print` do, without
+  sending, and returns the warnings too. Each finding names a filament (1-based, as
+  [`PlateFilament::id`](../ftps/project/index.md)) and what is wrong:
+  `is_blocking` separates what BambuStudio refuses
+  (an unmapped filament, a tray the printer doesn't report, an empty tray, a tray of another
+  material) from what it only asks the user to confirm (an external spool of another type, one
+  spool shared by several kinds of filament) or what couldn't be checked (a flat channel that
+  names no single tray).
+
+  The file's material is compared exactly with the tray's, folded as
+  [`derive_ams_mapping`](#printerclient) folds it (`Sup.PLA` is `PLA-S`). A flat
+  [`with_ams`](../mqtt/commands/print_job/index.md#printjobconfig) mapping is resolved to trays where its channel names
+  one; `0..=3` with an AMS Lite on an A2L and a standard unit 0 both reported is ambiguous
+  and reported as unresolved. Only the filaments in `filaments` are checked.
+
+  A job that chose [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig) is every filament on
+  the single-nozzle printer's external spool. **On a printer with more than one nozzle it
+  returns no findings for that choice**, since no spool is named.
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when no AMS report has been received. Poll telemetry (or
+  `request_pushall`) first.
 
 - <span id="superprinterclient-get-auto-nozzle-mapping"></span>`async fn get_auto_nozzle_mapping(&mut self, job: &PrintJobConfig, plate: &PlateFilaments, filament_sequence: &[u32], ams: &AmsMappingResult) -> Result<Option<Vec<i32>>, Error>` — [`PrintJobConfig`](../mqtt/commands/print_job/index.md#printjobconfig), [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult), [`Error`](../error/index.md#error)
 

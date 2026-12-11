@@ -263,6 +263,7 @@ enum Error {
     Backpressure,
     InvalidArgument(std::borrow::Cow<'static, str>),
     NotSliced(std::borrow::Cow<'static, str>),
+    MappingMismatch(Vec<crate::ams::MappingFinding>),
     InvalidState(std::borrow::Cow<'static, str>),
     UploadIncomplete {
         path: String,
@@ -385,6 +386,15 @@ breaking change (#769).
   `printer_model_id` to check. Export it sliced instead (Bambu Studio's "Export plate sliced
   file"). Distinct from [`Error::InvalidArgument`](error/index.md#error) (a bad name or buffer) and from
   [`Error::ProtocolViolation`](error/index.md#error) (a `slice_info.config` that can't be read).
+
+- **`MappingMismatch`**
+
+  A job's AMS mapping feeds a filament from a tray that can't print it, and the job asked for the check.
+  
+  Returned by [`start_print`](client/index.md#printerclient) for a config that
+  called [`require_matching_materials`](mqtt/index.md).
+  Holds only the blocking findings: an unmapped filament, an unreported or empty tray, or a
+  tray of another material. Nothing was published.
 
 - **`InvalidState`**
 
