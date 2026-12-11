@@ -1249,3 +1249,145 @@ fn test_sliced_for_alone_stops_at_the_first_gcode_of_a_multi_plate_file() {
     assert_eq!(read.gcode_plates, Some(vec![3, 4]));
     assert!(read.slice_info_text().is_some());
 }
+
+/// `slice_info.config` of a project saved unsliced: a header and no plate (#769).
+const UNSLICED_XML: &str = "<config>\n  <header>\n    <header_item key=\"X-BBL-Client-Type\" value=\"slicer\"/>\n  </header>\n</config>\n";
+
+/// Appends a central directory record and an end record.
+fn close(bytes: &mut Vec<u8>) {
+    bytes.extend_from_slice(b"PK\x01\x02");
+    bytes.extend_from_slice(&[0; 42]);
+    bytes.extend_from_slice(b"PK\x05\x06");
+    bytes.extend_from_slice(&[0; 18]);
+}
+
+/// Where the local header of the entry named `name` ends, its name included.
+fn name_end(bytes: &[u8], name: &str) -> usize {
+    bytes
+        .windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .expect("entry")
+        + name.len()
+}
+
+/// An unsliced project as `_save_model_to_file` writes it: meshes, settings, then the members after the G-code step, ending with attached files.
+fn unsliced_project() -> Vec<u8> {
+    let mesh = noise(5000);
+    let attachment = noise(20_000);
+    let mut bytes = Vec::new();
+    for m in [
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new("Metadata/plate_1.png", ZIP_METHOD_STORED, b"png"),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new("3D/_rels/3dmodel.model.rels", ZIP_METHOD_DEFLATE, b"<r/>"),
+        M::new("3D/Objects/object_1.model", ZIP_METHOD_DEFLATE, &mesh),
+        M::new(
+            "Metadata/project_settings.config",
+            ZIP_METHOD_DEFLATE,
+            FRONT_PROJECT.as_bytes(),
+        ),
+        M::new(
+            "Metadata/model_settings.config",
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::new(
+            SLICE_INFO_MEMBER,
+            ZIP_METHOD_DEFLATE,
+            UNSLICED_XML.as_bytes(),
+        ),
+        M::new("Metadata/filament_sequence.json", ZIP_METHOD_DEFLATE, b"{}"),
+        M::new(
+            "Auxiliaries/Model Pictures/photo.jpg",
+            ZIP_METHOD_STORED,
+            &attachment,
+        ),
+        M::new("_rels/.rels", ZIP_METHOD_DEFLATE, b"<r/>"),
+    ] {
+        entry(&mut bytes, &m);
+    }
+    close(&mut bytes);
+    bytes
+}
+
+#[test]
+fn test_unsliced_project_settles_the_gcode_list_after_the_gcode_step() {
+    let bytes = unsliced_project();
+    let settings_end = name_end(&bytes, "Metadata/model_settings.config");
+    let attachment_at = name_end(&bytes, "Auxiliaries/");
+    for chunk in [1, 7, 4096] {
+        // The list alone settles at the first member written after the G-code step.
+        let options = ProjectReadOptions::default().gcode_plates();
+        let (fed, read) = front_read(&options, &bytes, chunk);
+        assert!(fed < settings_end + chunk, "chunk {chunk}: {fed}");
+        assert_eq!(read.gcode_plates, Some(vec![]));
+        // With the model: the front names a P1S, but a file with no G-code is unsliced, so
+        // the read goes on to slice_info.config and stops before the attached files.
+        let options = ProjectReadOptions::default().gcode_plates().sliced_for();
+        let (fed, read) = front_read(&options, &bytes, chunk);
+        assert!(fed < attachment_at + chunk, "chunk {chunk}: {fed}");
+        assert_eq!(read.gcode_plates, Some(vec![]));
+        let sliced_for = read.sliced_for();
+        assert!(
+            matches!(sliced_for, Err(Error::NotSliced(_))),
+            "chunk {chunk}: {sliced_for:?}"
+        );
+    }
+}
+
+/// A three-plate file put together the way bambuddy's `merge_plate_3mfs` writes it with Python's `zipfile` (`bit3` as given): plate 1's archive whole, then plates 2 and 3's G-code appended.
+fn merged_archive(bit3: bool) -> Vec<u8> {
+    let gcode = noise(3000);
+    let md5 = b"0123456789abcdef";
+    let mut bytes = Vec::new();
+    for mut m in [
+        M::new("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+        M::new("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+        M::new(
+            "Metadata/project_settings.config",
+            ZIP_METHOD_DEFLATE,
+            FRONT_PROJECT.as_bytes(),
+        ),
+        M::new("Metadata/plate_1.gcode.md5", ZIP_METHOD_STORED, md5),
+        M::new("Metadata/plate_1.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new(
+            "Metadata/model_settings.config",
+            ZIP_METHOD_DEFLATE,
+            MODEL_SETTINGS_XML.as_bytes(),
+        ),
+        M::target(ZIP_METHOD_DEFLATE),
+        M::new("_rels/.rels", ZIP_METHOD_DEFLATE, b"<r/>"),
+        M::new("Metadata/plate_2.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new("Metadata/plate_2.gcode.md5", ZIP_METHOD_STORED, md5),
+        M::new("Metadata/plate_3.gcode", ZIP_METHOD_DEFLATE, &gcode),
+        M::new("Metadata/plate_3.gcode.md5", ZIP_METHOD_STORED, md5),
+    ] {
+        m.bit3 = bit3;
+        entry(&mut bytes, &m);
+    }
+    close(&mut bytes);
+    bytes
+}
+
+#[test]
+fn test_rewritten_file_lists_every_plate_up_to_the_central_directory() {
+    let bytes = merged_archive(false);
+    let last_at = name_end(&bytes, "Metadata/plate_3.gcode.md5");
+    for chunk in [1, 7, 4096] {
+        let options = ProjectReadOptions::default().gcode_plates();
+        let (fed, read) = front_read(&options, &bytes, chunk);
+        assert!(fed > last_at, "chunk {chunk}: {fed}");
+        assert_eq!(read.gcode_plates, Some(vec![1, 2, 3]), "chunk {chunk}");
+        // The front's answers don't count: the model is slice_info.config's N7, not the
+        // project's P1S, and the filaments come from slice_info.config too.
+        let (_, read) = front_read(&ProjectReadOptions::print_dialog(), &bytes, chunk);
+        assert_eq!(read.gcode_plates, Some(vec![1, 2, 3]), "chunk {chunk}");
+        assert_eq!(read.sliced_for().unwrap().as_deref(), Some("N7"));
+        assert!(read.slice_info_text().is_some(), "chunk {chunk}");
+    }
+    // The same order with every entry in the slicers' shape reads as the slicers' file: the
+    // flag is what tells a rewritten file apart.
+    let bytes = merged_archive(true);
+    let (_, read) = front_read(&ProjectReadOptions::default().gcode_plates(), &bytes, 4096);
+    assert_eq!(read.gcode_plates, Some(vec![1]));
+}

@@ -29,9 +29,13 @@
 //!   `[Content_Types].xml` (`3D/3dmodel.model`, in an unsliced project), at the first plate
 //!   G-code, or at the central directory. An image-only read of a project with no G-code stops
 //!   before its meshes, which can be tens of MB.
-//! - **The G-code list** at the first `Metadata/plate_<N>.gcode` or the central directory. A
-//!   file with no G-code never settles it before the end, so a read of that list alone runs to
-//!   the end of such a file.
+//! - **The G-code list** at the first `Metadata/plate_<N>.gcode`, at the first member the
+//!   slicers write only after the G-code (`Metadata/model_settings.config` in every file), or at
+//!   the central directory. A file with no G-code settles it only past its meshes, which come
+//!   first. The two early ends hold only while every entry carries the slicers'
+//!   data-descriptor flag: a file another tool rewrote (bambuddy's `merge_plate_3mfs` appends
+//!   other plates' G-code at the end) settles the list at the central directory, and its front
+//!   answers nothing.
 //!
 //! Every other part is known absent only at the central directory.
 //!
@@ -74,7 +78,7 @@ use crate::ftps::project::{
     ProjectReadOptions, ProjectSettings, ZIP_CENTRAL_HEADER_SIG, ZIP_DESCRIPTOR_SIG,
     ZIP_FLAG_DATA_DESCRIPTOR, ZIP_FLAG_ENCRYPTED, ZIP_LOCAL_HEADER_LEN, ZIP_LOCAL_HEADER_SIG,
     ZIP_METHOD_DEFLATE, ZIP_METHOD_STORED, ZIP64_EXTRA_ID, ZIP64_SIZE_MARKER, crc32, crc32_extend,
-    find_extra, le_u16, le_u32, le_u64, plate_of, violation,
+    find_extra, le_u16, le_u32, le_u64, plate_of, push_plate, violation, written_after_gcode,
 };
 
 /// How much of a local header's extra field is kept, to find the Zip64 record in.
@@ -210,8 +214,12 @@ pub(crate) struct ProjectStream<A> {
     in_total: u64,
     scan: Scan,
     desc: [u8; DESCRIPTOR_MAX],
-    /// Whether the first `Metadata/plate_<N>.gcode` has started: the G-code list is complete.
+    /// Whether the first `Metadata/plate_<N>.gcode` has started in slicer order: the G-code list is complete, and the front's answers count.
     front_ended: bool,
+    /// Whether the G-code list is complete: the front has ended, or a member the slicers write only after the G-code came first.
+    gcode_listed: bool,
+    /// Whether every entry so far carries the slicers' data-descriptor flag, so their member order holds.
+    slicer_order: bool,
     /// Whether the images are settled: the front section's images are all behind us.
     images_settled: bool,
     /// Whether the next entry is the archive's first.
@@ -251,6 +259,8 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             },
             desc: [0; DESCRIPTOR_MAX],
             front_ended: false,
+            gcode_listed: false,
+            slicer_order: true,
             images_settled: false,
             first_entry: true,
             parts: ProjectParts::new(options),
@@ -328,7 +338,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         let slice_info_wanted = options.slice_info || options.sliced_for || options.plate_filaments;
         let slice_info_settled =
             !slice_info_wanted || parts.slice_info.is_some() || !self.needs_slice_info();
-        (!options.gcode_plates || self.front_ended)
+        (!options.gcode_plates || self.gcode_listed)
             && slice_info_settled
             && (!options.bed_types || self.beds_settled())
             && options.images.as_ref().is_none_or(|(plates, kinds)| {
@@ -494,9 +504,14 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     ///
     /// The G-code list is the `.gcode.md5` names before the first `.gcode` (both slicers write
     /// them in one loop before any G-code, `_save_model_to_file`), as `walk_gcode_plates` reads
-    /// it. The first `.gcode` completes the list and settles the images too. The images are also
-    /// settled by the first entry outside the front section: neither in `Metadata/` nor the
-    /// leading `[Content_Types].xml`, as `walk_front` ends it.
+    /// it. The first `.gcode` completes the list, ends the front and settles the images too. A
+    /// member the slicers write only after the G-code ([`written_after_gcode`]) completes the list
+    /// with no G-code, but doesn't end the front: a file with no G-code is unsliced however its
+    /// front reads. Both rely on the slicers' order, so once an entry lacks their data-descriptor
+    /// flag, the list is every checksum and G-code name up to the central directory, and the
+    /// front never ends. The images are also settled by the first entry outside the front
+    /// section: neither in `Metadata/` nor the leading `[Content_Types].xml`, as `walk_front`
+    /// ends it.
     fn classify(&mut self) {
         self.entry.slot = None;
         let first = core::mem::replace(&mut self.first_entry, false);
@@ -515,25 +530,31 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
                 }
             }
         }
-        if self.entry.name_len > NAME_KEEP {
-            return;
-        }
-        let name = seen;
-        if !self.front_ended {
-            if let Some(plate) = plate_of(name, PLATE_GCODE_MD5_SUFFIX) {
-                if let Some(plates) = self.parts.gcode_plates.as_mut() {
-                    plates.push(plate);
+        self.slicer_order &= self.entry.descriptor;
+        let whole = self.entry.name_len <= NAME_KEEP;
+        if !self.gcode_listed {
+            let named = |suffix| if whole { plate_of(seen, suffix) } else { None };
+            let gcode = named(PLATE_GCODE_SUFFIX);
+            if self.slicer_order && (gcode.is_some() || written_after_gcode(seen)) {
+                self.gcode_listed = true;
+                if gcode.is_some() {
+                    self.front_ended = true;
+                    self.images_settled = true;
                 }
-            } else if plate_of(name, PLATE_GCODE_SUFFIX).is_some() {
-                self.front_ended = true;
-                self.images_settled = true;
                 if self.settled() {
                     self.state = State::Done;
                     return;
                 }
+            } else if let Some(plate) = named(PLATE_GCODE_MD5_SUFFIX).or(gcode) {
+                if let Some(plates) = self.parts.gcode_plates.as_mut() {
+                    push_plate(plates, plate);
+                }
             }
         }
-        self.entry.slot = self.slot_for(name);
+        if !whole {
+            return;
+        }
+        self.entry.slot = self.slot_for(seen);
     }
 
     /// The part a member named `name` is, when the read wants it and hasn't got it.

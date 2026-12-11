@@ -367,3 +367,105 @@ fn test_crc32_check_value() {
     assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
     assert_eq!(crc32(b""), 0);
 }
+
+/// Appends one entry the way Python's `zipfile` writes it: flag bit 3 clear, CRC and sizes in the header, stored.
+fn plain_entry(out: &mut Vec<u8>, name: &str, data: &[u8]) {
+    out.extend_from_slice(b"PK\x03\x04");
+    out.extend_from_slice(&20u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&ZIP_METHOD_STORED.to_le_bytes());
+    out.extend_from_slice(&[0; 4]); // time, date
+    out.extend_from_slice(&crc32(data).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(name.as_bytes());
+    out.extend_from_slice(data);
+}
+
+/// Where the local header of the entry named `name` ends, its name included.
+fn name_end(file: &[u8], name: &str) -> usize {
+    file.windows(name.len())
+        .position(|w| w == name.as_bytes())
+        .expect("entry")
+        + name.len()
+}
+
+#[test]
+fn test_gcode_plates_ends_at_a_member_written_after_the_gcode() {
+    // An unsliced project: meshes and settings, then the members after the G-code step.
+    let mut file = two_plate_front();
+    for name in [
+        "3D/3dmodel.model",
+        "3D/_rels/3dmodel.model.rels",
+        "3D/Objects/object_1.model",
+        "Metadata/project_settings.config",
+        "Metadata/model_settings.config",
+        "Metadata/slice_info.config",
+        "Auxiliaries/Model Pictures/photo.jpg",
+    ] {
+        entry(&mut file, name, 8, FAKE_DEFLATE, Desc::Signed, None);
+    }
+    file.extend_from_slice(b"PK\x01\x02");
+    let settings_end = name_end(&file, "Metadata/model_settings.config");
+    assert!(
+        gcode_plates(&file[..settings_end])
+            .expect("walk")
+            .is_empty()
+    );
+    let short = gcode_plates(&file[..settings_end - 1]);
+    assert!(matches!(short, Err(Error::InvalidArgument(_))), "{short:?}");
+}
+
+#[test]
+fn test_written_after_gcode_names_only_the_members_after_the_gcode_step() {
+    for name in [
+        "Metadata/model_settings.config",
+        "Metadata/slice_info.config",
+        "Metadata/filament_sequence.json",
+        "Metadata/cut_information.xml",
+        "Auxiliaries/.thumbnails/thumbnail_3mf.png",
+        "_rels/.rels",
+    ] {
+        assert!(written_after_gcode(name.as_bytes()), "{name}");
+    }
+    for name in [
+        "3D/_rels/3dmodel.model.rels",
+        "3D/3dmodel.model",
+        "Metadata/project_settings.config",
+        "Metadata/plate_1.gcode.md5",
+        "Metadata/plate_1.json",
+        "Metadata/slice_info.config.bak",
+    ] {
+        assert!(!written_after_gcode(name.as_bytes()), "{name}");
+    }
+}
+
+#[test]
+fn test_gcode_plates_of_a_rewritten_file_reads_to_the_central_directory() {
+    // bambuddy's merge_plate_3mfs: plate 1's archive whole, then the other plates' G-code
+    // appended, every entry rewritten by Python's zipfile (flag bit 3 clear).
+    let mut file = Vec::new();
+    for name in [
+        "[Content_Types].xml",
+        "Metadata/plate_1.png",
+        "3D/3dmodel.model",
+        "Metadata/project_settings.config",
+        "Metadata/plate_1.gcode.md5",
+        "Metadata/plate_1.gcode",
+        "Metadata/model_settings.config",
+        "Metadata/slice_info.config",
+        "_rels/.rels",
+        "Metadata/plate_2.gcode",
+        "Metadata/plate_2.gcode.md5",
+        "Metadata/plate_3.gcode",
+    ] {
+        plain_entry(&mut file, name, name.as_bytes());
+    }
+    let cd_at = file.len();
+    file.extend_from_slice(b"PK\x01\x02");
+    assert_eq!(gcode_plates(&file).expect("walk"), [1, 2, 3]);
+    let short = gcode_plates(&file[..cd_at]);
+    assert!(matches!(short, Err(Error::InvalidArgument(_))), "{short:?}");
+}

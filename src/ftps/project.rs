@@ -234,6 +234,51 @@ const PLATE_GCODE_MD5_SUFFIX: &str = ".gcode.md5";
 /// Suffix of a plate's summary member, `Metadata/plate_<N>.json` (filaments, bed type, bounding boxes).
 const PLATE_JSON_SUFFIX: &str = ".json";
 
+/// Members both exporters write only after their G-code step, each from its one write site in `bbs_3mf.cpp`.
+///
+/// `_save_model_to_file` writes the `plate_<N>.gcode.md5` list and the G-code under
+/// `m_save_gcode`, then `_add_model_config_file_to_archive` (always), the cut information, the
+/// slice info, the filament sequence, BambuStudio's assembly members and the relationships file.
+/// `3D/_rels/3dmodel.model.rels` is a different member, written before the G-code.
+const AFTER_GCODE_MEMBERS: [&str; 9] = [
+    "Metadata/model_settings.config",
+    "Metadata/_rels/model_settings.config.rels",
+    "Metadata/cut_information.xml",
+    "Metadata/slice_info.config",
+    "Metadata/filament_sequence.json",
+    "Metadata/assembly_tree.json",
+    "Metadata/assembly_step.json",
+    "Metadata/assembly_model.json",
+    "_rels/.rels",
+];
+/// Directory of a project's attached files, which `_add_auxiliary_dir_to_archive` writes after the G-code.
+const AUXILIARY_PREFIX: &str = "Auxiliaries/";
+
+/// Whether the slicers write a member named `name` only after every plate's G-code.
+///
+/// `name` may be the first bytes of a longer name: the prefix match still holds, and no exact
+/// name is long enough to be confused with a cut one.
+pub(crate) fn written_after_gcode(name: &[u8]) -> bool {
+    name.starts_with(AUXILIARY_PREFIX.as_bytes())
+        || AFTER_GCODE_MEMBERS.iter().any(|m| m.as_bytes() == name)
+}
+
+/// Whether a local header's flags carry the data-descriptor bit both slicers set on every entry.
+///
+/// An entry without it was written by another tool (Python's `zipfile` clears it), and the
+/// slicers' member order is then unproven: bambuddy's `merge_plate_3mfs` appends other plates'
+/// G-code after `_rels/.rels`.
+pub(crate) const fn slicer_written(flags: u16) -> bool {
+    flags & ZIP_FLAG_DATA_DESCRIPTOR != 0
+}
+
+/// Adds `plate` to `plates` unless it is already there.
+pub(crate) fn push_plate(plates: &mut Vec<u32>, plate: u32) {
+    if !plates.contains(&plate) {
+        plates.push(plate);
+    }
+}
+
 /// Returns the plates whose G-code a `.3mf` holds, read from the start of the file, in archive order.
 ///
 /// Both slicers' exporters (`_BBS_3MF_Exporter::_save_model_to_file`) write one
@@ -244,7 +289,12 @@ const PLATE_JSON_SUFFIX: &str = ".json";
 /// only print G-code the file holds, so when this returns exactly one plate, that is the plate
 /// being printed. Several mean the file alone can't say which.
 ///
-/// The walk ends at the first plate's G-code member, or at the central directory.
+/// The walk ends at the first plate's G-code member, at the first member the slicers write only
+/// after the G-code (`Metadata/model_settings.config` in every file: a file with no G-code is
+/// still read past its meshes, which come first), or at the central directory. Those early ends
+/// rely on the slicers' member order, so they apply only while every entry carries the slicers'
+/// data-descriptor flag. A file another tool rewrote is walked to its central directory, its
+/// plates taken from every checksum and G-code name.
 ///
 /// # Errors
 ///
@@ -278,10 +328,12 @@ pub(crate) enum GcodeWalk {
     NeedMore,
 }
 
-/// Walks local headers from offset 0 to the first plate G-code member, collecting the plates of the checksum members before it.
+/// Walks local headers from offset 0 until the G-code plate list is complete, collecting the plates of the checksum members.
 pub(crate) fn walk_gcode_plates(buf: &[u8]) -> Result<GcodeWalk, Error> {
     let mut plates = Vec::new();
     let mut pos = 0;
+    // Whether every entry so far is the slicers', so their member order holds.
+    let mut slicer_order = true;
     loop {
         let Some(sig) = buf.get(pos..pos + 4) else {
             return Ok(GcodeWalk::NeedMore);
@@ -297,11 +349,13 @@ pub(crate) fn walk_gcode_plates(buf: &[u8]) -> Result<GcodeWalk, Error> {
         let Some(entry) = LocalHeader::parse(buf, pos)? else {
             return Ok(GcodeWalk::NeedMore);
         };
-        if plate_of(entry.name, PLATE_GCODE_SUFFIX).is_some() {
+        slicer_order &= slicer_written(entry.flags);
+        let gcode = plate_of(entry.name, PLATE_GCODE_SUFFIX);
+        if slicer_order && (gcode.is_some() || written_after_gcode(entry.name)) {
             return Ok(GcodeWalk::Done(plates));
         }
-        if let Some(plate) = plate_of(entry.name, PLATE_GCODE_MD5_SUFFIX) {
-            plates.push(plate);
+        if let Some(plate) = plate_of(entry.name, PLATE_GCODE_MD5_SUFFIX).or(gcode) {
+            push_plate(&mut plates, plate);
         }
         let Some((_, next)) = entry.find_end(buf)? else {
             return Ok(GcodeWalk::NeedMore);
