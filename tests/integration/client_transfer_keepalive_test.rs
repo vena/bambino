@@ -21,7 +21,7 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use bambino::client::{DummyTimer, FileKind, ModelCheck, PrinterClient, StorageKind};
+use bambino::client::{DummyTimer, FileKind, FolderEntry, ModelCheck, PrinterClient, StorageKind};
 use bambino::error::Error;
 use bambino::io::{TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
@@ -266,7 +266,6 @@ async fn test_ftps_download_pings_and_buffers_telemetry_for_later_polls() {
     let body = vec![7u8; 20_000];
     let server = ftps
         .session(vec![
-            Step::List("/cache".into(), Vec::new()),
             Step::List(
                 "/".into(),
                 b"-rw-r--r--    1 1000     1000        20000 Jun 17  2025 job.gcode.3mf\r\n"
@@ -276,8 +275,15 @@ async fn test_ftps_download_pings_and_buffers_telemetry_for_later_polls() {
             Step::expect("SIZE /job.gcode.3mf", "213 20000"),
         ])
         .await;
-    let listing = client.list_files(FileKind::Model).await.expect("listing");
-    let file = listing.files.first().expect("one file");
+    let listing = client.list_folder("/").await.expect("listing");
+    let file = listing
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            FolderEntry::File(file) => Some(file),
+            _ => None,
+        })
+        .expect("one file");
 
     let mut got = Vec::new();
     let size = client
@@ -457,8 +463,18 @@ async fn test_tunnel_download_pings_and_buffers_telemetry_for_later_polls() {
     .with_file_tunnel(DummyTlsConnector, tunnel);
     // Dials the session without `connect_mqtt()`, whose version request waits out its timeout.
     client.request_pushall().await.expect("mqtt");
-    let listing = client.list_files(FileKind::Model).await.expect("listing");
-    let file = listing.files.first().expect("one file");
+    let files = client
+        .tunnel_list_files(FileKind::Model, StorageKind::External)
+        .await
+        .expect("listing");
+    let file = files.first().expect("one file");
+    // Internal storage's `17` is the script's second reply.
+    assert!(
+        client
+            .tunnel_list_files(FileKind::Model, StorageKind::Internal)
+            .await
+            .is_err()
+    );
 
     let mut got = Vec::new();
     let size = client

@@ -5,7 +5,8 @@
 //! pushes naming the file in `gcode_file` and never carrying `plate_idx`.
 
 use bambino::client::{
-    CommandOutcome, DummyTimer, FileKind, FileTime, JobPlate, PlateSource, PrinterFile, StorageKind,
+    CommandOutcome, DummyTimer, FileTime, FolderEntry, JobPlate, PlateSource, PrinterFile,
+    StorageKind,
 };
 use bambino::ftps::{FtpTimestamp, FtpsClient, TlsVersionCheck};
 use bambino::io::TokioIo;
@@ -465,7 +466,6 @@ async fn read_listed(
     plate: Option<u32>,
 ) -> (Option<u32>, bool, [Option<Vec<u8>>; 3]) {
     let (ftps, server) = ftps_session(vec![
-        Step::List("/cache".into(), Vec::new()),
         Step::List(
             "/".into(),
             b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
@@ -474,11 +474,17 @@ async fn read_listed(
     ])
     .await;
     let mut client = client_after(frames).await.with_attached_ftps(ftps);
-    let files = client
-        .list_files(FileKind::Model)
+    let files: Vec<_> = client
+        .list_folder("/")
         .await
         .expect("list")
-        .files;
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            FolderEntry::File(file) => Some(file),
+            _ => None,
+        })
+        .collect();
     let [listed] = files.as_slice() else {
         panic!("expected one file, got {files:?}");
     };
@@ -511,7 +517,6 @@ enum Ask {
 /// `read_plate_images`' plate and the first image's presence.
 async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option<u32>, bool) {
     let (ftps, server) = ftps_session(vec![
-        Step::List("/cache".into(), Vec::new()),
         Step::List(
             "/".into(),
             b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
@@ -520,11 +525,17 @@ async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option
     ])
     .await;
     let mut client = client_after(Vec::new()).await.with_attached_ftps(ftps);
-    let files = client
-        .list_files(FileKind::Model)
+    let files: Vec<_> = client
+        .list_folder("/")
         .await
         .expect("list")
-        .files;
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            FolderEntry::File(file) => Some(file),
+            _ => None,
+        })
+        .collect();
     let [listed] = files.as_slice() else {
         panic!("expected one file, got {files:?}");
     };

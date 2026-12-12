@@ -441,24 +441,24 @@ where
                 found.push(file);
             }
         };
-        match only {
-            None => {
-                self.tunnel_list_each(FileKind::Model, &mut collect).await?;
-            }
-            Some(storage) => {
-                match self
-                    .tunnel_list_files_each(FileKind::Model, storage, &mut collect)
-                    .await
-                {
-                    Ok(()) => {}
-                    Err(Error::TunnelReply {
-                        result: TUNNEL_STORAGE_UNAVAILABLE,
-                        ..
-                    }) => {
-                        log::debug!("job_file: {storage:?} storage is unavailable (17)");
-                    }
-                    Err(e) => return Err(e),
+        let both = [StorageKind::External, StorageKind::Internal];
+        let storages = match &only {
+            None => &both[..],
+            Some(storage) => core::slice::from_ref(storage),
+        };
+        for &storage in storages {
+            match self
+                .tunnel_list_files_each(FileKind::Model, storage, &mut collect)
+                .await
+            {
+                Ok(()) => {}
+                Err(Error::TunnelReply {
+                    result: TUNNEL_STORAGE_UNAVAILABLE,
+                    ..
+                }) => {
+                    log::debug!("job_file: {storage:?} storage is unavailable (17)");
                 }
+                Err(e) => return Err(e),
             }
         }
         let mut found = found.into_iter();

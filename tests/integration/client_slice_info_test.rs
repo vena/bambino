@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
-use bambino::client::{DummyTimer, FileKind, PrinterClient};
+use bambino::client::{DummyTimer, FolderEntry, PrinterClient};
 use bambino::error::Error;
 use bambino::ftps::project::{ImageKind, ImageKinds, PlateSelection, ProjectReadOptions};
 use bambino::io::TokioIo;
@@ -144,7 +144,6 @@ fn listing_line(size: usize) -> Vec<u8> {
 /// Steps that list `job.3mf` (`/cache`, then the root), then `RETR` it and stop reading.
 fn list_then_stopped_retr(file: &[u8]) -> Vec<Step> {
     vec![
-        Step::List("/cache".into(), Vec::new()),
         Step::List("/".into(), listing_line(file.len())),
         Step::RetrStopped("/job.3mf".into(), file.to_vec()),
     ]
@@ -165,12 +164,15 @@ macro_rules! p1s_client {
 macro_rules! listed_file {
     ($client:expr) => {
         $client
-            .list_files(FileKind::Model)
+            .list_folder("/")
             .await
             .expect("listing")
-            .files
+            .entries
             .into_iter()
-            .next()
+            .find_map(|entry| match entry {
+                FolderEntry::File(file) => Some(file),
+                _ => None,
+            })
             .expect("one file")
     };
 }
@@ -220,20 +222,9 @@ async fn test_read_slice_info_streams_the_member_and_the_client_reconnects() {
     // The early stop ended the session (#629); the next FTPS call dials a new one.
     assert!(!client.is_ftps_connected());
     let third = ftps
-        .session(vec![
-            Step::List("/cache".into(), Vec::new()),
-            Step::List("/".into(), listing_line(file.len())),
-        ])
+        .session(vec![Step::List("/".into(), listing_line(file.len()))])
         .await;
-    assert_eq!(
-        client
-            .list_files(FileKind::Model)
-            .await
-            .unwrap()
-            .files
-            .len(),
-        1
-    );
+    assert_eq!(client.list_folder("/").await.unwrap().entries.len(), 1);
     third.await.expect("third session");
 }
 
@@ -285,7 +276,6 @@ async fn test_read_slice_info_of_a_file_without_the_member_keeps_the_session() {
     let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
     let session = ftps
         .session(vec![
-            Step::List("/cache".into(), Vec::new()),
             Step::List("/".into(), listing_line(file.len())),
             Step::Retr("/job.3mf".into(), file.clone()),
             Step::expect("SIZE /job.3mf", &format!("213 {}", file.len())),
@@ -515,7 +505,6 @@ async fn dialog_session(ftps: &FtpsSide, file: &[u8]) -> (JoinHandle<()>, Arc<At
     let written = Arc::new(AtomicUsize::new(0));
     let session = ftps
         .session(vec![
-            Step::List("/cache".into(), Vec::new()),
             Step::List("/".into(), listing_line(file.len())),
             Step::RetrCounted("/job.3mf".into(), file.to_vec(), written.clone()),
         ])
@@ -656,7 +645,6 @@ async fn test_read_print_dialog_without_the_bed_members_has_no_bed_type() {
     // runs to the end of the file, which keeps the session.
     let session = ftps
         .session(vec![
-            Step::List("/cache".into(), Vec::new()),
             Step::List("/".into(), listing_line(dialog.bytes.len())),
             Step::Retr("/job.3mf".into(), dialog.bytes.clone()),
             Step::expect("SIZE /job.3mf", &format!("213 {}", dialog.bytes.len())),
@@ -825,11 +813,19 @@ async fn test_start_print_for_file_prints_the_cache_file_not_the_root_file_of_th
             Step::RetrStopped("/cache/x.3mf".into(), file.clone()),
         ])
         .await;
-    let listing = client.list_files(FileKind::Model).await.expect("listing");
-    let paths: Vec<&str> = listing.files.iter().map(|f| f.path()).collect();
+    // The old flat listing merged `/cache` and the root; list each and keep the paths apart.
+    let mut files = Vec::new();
+    for dir in ["/cache", "/"] {
+        let listing = client.list_folder(dir).await.expect("listing");
+        files.extend(listing.entries.into_iter().filter_map(|entry| match entry {
+            FolderEntry::File(file) => Some(file),
+            _ => None,
+        }));
+    }
+    let paths: Vec<&str> = files.iter().map(|f| f.path()).collect();
     assert_eq!(paths, ["/cache/x.3mf", "/x.3mf"]);
 
-    let config = PrintJobConfig::for_file(&listing.files[0], "Metadata/plate_1.gcode")
+    let config = PrintJobConfig::for_file(&files[0], "Metadata/plate_1.gcode")
         .expect("for_file")
         .external_spool();
     client.start_print(&config).await.expect("start_print");

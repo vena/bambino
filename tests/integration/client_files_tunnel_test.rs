@@ -1,6 +1,6 @@
 //! # File operations routed through the port-6000 tunnel
 //!
-//! `list_files`, `download_file`, `delete_file`, `read_thumbnail`, `read_plate_images`,
+//! `tunnel_list_files`, `download_file`, `delete_file`, `read_thumbnail`, `read_plate_images`,
 //! `read_gcode_plates`, `job_file`, `upload_file(Internal)` and `upload_storages` against a scripted tunnel server on
 //! an in-memory duplex. **Synthetic frames:** no printer has been run against these routes
 //! (#637), so the tests check bambino's side: the request JSON it sends and what it makes of the
@@ -170,6 +170,28 @@ fn storage_of(request: &Value) -> Option<&str> {
     request["req"].get("storage").and_then(Value::as_str)
 }
 
+/// Lists `$kind` on external storage, then expects internal storage's `17`, and returns the external files.
+///
+/// The mock script for the call holds two `LIST_INFO` replies: the files, then `Step::unavailable()`.
+macro_rules! list_card_then_unavailable_internal {
+    ($printer:expr, $kind:expr) => {{
+        let files = $printer
+            .tunnel_list_files($kind, StorageKind::External)
+            .await
+            .expect("listing");
+        assert!(matches!(
+            $printer
+                .tunnel_list_files($kind, StorageKind::Internal)
+                .await,
+            Err(Error::TunnelReply {
+                result: STORAGE_UNAVAILABLE,
+                ..
+            })
+        ));
+        files
+    }};
+}
+
 #[tokio::test]
 async fn test_tunnel_listing_covers_both_storages_and_never_touches_ftps() {
     let (factory, server) = serve(vec![
@@ -186,14 +208,17 @@ async fn test_tunnel_listing_covers_both_storages_and_never_touches_ftps() {
     // `NotConfigured`.
     let mut printer = p2s!(factory).with_printer_clock_probe(true);
 
-    let listing = printer
-        .list_files(FileKind::Model)
+    let external_files = printer
+        .tunnel_list_files(FileKind::Model, StorageKind::External)
         .await
-        .expect("tunnel listing");
+        .expect("external listing");
+    let internal_files = printer
+        .tunnel_list_files(FileKind::Model, StorageKind::Internal)
+        .await
+        .expect("internal listing");
 
-    assert!(listing.unavailable.is_empty());
-    let [external, internal] = listing.files.as_slice() else {
-        panic!("expected two files, got {:?}", listing.files);
+    let ([external], [internal]) = (external_files.as_slice(), internal_files.as_slice()) else {
+        panic!("expected one file per storage, got {external_files:?} and {internal_files:?}");
     };
     assert_eq!(external.name, "a.3mf");
     assert_eq!(external.path(), "/media/usb0/a.3mf");
@@ -229,8 +254,13 @@ async fn test_tunnel_listing_sends_the_label_for_each_kind() {
     let mut printer = p2s!(factory);
 
     for kind in [FileKind::Timelapse, FileKind::Video] {
-        let listing = printer.list_files(kind).await.expect("tunnel listing");
-        assert!(listing.files.is_empty() && listing.unavailable.is_empty());
+        for storage in [StorageKind::External, StorageKind::Internal] {
+            let files = printer
+                .tunnel_list_files(kind, storage)
+                .await
+                .expect("tunnel listing");
+            assert!(files.is_empty());
+        }
     }
 
     let seen = requests(server).await;
@@ -252,92 +282,54 @@ async fn test_tunnel_listing_sends_the_label_for_each_kind() {
 
 #[tokio::test]
 async fn test_tunnel_listing_reports_an_unavailable_storage_and_lists_the_other() {
-    let cases: [(Step, Step, &[StorageKind], &[&str]); 3] = [
+    // Each storage is its own call: a `17` is that call's error and the other still lists.
+    let cases: [(Step, Step, Option<&str>, Option<&str>); 3] = [
         (
             Step::listing(&format!("[{}]", entry("a.3mf", "/media/usb0/a.3mf", 5, 1))),
             Step::unavailable(),
-            &[StorageKind::Internal],
-            &["a.3mf"],
+            Some("a.3mf"),
+            None,
         ),
         (
             Step::unavailable(),
             Step::listing(&format!("[{}]", entry("b.3mf", "/userdata/b.3mf", 5, 1))),
-            &[StorageKind::External],
-            &["b.3mf"],
+            None,
+            Some("b.3mf"),
         ),
-        (
-            Step::unavailable(),
-            Step::unavailable(),
-            &[StorageKind::External, StorageKind::Internal],
-            &[],
-        ),
+        (Step::unavailable(), Step::unavailable(), None, None),
     ];
-    for (external, internal, unavailable, names) in cases {
+    for (external, internal, external_name, internal_name) in cases {
         let (factory, server) = serve(vec![external, internal]);
         let mut printer = p2s!(factory);
 
-        let listing = printer
-            .list_files(FileKind::Model)
-            .await
-            .expect("17 is reported, not an error");
-
-        assert_eq!(listing.unavailable, unavailable);
-        let listed: Vec<_> = listing.files.iter().map(|f| f.name.as_str()).collect();
-        assert_eq!(listed, names);
-        assert_eq!(
-            requests(server).await.len(),
-            2,
-            "the other storage is asked"
-        );
-        assert!(
-            printer.is_file_tunnel_connected(),
-            "17 leaves the session working"
-        );
+        for (storage, name) in [
+            (StorageKind::External, external_name),
+            (StorageKind::Internal, internal_name),
+        ] {
+            match (
+                printer.tunnel_list_files(FileKind::Model, storage).await,
+                name,
+            ) {
+                (Ok(files), Some(name)) => {
+                    let listed: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+                    assert_eq!(listed, [name]);
+                }
+                (
+                    Err(Error::TunnelReply {
+                        result: STORAGE_UNAVAILABLE,
+                        ..
+                    }),
+                    None,
+                ) => {}
+                (other, name) => panic!("{storage:?}: expected {name:?}, got {other:?}"),
+            }
+            assert!(
+                printer.is_file_tunnel_connected(),
+                "17 leaves the session working"
+            );
+        }
+        assert_eq!(requests(server).await.len(), 2, "each storage is asked");
     }
-}
-
-#[tokio::test]
-async fn test_failed_tunnel_connect_lists_over_ftps() {
-    let ftps_factory = MockDataStreamFactory::empty();
-    let container = ftps_factory.active_stream.clone();
-    let (client_control, server_control) = tokio::io::duplex(8192);
-    *container.lock().await = Some(bambino::io::TokioIo::new(client_control));
-    let ftps = tokio::spawn(mock_ftps::run_script(
-        server_control,
-        container.clone(),
-        vec![
-            FtpStep::List("/cache".into(), Vec::new()),
-            FtpStep::List(
-                "/".into(),
-                b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
-            ),
-        ],
-    ));
-    // An empty factory refuses the dial, as a printer that ignores the tunnel's login does.
-    let tunnel_factory = MockDataStreamFactory::empty();
-    let dialed = tunnel_factory.dialed.clone();
-    // The mock FTPS stream can't report a negotiated TLS version.
-    let mut printer = p2s!(tunnel_factory)
-        .with_ftps(DummyTlsConnector, ftps_factory, DummyTimer)
-        .with_ftps_allow_unverified_tls_1_2(true);
-
-    let listing = printer
-        .list_files(FileKind::Model)
-        .await
-        .expect("FTPS listing");
-
-    let [file] = listing.files.as_slice() else {
-        panic!("expected one file, got {:?}", listing.files);
-    };
-    assert_eq!(file.path(), "/other.3mf");
-    assert_eq!(file.storage, StorageKind::External);
-    assert!(
-        listing.unavailable.is_empty(),
-        "FTPS never reports unavailable"
-    );
-    assert!(!printer.is_file_tunnel_connected());
-    assert_eq!(dialed.lock().await.len(), 1, "the tunnel was dialed once");
-    ftps.await.expect("FTPS mock panicked");
 }
 
 #[tokio::test]
@@ -359,9 +351,9 @@ async fn test_tunnel_download_and_delete_address_the_listed_path() {
         Step::json(r#"{"cmdtype":3,"result":10,"sequence":@SEQ@}"#),
     ]);
     let mut printer = p2s!(factory);
-    let listing = printer.list_files(FileKind::Model).await.expect("listing");
-    let [file] = listing.files.as_slice() else {
-        panic!("expected one file, got {:?}", listing.files);
+    let files = list_card_then_unavailable_internal!(printer, FileKind::Model);
+    let [file] = files.as_slice() else {
+        panic!("expected one file, got {files:?}");
     };
 
     let mut got = Vec::new();
@@ -400,12 +392,9 @@ async fn test_tunnel_thumbnail_reads_the_thumbnail_member() {
         Step::member(b""),
     ]);
     let mut printer = p2s!(factory);
-    let listing = printer
-        .list_files(FileKind::Timelapse)
-        .await
-        .expect("listing");
-    let [file] = listing.files.as_slice() else {
-        panic!("expected one file, got {:?}", listing.files);
+    let files = list_card_then_unavailable_internal!(printer, FileKind::Timelapse);
+    let [file] = files.as_slice() else {
+        panic!("expected one file, got {files:?}");
     };
 
     let mut got = Vec::new();
@@ -463,8 +452,8 @@ macro_rules! listed_job {
         steps.extend($steps);
         let (factory, $server) = serve(steps);
         let mut $printer = p2s!(factory);
-        let listing = $printer.list_files(FileKind::Model).await.expect("listing");
-        let $file = listing.files.into_iter().next().expect("one file");
+        let files = list_card_then_unavailable_internal!($printer, FileKind::Model);
+        let $file = files.into_iter().next().expect("one file");
     };
 }
 

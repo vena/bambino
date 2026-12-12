@@ -710,7 +710,7 @@ where
     /// clocks can be years apart; see [`CurrentDateTime`] for how to recover the printer's and what
     /// passing host time instead costs. Entries whose year came from `now` are flagged with
     /// [`FtpFile::year_is_inferred`]. To have the reference handled for you, list through
-    /// [`PrinterClient::list_files`](crate::client::PrinterClient::list_files), which can read the
+    /// [`PrinterClient::list_folder`](crate::client::PrinterClient::list_folder), which can read the
     /// printer's clock itself
     /// ([`with_printer_clock_probe`](crate::client::PrinterClient::with_printer_clock_probe)).
     ///

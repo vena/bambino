@@ -14,14 +14,15 @@ use bambino::Error;
 use bambino::PrinterModel;
 use bambino::ams::{AmsMappingResult, MaterialSource};
 use bambino::client::{
-    CommandOutcome, FileKind, FileTime, ModelCheck, PrintStatus, PrinterClient, PrinterFile,
-    StorageKind, UploadSource,
+    CommandOutcome, FileKind, FileTime, FolderEntry, ModelCheck, PrintStatus, PrinterClient,
+    PrinterFile, StorageKind, UploadSource,
 };
 use bambino::ftps::CurrentDateTime;
 use bambino::ftps::project::{
     ImageKinds, PlateFilament, PlateSelection, ProjectReadOptions, front_members,
     pick_image_member, plate_image_member, read_plate_filaments, read_sliced_for,
 };
+use bambino::io::TlsVersions;
 use bambino::io::TokioIo;
 use bambino::io::tokio::TokioTlsConnector;
 use bambino::io::tokio::{TokioRawStreamFactory, TokioTimer};
@@ -38,6 +39,8 @@ const BYTES_PER_MIB: u64 = 1024 * BYTES_PER_KIB;
 const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
 /// The buffer `catalog model dialog` reads into: room for every member of a file with many plates.
 const DIALOG_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// The file tunnel `result` for a storage that isn't there (`STORAGE_UNAVAILABLE`).
+const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
 
 #[derive(Subcommand, Debug)]
 pub enum FilesAction {
@@ -137,19 +140,35 @@ pub enum FilesAction {
     /// Query available MicroSD card capacity
     #[command(override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] space")]
     Space,
-    /// List, download or delete print files or timelapses by kind, through PrinterClient::list_files
+    /// List, download or delete print files, either one card folder over FTPS or one storage through the file tunnel
     ///
-    /// Without get, thumb or rm, lists the files of KIND, by path. get, thumb and rm take a name
-    /// or, where a name is in both /cache and the root, a path. --probe-clock reads the
-    /// printer's clock first (an upload, MDTM and delete of /bambino_clock_probe.txt), so a year
-    /// the listing leaves out is rebuilt against the printer's clock rather than the host's.
+    /// With no --tunnel, lists the one card folder FOLDER (default /) with
+    /// PrinterClient::list_folder, folders included (marked with a trailing / and DIR). With
+    /// --tunnel STORAGE --kind KIND, lists one storage's files of one kind with
+    /// PrinterClient::tunnel_list_files; that listing is flat, and a storage the printer reports
+    /// unavailable lists nothing. A printer without the file tunnel refuses --tunnel.
+    ///
+    /// get, thumb, rm and dialog work on a file of the listing, named by its path or by a name
+    /// that only one file has; a folder can't be their target. --probe-clock (folder listing
+    /// only) reads the printer's clock first (an upload, MDTM and delete of
+    /// /bambino_clock_probe.txt), so a year the listing leaves out is rebuilt against the
+    /// printer's clock rather than the host's. The file tunnel is configured for this command,
+    /// so a tunnel printer's folder listing also takes its times from the tunnel where it can.
     #[command(
-        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> [--probe-clock]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> get <NAME> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog <KIND> rm <NAME>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog timelapse thumb <NAME> <LOCAL_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog model dialog <NAME> [--out-dir <DIR>]"
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER] [--probe-clock]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog --tunnel <STORAGE> --kind <KIND>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER | --tunnel <STORAGE> --kind <KIND>] get <NAME> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER | --tunnel <STORAGE> --kind <KIND>] rm <NAME>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER | --tunnel <STORAGE> --kind <KIND>] thumb <NAME> <LOCAL_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER | --tunnel <STORAGE> --kind <KIND>] dialog <NAME> [--out-dir <DIR>]"
     )]
     Catalog {
-        kind: CatalogKind,
-        /// Read the printer's clock before listing (with_printer_clock_probe)
-        #[arg(long)]
+        /// The card folder to list over FTPS, default /
+        #[arg(value_name = "FOLDER", conflicts_with_all = ["tunnel", "kind"])]
+        folder: Option<String>,
+        /// List one storage through the file tunnel instead of a card folder
+        #[arg(long, value_name = "STORAGE", requires = "kind")]
+        tunnel: Option<CatalogStorage>,
+        /// With --tunnel, which files to list
+        #[arg(long, value_name = "KIND", requires = "tunnel")]
+        kind: Option<CatalogKind>,
+        /// Read the printer's clock before listing a folder (with_printer_clock_probe)
+        #[arg(long, conflicts_with = "tunnel")]
         probe_clock: bool,
         #[command(subcommand)]
         op: Option<CatalogOp>,
@@ -208,15 +227,33 @@ pub enum FilesAction {
     },
 }
 
-/// Which files `catalog` works on.
+/// Which files `catalog --tunnel` lists.
 #[derive(Clone, Copy, ValueEnum, Debug)]
 pub enum CatalogKind {
     /// Print files (.3mf)
     Model,
     /// Timelapse videos
     Timelapse,
-    /// Recorded videos (none over FTPS)
+    /// Recorded videos
     Video,
+}
+
+/// Which storage `catalog --tunnel` lists.
+#[derive(Clone, Copy, ValueEnum, Debug)]
+pub enum CatalogStorage {
+    /// The removable card or USB stick
+    External,
+    /// The printer's internal storage
+    Internal,
+}
+
+impl From<CatalogStorage> for StorageKind {
+    fn from(storage: CatalogStorage) -> Self {
+        match storage {
+            CatalogStorage::External => StorageKind::External,
+            CatalogStorage::Internal => StorageKind::Internal,
+        }
+    }
 }
 
 impl From<CatalogKind> for FileKind {
@@ -227,6 +264,14 @@ impl From<CatalogKind> for FileKind {
             CatalogKind::Video => FileKind::Video,
         }
     }
+}
+
+/// What `catalog` lists.
+enum CatalogSource {
+    /// One card folder over FTPS.
+    Folder(String),
+    /// One storage's files of one kind through the file tunnel.
+    Tunnel(StorageKind, FileKind),
 }
 
 /// What `catalog` does with one listed file.
@@ -281,6 +326,21 @@ type FtpsPrinter = PrinterClient<
     TokioTlsConnector,
     TokioRawStreamFactory,
     TokioTimer,
+>;
+
+/// `PrinterClient` as `catalog` configures it: [`FtpsPrinter`] plus the file tunnel.
+type CatalogPrinter = PrinterClient<
+    TokioIo<::tokio::net::TcpStream>,
+    TokioTlsConnector,
+    TokioRawStreamFactory,
+    TokioTimer,
+    TokioIo<::tokio::net::TcpStream>,
+    TokioTlsConnector,
+    TokioRawStreamFactory,
+    TokioTimer,
+    TokioIo<::tokio::net::TcpStream>,
+    TokioTlsConnector,
+    TokioRawStreamFactory,
 >;
 
 /// Writes a download to `<LOCAL_PATH>.part` as it arrives, stopping at `--stop-after` if given.
@@ -458,13 +518,24 @@ pub async fn run(
 
     let action = match action {
         FilesAction::Catalog {
+            folder,
+            tunnel,
             kind,
             probe_clock,
             op,
         } => {
-            let mut printer = printer.with_printer_clock_probe(probe_clock);
-            let result = run_catalog(&mut printer, kind.into(), op).await;
+            let source = match (tunnel, kind) {
+                (Some(storage), Some(kind)) => CatalogSource::Tunnel(storage.into(), kind.into()),
+                // clap's `requires` makes the two come together.
+                _ => CatalogSource::Folder(folder.unwrap_or_else(|| String::from("/"))),
+            };
+            let tunnel_tls = build_cli_tls_connector(TlsVersions::Default)?;
+            let mut printer = printer
+                .with_file_tunnel(tunnel_tls, TokioRawStreamFactory)
+                .with_printer_clock_probe(probe_clock);
+            let result = run_catalog(&mut printer, source, op).await;
             printer.disconnect_ftps().await;
+            printer.disconnect_file_tunnel().await;
             return result;
         }
         other => other,
@@ -697,20 +768,76 @@ pub async fn run(
     result
 }
 
-/// Lists files of `kind` through `PrinterClient::list_files`, then downloads or deletes one by name if `op` says to.
+/// One line of a `catalog` listing.
+struct CatalogRow {
+    /// A file's size, or `DIR` for a folder.
+    size: String,
+    modified: FileTime,
+    storage: String,
+    /// A file's path, or a folder's path with a trailing `/`.
+    path: String,
+}
+
+impl CatalogRow {
+    fn file(file: &PrinterFile) -> Self {
+        Self {
+            size: format_size(file.size),
+            modified: file.modified,
+            storage: format!("{:?}", file.storage),
+            path: file.path().to_string(),
+        }
+    }
+}
+
+/// Lists one card folder or one tunnel storage, then downloads or deletes one listed file by name if `op` says to.
 async fn run_catalog(
-    printer: &mut FtpsPrinter,
-    kind: FileKind,
+    printer: &mut CatalogPrinter,
+    source: CatalogSource,
     op: Option<CatalogOp>,
 ) -> Result<(), CliError> {
     let started = Instant::now();
-    let listing = printer.list_files(kind).await?;
-    print_transfer_time("list_files", started);
-    for storage in &listing.unavailable {
-        println!("{storage:?} storage is unavailable (no card or stick, or none reachable).");
-    }
-    let files = listing.files;
-    // A path names one file; a name may name one in /cache and one at the root.
+    let mut rows = Vec::new();
+    let mut files = Vec::new();
+    let label = match &source {
+        CatalogSource::Folder(path) => {
+            let listing = printer.list_folder(path).await?;
+            print_transfer_time("list_folder", started);
+            for entry in listing.entries {
+                match entry {
+                    FolderEntry::Folder(folder) => rows.push(CatalogRow {
+                        size: String::from("DIR"),
+                        modified: folder.modified,
+                        storage: format!("{:?}", StorageKind::External),
+                        path: format!("{}/", folder.path.trim_end_matches('/')),
+                    }),
+                    FolderEntry::File(file) => {
+                        rows.push(CatalogRow::file(&file));
+                        files.push(file);
+                    }
+                    _ => {}
+                }
+            }
+            format!("folder '{path}'")
+        }
+        CatalogSource::Tunnel(storage, kind) => {
+            match printer.tunnel_list_files(*kind, *storage).await {
+                Ok(listed) => {
+                    print_transfer_time("tunnel_list_files", started);
+                    rows.extend(listed.iter().map(CatalogRow::file));
+                    files = listed;
+                }
+                Err(Error::TunnelReply {
+                    result: TUNNEL_STORAGE_UNAVAILABLE,
+                    ..
+                }) => println!(
+                    "{storage:?} storage is unavailable (no card or stick, or none reachable)."
+                ),
+                Err(e) => return Err(e.into()),
+            }
+            format!("{storage:?} storage's {kind:?} files")
+        }
+    };
+    // A path names one file; a name may name files in more than one folder.
     let find = |name: &str| -> Result<&PrinterFile, CliError> {
         if let Some(file) = files.iter().find(|f| f.path() == name) {
             return Ok(file);
@@ -719,16 +846,16 @@ async fn run_catalog(
         match (named.next(), named.next()) {
             (Some(file), None) => Ok(file),
             (Some(_), Some(_)) => Err(CliError::InvalidArgs(format!(
-                "more than one {kind:?} file is named '{name}'; pass its path instead"
+                "more than one file in {label} is named '{name}'; pass its path instead"
             ))),
             (None, _) => Err(CliError::InvalidArgs(format!(
-                "no {kind:?} file named '{name}'"
+                "no file named '{name}' in {label}"
             ))),
         }
     };
     match op {
-        None if files.is_empty() => println!("No {kind:?} files."),
-        None => print_catalog_table(&files),
+        None if rows.is_empty() => println!("Nothing in {label}."),
+        None => print_catalog_table(&rows),
         Some(CatalogOp::Get {
             name,
             local_path,
@@ -820,11 +947,11 @@ fn print_dialog(
 }
 
 /// Prints a `catalog` listing; a rebuilt year is marked `*`, a missing one `????`.
-fn print_catalog_table(files: &[PrinterFile]) {
+fn print_catalog_table(rows: &[CatalogRow]) {
     let mut table = crate::table::Table::new(vec!["Size", "Modified", "Storage", "Path"]);
     let mut any_inferred = false;
-    for file in files {
-        let modified = match file.modified {
+    for row in rows {
+        let modified = match row.modified {
             FileTime::Calendar { at, year_inferred } => {
                 any_inferred |= year_inferred;
                 format!(
@@ -846,13 +973,7 @@ fn print_catalog_table(files: &[PrinterFile]) {
             FileTime::Unix(secs) => format!("unix {secs}"),
             _ => String::from("-"),
         };
-        let storage = format!("{:?}", file.storage);
-        table.add_row(vec![
-            &format_size(file.size),
-            &modified,
-            &storage,
-            file.path(),
-        ]);
+        table.add_row(vec![&row.size, &modified, &row.storage, &row.path]);
     }
     table.print();
     if any_inferred {

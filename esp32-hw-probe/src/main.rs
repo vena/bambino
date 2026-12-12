@@ -36,7 +36,7 @@
 //!
 //! 1. MQTT connect and `request_pushall()`, then telemetry until quiet. Refuses unless
 //!    `gcode_state` is IDLE, FINISH or FAILED.
-//! 2. `list_files(Model)`; stops if `PROBE_FTPS_PATH` isn't listed.
+//! 2. `list_folder` of `PROBE_FTPS_PATH`'s folder; stops if the file isn't listed.
 //! 3. `read_print_dialog`: the file must have exactly one G-code plate, and its sliced-for id must
 //!    pass `accepts_sliced_for` for this printer (the #657 check `start_print` makes; this probe
 //!    publishes raw, so it makes the check itself). The plate's filaments are mapped to the loaded
@@ -81,7 +81,7 @@
 use core::time::Duration;
 use std::time::Instant;
 
-use bambino::client::{FileKind, PrinterClient, PrinterFile, TelemetryEvent};
+use bambino::client::{FolderEntry, PrinterClient, PrinterFile, TelemetryEvent};
 use bambino::io::esp_idf::{
     EspIdfRawStreamFactory, EspIdfTcpStream, EspIdfTimer, EspIdfTlsConnector,
 };
@@ -469,11 +469,23 @@ async fn run(
     }
 
     // 2. The file's row.
+    // `path` is absolute with no trailing slash (checked in `main`), so its folder is
+    // everything before the last `/`, or the root when that is empty.
+    let folder = match path.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((folder, _)) => folder,
+    };
     let listing = printer
-        .list_files(FileKind::Model)
+        .list_folder(folder)
         .await
-        .map_err(|e| format!("list_files failed: {e:?}"))?;
-    let row: Option<PrinterFile> = listing.files.iter().find(|f| f.path() == path).cloned();
+        .map_err(|e| format!("list_folder failed: {e:?}"))?;
+    let row: Option<PrinterFile> = listing
+        .entries
+        .iter()
+        .find_map(|entry| match entry {
+            FolderEntry::File(f) if f.path() == path => Some(f.clone()),
+            _ => None,
+        });
     drop(listing);
     let Some(row) = row else {
         return Err(String::from(

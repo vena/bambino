@@ -61,8 +61,8 @@ pub use connect::ConnectAllOutcome;
 pub use drying::DryingCycle;
 pub use dummy::{DummyFactory, DummyRawIo, DummyTimer, DummyTls, PreConnected};
 pub use files::{
-    FileListing, FileTime, FolderEntry, FolderListing, FtpsFolder, ModelCheck, PlateImages,
-    PrinterClockReading, PrinterFile, StorageKind, UploadStorages,
+    FileTime, FolderEntry, FolderListing, FtpsFolder, ModelCheck, PlateImages, PrinterClockReading,
+    PrinterFile, StorageKind, UploadStorages,
 };
 pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;
@@ -214,7 +214,7 @@ pub(crate) struct ClientCore {
     /// feature; on `tokio`, build the `TlsConnector` with `TlsVersions::Tls12Only` instead.
     /// Default `false`.
     pub(crate) ftps_tls_version_check: crate::ftps::TlsVersionCheck,
-    /// Whether `list_files` and `list_files_each` read the printer's clock over FTPS; see `with_printer_clock_probe`.
+    /// Whether `list_folder` and `list_folder_each` read the printer's clock over FTPS; see `with_printer_clock_probe`.
     pub(crate) ftps_clock_probe: bool,
     /// Whether reads of an FTPS-listed card file try the file tunnel first; see `with_tunnel_reads_of_card_files`.
     pub(crate) tunnel_reads_of_card_files: bool,

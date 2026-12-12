@@ -1,4 +1,4 @@
-//! # `PrinterClient::list_files`, `list_files_each`, `download_file` and `delete_file` over FTPS
+//! # `PrinterClient::list_folder`, `list_folder_each`, `download_file` and `delete_file` over FTPS
 //!
 //! Each test dials FTPS lazily through one [`MockDataStreamFactory`], whose slot serves the
 //! control stream first and then each passive data stream the script hands it.
@@ -6,7 +6,7 @@
 use std::sync::atomic::Ordering;
 
 use bambino::client::{
-    DummyFactory, DummyRawIo, DummyTimer, DummyTls, FileKind, FileTime, FolderEntry, ModelCheck,
+    DummyFactory, DummyRawIo, DummyTimer, DummyTls, FileTime, FolderEntry, ModelCheck,
     PrinterClient, PrinterFile, StorageKind,
 };
 use bambino::error::Error;
@@ -73,25 +73,56 @@ const ROOT: &str = "drwxr-xr-x    2 1000     1000         4096 Jun 17  2025 cach
 -rw-r--r--    1 1000     1000         120 Jun 17  2025 notes.gcode\r\n\
 -rw-r--r--    1 1000     1000          99 Jun 18  2025 UPPER.3MF\r\n";
 
-async fn root_models(fixture: &mut Fixture) -> Vec<PrinterFile> {
+/// The files of `dir`, in listing order, with its folders left out.
+async fn files_in(fixture: &mut Fixture, dir: &str) -> Vec<PrinterFile> {
     fixture
         .client
-        .list_files(FileKind::Model)
+        .list_folder(dir)
         .await
-        .expect("list_files")
-        .files
+        .expect("list_folder")
+        .entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            FolderEntry::File(file) => Some(file),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The `.3mf` files at the card root (the test fixtures' print files).
+async fn root_models(fixture: &mut Fixture) -> Vec<PrinterFile> {
+    let mut files = files_in(fixture, "/").await;
+    files.retain(|f| f.name.to_ascii_lowercase().ends_with(".3mf"));
+    files
 }
 
 #[tokio::test]
-async fn test_list_models_keeps_only_3mf_files_at_the_root() {
+async fn test_list_folder_of_the_root_keeps_every_entry_in_the_printers_order() {
     let mut fx = Fixture::new();
-    let server = fx.session(vec![list("/cache", ""), list("/", ROOT)]).await;
-    let files = root_models(&mut fx).await;
-    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
-    assert_eq!(names, ["benchy.gcode.3mf", "UPPER.3MF"]);
-    let file = &files[0];
+    let server = fx.session(vec![list("/", ROOT)]).await;
+    let listing = fx.client.list_folder("/").await.expect("list_folder");
+    let labels: Vec<_> = listing
+        .entries
+        .iter()
+        .map(|entry| match entry {
+            FolderEntry::Folder(folder) => format!("dir {}", folder.path),
+            FolderEntry::File(file) => format!("file {}", file.path()),
+            other => panic!("unexpected entry {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        labels,
+        [
+            "dir /cache",
+            "file /benchy.gcode.3mf",
+            "file /notes.gcode",
+            "file /UPPER.3MF",
+        ]
+    );
+    let FolderEntry::File(file) = &listing.entries[1] else {
+        panic!("a file");
+    };
     assert_eq!(file.size, 75230);
-    assert_eq!(file.path(), "/benchy.gcode.3mf");
     assert_eq!(file.storage, StorageKind::External);
     assert_eq!(
         file.modified,
@@ -111,20 +142,28 @@ async fn test_list_models_keeps_only_3mf_files_at_the_root() {
 }
 
 #[tokio::test]
-async fn test_list_models_lists_cache_then_root_and_keeps_each_path() {
+async fn test_list_folder_keeps_each_folders_paths_apart() {
+    // The old flat listing merged `/cache` and `/`; a caller now lists each, and a name in both
+    // is told apart by its path.
     let mut fx = Fixture::new();
     let server = fx
         .session(vec![list("/cache", CACHE), list("/", ROOT)])
         .await;
-    let files = root_models(&mut fx).await;
+    let mut files = files_in(&mut fx, "/cache").await;
+    files.extend(root_models(&mut fx).await);
     let paths: Vec<_> = files.iter().map(PrinterFile::path).collect();
     assert_eq!(
         paths,
-        ["/cache/benchy.gcode.3mf", "/benchy.gcode.3mf", "/UPPER.3MF"]
+        [
+            "/cache/benchy.gcode.3mf",
+            "/cache/1_benchy.bbl",
+            "/benchy.gcode.3mf",
+            "/UPPER.3MF"
+        ]
     );
     // Same name, different files.
-    assert_eq!(files[0].name, files[1].name);
-    assert_ne!(files[0].size, files[1].size);
+    assert_eq!(files[0].name, files[2].name);
+    assert_ne!(files[0].size, files[2].size);
     server.await.expect("FTPS mock panicked");
 }
 
@@ -149,13 +188,7 @@ async fn test_read_thumbnail_reads_the_matching_jpg() {
             Step::RetrMissing("/timelapse/thumbnail/video_2025-12-15_11-47-18.jpg".into()),
         ])
         .await;
-    let video = fx
-        .client
-        .list_files(FileKind::Timelapse)
-        .await
-        .expect("list")
-        .files
-        .remove(0);
+    let video = files_in(&mut fx, "/timelapse").await.remove(0);
 
     let mut got = Vec::new();
     let n = fx
@@ -198,13 +231,7 @@ async fn test_read_thumbnail_550_after_the_cover_arrived_is_an_error() {
             ),
         ])
         .await;
-    let video = fx
-        .client
-        .list_files(FileKind::Timelapse)
-        .await
-        .expect("list")
-        .files
-        .remove(0);
+    let video = files_in(&mut fx, "/timelapse").await.remove(0);
     assert!(matches!(
         fx.client.read_thumbnail(&video, |_| Ok(())).await,
         Err(Error::FtpReply { code: 550, .. })
@@ -216,7 +243,7 @@ async fn test_read_thumbnail_550_after_the_cover_arrived_is_an_error() {
 async fn test_read_thumbnail_is_none_for_a_print_file_without_a_request() {
     let mut fx = Fixture::new();
     // The script ends after the listing: a RETR would find the session closed and fail.
-    let server = fx.session(vec![list("/cache", ""), list("/", ROOT)]).await;
+    let server = fx.session(vec![list("/", ROOT)]).await;
     let file = root_models(&mut fx).await.remove(0);
     assert_eq!(
         fx.client
@@ -233,13 +260,7 @@ async fn test_read_plate_images_is_none_for_a_timelapse_without_a_request() {
     let mut fx = Fixture::new();
     // The script ends after the listing: a RETR would find the session closed and fail.
     let server = fx.session(vec![list("/timelapse", TIMELAPSES)]).await;
-    let video = fx
-        .client
-        .list_files(FileKind::Timelapse)
-        .await
-        .expect("list")
-        .files
-        .remove(0);
+    let video = files_in(&mut fx, "/timelapse").await.remove(0);
     let mut buf = [0u8; 64];
     let images = fx
         .client
@@ -261,20 +282,17 @@ async fn test_read_gcode_plates_is_empty_for_a_timelapse_without_a_request() {
     let mut fx = Fixture::new();
     // The script ends after the listing: a RETR would find the session closed and fail.
     let server = fx.session(vec![list("/timelapse", TIMELAPSES)]).await;
-    let video = fx
-        .client
-        .list_files(FileKind::Timelapse)
-        .await
-        .expect("list")
-        .files
-        .remove(0);
+    let video = files_in(&mut fx, "/timelapse").await.remove(0);
     let plates = fx.client.read_gcode_plates(&video).await.expect("read");
     assert!(plates.is_empty());
     server.await.expect("FTPS mock panicked");
 }
 
+const CACHE: &str = "-rw-r--r--    1 1000     1000        1000 Nov 14  2025 benchy.gcode.3mf\r\n\
+-rw-r--r--    1 1000     1000         421 Nov 14  2025 1_benchy.bbl\r\n";
+
 #[tokio::test]
-async fn test_list_timelapses_skips_the_thumbnail_directory() {
+async fn test_list_folder_of_timelapses_returns_the_thumbnail_directory_as_a_folder() {
     let mut fx = Fixture::new();
     let server = fx
         .session(vec![list(
@@ -283,75 +301,21 @@ async fn test_list_timelapses_skips_the_thumbnail_directory() {
              -rw-r--r--    1 1000     1000     1632221 Jun 17  2025 video_2025-06-17_12-12-18.mp4\r\n",
         )])
         .await;
-    let files = fx
+    let listing = fx
         .client
-        .list_files(FileKind::Timelapse)
+        .list_folder("/timelapse")
         .await
-        .expect("list_files")
-        .files;
-    assert_eq!(files.len(), 1);
-    assert_eq!(files[0].name, "video_2025-06-17_12-12-18.mp4");
-    assert_eq!(files[0].path(), "/timelapse/video_2025-06-17_12-12-18.mp4");
-    server.await.expect("FTPS mock panicked");
-}
-
-#[tokio::test]
-async fn test_list_videos_is_empty_without_touching_ftps() {
-    // No session queued: a dial would be refused.
-    let mut fx = Fixture::new();
-    let listing = fx.client.list_files(FileKind::Video).await.expect("list");
-    assert!(listing.files.is_empty());
-    assert!(listing.unavailable.is_empty());
-    let mut delivered = 0;
-    fx.client
-        .list_files_each(FileKind::Video, |_| delivered += 1)
-        .await
-        .expect("list_files_each");
-    assert_eq!(delivered, 0);
-}
-
-const CACHE: &str = "-rw-r--r--    1 1000     1000        1000 Nov 14  2025 benchy.gcode.3mf\r\n\
--rw-r--r--    1 1000     1000         421 Nov 14  2025 1_benchy.bbl\r\n";
-
-#[tokio::test]
-async fn test_list_files_each_delivers_what_list_files_returns() {
-    let mut fx = Fixture::new();
-    let server = fx
-        .session(vec![
-            list("/cache", CACHE),
-            list("/", ROOT),
-            list("/cache", CACHE),
-            list("/", ROOT),
-            list("/timelapse", TIMELAPSES),
-            list("/timelapse", TIMELAPSES),
-        ])
-        .await;
-    for kind in [FileKind::Model, FileKind::Timelapse] {
-        let listed = fx.client.list_files(kind).await.expect("list_files").files;
-        let mut delivered = Vec::new();
-        fx.client
-            .list_files_each(kind, |file| delivered.push(file))
-            .await
-            .expect("list_files_each");
-        assert!(!listed.is_empty());
-        assert_eq!(delivered, listed, "{kind:?}");
-    }
-    server.await.expect("FTPS mock panicked");
-}
-
-#[tokio::test]
-async fn test_list_files_each_delivers_the_first_directory_before_the_second_fails() {
-    let mut fx = Fixture::new();
-    // The session ends after `/cache`, so listing `/` fails.
-    let server = fx.session(vec![list("/cache", CACHE)]).await;
-    let mut delivered = Vec::new();
-    let result = fx
-        .client
-        .list_files_each(FileKind::Model, |file| delivered.push(file))
-        .await;
-    assert!(result.is_err(), "{result:?}");
-    let paths: Vec<_> = delivered.iter().map(PrinterFile::path).collect();
-    assert_eq!(paths, ["/cache/benchy.gcode.3mf"]);
+        .expect("list_folder");
+    assert_eq!(listing.entries.len(), 2);
+    let FolderEntry::Folder(folder) = &listing.entries[0] else {
+        panic!("the covers directory is a folder entry");
+    };
+    assert_eq!(folder.path, "/timelapse/thumbnail");
+    let FolderEntry::File(file) = &listing.entries[1] else {
+        panic!("the video is a file entry");
+    };
+    assert_eq!(file.name, "video_2025-06-17_12-12-18.mp4");
+    assert_eq!(file.path(), "/timelapse/video_2025-06-17_12-12-18.mp4");
     server.await.expect("FTPS mock panicked");
 }
 
@@ -480,7 +444,6 @@ async fn test_download_streams_the_file_and_rechecks_size() {
     let body = vec![7u8; 10_000];
     let server = fx
         .session(vec![
-            list("/cache", ""),
             list("/", ROOT),
             Step::Retr("/benchy.gcode.3mf".into(), body.clone()),
             Step::expect("SIZE /benchy.gcode.3mf", "213 10000"),
@@ -515,7 +478,6 @@ async fn test_sink_error_ends_the_session_and_the_next_call_reconnects() {
     let mut fx = Fixture::new();
     let server = fx
         .session(vec![
-            list("/cache", ""),
             list("/", ROOT),
             Step::RetrStopped("/benchy.gcode.3mf".into(), vec![1u8; 2048]),
         ])
@@ -534,7 +496,7 @@ async fn test_sink_error_ends_the_session_and_the_next_call_reconnects() {
     assert!(!fx.client.is_ftps_connected(), "session left poisoned");
     server.await.expect("FTPS mock panicked");
 
-    let server = fx.session(vec![list("/cache", ""), list("/", ROOT)]).await;
+    let server = fx.session(vec![list("/", ROOT)]).await;
     assert_eq!(root_models(&mut fx).await.len(), 2);
     server.await.expect("FTPS mock panicked");
 }
@@ -544,7 +506,6 @@ async fn test_delete_file_deletes_the_listed_path() {
     let mut fx = Fixture::new();
     let server = fx
         .session(vec![
-            list("/cache", ""),
             list("/", ROOT),
             Step::expect("DELE /benchy.gcode.3mf", "250 Delete operation successful."),
         ])
@@ -584,9 +545,7 @@ async fn recent_time(fx: &mut Fixture) -> FileTime {
 async fn test_probe_is_off_by_default() {
     // The script has no STOR or MDTM: sending either fails the mock.
     let mut fx = Fixture::new();
-    let server = fx
-        .session(vec![list("/cache", ""), list("/", RECENT)])
-        .await;
+    let server = fx.session(vec![list("/", RECENT)]).await;
     let FileTime::Calendar { at, year_inferred } = recent_time(&mut fx).await else {
         panic!("host clock gives a year");
     };
@@ -602,9 +561,7 @@ async fn test_probe_runs_once_per_session() {
     // The printer's clock reads 2026-02-02, so `Sep 01` is last year's.
     let mut steps = probe("213 20260202085730");
     steps.extend([
-        list("/cache", ""),
         list("/", RECENT),
-        list("/cache", ""),
         list("/", RECENT),
         Step::expect("QUIT", "221 Goodbye."),
     ]);
@@ -628,7 +585,7 @@ async fn test_probe_runs_once_per_session() {
 
     // A new session probes again: this time the printer's clock is near enough to `Sep 01`.
     let mut steps = probe("213 20260402085730");
-    steps.extend([list("/cache", ""), list("/", RECENT)]);
+    steps.extend([list("/", RECENT)]);
     let server = fx.session(steps).await;
     let FileTime::Calendar { at, .. } = recent_time(&mut fx).await else {
         panic!("probed clock gives a year");
@@ -643,12 +600,7 @@ async fn test_probe_without_mdtm_falls_back_once() {
     fx.client = fx.client.with_printer_clock_probe(true);
     let mut steps = probe("502 Command not implemented.");
     // The second listing doesn't retry the probe.
-    steps.extend([
-        list("/cache", ""),
-        list("/", RECENT),
-        list("/cache", ""),
-        list("/", RECENT),
-    ]);
+    steps.extend([list("/", RECENT), list("/", RECENT)]);
     let server = fx.session(steps).await;
     for _ in 0..2 {
         assert!(matches!(
@@ -678,11 +630,7 @@ async fn test_kept_reading_lists_later_sessions_without_probing() {
     assert_eq!(fx.client.printer_clock_reading(), None);
     // The printer's clock reads 2026-02-02, so `Sep 01` is last year's.
     let mut steps = probe("213 20260202085730");
-    steps.extend([
-        list("/cache", ""),
-        list("/", RECENT),
-        Step::expect("QUIT", "221 Goodbye."),
-    ]);
+    steps.extend([list("/", RECENT), Step::expect("QUIT", "221 Goodbye.")]);
     let server = fx.session(steps).await;
     assert_eq!(recent_year(&mut fx).await, 2025);
     let reading = fx
@@ -707,9 +655,7 @@ async fn test_kept_reading_lists_later_sessions_without_probing() {
     // Supplied back, the reading lists a new session the same way, with the probe still on and
     // no STOR or MDTM in the script.
     fx.client.set_printer_clock_reading(Some(reading));
-    let server = fx
-        .session(vec![list("/cache", ""), list("/", RECENT)])
-        .await;
+    let server = fx.session(vec![list("/", RECENT)]).await;
     assert_eq!(recent_year(&mut fx).await, 2025);
     server.await.expect("FTPS mock panicked");
 }
@@ -719,11 +665,7 @@ async fn test_cleared_reading_falls_back_to_the_probe() {
     let mut fx = Fixture::new();
     fx.client = fx.client.with_printer_clock_probe(true);
     let mut steps = probe("213 20260202085730");
-    steps.extend([
-        list("/cache", ""),
-        list("/", RECENT),
-        Step::expect("QUIT", "221 Goodbye."),
-    ]);
+    steps.extend([list("/", RECENT), Step::expect("QUIT", "221 Goodbye.")]);
     let server = fx.session(steps).await;
     recent_year(&mut fx).await;
     let reading = fx
@@ -737,7 +679,7 @@ async fn test_cleared_reading_falls_back_to_the_probe() {
     fx.client.set_printer_clock_reading(None);
     // The printer rebooted and its clock now reads near enough to `Sep 01`: the probe runs again.
     let mut steps = probe("213 20260402085730");
-    steps.extend([list("/cache", ""), list("/", RECENT)]);
+    steps.extend([list("/", RECENT)]);
     let server = fx.session(steps).await;
     assert_eq!(recent_year(&mut fx).await, 2026);
     server.await.expect("FTPS mock panicked");
@@ -748,11 +690,7 @@ async fn test_new_ftps_timer_clears_the_reading() {
     let mut fx = Fixture::new();
     fx.client = fx.client.with_printer_clock_probe(true);
     let mut steps = probe("213 20260202085730");
-    steps.extend([
-        list("/cache", ""),
-        list("/", RECENT),
-        Step::expect("QUIT", "221 Goodbye."),
-    ]);
+    steps.extend([list("/", RECENT), Step::expect("QUIT", "221 Goodbye.")]);
     let server = fx.session(steps).await;
     recent_year(&mut fx).await;
     let reading = fx
@@ -768,7 +706,7 @@ async fn test_new_ftps_timer_clears_the_reading() {
     fx.container = factory.active_stream.clone();
     fx.client = fx.client.with_ftps(DummyTlsConnector, factory, DummyTimer);
     let mut steps = probe("213 20260402085730");
-    steps.extend([list("/cache", ""), list("/", RECENT)]);
+    steps.extend([list("/", RECENT)]);
     let server = fx.session(steps).await;
     assert_eq!(recent_year(&mut fx).await, 2026);
     server.await.expect("FTPS mock panicked");
@@ -780,11 +718,7 @@ async fn test_supplied_reading_without_probe_replaces_the_host_clock() {
     let mut fx = Fixture::new();
     fx.client = fx.client.with_printer_clock_probe(true);
     let mut steps = probe("213 20010202085730");
-    steps.extend([
-        list("/cache", ""),
-        list("/", RECENT),
-        Step::expect("QUIT", "221 Goodbye."),
-    ]);
+    steps.extend([list("/", RECENT), Step::expect("QUIT", "221 Goodbye.")]);
     let server = fx.session(steps).await;
     assert_eq!(recent_year(&mut fx).await, 2000);
     let reading = fx
@@ -796,9 +730,7 @@ async fn test_supplied_reading_without_probe_replaces_the_host_clock() {
 
     fx.client = fx.client.with_printer_clock_probe(false);
     fx.client.set_printer_clock_reading(Some(reading));
-    let server = fx
-        .session(vec![list("/cache", ""), list("/", RECENT)])
-        .await;
+    let server = fx.session(vec![list("/", RECENT)]).await;
     assert_eq!(recent_year(&mut fx).await, 2000);
     server.await.expect("FTPS mock panicked");
 }
