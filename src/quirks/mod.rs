@@ -485,6 +485,7 @@ pub struct ModelQuirks {
     prompt_sound: bool,
     print_options_min_firmware: Option<&'static str>,
     store_sent_files: bool,
+    print_without_card: Option<bool>,
     ai_monitoring: bool,
     first_layer_inspect: bool,
     buzzer: bool,
@@ -534,6 +535,7 @@ impl ModelQuirks {
             prompt_sound: false,
             print_options_min_firmware: None,
             store_sent_files: false,
+            print_without_card: None,
             ai_monitoring: false,
             first_layer_inspect: false,
             buzzer: false,
@@ -1074,6 +1076,57 @@ impl ModelQuirks {
             home_flag: None,
         }
         .resolve(ctx, model)
+    }
+
+    /// Returns whether the printer has internal storage (`emmc`) to upload to and print from, with its provenance [REF-FILESVC].
+    ///
+    /// For a printer not yet connected, such as one in a list of upload targets. A connected
+    /// client asks the printer itself with
+    /// [`PrinterClient::upload_storages`](crate::client::PrinterClient::upload_storages), which
+    /// reads the file tunnel's storage list.
+    ///
+    /// Reported by `fun2` bit 0, BambuStudio's `is_support_print_with_emmc` (`DeviceManager.cpp`,
+    /// `parse_new_info`). In LAN mode Studio's print dialog lets a job start with no card when it
+    /// is set (`SelectMachineDialog::update_show_status`), and passes it to the print job as
+    /// `could_emmc_print`. The captured P2S, H2C and X2D set it.
+    ///
+    /// Without a reported bit, the model rule is `Inferred`. No upstream records a model's
+    /// storages directly, so it follows BambuStudio's per-model `support_print_without_sd`
+    /// (`resources/printers/*.json`, from each model's first firmware). That is true for X1, X1C,
+    /// X1E, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C and H3C, and false for P1P, P1S, A1, A1 mini and
+    /// A2L. bambuddy agrees for the H2 series, P2S and X2D, whose firmware keeps sent files on
+    /// eMMC (`services/print_storage.py`). It says nothing of the X1 series, P3C or H3C, so those
+    /// rows rest on Studio alone. The false models also don't serve the file tunnel
+    /// ([`file_tunnel_support`](Self::file_tunnel_support)), the only way to reach internal
+    /// storage. A model with no rule, such as an unrecognized one, is `Assumed(false)`.
+    #[must_use]
+    pub fn internal_storage_support(&self, ctx: &QuirkContext) -> Support {
+        SupportBits {
+            fun: None,
+            fun2: Some(bits::FUN2_PRINT_WITH_EMMC_BIT),
+            home_flag: None,
+        }
+        .resolve(
+            ctx,
+            self.print_without_card
+                .map_or(Support::Assumed(false), Support::Inferred),
+        )
+    }
+
+    /// Returns whether the printer has external storage (a microSD card slot or a USB port), with its provenance.
+    ///
+    /// Always `Assumed(true)`. No upstream records it per model, and no telemetry reports the
+    /// slot rather than the medium. Both upstreams treat every model as having one: bambuddy
+    /// states that port 990 "on every Bambu model" serves external storage, the SD card or USB
+    /// stick (`services/print_storage.py`), and BambuStudio's LAN send over FTPS (`SendJob`), the
+    /// path for every model without the file tunnel, targets it. Over the tunnel, Studio's send
+    /// dialog (`SendToPrinterDialog::update_storage_list`) shows each non-`emmc` storage label as
+    /// "External", greyed out when the card state is `NO_SDCARD`. Whether a medium is in the slot is
+    /// [`PrinterClient::sdcard_status`](crate::client::PrinterClient::sdcard_status). Nothing says
+    /// whether the slot takes a card or a USB stick.
+    #[must_use]
+    pub fn external_storage_support(&self) -> Support {
+        Support::Assumed(true)
     }
 
     /// Returns true if the model can keep sent print files on external storage: X1, X1C, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C, H3C.
@@ -2222,6 +2275,67 @@ mod tests {
             PrinterModel::A2L,
         ] {
             assert!(!model.quirks().supports_store_sent_files(), "{model:?}");
+        }
+        // Internal storage: BambuStudio's per-model `support_print_without_sd`, unless `fun2`
+        // bit 0 is reported.
+        for model in [
+            PrinterModel::X1,
+            PrinterModel::X1C,
+            PrinterModel::X1E,
+            PrinterModel::X2D,
+            PrinterModel::P2S,
+            PrinterModel::P3C,
+            PrinterModel::H2S,
+            PrinterModel::H2D,
+            PrinterModel::H2DPro,
+            PrinterModel::H2C,
+            PrinterModel::H3C,
+        ] {
+            assert_eq!(
+                model.quirks().internal_storage_support(&empty),
+                Support::Inferred(true),
+                "{model:?}"
+            );
+        }
+        for model in [
+            PrinterModel::P1P,
+            PrinterModel::P1S,
+            PrinterModel::A1,
+            PrinterModel::A1Mini,
+            PrinterModel::A2L,
+        ] {
+            assert_eq!(
+                model.quirks().internal_storage_support(&empty),
+                Support::Inferred(false),
+                "{model:?}"
+            );
+        }
+        assert_eq!(
+            PrinterModel::Unknown
+                .quirks()
+                .internal_storage_support(&empty),
+            Support::Assumed(false)
+        );
+        // The P2S capture's `fun2` `3973` sets bit 0; `2` clears it.
+        let p2s = QuirkContext::empty().with_fun2(Some("3973"));
+        assert_eq!(
+            PrinterModel::P1S.quirks().internal_storage_support(&p2s),
+            Support::Reported(true)
+        );
+        let bit0_clear = QuirkContext::empty().with_fun2(Some("2"));
+        assert_eq!(
+            PrinterModel::H2D
+                .quirks()
+                .internal_storage_support(&bit0_clear),
+            Support::Reported(false)
+        );
+        // External storage: no per-model source, so every model is assumed to have it.
+        for model in crate::models::supported_models().chain([PrinterModel::Unknown]) {
+            assert_eq!(
+                model.quirks().external_storage_support(),
+                Support::Assumed(true),
+                "{model:?}"
+            );
         }
     }
 

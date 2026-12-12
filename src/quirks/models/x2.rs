@@ -86,6 +86,7 @@ pub(crate) const X2D: ModelQuirks = ModelQuirks {
     airduct_mode: true,
     chamber_exhaust_fan: true,
     store_sent_files: true,
+    print_without_card: Some(true),
     ai_monitoring: true,
     auto_flow_calibration: true,
     sliced_for: &["N6"],

@@ -134,6 +134,12 @@ Studio reads `reply.storage`, an array of storage labels. **(OBN only)**: a P2S 
 
 Whether a printer *has* internal storage is answerable live: this reply's list holds `emmc`. Studio's print path separately gates printing from eMMC on `fun2` bit 0 (`is_support_print_with_emmc`). External presence is the `sdcard` state (`03_mqtt_telemetry.md`), with the H2S caveat there. bambino reads both in `PrinterClient::upload_storages`, whose `UploadStorages::accepts` applies Studio's send-job test: external storage must be `HAS_SDCARD_NORMAL`.
 
+**Per model, without a session** (checked 2026-12-11). No upstream records a model's storages directly. `ModelQuirks::internal_storage_support` and `external_storage_support` give the nearest answers, with their provenance:
+
+- **Internal:** `fun2` bit 0 when reported. Otherwise BambuStudio's per-model `support_print_without_sd` (`resources/printers/*.json`), which Studio's print dialogs use to let a job start with no card. It is true for X1, X1C, X1E, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C and H3C, and false for P1P, P1S, A1, A1 mini and A2L. bambuddy agrees for the H2 series, P2S and X2D (`services/print_storage.py`: their firmware keeps sent files on eMMC) and says nothing of the X1 series, P3C or H3C. An unrecognized model is `Assumed(false)`. The false models also don't serve this service, the only way to reach internal storage. ha-bambulab has no per-model storage data.
+- **External:** assumed on every model. No upstream records it per model, but both treat every model as having it: bambuddy says port 990 "on every Bambu model" serves external storage (`services/print_storage.py`), and Studio's FTPS `SendJob`, the send path on every model without this service, targets it. Over this service, Studio's `SendToPrinterDialog::update_storage_list` shows each non-`emmc` label as "External", greyed out for `NO_SDCARD`.
+- The profiles' other storage booleans don't answer it: `support_send_to_sd` is a firmware-version feature gate (false at `00.00.00.00` and true from `01.01.01.00` in the X1 profiles), and `support_save_remote_print_file_to_storage` is the "store sent files" setting (`ModelQuirks::supports_store_sent_files`). `fun2` bit 17 (`is_support_model_internal_storage`) is about reading internal models, not about having internal storage (see "Reading internal models" below).
+
 #### `LIST_INFO` (1): list files
 
 ```json

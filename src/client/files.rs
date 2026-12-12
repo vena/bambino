@@ -111,8 +111,11 @@ const NO_REFERENCE: CurrentDateTime = CurrentDateTime::new(2024, 12, 31, 23, 59)
 /// "Naming storages to a user"). BambuStudio's send dialog calls the two "External" and
 /// "Cache". Its file browser calls them "External" and "Internal".
 ///
-/// Which storages a printer has is reported live, not per model:
-/// [`PrinterClient::upload_storages`] reads both.
+/// Which storages a printer has is reported live: [`PrinterClient::upload_storages`] reads both.
+/// For a printer not connected yet, the model's answer is
+/// [`ModelQuirks::internal_storage_support`](crate::quirks::ModelQuirks::internal_storage_support)
+/// and [`external_storage_support`](crate::quirks::ModelQuirks::external_storage_support), each
+/// with its provenance.
 ///
 /// - Internal storage exists when the file tunnel's storage list
 ///   ([`FileTunnel::media_ability`](crate::file_tunnel::FileTunnel::media_ability)) holds

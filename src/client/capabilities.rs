@@ -222,6 +222,18 @@ impl<'a> Capabilities<'a> {
         self.quirks.pa_calibration_auto_support(&self.context)
     }
 
+    /// Internal storage (`emmc`) — see [`ModelQuirks::internal_storage_support`].
+    #[must_use]
+    pub fn internal_storage_support(&self) -> Support {
+        self.quirks.internal_storage_support(&self.context)
+    }
+
+    /// External storage — see [`ModelQuirks::external_storage_support`].
+    #[must_use]
+    pub fn external_storage_support(&self) -> Support {
+        self.quirks.external_storage_support()
+    }
+
     /// File-tunnel reads of internal-storage models — see [`ModelQuirks::internal_model_read_support`].
     #[must_use]
     pub fn internal_model_read_support(&self) -> Support {

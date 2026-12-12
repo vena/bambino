@@ -74,6 +74,7 @@ pub(crate) const X1C: ModelQuirks = ModelQuirks {
     chamber_temperature_sensor: true,
     print_options_min_firmware: Some(X1C_PRINT_OPTIONS_MIN_FIRMWARE),
     store_sent_files: true,
+    print_without_card: Some(true),
     ai_monitoring: true,
     first_layer_inspect: true,
     sliced_for: X1_P1_SLICED_FOR,
@@ -127,6 +128,7 @@ pub(crate) const X1E: ModelQuirks = ModelQuirks {
     chamber_temperature_sensor: true,
     ai_monitoring: true,
     first_layer_inspect: true,
+    print_without_card: Some(true),
     sliced_for: X1_P1_SLICED_FOR,
     slicer_models: &[SlicerModel {
         name: "Bambu Lab X1E",

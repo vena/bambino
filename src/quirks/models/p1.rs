@@ -31,6 +31,7 @@ pub const P1_BED_TEMP_MAX: u16 = 100;
 /// push message for P", `DeviceManager.cpp`), so the bit is not trusted here.
 pub(crate) const P1S: ModelQuirks = ModelQuirks {
     pa_calibration_bits_trusted: false,
+    print_without_card: Some(false),
     sliced_for: X1_P1_SLICED_FOR,
     slicer_models: &[SlicerModel {
         name: "Bambu Lab P1S",

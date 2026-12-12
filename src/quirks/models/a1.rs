@@ -47,6 +47,7 @@ const fn a1(
         plaintext_ftps_data_channel: true,
         prompt_sound: true,
         auxiliary_fan: false,
+        print_without_card: Some(false),
         ..ModelQuirks::new(
             SafetyLimits {
                 volume: BuildVolume::cube(side),

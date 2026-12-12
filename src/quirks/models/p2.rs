@@ -62,6 +62,7 @@ pub(crate) const P2S: ModelQuirks = ModelQuirks {
     auxiliary2_fan: true,
     airduct_mode: true,
     store_sent_files: true,
+    print_without_card: Some(true),
     ai_monitoring: true,
     auto_flow_calibration: true,
     sliced_for: &["N7"],

@@ -275,6 +275,8 @@ pub(crate) const FUN2_AIR_PURIFICATION_BIT: u32 = 4;
 pub(crate) const FUN2_SMART_NOZZLE_BLOB_DETECT_BIT: u32 = 15;
 /// `fun2` bit 3: the per-job PA profile mode is supported (BambuStudio `is_support_pa_mode`, `DeviceManager.cpp`).
 pub(crate) const FUN2_PA_MODE_BIT: u32 = 3;
+/// `fun2` bit 0: the printer can print from its internal storage (BambuStudio `is_support_print_with_emmc`, `DeviceManager.cpp`).
+pub(crate) const FUN2_PRINT_WITH_EMMC_BIT: u32 = 0;
 /// `fun2` bit 17: the printer serves reads of its internal-storage models (BambuStudio `is_support_model_internal_storage`, `DeviceManager.cpp`).
 pub(crate) const FUN2_INTERNAL_MODEL_READ_BIT: u32 = 17;
 /// `fun2` bit 27: the door-open check has a slow-down mode (BambuStudio `is_support_door_open_check_slow_down`, `DeviceManager.cpp`).

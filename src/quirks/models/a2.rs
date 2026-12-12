@@ -31,6 +31,7 @@ pub(crate) const A2L: ModelQuirks = ModelQuirks {
     prompt_sound: true,
     auxiliary_fan: false,
     auto_flow_calibration: true,
+    print_without_card: Some(false),
     sliced_for: &["N9"],
     slicer_models: &[SlicerModel {
         name: "Bambu Lab A2L",

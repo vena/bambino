@@ -87,6 +87,7 @@ const fn h2(
         nozzles,
         airduct_mode: true,
         store_sent_files: true,
+        print_without_card: Some(true),
         ai_monitoring: true,
         buzzer: true,
         chamber_exhaust_fan: true,

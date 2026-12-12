@@ -71,6 +71,7 @@ pub(crate) const P3C: ModelQuirks = ModelQuirks {
     },
     airduct_mode: true,
     store_sent_files: true,
+    print_without_card: Some(true),
     ai_monitoring: true,
     auxiliary_fan: true,
     auxiliary2_fan: true,
