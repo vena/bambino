@@ -67,6 +67,14 @@ pub(crate) const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
 pub(crate) const TUNNEL_FILE_NO_EXIST: i64 = 10;
 /// The `SUB_FILE` member naming a video's thumbnail, as BambuStudio's `UpdateFocusThumbnail2` asks for it.
 const TUNNEL_THUMBNAIL_MEMBER: &str = "thumbnail";
+/// The member every 3MF package holds, which proves a built tunnel path names an existing file.
+///
+/// OPC requires `[Content_Types].xml` in every package. The `SUB_FILE` reply details in
+/// `reference/08_file_service.md` show that a missing file and a missing member both answer
+/// `14`, so only a member every package has can tell "no such file" from "no such member".
+const OPC_CONTENT_TYPES_MEMBER: &str = "[Content_Types].xml";
+/// The most bytes of [`OPC_CONTENT_TYPES_MEMBER`] a probe accepts; the real member is a few hundred bytes.
+const OPC_PROBE_MAX_BYTES: usize = 64 * 1024;
 /// The largest raw `SUB_FILE` reply the printer answers, in bytes, reply JSON included.
 ///
 /// A larger raw reply gets no answer and stalls the session for about 12 s
@@ -799,6 +807,146 @@ where
         self
     }
 
+    /// Has reads of an FTPS-listed card file try the file tunnel first, which is hidden routing and off by default.
+    ///
+    /// Covers [`read_project`](Self::read_project) and what wraps it
+    /// ([`read_print_dialog`](Self::read_print_dialog), [`read_slice_info`](Self::read_slice_info),
+    /// [`read_gcode_plates`](Self::read_gcode_plates), [`read_plate_images`](Self::read_plate_images)),
+    /// and [`read_thumbnail`](Self::read_thumbnail). **Not
+    /// [`download_file`](Self::download_file):** a fallback after bytes reached the caller's sink
+    /// would repeat them, and a download needs no member read.
+    ///
+    /// It applies to a [`PrinterFile`] addressed over FTPS when this is on, the model has a card
+    /// mount ([`ModelQuirks::card_mount_path`](crate::quirks::ModelQuirks::card_mount_path)) and
+    /// the file tunnel is usable (as for a routed listing). The tunnel path is the mount followed by
+    /// the FTPS path (`/media/usb0` + `/cache/x.3mf`). That rule was measured on an H2D by
+    /// bambuddy (`services/print_storage.py`, `_LOCAL_FILE_SCHEME`) and is unverified elsewhere; no
+    /// tunnel printer is on the project (#637).
+    ///
+    /// **A wrong path can't give a wrong answer.** The tunnel answers `14` for a missing file and a
+    /// missing member alike. So a project read first probes the built path with a `SUB_FILE` read
+    /// of `[Content_Types].xml`, which every 3MF package holds, and reads through the tunnel only
+    /// when that member comes back. A `14`, a refusal or any other error of the probe falls back
+    /// to the FTPS read, which is right in every case. Once the probe has confirmed the file, an
+    /// error of the tunnel read is returned, not retried over FTPS. A thumbnail read tries
+    /// `#thumbnail` of the built path and falls back to the FTPS cover on `None` or any error, so
+    /// a wrong path costs one request.
+    ///
+    /// The route taken is logged at `debug`.
+    ///
+    /// It helps because a `SUB_FILE` member read skips the whole-download cost of reaching
+    /// `slice_info.config` over FTPS (#629, `reference/02_ftps.md`).
+    #[must_use]
+    pub fn with_tunnel_reads_of_card_files(mut self, enabled: bool) -> Self {
+        self.core.tunnel_reads_of_card_files = enabled;
+        self
+    }
+
+    /// The tunnel address of the FTPS-addressed `file` at `path`, or `None` when its reads stay on FTPS.
+    ///
+    /// Needs [`with_tunnel_reads_of_card_files`](Self::with_tunnel_reads_of_card_files), a card
+    /// mount on the model and a tunnel that connects. The path is the mount and `path`
+    /// concatenated, never split. It is unconfirmed: the caller probes it.
+    async fn tunnel_address_of_card_file(
+        &mut self,
+        file: &PrinterFile,
+        path: &str,
+    ) -> Option<TunnelFile> {
+        if !self.core.tunnel_reads_of_card_files {
+            return None;
+        }
+        let mount = self.quirks().card_mount_path()?;
+        if !self.route_through_file_tunnel().await {
+            return None;
+        }
+        Some(TunnelFile {
+            name: file.name.clone(),
+            path: Some(format!("{mount}{path}")),
+            time: 0,
+            size: file.size,
+            storage: None,
+        })
+    }
+
+    /// Reads the cover of the FTPS-addressed `file` at `path` over the tunnel into `sink`, or `None` when the FTPS read should go ahead.
+    ///
+    /// `None` covers an option that doesn't apply, a missing member (`14`) and any tunnel error:
+    /// the FTPS cover is right in every case, so a wrong path costs one request. Only an error
+    /// from `sink` is returned, after the bytes arrived.
+    async fn card_thumbnail_over_tunnel(
+        &mut self,
+        file: &PrinterFile,
+        path: &str,
+        sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
+    ) -> Result<Option<u64>, Error> {
+        let Some(built) = self.tunnel_address_of_card_file(file, path).await else {
+            return Ok(None);
+        };
+        let read = match self.file_tunnel().await {
+            Ok(mut tunnel) => {
+                tunnel
+                    .read_file_member(&built, TUNNEL_THUMBNAIL_MEMBER, TUNNEL_SUB_FILE_MAX_BYTES)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&read).await;
+        match read {
+            Ok(Some(bytes)) => {
+                log::debug!("thumbnail of {path} read over the tunnel");
+                sink(&bytes)?;
+                Ok(Some(bytes.len() as u64))
+            }
+            Ok(None) => {
+                log::debug!("tunnel has no thumbnail of {:?}, using FTPS", built.path);
+                Ok(None)
+            }
+            Err(e) => {
+                log::debug!(
+                    "tunnel thumbnail of {:?} failed, using FTPS: {e}",
+                    built.path
+                );
+                Ok(None)
+            }
+        }
+    }
+
+    /// Whether `built` is a file on the printer, by reading its `[Content_Types].xml` over the tunnel; any failure is `false`.
+    ///
+    /// Reads into its own buffer, never the caller's arena. A session an error left unusable is
+    /// closed (`settle_file_tunnel`); the caller then reads over FTPS.
+    async fn card_file_exists_on_tunnel(&mut self, built: &TunnelFile) -> bool {
+        let probe = match self.file_tunnel().await {
+            Ok(mut tunnel) => {
+                tunnel
+                    .read_file_member(built, OPC_CONTENT_TYPES_MEMBER, OPC_PROBE_MAX_BYTES)
+                    .await
+            }
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&probe).await;
+        match probe {
+            Ok(Some(_)) => {
+                log::debug!("tunnel read of card file: {:?} is there", built.path);
+                true
+            }
+            Ok(None) => {
+                log::debug!(
+                    "tunnel read of card file: {:?} has no {OPC_CONTENT_TYPES_MEMBER}, using FTPS",
+                    built.path
+                );
+                false
+            }
+            Err(e) => {
+                log::debug!(
+                    "tunnel read of card file: probe of {:?} failed, using FTPS: {e}",
+                    built.path
+                );
+                false
+            }
+        }
+    }
+
     /// Lists the printer's files of one kind, on both storages where the printer serves the file tunnel.
     ///
     /// **Over the file tunnel** (a printer that serves it, with
@@ -1522,6 +1670,12 @@ where
                 }
             }
             FileAddress::Ftps { path } => {
+                if let Some(size) = self
+                    .card_thumbnail_over_tunnel(file, path, &mut sink)
+                    .await?
+                {
+                    return Ok(Some(size));
+                }
                 let cover = ftps_thumbnail_path(path);
                 let mut delivered = false;
                 let read = self
@@ -1686,6 +1840,15 @@ where
         };
         match &file.address {
             FileAddress::Ftps { path } => {
+                if let Some(built) = self.tunnel_address_of_card_file(file, path).await
+                    && self.card_file_exists_on_tunnel(&built).await
+                {
+                    // The file is confirmed, so an error here is returned: the arena may be
+                    // partly used, and the read may have run.
+                    return self
+                        .read_project_through_tunnel(&built, options, arena, progress)
+                        .await;
+                }
                 self.read_project_over_ftps(path, options, arena, progress)
                     .await
             }

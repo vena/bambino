@@ -216,6 +216,8 @@ pub(crate) struct ClientCore {
     pub(crate) ftps_tls_version_check: crate::ftps::TlsVersionCheck,
     /// Whether `list_files` and `list_files_each` read the printer's clock over FTPS; see `with_printer_clock_probe`.
     pub(crate) ftps_clock_probe: bool,
+    /// Whether reads of an FTPS-listed card file try the file tunnel first; see `with_tunnel_reads_of_card_files`.
+    pub(crate) tunnel_reads_of_card_files: bool,
     /// A printer-clock reading the caller supplied, which FTPS listings use instead of probing; see `set_printer_clock_reading`.
     pub(crate) ftps_clock_reading: Option<files::PrinterClockReading>,
     pub(crate) camera_port: u16,
@@ -242,6 +244,7 @@ impl ClientCore {
             ftps_port: crate::ftps::FTPS_PORT,
             ftps_tls_version_check: crate::ftps::TlsVersionCheck::Enforce,
             ftps_clock_probe: false,
+            tunnel_reads_of_card_files: false,
             ftps_clock_reading: None,
             camera_port: CameraProtocol::BinaryJpeg.default_port(),
             camera_max_frame_size: None,

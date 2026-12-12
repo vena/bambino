@@ -1307,3 +1307,261 @@ async fn test_tunnel_list_files_each_matches_the_collecting_form() {
     assert_eq!(paths(&collected), paths(&streamed));
     assert_eq!(requests(server).await.len(), 2);
 }
+
+// ---- `with_tunnel_reads_of_card_files` (#787) ----
+
+/// The `result` a `SUB_FILE` reply carries for a missing file or member on an X2D, with `size` 0.
+const MISSING_AS_14: &str = r#"{"cmdtype":2,"result":14,"sequence":@SEQ@,"reply":{"size":0}}"#;
+
+/// The `LIST` line for an FTPS card file.
+fn card_line(name: &str, size: usize) -> Vec<u8> {
+    format!("-rw-r--r--    1 1000     1000    {size:>8} Jun 17  2025 {name}\r\n").into_bytes()
+}
+
+/// An FTPS factory whose one session runs `steps`, and the task that returns once they have run.
+async fn ftps_session(steps: Vec<FtpStep>) -> (MockDataStreamFactory, JoinHandle<()>) {
+    let factory = MockDataStreamFactory::empty();
+    let container = factory.active_stream.clone();
+    let (client_control, server_control) = tokio::io::duplex(8192);
+    *container.lock().await = Some(bambino::io::TokioIo::new(client_control));
+    let script = tokio::spawn(mock_ftps::run_script(server_control, container, steps));
+    (factory, script)
+}
+
+/// A `model` client with the tunnel on `tunnel`, FTPS on `ftps`, and the card-file routing set to `on`.
+macro_rules! routed_client {
+    ($model:expr, $tunnel:expr, $ftps:expr, $on:expr) => {
+        PrinterClient::new(DummyTls, DummyFactory, test_identity($model))
+            .with_file_tunnel(DummyTlsConnector, $tunnel)
+            .with_ftps(DummyTlsConnector, $ftps, DummyTimer)
+            .with_ftps_allow_unverified_tls_1_2(true)
+            .with_tunnel_reads_of_card_files($on)
+    };
+}
+
+/// The one file `$folder`'s FTPS listing shows, as a [`bambino::client::PrinterFile`].
+macro_rules! listed_card_file {
+    ($printer:expr, $folder:expr) => {
+        match $printer
+            .list_folder($folder)
+            .await
+            .expect("FTPS listing")
+            .entries
+            .into_iter()
+            .next()
+            .expect("one entry")
+        {
+            bambino::client::FolderEntry::File(file) => file,
+            other => panic!("expected a file, got {other:?}"),
+        }
+    };
+}
+
+/// A minimal `.3mf` in the slicers' order, holding `slice_info`.
+fn card_three_mf(slice_info: &str) -> Vec<u8> {
+    fn crc32(data: &[u8]) -> u32 {
+        !data.iter().fold(!0u32, |mut crc, &b| {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = (crc >> 1) ^ (0xEDB8_8320 & (crc & 1).wrapping_neg());
+            }
+            crc
+        })
+    }
+    fn entry(out: &mut Vec<u8>, name: &str, raw: &[u8]) {
+        out.extend_from_slice(b"PK\x03\x04\x14\x00\x08\x08\x00\x00");
+        out.extend_from_slice(&[0; 16]);
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(raw);
+        out.extend_from_slice(b"PK\x07\x08");
+        out.extend_from_slice(&crc32(raw).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    }
+    let mut out = Vec::new();
+    entry(&mut out, "[Content_Types].xml", b"<Types/>");
+    entry(&mut out, "Metadata/plate_1.gcode", b"G1 X0\n");
+    entry(
+        &mut out,
+        "Metadata/slice_info.config",
+        slice_info.as_bytes(),
+    );
+    entry(&mut out, "Metadata/model_settings.config", b"<config/>");
+    out.extend_from_slice(b"PK\x01\x02");
+    out.extend_from_slice(&[0; 42]);
+    out.extend_from_slice(b"PK\x05\x06");
+    out.extend_from_slice(&[0; 18]);
+    out
+}
+
+const CARD_SLICE_INFO: &str = "<config>\n  <plate>\n    <metadata key=\"index\" value=\"1\"/>\n    \
+    <metadata key=\"printer_model_id\" value=\"O1D\"/>\n  </plate>\n</config>\n";
+
+#[tokio::test]
+async fn test_card_file_read_over_the_tunnel_probes_the_built_path_and_skips_ftps_data() {
+    let (ftps, ftps_script) = ftps_session(vec![FtpStep::List(
+        "/cache".into(),
+        card_line("x.3mf", 1000),
+    )])
+    .await;
+    let (tunnel, server) = serve(vec![
+        Step::member(b"<Types/>"),
+        Step::member(CARD_SLICE_INFO.as_bytes()),
+    ]);
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
+    let file = listed_card_file!(printer, "/cache");
+    assert_eq!(file.path(), "/cache/x.3mf");
+
+    let mut buf = vec![0u8; 8192];
+    let text = printer
+        .read_slice_info(&file, &mut buf)
+        .await
+        .expect("tunnel read");
+
+    assert_eq!(text, CARD_SLICE_INFO);
+    // No RETR was scripted: an FTPS data transfer would have found the session over.
+    ftps_script.await.expect("FTPS script");
+    let seen = requests(server).await;
+    let paths: Vec<_> = seen
+        .iter()
+        .map(|r| {
+            assert_eq!(r["cmdtype"], 2);
+            r["req"]["paths"][0].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        paths,
+        [
+            "/media/usb0/cache/x.3mf#[Content_Types].xml",
+            "/media/usb0/cache/x.3mf#Metadata/slice_info.config",
+        ]
+    );
+}
+
+#[tokio::test]
+async fn test_card_file_read_falls_back_to_ftps_when_the_probe_answers_14() {
+    let three_mf = card_three_mf(CARD_SLICE_INFO);
+    let (ftps, ftps_script) = ftps_session(vec![
+        FtpStep::List("/cache".into(), card_line("x.3mf", three_mf.len())),
+        FtpStep::RetrStopped("/cache/x.3mf".into(), three_mf),
+    ])
+    .await;
+    let (tunnel, server) = serve(vec![Step::json(MISSING_AS_14)]);
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
+    let file = listed_card_file!(printer, "/cache");
+
+    let mut buf = vec![0u8; 8192];
+    let text = printer
+        .read_slice_info(&file, &mut buf)
+        .await
+        .expect("FTPS fallback");
+
+    assert_eq!(text, CARD_SLICE_INFO);
+    ftps_script.await.expect("FTPS script");
+    let seen = requests(server).await;
+    assert_eq!(seen.len(), 1, "only the probe went to the tunnel");
+    assert_eq!(
+        seen[0]["req"]["paths"][0],
+        "/media/usb0/cache/x.3mf#[Content_Types].xml"
+    );
+    assert!(printer.is_file_tunnel_connected(), "14 leaves the session");
+}
+
+#[tokio::test]
+async fn test_card_thumbnail_is_the_tunnel_member_of_the_built_path() {
+    let (ftps, ftps_script) = ftps_session(vec![FtpStep::List(
+        "/timelapse".into(),
+        card_line("v.mp4", 1000),
+    )])
+    .await;
+    let (tunnel, server) = serve(vec![Step::member(b"JPEG")]);
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
+    let file = listed_card_file!(printer, "/timelapse");
+
+    let mut got = Vec::new();
+    let size = printer
+        .read_thumbnail(&file, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .expect("tunnel thumbnail");
+
+    assert_eq!((size, got.as_slice()), (Some(4), &b"JPEG"[..]));
+    ftps_script.await.expect("FTPS script");
+    let seen = requests(server).await;
+    assert_eq!(seen.len(), 1);
+    assert_eq!(
+        seen[0]["req"]["paths"][0],
+        "/media/usb0/timelapse/v.mp4#thumbnail"
+    );
+}
+
+#[tokio::test]
+async fn test_card_thumbnail_falls_back_to_the_ftps_cover_on_14() {
+    let (ftps, ftps_script) = ftps_session(vec![
+        FtpStep::List("/timelapse".into(), card_line("v.mp4", 1000)),
+        FtpStep::Retr("/timelapse/thumbnail/v.jpg".into(), b"FTPSJPEG".to_vec()),
+        FtpStep::expect("SIZE /timelapse/thumbnail/v.jpg", "213 8"),
+    ])
+    .await;
+    let (tunnel, server) = serve(vec![Step::json(MISSING_AS_14)]);
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
+    let file = listed_card_file!(printer, "/timelapse");
+
+    let mut got = Vec::new();
+    let size = printer
+        .read_thumbnail(&file, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .expect("FTPS cover");
+
+    assert_eq!((size, got.as_slice()), (Some(8), &b"FTPSJPEG"[..]));
+    ftps_script.await.expect("FTPS script");
+    let seen = requests(server).await;
+    assert_eq!(
+        seen[0]["req"]["paths"][0],
+        "/media/usb0/timelapse/v.mp4#thumbnail"
+    );
+}
+
+/// Reads a cover over FTPS on `model` with the option `on`, and returns how many times the tunnel was dialed.
+async fn card_cover_dials(model: PrinterModel, on: bool) -> usize {
+    let (ftps, ftps_script) = ftps_session(vec![
+        FtpStep::List("/timelapse".into(), card_line("v.mp4", 1000)),
+        FtpStep::Retr("/timelapse/thumbnail/v.jpg".into(), b"FTPSJPEG".to_vec()),
+        FtpStep::expect("SIZE /timelapse/thumbnail/v.jpg", "213 8"),
+    ])
+    .await;
+    let tunnel = MockDataStreamFactory::empty();
+    let dialed = tunnel.dialed.clone();
+    let mut printer = routed_client!(model, tunnel, ftps, on);
+    let file = listed_card_file!(printer, "/timelapse");
+
+    let mut got = Vec::new();
+    printer
+        .read_thumbnail(&file, |chunk| {
+            got.extend_from_slice(chunk);
+            Ok(())
+        })
+        .await
+        .expect("FTPS cover");
+
+    assert_eq!(got, b"FTPSJPEG");
+    ftps_script.await.expect("FTPS script");
+    dialed.lock().await.len()
+}
+
+#[tokio::test]
+async fn test_card_reads_stay_on_ftps_with_the_option_off() {
+    assert_eq!(card_cover_dials(PrinterModel::H2D, false).await, 0);
+}
+
+#[tokio::test]
+async fn test_card_reads_stay_on_ftps_on_a_model_without_a_card_mount() {
+    assert_eq!(card_cover_dials(PrinterModel::P2S, true).await, 0);
+}
