@@ -349,7 +349,7 @@ use bambino::client::FolderEntry;
 let listing = printer.list_folder("/cache").await?; // over FTPS: one folder, as the printer serves it
 let files: Vec<_> = listing.entries.iter().filter_map(|entry| match entry {
     FolderEntry::File(file) => Some(file),
-    FolderEntry::Folder(_) => None,
+    _ => None, // a folder; `FolderEntry` is `#[non_exhaustive]`
 }).collect();
 let mut out = Vec::new();
 printer.download_file(files[0], |chunk| { out.extend_from_slice(chunk); Ok(()) }).await?;

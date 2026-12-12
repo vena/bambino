@@ -24,8 +24,9 @@
 //! **Two routes to the images.** The file route finds the job's file with [`job_file`] and reads
 //! it with [`read_plate_images`], passing [`job_plate`]'s plate, so the running job's plate only
 //! ever applies to the running job's file; [`job_file`] picks its route from the start command's
-//! `url` (card: FTPS; internal storage: the file tunnel), and [`read_plate_images`] goes through
-//! the file tunnel on a printer that serves it and over FTPS otherwise. [`read_running_job_images`] first asks the port-6000
+//! `url` (card: FTPS; internal storage: the file tunnel), and [`read_plate_images`] follows the
+//! file it is given: a tunnel-listed file over the tunnel, a card file over FTPS (or the tunnel,
+//! with [`with_tunnel_reads_of_card_files`]). [`read_running_job_images`] first asks the port-6000
 //! file tunnel for the running job's members by name ([REF-FILESVC]), which needs no path and
 //! reaches internal storage FTPS can't, and falls back to the file route. The by-name route
 //! needs the plate from [`job_plate`]: it reads one plate's members and cannot tell which plate
@@ -35,6 +36,7 @@
 //! [`job_file`]: super::PrinterClient::job_file
 //! [`read_plate_images`]: super::PrinterClient::read_plate_images
 //! [`read_running_job_images`]: super::PrinterClient::read_running_job_images
+//! [`with_tunnel_reads_of_card_files`]: super::PrinterClient::with_tunnel_reads_of_card_files
 
 #[cfg(not(feature = "std"))]
 use alloc::format;
@@ -278,10 +280,15 @@ where
     /// without `MDTM`. No directory is listed. Pass the result to
     /// [`read_plate_images`](Self::read_plate_images) or any other call taking a [`PrinterFile`].
     ///
+    /// A card `url` on a client with no FTPS configured (only `.with_file_tunnel()`) takes the
+    /// name lookup of the last case instead, so such a client still finds a card job through the
+    /// tunnel.
+    ///
     /// # Errors
     ///
     /// Whatever connecting FTPS or the `SIZE` and `MDTM` requests return, except the `550` of a
-    /// missing file from `SIZE`.
+    /// missing file from `SIZE`. On the tunnel routes, a tunnel listing's error other than `17`
+    /// (a refusal, or a transport failure, which closes the session).
     pub async fn job_file(&mut self) -> Result<Option<PrinterFile>, Error> {
         let bare_name = self
             .core
@@ -300,7 +307,11 @@ where
             .running_job_start()
             .map(|start| (start.file.clone(), start.location.clone()));
         let (name, path) = match start {
-            Some((_, StartLocation::Card(path))) => return self.card_job_file(path).await,
+            Some((_, StartLocation::Card(path))) if self.ftps_is_configured() => {
+                return self.card_job_file(path).await;
+            }
+            // No FTPS to confirm the card path: look the name up through the tunnel instead.
+            Some((name, StartLocation::Card(_))) => (Some(name), None),
             Some((name, StartLocation::Internal)) => {
                 if !self.route_through_file_tunnel().await {
                     return Ok(None);
@@ -324,6 +335,11 @@ where
             Some(path) => self.card_job_file(path).await,
             None => Ok(None),
         }
+    }
+
+    /// Whether FTPS is configured or attached, so `ftps()` can be asked; `false` means it would be [`Error::NotConfigured`].
+    fn ftps_is_configured(&self) -> bool {
+        self.ftps.is_some() || self.ftps_config.is_some()
     }
 
     /// Confirms the card file at `path` over FTPS, with its size and modification time, or `None` when it isn't there.
@@ -363,8 +379,8 @@ where
     ///
     /// The file route ([`job_file`](Self::job_file), then
     /// [`read_plate_images`](Self::read_plate_images) with [`job_plate`](Self::job_plate)'s
-    /// plate, each through the tunnel again on a printer that serves it and over FTPS
-    /// otherwise) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
+    /// plate; `job_file` routes by the start command's `url`, and `read_plate_images` follows the
+    /// file it returns) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
     /// none of the images. A failed connect is remembered until the next MQTT connection, so a
     /// printer that ignores the tunnel costs its 8 s handshake timeout once rather than on every
     /// call. Without a plate from `job_plate`, the plate comes from the file when it holds G-code
@@ -376,7 +392,8 @@ where
     ///
     /// # Errors
     ///
-    /// Those of the FTPS route, when it runs.
+    /// Those of the file route, when it runs: [`job_file`](Self::job_file)'s and
+    /// [`read_plate_images`](Self::read_plate_images)'.
     pub async fn read_running_job_images<'b>(
         &mut self,
         buf: &'b mut [u8],

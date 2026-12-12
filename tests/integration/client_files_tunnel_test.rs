@@ -861,6 +861,30 @@ async fn job_file_after_start(
 }
 
 #[tokio::test]
+async fn test_job_file_from_a_card_url_without_ftps_looks_the_name_up_through_the_tunnel() {
+    // No FTPS configured: the card url can't be confirmed, so the name lookup runs instead of
+    // failing `NotConfigured`.
+    let (file, seen) = job_file_after_start(
+        "ftp://job.gcode.3mf",
+        vec![
+            Step::listing(&format!(
+                "[{}]",
+                entry("job.gcode.3mf", "/media/usb0/job.gcode.3mf", 7, 99)
+            )),
+            Step::unavailable(),
+        ],
+    )
+    .await;
+
+    let file = file.expect("the tunnel-listed card file");
+    assert_eq!(file.path(), "/media/usb0/job.gcode.3mf");
+    assert_eq!(file.storage, StorageKind::External);
+    assert_eq!(seen.len(), 2, "both storages are listed: {seen:?}");
+    assert_eq!(storage_of(&seen[0]), None);
+    assert_eq!(storage_of(&seen[1]), Some("emmc"));
+}
+
+#[tokio::test]
 async fn test_job_file_from_an_internal_url_lists_internal_storage_only() {
     for url in [
         "brtc://emmc/job.gcode.3mf",
@@ -1329,16 +1353,22 @@ macro_rules! routed_client {
 }
 
 /// The one file `$folder`'s FTPS listing shows, as a [`bambino::client::PrinterFile`].
+///
+/// The tunnel is opened first, so the listing's time overlay leaves it open for the read that
+/// follows (it closes only a session it opened itself). A model the tunnel refuses stays closed.
 macro_rules! listed_card_file {
     ($printer:expr, $folder:expr) => {
-        match $printer
-            .list_folder($folder)
-            .await
-            .expect("FTPS listing")
-            .entries
-            .into_iter()
-            .next()
-            .expect("one entry")
+        match {
+            let _ = $printer.connect_file_tunnel().await;
+            &mut $printer
+        }
+        .list_folder($folder)
+        .await
+        .expect("FTPS listing")
+        .entries
+        .into_iter()
+        .next()
+        .expect("one entry")
         {
             bambino::client::FolderEntry::File(file) => file,
             other => panic!("expected a file, got {other:?}"),
@@ -1603,6 +1633,9 @@ async fn overlay_listing(steps: Vec<Step>) -> (Vec<(String, FileTime)>, Vec<Valu
     let (tunnel, server) = serve(steps);
     let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, false);
     let listing = printer.list_folder("/cache").await.expect("listing");
+    // The overlay opened the tunnel, so it closed it before the `LIST`: on an ESP32-C6 a third
+    // TLS session beside FTPS's two doesn't fit.
+    assert!(!printer.is_file_tunnel_connected());
     ftps_script.await.expect("FTPS script");
     (times_of(&listing.entries), requests(server).await)
 }

@@ -62,7 +62,7 @@ pub use drying::DryingCycle;
 pub use dummy::{DummyFactory, DummyRawIo, DummyTimer, DummyTls, PreConnected};
 pub use files::{
     FileTime, FolderEntry, FolderListing, FtpsFolder, ModelCheck, PlateImages, PrinterClockReading,
-    PrinterFile, StorageKind, UploadStorages,
+    PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, UploadStorages,
 };
 pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;

@@ -63,7 +63,7 @@ pub(crate) const INTERNAL_MEDIA_STORAGE_LABEL: &str = "internal";
 /// The file tunnel `result` for a storage that isn't there: no stick in the port, or no internal storage (`STORAGE_UNAVAILABLE`).
 ///
 /// An H2C on `01.02.00.00` with no stick answers it for every label, internal ones included.
-pub(crate) const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
+pub const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
 /// The file tunnel `result` for a file that isn't there (`FILE_NO_EXIST`).
 pub(crate) const TUNNEL_FILE_NO_EXIST: i64 = 10;
 /// The `SUB_FILE` member naming a video's thumbnail, as BambuStudio's `UpdateFocusThumbnail2` asks for it.
@@ -769,7 +769,7 @@ where
     ///
     /// Off by default because it writes to the card as a side effect of a listing: the file is
     /// briefly visible on the printer's screen, and every new FTPS session probes again, including
-    /// the one after a stopped download ends a session. It runs only inside those four listings,
+    /// the one after a stopped download ends a session. It runs only inside those two listings,
     /// on the session the listing uses. To probe once and keep the reading
     /// across sessions, take it with [`printer_clock_reading`](Self::printer_clock_reading) and
     /// supply it with [`set_printer_clock_reading`](Self::set_printer_clock_reading), which takes
@@ -1035,6 +1035,9 @@ where
     /// [`FTP_MAX_LISTING_ENTRIES`] pairs are kept.
     async fn tunnel_card_times(&mut self) -> Option<(&'static str, Vec<(String, u64)>)> {
         let mount = self.quirks().card_mount_path()?;
+        // A session this call opens is closed before the FTPS `LIST`, so the listing never holds
+        // the tunnel's TLS session beside FTPS's two (the ESP32-C6 ceiling in `Cargo.toml`).
+        let was_connected = self.is_file_tunnel_connected();
         if !self.route_through_file_tunnel().await {
             return None;
         }
@@ -1060,9 +1063,21 @@ where
                     }
                 })
                 .await;
-            if let Err(e) = result {
-                log::debug!("tunnel {kind:?} times unavailable, using FTPS times: {e}");
+            match result {
+                Ok(()) => {}
+                // A refusal the printer sent in full (a `17` included) leaves the session working.
+                Err(e @ Error::TunnelReply { .. }) => {
+                    log::debug!("tunnel {kind:?} times unavailable, using FTPS times: {e}");
+                }
+                // Anything else closed the session: don't redial it for the next kind.
+                Err(e) => {
+                    log::debug!("tunnel times unavailable, using FTPS times: {e}");
+                    break;
+                }
             }
+        }
+        if !was_connected {
+            self.disconnect_file_tunnel().await;
         }
         times.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         Some((mount, times))
@@ -1084,9 +1099,9 @@ where
     /// connect: the call is explicit, so it dials. The session is left open; see the module doc.
     ///
     /// **A storage the printer answers `17` for isn't empty, it isn't there**, and is returned as
-    /// [`Error::TunnelReply`] with `result` 17, never as an empty list. An H2C with no USB stick
-    /// answers `17` for every label. Match on that error to tell a missing storage from an empty
-    /// one; the session stays usable.
+    /// [`Error::TunnelReply`] with `result` [`TUNNEL_STORAGE_UNAVAILABLE`] (17), never as an
+    /// empty list. An H2C with no USB stick answers `17` for every label. Match on that error to
+    /// tell a missing storage from an empty one; the session stays usable.
     ///
     /// Unverified on hardware: no tunnel printer is available to the project (#637).
     ///
@@ -1549,6 +1564,10 @@ where
     /// any file but a `.3mf` can have one. A file is tried by its name alone, so a file with no
     /// cover is a request that answers `None`. A `.3mf` returns `None` without a request: a
     /// print file's images are inside it.
+    ///
+    /// The FTPS rule is a naming convention, not a link the printer records: for any file that
+    /// isn't a `.3mf`, a `thumbnail/<same stem>.jpg` beside it is returned as its cover, even if
+    /// something else put that image there. Only a timelapse's cover is known to follow it.
     ///
     /// Over FTPS, a cover the printer refuses with `550` before sending anything is `None`; FTPS
     /// can't tell a missing file from an unreadable one. A `550` after bytes reached `sink`

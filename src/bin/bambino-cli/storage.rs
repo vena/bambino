@@ -15,7 +15,7 @@ use bambino::PrinterModel;
 use bambino::ams::{AmsMappingResult, MaterialSource};
 use bambino::client::{
     CommandOutcome, FileKind, FileTime, FolderEntry, ModelCheck, PrintStatus, PrinterClient,
-    PrinterFile, StorageKind, UploadSource,
+    PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, UploadSource,
 };
 use bambino::ftps::CurrentDateTime;
 use bambino::ftps::project::{
@@ -39,8 +39,6 @@ const BYTES_PER_MIB: u64 = 1024 * BYTES_PER_KIB;
 const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
 /// The buffer `catalog model dialog` reads into: room for every member of a file with many plates.
 const DIALOG_BUFFER_BYTES: usize = 8 * 1024 * 1024;
-/// The file tunnel `result` for a storage that isn't there (`STORAGE_UNAVAILABLE`).
-const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17;
 
 #[derive(Subcommand, Debug)]
 pub enum FilesAction {
