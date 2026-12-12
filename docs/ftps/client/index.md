@@ -84,7 +84,7 @@ mediating every method call the way it does for MQTT/camera (no call site to thr
   clocks can be years apart; see [`CurrentDateTime`](../parser/index.md#currentdatetime) for how to recover the printer's and what
   passing host time instead costs. Entries whose year came from `now` are flagged with
   [`FtpFile::year_is_inferred`](../parser/index.md#ftpfile). To have the reference handled for you, list through
-  [`PrinterClient::list_files`](../../client/index.md#printerclient), which can read the
+  [`PrinterClient::list_folder`](../../client/index.md#printerclient), which can read the
   printer's clock itself
   ([`with_printer_clock_probe`](../../client/index.md#printerclient)).
 

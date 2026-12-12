@@ -850,7 +850,14 @@ must adapt to.
 
 - <span id="modelquirks-card-mount-path"></span>`fn card_mount_path(&self) -> Option<&'static str>`
 
-  Where the printer mounts its card in its own file system, such as `/sdcard`; `None` where it isn't known.
+  Where the printer mounts its card or USB drive in its own file system, such as `/sdcard`; `None` where it isn't known.
+
+  The printer's own path to a file on external storage is this + the file's FTPS path
+  (`/cache/x.3mf` is `/sdcard/cache/x.3mf` on a P1S, `/media/usb0/cache/x.3mf` on an H2D).
+  `/sdcard` is BambuStudio's `"ftp_folder": "sdcard/"` in `resources/printers/<id>.json`
+  (P1P, P1S, A1, A1 mini, A2L), measured on a P1S (#765), and ha-bambulab's url for the X1,
+  X1C and X1E, unmeasured. `/media/usb0` is observed on the H2D and X2D only. Every other model is `None` until a source shows its mount;
+  `MODEL_MATRIX.csv`'s "Card Mount Path" row records what was searched.
 
   [`PrintJobConfig::for_file`](../mqtt/index.md) starts a card file
   listed over FTPS as `file://` + this + the listed path, because `ftp://<path>` reaches only

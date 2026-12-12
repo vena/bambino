@@ -877,48 +877,83 @@ client
 
 #### Trait Implementations
 
-### `FileListing`
+### `FolderListing`
 
 ```rust
-struct FileListing {
-    pub files: Vec<PrinterFile>,
-    pub unavailable: Vec<StorageKind>,
+struct FolderListing {
+    pub entries: Vec<FolderEntry>,
 }
 ```
 
-The files [`PrinterClient::list_files`](#printerclient) found, and the storages that couldn't be listed.
+The entries [`PrinterClient::list_folder`](#printerclient) found in one directory.
 
-An empty `files` with an empty `unavailable` means the printer has nothing of that kind. A
-storage in `unavailable` isn't empty, it isn't there: the printer answered the file tunnel's
-`STORAGE_UNAVAILABLE` (`17`), as an H2C does for every label with no USB stick in it.
+An empty `entries` means the directory is empty.
 
 #### Fields
 
-- **`files`**: `Vec<PrinterFile>`
+- **`entries`**: `Vec<FolderEntry>`
 
-  The files found, external storage first.
-
-- **`unavailable`**: `Vec<StorageKind>`
-
-  The storages the printer reported unavailable; the other storage is still listed.
-  
-  Always empty from an FTPS listing, which can't tell a missing card from an empty one.
+  The folders and files of the directory, in the order the printer listed them.
 
 #### Trait Implementations
 
-##### `impl Clone for FileListing`
+##### `impl Clone for FolderListing`
 
-- <span id="filelisting-clone"></span>`fn clone(&self) -> FileListing` — [`FileListing`](#filelisting)
+- <span id="folderlisting-clone"></span>`fn clone(&self) -> FolderListing` — [`FolderListing`](#folderlisting)
 
-##### `impl Debug for FileListing`
+##### `impl Debug for FolderListing`
 
-- <span id="filelisting-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+- <span id="folderlisting-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
-##### `impl Eq for FileListing`
+##### `impl Eq for FolderListing`
 
-##### `impl PartialEq for FileListing`
+##### `impl PartialEq for FolderListing`
 
-- <span id="filelisting-partialeq-eq"></span>`fn eq(&self, other: &FileListing) -> bool` — [`FileListing`](#filelisting)
+- <span id="folderlisting-partialeq-eq"></span>`fn eq(&self, other: &FolderListing) -> bool` — [`FolderListing`](#folderlisting)
+
+### `FtpsFolder`
+
+```rust
+struct FtpsFolder {
+    pub name: String,
+    pub path: String,
+    pub modified: FileTime,
+}
+```
+
+A folder in an FTPS listing from [`PrinterClient::list_folder`](#printerclient).
+
+Pass its [`path`](files/index.md#ftpsfolder) back to [`PrinterClient::list_folder`](#printerclient) to open it.
+
+#### Fields
+
+- **`name`**: `String`
+
+  The folder name, without its parent directory.
+
+- **`path`**: `String`
+
+  The folder's full card path, such as `/cache/sub`.
+
+- **`modified`**: `FileTime`
+
+  Modification time, rebuilt like a file's from [`PrinterClient::list_folder`](#printerclient)'s clock reference.
+
+#### Trait Implementations
+
+##### `impl Clone for FtpsFolder`
+
+- <span id="ftpsfolder-clone"></span>`fn clone(&self) -> FtpsFolder` — [`FtpsFolder`](#ftpsfolder)
+
+##### `impl Debug for FtpsFolder`
+
+- <span id="ftpsfolder-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for FtpsFolder`
+
+##### `impl PartialEq for FtpsFolder`
+
+- <span id="ftpsfolder-partialeq-eq"></span>`fn eq(&self, other: &FtpsFolder) -> bool` — [`FtpsFolder`](#ftpsfolder)
 
 ### `PlateImages<'b>`
 
@@ -962,7 +997,7 @@ A plate's images from the front of a print file's `.3mf`, from [`PrinterClient::
 - **`gcode_plates`**: `Option<Vec<u32>>`
 
   The plates the file holds G-code for, in archive order, or `None` when the call didn't
-  read the list (it was given a plate, or the file isn't a [`FileKind::Model`](../file_tunnel/index.md#filekind)).
+  read the list (it was given a plate, or the file isn't a `.3mf`).
   
   `Some` on every call made with `plate: None`, including when the list holds no plate or
   several and so `plate` and the images are `None`. A print-start screen can call
@@ -1041,14 +1076,16 @@ struct PrinterFile {
     pub name: String,
     pub size: u64,
     pub modified: FileTime,
-    pub kind: crate::file_tunnel::FileKind,
     pub storage: StorageKind,
     pub sliced_for: Option<String>,
     // [REDACTED: Private Fields]
 }
 ```
 
-One file from [`PrinterClient::list_files`](#printerclient), [`PrinterClient::list_files_each`](#printerclient), [`PrinterClient::job_file`](#printerclient) or [`PrinterClient::upload_file`](#printerclient).
+One file from [`PrinterClient::list_folder`](#printerclient), [`PrinterClient::list_folder_each`](#printerclient), [`PrinterClient::tunnel_list_files`](#printerclient), [`PrinterClient::tunnel_list_files_each`](#printerclient), [`PrinterClient::job_file`](#printerclient) or [`PrinterClient::upload_file`](#printerclient).
+
+It carries no kind: the file's name and folder say what it is, and a caller of
+[`PrinterClient::tunnel_list_files`](#printerclient) already knows the kind it asked for.
 
 Pass it back to [`PrinterClient::download_file`](#printerclient), [`PrinterClient::delete_file`](#printerclient),
 [`PrinterClient::read_thumbnail`](#printerclient) or [`PrinterClient::read_plate_images`](#printerclient). It can't be built
@@ -1068,10 +1105,6 @@ public, so a file is always reached the way it was found.
 - **`modified`**: `FileTime`
 
   Modification time.
-
-- **`kind`**: `crate::file_tunnel::FileKind`
-
-  What kind of file this is: the kind the listing asked for.
 
 - **`storage`**: `StorageKind`
 
@@ -2321,7 +2354,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
 - <span id="superprinterclient-with-printer-clock-probe"></span>`fn with_printer_clock_probe(self, enabled: bool) -> Self`
 
-  Has [`list_files`](#printerclient) and [`list_files_each`](#printerclient) read the printer's clock before an FTPS listing, so rebuilt years are the printer's.
+  Has [`list_folder`](#printerclient) and [`list_folder_each`](#printerclient) read the printer's clock before an FTPS listing, so rebuilt years are the printer's.
 
   An FTPS listing leaves the year out for recent files, and the year can only be rebuilt
   against the printer's clock, which in LAN mode runs months behind and restarts on every
@@ -2337,74 +2370,158 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Off by default because it writes to the card as a side effect of a listing: the file is
   briefly visible on the printer's screen, and every new FTPS session probes again, including
-  the one after a stopped download ends a session. It runs only inside `list_files` and
-  `list_files_each`, on the session the listing uses. To probe once and keep the reading
+  the one after a stopped download ends a session. It runs only inside those two listings,
+  on the session the listing uses. To probe once and keep the reading
   across sessions, take it with [`printer_clock_reading`](#printerclient) and
   supply it with [`set_printer_clock_reading`](#printerclient), which takes
   precedence over this setting.
 
   A listing over the file tunnel needs no reference clock (its times are Unix seconds), so
   it never probes, and a supplied reading goes unused by it and stays set for the next FTPS
-  listing.
+  listing. A folder listing still reads the clock for the entries the tunnel doesn't time
+  (see [`list_folder`](#printerclient)).
 
-- <span id="superprinterclient-list-files"></span>`async fn list_files(&mut self, kind: FileKind) -> Result<FileListing, Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`FileListing`](#filelisting), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-with-tunnel-reads-of-card-files"></span>`fn with_tunnel_reads_of_card_files(self, enabled: bool) -> Self`
 
-  Lists the printer's files of one kind, on both storages where the printer serves the file tunnel.
+  Has reads of an FTPS-listed card file try the file tunnel first, which is hidden routing and off by default.
 
-  **Over the file tunnel** (a printer that serves it, with
-  [`.with_file_tunnel()`](#printerclient) configured, and no failed connect since
-  the last MQTT connection) one `LIST_INFO` per storage lists external storage, then
-  internal storage, whatever the kind: [`FileKind::Video`](../file_tunnel/index.md#filekind) is listed too. Each file has its
-  storage, its Unix time ([`FileTime::Unix`](files/index.md#filetime), or [`FileTime::Unknown`](files/index.md#filetime) when the printer
-  gave none) and the `path` the printer listed. A storage the printer answers `17`
-  (`STORAGE_UNAVAILABLE`) is in [`FileListing::unavailable`](files/index.md#filelisting) and the other is still listed:
-  an H2C with no USB stick answers `17` for internal storage too. The file tunnel's
-  listing reads no clock, so it never touches FTPS. The session is left open; see the
-  module doc.
+  Covers [`read_project`](#printerclient) and what wraps it
+  ([`read_print_dialog`](#printerclient), [`read_slice_info`](#printerclient),
+  [`read_gcode_plates`](#printerclient), [`read_plate_images`](#printerclient)),
+  and [`read_thumbnail`](#printerclient). **Not
+  [`download_file`](#printerclient):** a fallback after bytes reached the caller's sink
+  would repeat them, and a download needs no member read.
 
-  **Over FTPS** (every other printer, and a tunnel that failed to connect) only external
-  storage (card or USB stick) is listed, and `unavailable` is empty. One `LIST` per
-  directory below, never recursive, so a file in a folder of your own isn't listed:
+  It applies to a [`PrinterFile`](#printerfile) addressed over FTPS when this is on, the model has a card
+  mount ([`ModelQuirks::card_mount_path`](../quirks/index.md#modelquirks)) and
+  the file tunnel is usable. The tunnel path is the mount followed by
+  the FTPS path (`/media/usb0` + `/cache/x.3mf`). That rule was measured on an H2D by
+  bambuddy (`services/print_storage.py`, `_LOCAL_FILE_SCHEME`) and is unverified elsewhere; no
+  tunnel printer is on the project (#637).
 
-  - [`FileKind::Timelapse`]: the files in `/timelapse`, not its `thumbnail` covers; read a
-    cover with [`read_thumbnail`](#printerclient).
-  - [`FileKind::Model`]: the `.3mf` files in `/cache`, then at the card root. A name can
-    appear in both; [`PrinterFile::path`](files/index.md#printerfile) tells them apart.
-  - [`FileKind::Video`]: always empty. A P1S's `/ipcam` holds only an `index` file, and no
-    source shows recorded videos elsewhere on the card.
+  **A wrong path can't give a wrong answer.** The tunnel answers `14` for a missing file and a
+  missing member alike. So a project read first probes the built path with a `SUB_FILE` read
+  of `[Content_Types].xml`, which every 3MF package holds, and reads through the tunnel only
+  when that member comes back. A `14`, a refusal or any other error of the probe falls back
+  to the FTPS read, which is right in every case. Once the probe has confirmed the file, an
+  error of the tunnel read is returned, not retried over FTPS. A thumbnail read tries
+  `#thumbnail` of the built path and falls back to the FTPS cover on `None` or any error, so
+  a wrong path costs one request.
+
+  The route taken is logged at `debug`.
+
+  It helps because a `SUB_FILE` member read skips the whole-download cost of reaching
+  `slice_info.config` over FTPS (#629, `reference/02_ftps.md`).
+
+- <span id="superprinterclient-list-folder"></span>`async fn list_folder(&mut self, path: &str) -> Result<FolderListing, Error>` — [`FolderListing`](#folderlisting), [`Error`](../error/index.md#error)
+
+  Lists one directory of the card as FTPS serves it, folders included, with no kind on its entries.
+
+  One FTPS `LIST` of exactly `path`: never recursive, never merged with another directory,
+  the entries always from FTPS (the file tunnel only supplies times, below), and nothing is
+  filtered by extension. A folder is a
+  [`FolderEntry::Folder`](files/index.md#folderentry) with its card path; a file is a [`File`](https://docs.rs/aws_lc_rs/latest/aws_lc_rs/test/struct.File.html) holding a
+  [`PrinterFile`](#printerfile) on [`StorageKind::External`](files/index.md#storagekind), addressed over FTPS. Pass a folder's
+  [`path`](files/index.md#ftpsfolder) back to list inside it. This is the card as the printer's FTPS
+  server shows it, not what the printer's screen shows: the screen opens `cache` as a folder
+  and merges every other folder's files into its root list (`reference/02_ftps.md`
+  [REF-FTPS-OPS]).
+
+  Works on every model, over port 990, for external storage only; internal storage isn't
+  served over FTPS. `path` is validated by [`FtpsClient`](../ftps/client/index.md#ftpsclient).
 
   **Which clock rebuilds a missing year.** A listing leaves the year out for recent files.
   By default it is rebuilt against the host's clock (with `std`) and flagged
   ([`FileTime::Calendar`](files/index.md#filetime)'s `year_inferred`); without `std`, or with a host clock that was
   never set (before 2000), it isn't rebuilt ([`FileTime::NoYear`](files/index.md#filetime)). The printer's clock is
-  the right reference and the host's can put a file in the wrong year: turn on
-  [`with_printer_clock_probe`](#printerclient) to read it, at the cost of an
-  upload, an `MDTM` and a delete once per FTPS session, or supply a kept reading with
-  [`set_printer_clock_reading`](#printerclient) to skip the probe.
+  the right reference: read it with
+  [`with_printer_clock_probe`](#printerclient), or supply a kept reading with
+  [`set_printer_clock_reading`](#printerclient).
 
-  Returns at most [`FTP_MAX_LISTING_ENTRIES`](../ftps/parser/index.md#ftp-max-listing-entries) files across both storages. To place a
-  listing's memory yourself, use [`list_files_each`](#printerclient).
+  **Times from the file tunnel.** On a tunnel printer with a known card mount, a file the
+  tunnel also lists gets its Unix-second time ([`FileTime::Unix`](files/index.md#filetime)), which supplies the year
+  and seconds FTPS leaves out. Both are the printer's clock when the file was written, so
+  this **can't correct a clock that was wrong then**. The tunnel lists only some folders (an
+  X2D's `type:model` listing returned only `/media/usb0/cache/...`, open-bamboo-networking
+  `research/09.06-commands.md` §9.6.1), so other files, and every folder, keep their FTPS
+  time. Any tunnel failure falls back silently to FTPS times. The cost is up to two
+  `LIST_INFO` requests before the `LIST`, and memory for up to [`FTP_MAX_LISTING_ENTRIES`](../ftps/parser/index.md#ftp-max-listing-entries)
+  `(path, time)` pairs held during the listing, which is the one thing
+  [`list_folder_each`](#printerclient) otherwise avoids.
+
+  Returns at most [`FTP_MAX_LISTING_ENTRIES`](../ftps/parser/index.md#ftp-max-listing-entries) entries. To place a listing's memory yourself,
+  use [`list_folder_each`](#printerclient).
 
   # Errors
 
-  [`Error::NotConfigured`](../error/index.md#error) without FTPS on the FTPS route, and whatever
-  [`FtpsClient::list_directory`](../ftps/client/index.md#ftpsclient) returns there. On the tunnel route, an error from the
-  listing other than `17` (a [`Error::TunnelReply`](../error/index.md#error) with another `result`, or a transport
-  failure, which also closes the session).
+  [`Error::NotConfigured`](../error/index.md#error) without FTPS, otherwise whatever [`FtpsClient::list_directory`](../ftps/client/index.md#ftpsclient)
+  returns, including [`Error::FtpReply`](../error/index.md#error) with code `550` for a folder that isn't there.
 
-- <span id="superprinterclient-list-files-each"></span>`async fn list_files_each(&mut self, kind: FileKind, on_file: impl FnMut(PrinterFile)) -> Result<Vec<StorageKind>, Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`PrinterFile`](#printerfile), [`StorageKind`](#storagekind), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-list-folder-each"></span>`async fn list_folder_each(&mut self, path: &str, on_entry: impl FnMut(FolderEntry)) -> Result<(), Error>` — [`FolderEntry`](#folderentry), [`Error`](../error/index.md#error)
 
-  Lists the printer's files of one kind like [`list_files`](#printerclient), handing each file to `on_file` as it is listed, and returns the storages that were unavailable.
+  Lists one directory like [`list_folder`](#printerclient), handing each entry to `on_entry` as it is listed.
+
+  Nothing is collected, so the caller decides where entries live, and can keep only the ones
+  it needs. Route, clock reference and filters (none) are `list_folder`'s. No entry cap
+  applies; every listed entry is delivered.
+
+  # Errors
+
+  As for `list_folder`. **Entries delivered before an error are not a complete listing;
+  discard them.**
+
+- <span id="superprinterclient-tunnel-list-files"></span>`async fn tunnel_list_files(&mut self, kind: FileKind, storage: StorageKind) -> Result<Vec<PrinterFile>, Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`StorageKind`](#storagekind), [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+
+  Lists one storage's files of one kind through the file tunnel, as the flat list the printer sent.
+
+  One `LIST_INFO` for `storage`, with the storage label Studio sends for it (none for
+  external storage, `emmc` for internal models, `internal` for internal timelapses and
+  videos). `LIST_INFO` takes no path and returns a flat list per storage and type
+  (BambuStudio `PrinterFileSystem::ListAllFiles`, ha-bambulab `Tcp6000MediaSource.list_files`,
+  open-bamboo-networking `run_list_info`), so the listing is flat: bambino passes it on as
+  the printer sent it and never builds folders from the entries' [`path`](files/index.md#printerfile)s.
+  Internal storage (H2 series, P2S, X2D) is reachable only this way: FTPS "serves external
+  storage only" (bambuddy `services/print_storage.py` module doc). Each file carries
+  [`FileTime::Unix`](files/index.md#filetime), or [`FileTime::Unknown`](files/index.md#filetime) when the printer gave 0.
+
+  This never falls back to FTPS, and it ignores the memory of an earlier failed tunnel
+  connect: the call is explicit, so it dials. The session is left open; see the module doc.
+
+  **A storage the printer answers `17` for isn't empty, it isn't there**, and is returned as
+  [`Error::TunnelReply`](../error/index.md#error) with `result` [`TUNNEL_STORAGE_UNAVAILABLE`](#tunnel-storage-unavailable) (17), never as an
+  empty list. An H2C with no USB stick answers `17` for every label. Match on that error to
+  tell a missing storage from an empty one; the session stays usable.
+
+  Unverified on hardware: no tunnel printer is available to the project (#637).
+
+  Returns at most [`FTP_MAX_LISTING_ENTRIES`](../ftps/parser/index.md#ftp-max-listing-entries) files. To place a listing's memory yourself,
+  use [`tunnel_list_files_each`](#printerclient).
+
+  # Errors
+
+  - [`Error::ModelMismatch`](../error/index.md#error), without dialing, on a printer that doesn't serve the tunnel
+    (see [`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities)).
+  - [`Error::NotConfigured`](../error/index.md#error) without [`.with_file_tunnel()`](#printerclient), or on a
+    client with no ip or access code.
+  - The connect error, such as [`Error::Network`](../error/index.md#error) or a handshake failure, when the tunnel
+    can't be opened.
+  - [`Error::TunnelReply`](../error/index.md#error) with `result` 17 for a missing storage, or with another `result`
+    for a refusal. Neither closes the session.
+  - A transport failure or a malformed reply, which closes the session; the next tunnel call
+    redials.
+
+- <span id="superprinterclient-tunnel-list-files-each"></span>`async fn tunnel_list_files_each(&mut self, kind: FileKind, storage: StorageKind, on_file: impl FnMut(PrinterFile)) -> Result<(), Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`StorageKind`](#storagekind), [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
+
+  Lists one storage through the file tunnel like [`tunnel_list_files`](#printerclient), handing each file to `on_file` as it is listed.
 
   Nothing is collected, so the caller decides where files live, and can keep only the ones
-  it needs. Routes, directories, filters, order and clock reference are `list_files`'. No
-  entry cap applies; every listed file is delivered.
+  it needs. The request, the flat list, the `17` error and the never-FTPS rule are
+  `tunnel_list_files`'. No entry cap applies; every listed file is delivered.
 
   # Errors
 
-  As for `list_files`. **Files delivered before an error are not a complete listing;
-  discard them.** That includes files from `/cache` when listing the card root then fails,
-  for [`FileKind::Model`](../file_tunnel/index.md#filekind), and external files when the tunnel's internal listing then fails.
+  As for `tunnel_list_files`. **Nothing is delivered before an error from the reply**, as
+  the printer's whole listing arrives in one reply.
 
 - <span id="superprinterclient-download-file"></span>`async fn download_file(&mut self, file: &PrinterFile, sink: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<u64, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
@@ -2506,7 +2623,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
   because the returned file is a [`FileKind::Model`](../file_tunnel/index.md#filekind), which is what
-  [`list_files`](#printerclient)`(FileKind::Model)` lists. A name that fails is
+  [`tunnel_list_files`](#printerclient)`(FileKind::Model, ..)` lists. A name that fails is
   [`Error::InvalidArgument`](../error/index.md#error), with nothing sent. The file is overwritten if it exists.
 
   **Nothing is ever deleted after a failure**, on either storage, as no upstream client
@@ -2556,15 +2673,19 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
 - <span id="superprinterclient-read-thumbnail"></span>`async fn read_thumbnail(&mut self, file: &PrinterFile, sink: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<Option<u64>, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
-  Reads a listed timelapse's or video's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
+  Reads a listed file's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
 
   Over FTPS the cover is `thumbnail/<video name without extension>.jpg` beside the video,
   as ha-bambulab's `_download_timelapse_thumbnail` reads it (P1S: one `.jpg` per `.avi`).
   Over the file tunnel it is the video's `#thumbnail` member, one `SUB_FILE` request as
   BambuStudio's `UpdateFocusThumbnail2` reads it, so it needs the `path` the listing gave;
-  a [`FileKind::Timelapse`](../file_tunnel/index.md#filekind) or [`FileKind::Video`](../file_tunnel/index.md#filekind) file has one. FTPS has only timelapse
-  covers. Any other kind returns `None` without a request. A print file's images are inside
-  its `.3mf`.
+  any file but a `.3mf` can have one. A file is tried by its name alone, so a file with no
+  cover is a request that answers `None`. A `.3mf` returns `None` without a request: a
+  print file's images are inside it.
+
+  The FTPS rule is a naming convention, not a link the printer records: for any file that
+  isn't a `.3mf`, a `thumbnail/<same stem>.jpg` beside it is returned as its cover, even if
+  something else put that image there. Only a timelapse's cover is known to follow it.
 
   Over FTPS, a cover the printer refuses with `550` before sending anything is `None`; FTPS
   can't tell a missing file from an unreadable one. A `550` after bytes reached `sink`
@@ -2583,7 +2704,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   ([`ProjectRead::plate_filaments`](../ftps/project/read/index.md#projectread), [`ProjectRead::sliced_for`](../ftps/project/read/index.md#projectread)), each plate's bed type
   ([`ProjectRead::bed_type`](../ftps/project/read/index.md#projectread)) and plate images ([`ProjectRead::image`](../ftps/project/read/index.md#projectread)). See
   [`ProjectReadOptions`](../ftps/project/index.md#projectreadoptions) and [`read_print_dialog`](#printerclient). Only a
-  [`FileKind::Model`](../file_tunnel/index.md#filekind) file has them; any other kind is [`Error::InvalidArgument`](../error/index.md#error), and
+  `.3mf` file (by name) has them; any other file is [`Error::InvalidArgument`](../error/index.md#error), and
   options that ask for nothing return an empty result without a request.
 
   **`buf` is the caller's memory for everything this keeps.** Each kept member
@@ -2710,7 +2831,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`read_project`](#printerclient) of the G-code plates alone, which keeps nothing in a
   buffer: the plates are in archive order, an empty list means the file holds no G-code, and
-  a non-[`FileKind::Model`](../file_tunnel/index.md#filekind) file returns an empty list without a request. To get a plate's
+  a file that isn't a `.3mf` returns an empty list without a request. To get a plate's
   images from the same read, call [`read_plate_images`](#printerclient) with
   `None` instead: it carries this list.
 
@@ -2735,7 +2856,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   # Errors
 
-  As [`read_project`](#printerclient): a file that isn't a [`FileKind::Model`](../file_tunnel/index.md#filekind), or a
+  As [`read_project`](#printerclient): a file that isn't a `.3mf`, or a
   `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`](../error/index.md#error); a file with no
   `slice_info.config` is [`Error::NotSliced`](../error/index.md#error).
 
@@ -2750,7 +2871,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   plate is never taken from the running job: for its images, use
   [`read_running_job_images`](#printerclient).
 
-  Only a [`FileKind::Model`](../file_tunnel/index.md#filekind) file has plate images; any other kind returns none without a
+  Only a `.3mf` file (by name) has plate images; any other file returns none without a
   request.
 
   A thin wrapper over [`read_project`](#printerclient): `Some(n)` asks for plate `n`'s
@@ -2774,8 +2895,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   The printer's clock as this FTPS session's probe read it, or `None` when it hasn't.
 
-  Call it after a [`list_files`](#printerclient) or
-  [`list_files_each`](#printerclient) with
+  Call it after a [`list_folder`](#printerclient) or
+  [`list_folder_each`](#printerclient) with
   [`with_printer_clock_probe`](#printerclient) on, and keep the result to
   hand back with [`set_printer_clock_reading`](#printerclient): the
   reading here ends with the session, and a stopped read ends one. `None` without an FTPS
@@ -2879,38 +3000,53 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Returns the running job's `.3mf` on the printer's storage, or `None` when it can't be found exactly.
 
-  **Over the file tunnel** (a printer that serves it, with
-  [`.with_file_tunnel()`](#printerclient) configured, and no failed connect since the
-  last MQTT connection) the job's name is the start command's `file`, or a bare `.3mf`
-  `gcode_file`. One `LIST_INFO` per storage lists the models, external then internal (a
-  storage answering `17` is skipped), and the file whose name matches is the job's. Exactly
-  one match is returned, with its path and storage; none, or several, is `None`. That finds a
-  file in a folder of your own and on internal storage, which the FTPS route can't. The
-  session is left open (close it with
-  [`disconnect_file_tunnel()`](#printerclient)). Not yet run against a printer.
+  **The `url` of the start command the printer echoed for this job decides the route**, when
+  this client saw one:
 
-  **Over FTPS** (every other printer, and a tunnel that failed to connect) the path comes from the `url` of the start command the printer echoed for this job, when
-  this client saw one, and otherwise from `/` followed by `gcode_file`. A `SIZE` request
-  confirms the file is there and gives its size; a file that isn't is `None`, not an error.
+  - **On the card** (`ftp://<path>`, or `file://<card mount>/<path>`, the mount being the
+    model's own, `/sdcard` or `/media/usb0`): the file is at `/<path>` and FTPS confirms it, on
+    every model. A `SIZE` request gives its size; a file that isn't there is `None`, not an
+    error. **No tunnel request is made**, even on a printer that serves the tunnel.
+  - **On internal storage** (`brtc://emmc/<name>`, or `file:///userdata/...`): FTPS can't
+    reach it. On a printer that serves the file tunnel (with
+    [`.with_file_tunnel()`](#printerclient) configured, and no failed connect since
+    the last MQTT connection), one `LIST_INFO` lists the internal models only, and the file
+    whose name matches is the job's: exactly one match is returned, none or several is `None`
+    (the name alone can't pick between two). A storage answering `17` is `None`. Without the
+    tunnel the result is `None`; FTPS is never tried. The session is left open (close it with
+    [`disconnect_file_tunnel()`](#printerclient)). Not yet run against a printer.
+  - **Any other `url`, or no start command seen**: the job's name is the start command's
+    `file`, or a bare `.3mf` `gcode_file`. On a tunnel printer one `LIST_INFO` per storage
+    lists the models, external then internal (a storage answering `17` is skipped), and the
+    name decides as above. That finds a file in a folder of your own, which FTPS can't. On any
+    other printer, and when the tunnel fails to connect, the path is `/` followed by a bare
+    `.3mf` `gcode_file` and `SIZE` confirms it. An unrecognised `url` names no path, so it
+    gives `None` over FTPS.
 
-  That second rule covers every file Bambu Studio and OrcaSlicer send, which go to the card
+  The FTPS rule covers every file Bambu Studio and OrcaSlicer send, which go to the card
   root (`url: "ftp://<name>"`), and a print started from the printer's screen of a file at
   the root. **A file placed in a folder by hand** and printed from the screen reports only
   its bare name (the P1S screen lists every folder but `cache` flattened into one list), so
   it gives `None`, unless a *different* file of the same name sits at the root: that one is
   returned, and its images are not the job's. `reference/02_ftps.md` [REF-FTPS-OPS] has the
-  capture. A `gcode_file` that is a path rather than a bare `.3mf` name, as X1 firmware's
-  `/data/Metadata/plate_1.gcode` on internal storage, is `None`.
+  capture. The no-start fallback runs only when `gcode_file` is a bare `.3mf` name: a path
+  such as X1 firmware's `/data/Metadata/plate_1.gcode`, or the H2C's
+  `/data/Metadata/plate_<N>.gcode`, is `None`.
 
   After `SIZE`, an `MDTM` request gives the file's modification time with an explicit year
   ([`FileTime::Calendar`](files/index.md#filetime) with `year_inferred: false`), or [`FileTime::Unknown`](files/index.md#filetime) on firmware
   without `MDTM`. No directory is listed. Pass the result to
   [`read_plate_images`](#printerclient) or any other call taking a [`PrinterFile`](#printerfile).
 
+  A card `url` on a client with no FTPS configured (only `.with_file_tunnel()`) takes the
+  name lookup of the last case instead, so such a client still finds a card job through the
+  tunnel.
+
   # Errors
 
   Whatever connecting FTPS or the `SIZE` and `MDTM` requests return, except the `550` of a
-  missing file from `SIZE`.
+  missing file from `SIZE`. On the tunnel routes, a tunnel listing's error other than `17`
+  (a refusal, or a transport failure, which closes the session).
 
 - <span id="superprinterclient-read-running-job-images"></span>`async fn read_running_job_images<'b>(&mut self, buf: &'b mut [u8]) -> Result<JobImages<'b>, Error>` — [`JobImages`](#jobimages), [`Error`](../error/index.md#error)
 
@@ -2928,8 +3064,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   The file route ([`job_file`](#printerclient), then
   [`read_plate_images`](#printerclient) with [`job_plate`](#printerclient)'s
-  plate, each through the tunnel again on a printer that serves it and over FTPS
-  otherwise) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
+  plate; `job_file` routes by the start command's `url`, and `read_plate_images` follows the
+  file it returns) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
   none of the images. A failed connect is remembered until the next MQTT connection, so a
   printer that ignores the tunnel costs its 8 s handshake timeout once rather than on every
   call. Without a plate from `job_plate`, the plate comes from the file when it holds G-code
@@ -2941,7 +3077,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   # Errors
 
-  Those of the FTPS route, when it runs.
+  Those of the file route, when it runs: [`job_file`](#printerclient)'s and
+  [`read_plate_images`](#printerclient)'.
 
 - <span id="superprinterclient-is-axis-homed"></span>`fn is_axis_homed(&self, axis: Axis) -> Option<bool>` — [`Axis`](../quirks/index.md#axis)
 
@@ -6092,7 +6229,7 @@ LAN mode often run months behind real time (see [`CurrentDateTime`](../ftps/pars
 
 - **`Unix`**
 
-  Unix seconds, as the file tunnel reports them.
+  Unix seconds, as the file tunnel reports them, or laid over an FTPS folder listing's entry by [`PrinterClient::list_folder`](#printerclient).
 
 - **`Unknown`**
 
@@ -6115,6 +6252,43 @@ LAN mode often run months behind real time (see [`CurrentDateTime`](../ftps/pars
 ##### `impl PartialEq for FileTime`
 
 - <span id="filetime-partialeq-eq"></span>`fn eq(&self, other: &FileTime) -> bool` — [`FileTime`](#filetime)
+
+### `FolderEntry`
+
+```rust
+enum FolderEntry {
+    Folder(FtpsFolder),
+    File(PrinterFile),
+}
+```
+
+One entry of an FTPS directory listing: a folder, or a file.
+
+#### Variants
+
+- **`Folder`**
+
+  A sub-directory.
+
+- **`File`**
+
+  A file, always on [`StorageKind::External`](files/index.md#storagekind) and addressed over FTPS.
+
+#### Trait Implementations
+
+##### `impl Clone for FolderEntry`
+
+- <span id="folderentry-clone"></span>`fn clone(&self) -> FolderEntry` — [`FolderEntry`](#folderentry)
+
+##### `impl Debug for FolderEntry`
+
+- <span id="folderentry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for FolderEntry`
+
+##### `impl PartialEq for FolderEntry`
+
+- <span id="folderentry-partialeq-eq"></span>`fn eq(&self, other: &FolderEntry) -> bool` — [`FolderEntry`](#folderentry)
 
 ### `ModelCheck`
 
@@ -6209,8 +6383,8 @@ with its provenance.
 
   The printer's internal storage, which only the port-6000 file tunnel reaches.
   
-  A listing returns it on a printer that serves the tunnel, and [`PrinterClient::upload_file`](#printerclient)
-  sends to it over the tunnel. FTPS never reaches it.
+  [`PrinterClient::tunnel_list_files`](#printerclient) lists it on a printer that serves the tunnel, and
+  [`PrinterClient::upload_file`](#printerclient) sends to it over the tunnel. FTPS never reaches it.
 
 #### Trait Implementations
 
@@ -6397,6 +6571,15 @@ a slice directly, or a file as `&mut file`.
 ---
 
 ## Constants
+
+### `TUNNEL_STORAGE_UNAVAILABLE`
+```rust
+const TUNNEL_STORAGE_UNAVAILABLE: i64 = 17i64;
+```
+
+The file tunnel `result` for a storage that isn't there: no stick in the port, or no internal storage (`STORAGE_UNAVAILABLE`).
+
+An H2C on `01.02.00.00` with no stick answers it for every label, internal ones included.
 
 ### `HOMING_WAIT_TIMEOUT`
 ```rust
