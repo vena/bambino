@@ -61,8 +61,8 @@ pub use connect::ConnectAllOutcome;
 pub use drying::DryingCycle;
 pub use dummy::{DummyFactory, DummyRawIo, DummyTimer, DummyTls, PreConnected};
 pub use files::{
-    FileListing, FileTime, ModelCheck, PlateImages, PrinterClockReading, PrinterFile, StorageKind,
-    UploadStorages,
+    FileListing, FileTime, FolderEntry, FolderListing, FtpsFolder, ModelCheck, PlateImages,
+    PrinterClockReading, PrinterFile, StorageKind, UploadStorages,
 };
 pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;

@@ -297,12 +297,7 @@ where
             },
             None => FileTime::Unknown,
         };
-        Ok(Some(PrinterFile::from_ftps_path(
-            path,
-            size,
-            modified,
-            FileKind::Model,
-        )))
+        Ok(Some(PrinterFile::from_ftps_path(path, size, modified)))
     }
 
     /// Reads the running job's plate images into `buf`, through the file tunnel where the printer serves it and over FTPS otherwise.

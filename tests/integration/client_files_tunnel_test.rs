@@ -200,7 +200,6 @@ async fn test_tunnel_listing_covers_both_storages_and_never_touches_ftps() {
     assert_eq!(external.storage, StorageKind::External);
     assert_eq!(external.modified, FileTime::Unix(1_700_000_000));
     assert_eq!(external.size, 10);
-    assert_eq!(external.kind, FileKind::Model);
     assert_eq!(internal.path(), "/userdata/model/bbl/b.3mf");
     assert_eq!(internal.storage, StorageKind::Internal);
     assert_eq!(internal.modified, FileTime::Unknown, "a time of 0 is none");
@@ -805,7 +804,6 @@ async fn test_job_file_over_the_tunnel_is_the_one_listed_match() {
     let file = file.expect("the internal copy is the job's file");
     assert_eq!(file.path(), "/userdata/model/bbl/job.gcode.3mf");
     assert_eq!(file.storage, StorageKind::Internal);
-    assert_eq!(file.kind, FileKind::Model);
     assert_eq!(file.size, 99);
     assert_eq!(seen[0]["req"]["type"], "model");
     assert_eq!(storage_of(&seen[0]), None);
@@ -928,7 +926,6 @@ async fn test_upload_to_internal_storage_goes_over_the_tunnel_and_finds_the_file
     assert_eq!(file.name, "job.3mf");
     assert_eq!(file.path(), "/userdata/model/history/job.3mf");
     assert_eq!(file.storage, StorageKind::Internal);
-    assert_eq!(file.kind, FileKind::Model);
     assert_eq!(file.modified, FileTime::Unix(1_700_000_100));
     assert_eq!(file.size, 3);
     let seen = requests(server).await;

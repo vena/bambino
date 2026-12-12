@@ -48,6 +48,8 @@ The physical storage architecture utilizes a flat folder structure under the roo
 *   `/data`: Core calibration parameters and logs.
 *   `/data/Metadata`: Stores parsed metadata (previews, model structures) extracted by the firmware.
 
+**What the printer's screen shows, and what FTPS shows.** The screen opens `cache` as a folder and merges every other folder's files into its root list, so a file in a folder you made appears at the root with no folder. FTPS shows the card as it is: one `LIST` of a directory returns that directory's files and its sub-folders, whatever their extensions. `PrinterClient::list_folder(path)` (and `list_folder_each`) returns exactly that for one directory, folders included and with no kind on the entries; it never recurses and never merges directories. Every Bambu model serves FTPS on port 990, for external storage only (bambuddy `services/print_storage.py`, module doc). A missing folder is a `550` reply to the `LIST`.
+
 **Where a running job's file is.** Measured on a P1S (2026-10-15):
 
 *   **Sent from Bambu Studio over LAN:** the file lands at the card root, and the start command says so (`url: "ftp://<name>"`, `file: "<name>"`). Telemetry's `gcode_file` is the bare name: `benchy-multiobject-test.gcode.3mf`, `632-multiplate-test_plate_2.gcode.3mf`. In `/cache` the printer keeps only its own extracts for the job (`<name>_plate_N.gcode`, `1_<name>.gcode.bbl`), not a `.3mf`.

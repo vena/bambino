@@ -1004,6 +1004,8 @@ pub enum Step {
     Stor(String, usize),
     /// Answers `RETR path` with `550`, as for a file that isn't there.
     RetrMissing(String),
+    /// Answers `LIST path` with `550`, as for a directory that isn't there.
+    ListMissing(String),
     /// Accepts `STOR path` and reads the data channel until the client closes it, answering
     /// nothing more: the client gave up mid-transfer, so no `226` is owed.
     StorAbandoned(String),
@@ -1041,6 +1043,14 @@ pub async fn run_script(
                     b"150 Opening data connection.\r\n",
                     &data,
                     b"226 Transfer complete.\r\n",
+                )
+                .await;
+            }
+            Step::ListMissing(path) => {
+                let _server_data = ctl.pasv().await;
+                ctl.expect(
+                    &format!("LIST {path}\r\n"),
+                    b"550 Failed to change directory.\r\n",
                 )
                 .await;
             }

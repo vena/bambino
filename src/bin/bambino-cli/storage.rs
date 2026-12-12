@@ -757,11 +757,6 @@ async fn run_catalog(
             }
         }
         Some(CatalogOp::Dialog { name, out_dir }) => {
-            if kind != FileKind::Model {
-                return Err(CliError::InvalidArgs(
-                    "dialog reads a print file: use `catalog model`".into(),
-                ));
-            }
             let file = find(&name)?.clone();
             println!("Reading '{name}' for a print dialog...");
             let started = Instant::now();

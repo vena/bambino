@@ -154,6 +154,40 @@ pub struct FileListing {
     pub unavailable: Vec<StorageKind>,
 }
 
+/// A folder in an FTPS listing from [`PrinterClient::list_folder`].
+///
+/// Pass its [`path`](Self::path) back to [`PrinterClient::list_folder`] to open it.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FtpsFolder {
+    /// The folder name, without its parent directory.
+    pub name: String,
+    /// The folder's full card path, such as `/cache/sub`.
+    pub path: String,
+    /// Modification time, rebuilt like a file's from [`PrinterClient::list_folder`]'s clock reference.
+    pub modified: FileTime,
+}
+
+/// One entry of an FTPS directory listing: a folder, or a file.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FolderEntry {
+    /// A sub-directory.
+    Folder(FtpsFolder),
+    /// A file, always on [`StorageKind::External`] and addressed over FTPS.
+    File(PrinterFile),
+}
+
+/// The entries [`PrinterClient::list_folder`] found in one directory.
+///
+/// An empty `entries` means the directory is empty.
+#[non_exhaustive]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderListing {
+    /// The folders and files of the directory, in the order the printer listed them.
+    pub entries: Vec<FolderEntry>,
+}
+
 /// The storages [`PrinterClient::upload_storages`] found, for offering a printer's upload targets.
 ///
 /// Neither field names the medium: bambino can't tell a card from a USB stick (see
@@ -250,7 +284,10 @@ pub enum FileTime {
     Unknown,
 }
 
-/// One file from [`PrinterClient::list_files`], [`PrinterClient::list_files_each`], [`PrinterClient::job_file`] or [`PrinterClient::upload_file`].
+/// One file from [`PrinterClient::list_files`], [`PrinterClient::list_files_each`], [`PrinterClient::list_folder`], [`PrinterClient::list_folder_each`], [`PrinterClient::job_file`] or [`PrinterClient::upload_file`].
+///
+/// It carries no kind: the file's name and folder say what it is, and a caller of
+/// [`PrinterClient::list_files`] already knows the kind it asked for.
 ///
 /// Pass it back to [`PrinterClient::download_file`], [`PrinterClient::delete_file`],
 /// [`PrinterClient::read_thumbnail`] or [`PrinterClient::read_plate_images`]. It can't be built
@@ -265,8 +302,6 @@ pub struct PrinterFile {
     pub size: u64,
     /// Modification time.
     pub modified: FileTime,
-    /// What kind of file this is: the kind the listing asked for.
-    pub kind: FileKind,
     /// Where the file is stored.
     pub storage: StorageKind,
     /// The printer type id the file was sliced for, as [`PrinterClient::upload_file`] read it from
@@ -319,8 +354,8 @@ impl PrinterFile {
                 .into(),
             )
         };
-        if self.kind != FileKind::Model {
-            return Err(refuse("it isn't a print file (.3mf) listing"));
+        if !is_model_file(&self.name) {
+            return Err(refuse("it isn't a print file (.3mf)"));
         }
         match &self.address {
             FileAddress::Ftps { path } => {
@@ -344,7 +379,7 @@ impl PrinterFile {
     }
 
     /// A file the file tunnel listed on `storage`, its time in Unix seconds, or unknown when the printer gave `0`.
-    fn from_tunnel(file: TunnelFile, kind: FileKind, storage: StorageKind) -> Self {
+    fn from_tunnel(file: TunnelFile, storage: StorageKind) -> Self {
         let modified = if file.time == 0 {
             FileTime::Unknown
         } else {
@@ -354,7 +389,6 @@ impl PrinterFile {
             name: file.name.clone(),
             size: file.size,
             modified,
-            kind,
             storage,
             sliced_for: None,
             address: FileAddress::Tunnel { file },
@@ -362,30 +396,13 @@ impl PrinterFile {
     }
 
     /// An FTPS listing entry from `dir`, its year rebuilt only when `has_reference`.
-    fn from_ftps(dir: &str, file: FtpFile, kind: FileKind, has_reference: bool) -> Self {
-        let modified = if file.year_is_inferred && !has_reference {
-            FileTime::NoYear {
-                month: file.modified.month,
-                day: file.modified.day,
-                hour: file.modified.hour,
-                minute: file.modified.minute,
-            }
-        } else {
-            FileTime::Calendar {
-                at: file.modified,
-                year_inferred: file.year_is_inferred,
-            }
-        };
-        let path = if dir.ends_with('/') {
-            format!("{dir}{}", file.name)
-        } else {
-            format!("{dir}/{}", file.name)
-        };
+    fn from_ftps(dir: &str, file: FtpFile, has_reference: bool) -> Self {
+        let modified = ftps_file_time(&file, has_reference);
+        let path = ftps_child_path(dir, &file.name);
         Self {
             name: file.name,
             size: file.size,
             modified,
-            kind,
             storage: StorageKind::External,
             sliced_for: None,
             address: FileAddress::Ftps { path },
@@ -393,17 +410,11 @@ impl PrinterFile {
     }
 
     /// A file found at FTPS `path` without a listing, from its `SIZE` and `MDTM` answers.
-    pub(super) fn from_ftps_path(
-        path: String,
-        size: u64,
-        modified: FileTime,
-        kind: FileKind,
-    ) -> Self {
+    pub(super) fn from_ftps_path(path: String, size: u64, modified: FileTime) -> Self {
         Self {
             name: String::from(path.rsplit('/').next().unwrap_or(&path)),
             size,
             modified,
-            kind,
             storage: StorageKind::External,
             sliced_for: None,
             address: FileAddress::Ftps { path },
@@ -470,7 +481,7 @@ pub struct PlateImages<'b> {
     /// pixels with [`pick_identify_id`](crate::ftps::project::pick_identify_id).
     pub pick_image: Option<&'b [u8]>,
     /// The plates the file holds G-code for, in archive order, or `None` when the call didn't
-    /// read the list (it was given a plate, or the file isn't a [`FileKind::Model`]).
+    /// read the list (it was given a plate, or the file isn't a `.3mf`).
     ///
     /// `Some` on every call made with `plate: None`, including when the list holds no plate or
     /// several and so `plate` and the images are `None`. A print-start screen can call
@@ -630,6 +641,32 @@ fn ftps_thumbnail_path(video_path: &str) -> String {
     format!("{dir}/{THUMBNAIL_SUBDIR}/{stem}.{THUMBNAIL_EXTENSION}")
 }
 
+/// The modification time of an FTPS listing entry, its year rebuilt only when `has_reference`.
+fn ftps_file_time(file: &FtpFile, has_reference: bool) -> FileTime {
+    if file.year_is_inferred && !has_reference {
+        FileTime::NoYear {
+            month: file.modified.month,
+            day: file.modified.day,
+            hour: file.modified.hour,
+            minute: file.modified.minute,
+        }
+    } else {
+        FileTime::Calendar {
+            at: file.modified,
+            year_inferred: file.year_is_inferred,
+        }
+    }
+}
+
+/// The card path of the entry `name` listed in `dir`, with no doubled slash.
+fn ftps_child_path(dir: &str, name: &str) -> String {
+    if dir.ends_with('/') {
+        format!("{dir}{name}")
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
 /// Whether `name` ends in `.3mf`, ignoring ASCII case.
 fn is_model_file(name: &str) -> bool {
     let name = name.as_bytes();
@@ -731,7 +768,7 @@ where
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
 {
-    /// Has [`list_files`](Self::list_files) and [`list_files_each`](Self::list_files_each) read the printer's clock before an FTPS listing, so rebuilt years are the printer's.
+    /// Has [`list_files`](Self::list_files), [`list_files_each`](Self::list_files_each), [`list_folder`](Self::list_folder) and [`list_folder_each`](Self::list_folder_each) read the printer's clock before an FTPS listing, so rebuilt years are the printer's.
     ///
     /// An FTPS listing leaves the year out for recent files, and the year can only be rebuilt
     /// against the printer's clock, which in LAN mode runs months behind and restarts on every
@@ -747,8 +784,8 @@ where
     ///
     /// Off by default because it writes to the card as a side effect of a listing: the file is
     /// briefly visible on the printer's screen, and every new FTPS session probes again, including
-    /// the one after a stopped download ends a session. It runs only inside `list_files` and
-    /// `list_files_each`, on the session the listing uses. To probe once and keep the reading
+    /// the one after a stopped download ends a session. It runs only inside those four listings,
+    /// on the session the listing uses. To probe once and keep the reading
     /// across sessions, take it with [`printer_clock_reading`](Self::printer_clock_reading) and
     /// supply it with [`set_printer_clock_reading`](Self::set_printer_clock_reading), which takes
     /// precedence over this setting.
@@ -851,12 +888,94 @@ where
         for &dir in dirs {
             ftps.list_directory_each(dir, reference.unwrap_or(NO_REFERENCE), |file| {
                 if keep(&file) {
-                    on_file(PrinterFile::from_ftps(dir, file, kind, reference.is_some()));
+                    on_file(PrinterFile::from_ftps(dir, file, reference.is_some()));
                 }
             })
             .await?;
         }
         Ok(Vec::new())
+    }
+
+    /// Lists one directory of the card as FTPS serves it, folders included, with no kind on its entries.
+    ///
+    /// One FTPS `LIST` of exactly `path`: never recursive, never through the file tunnel, never
+    /// merged with another directory, and nothing is filtered by extension. A folder is a
+    /// [`FolderEntry::Folder`] with its card path; a file is a [`FolderEntry::File`] holding a
+    /// [`PrinterFile`] on [`StorageKind::External`], addressed over FTPS. Pass a folder's
+    /// [`path`](FtpsFolder::path) back to list inside it. This is the card as the printer's FTPS
+    /// server shows it, not what the printer's screen shows: the screen opens `cache` as a folder
+    /// and merges every other folder's files into its root list (`reference/02_ftps.md`
+    /// [REF-FTPS-OPS]).
+    ///
+    /// Works on every model, over port 990, for external storage only; internal storage isn't
+    /// served over FTPS. `path` is validated by [`FtpsClient`].
+    ///
+    /// **Which clock rebuilds a missing year.** As for [`list_files`](Self::list_files): the
+    /// host's clock by default, the printer's with
+    /// [`with_printer_clock_probe`](Self::with_printer_clock_probe), or a kept reading supplied
+    /// with [`set_printer_clock_reading`](Self::set_printer_clock_reading).
+    ///
+    /// Returns at most [`FTP_MAX_LISTING_ENTRIES`] entries. To place a listing's memory yourself,
+    /// use [`list_folder_each`](Self::list_folder_each).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::NotConfigured`] without FTPS, otherwise whatever [`FtpsClient::list_directory`]
+    /// returns, including [`Error::FtpReply`] with code `550` for a folder that isn't there.
+    pub async fn list_folder(&mut self, path: &str) -> Result<FolderListing, Error> {
+        let mut entries = Vec::new();
+        let mut capped = false;
+        self.list_folder_each(path, |entry| {
+            if entries.len() < FTP_MAX_LISTING_ENTRIES {
+                entries.push(entry);
+            } else if !capped {
+                capped = true;
+                log::warn!(
+                    "more than {FTP_MAX_LISTING_ENTRIES} entries in {path}; truncating the listing"
+                );
+            }
+        })
+        .await?;
+        Ok(FolderListing { entries })
+    }
+
+    /// Lists one directory like [`list_folder`](Self::list_folder), handing each entry to `on_entry` as it is listed.
+    ///
+    /// Nothing is collected, so the caller decides where entries live, and can keep only the ones
+    /// it needs. Route, clock reference and filters (none) are `list_folder`'s. No entry cap
+    /// applies; every listed entry is delivered.
+    ///
+    /// # Errors
+    ///
+    /// As for `list_folder`. **Entries delivered before an error are not a complete listing;
+    /// discard them.**
+    pub async fn list_folder_each(
+        &mut self,
+        path: &str,
+        mut on_entry: impl FnMut(FolderEntry),
+    ) -> Result<(), Error> {
+        let reference = self.listing_reference().await?;
+        let has_reference = reference.is_some();
+        let ftps = self.ftps().await?;
+        ftps.list_directory_each(path, reference.unwrap_or(NO_REFERENCE), |entry| {
+            if entry.name == "." || entry.name == ".." {
+                return;
+            }
+            if entry.is_dir {
+                on_entry(FolderEntry::Folder(FtpsFolder {
+                    modified: ftps_file_time(&entry, has_reference),
+                    path: ftps_child_path(path, &entry.name),
+                    name: entry.name,
+                }));
+            } else {
+                on_entry(FolderEntry::File(PrinterFile::from_ftps(
+                    path,
+                    entry,
+                    has_reference,
+                )));
+            }
+        })
+        .await
     }
 
     /// Lists `kind` on the external then the internal storage through the file tunnel, which is already connected, and returns the storages answered `17`.
@@ -874,7 +993,7 @@ where
                     match tunnel.list_files(kind, label).await {
                         Ok(files) => {
                             for file in files {
-                                on_file(PrinterFile::from_tunnel(file, kind, storage));
+                                on_file(PrinterFile::from_tunnel(file, storage));
                             }
                         }
                         Err(Error::TunnelReply {
@@ -1199,7 +1318,6 @@ where
             name: String::from(name),
             size,
             modified,
-            kind: FileKind::Model,
             storage: StorageKind::External,
             sliced_for,
             address: FileAddress::Ftps { path },
@@ -1278,22 +1396,18 @@ where
             size,
             storage: Some(String::from(INTERNAL_STORAGE_LABEL)),
         });
-        Ok(PrinterFile::from_tunnel(
-            file,
-            FileKind::Model,
-            StorageKind::Internal,
-        ))
+        Ok(PrinterFile::from_tunnel(file, StorageKind::Internal))
     }
 
-    /// Reads a listed timelapse's or video's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
+    /// Reads a listed file's cover image, passing each read to `sink`, and returns its size, or `None` when it has none.
     ///
     /// Over FTPS the cover is `thumbnail/<video name without extension>.jpg` beside the video,
     /// as ha-bambulab's `_download_timelapse_thumbnail` reads it (P1S: one `.jpg` per `.avi`).
     /// Over the file tunnel it is the video's `#thumbnail` member, one `SUB_FILE` request as
     /// BambuStudio's `UpdateFocusThumbnail2` reads it, so it needs the `path` the listing gave;
-    /// a [`FileKind::Timelapse`] or [`FileKind::Video`] file has one. FTPS has only timelapse
-    /// covers. Any other kind returns `None` without a request. A print file's images are inside
-    /// its `.3mf`.
+    /// any file but a `.3mf` can have one. A file is tried by its name alone, so a file with no
+    /// cover is a request that answers `None`. A `.3mf` returns `None` without a request: a
+    /// print file's images are inside it.
     ///
     /// Over FTPS, a cover the printer refuses with `550` before sending anything is `None`; FTPS
     /// can't tell a missing file from an unreadable one. A `550` after bytes reached `sink`
@@ -1307,11 +1421,11 @@ where
         file: &PrinterFile,
         mut sink: impl FnMut(&[u8]) -> Result<(), Error>,
     ) -> Result<Option<u64>, Error> {
+        if is_model_file(&file.name) {
+            return Ok(None);
+        }
         match &file.address {
             FileAddress::Tunnel { file: tunnel_file } => {
-                if !matches!(file.kind, FileKind::Timelapse | FileKind::Video) {
-                    return Ok(None);
-                }
                 let read = match self.file_tunnel().await {
                     Ok(mut tunnel) => {
                         tunnel
@@ -1334,9 +1448,6 @@ where
                 }
             }
             FileAddress::Ftps { path } => {
-                if file.kind != FileKind::Timelapse {
-                    return Ok(None);
-                }
                 let cover = ftps_thumbnail_path(path);
                 let mut delivered = false;
                 let read = self
@@ -1366,7 +1477,7 @@ where
     /// ([`ProjectRead::plate_filaments`], [`ProjectRead::sliced_for`]), each plate's bed type
     /// ([`ProjectRead::bed_type`]) and plate images ([`ProjectRead::image`]). See
     /// [`ProjectReadOptions`] and [`read_print_dialog`](Self::read_print_dialog). Only a
-    /// [`FileKind::Model`] file has them; any other kind is [`Error::InvalidArgument`], and
+    /// `.3mf` file (by name) has them; any other file is [`Error::InvalidArgument`], and
     /// options that ask for nothing return an empty result without a request.
     ///
     /// **`buf` is the caller's memory for everything this keeps.** Each kept member
@@ -1485,9 +1596,9 @@ where
         arena: A,
         progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     ) -> Result<ProjectRead<'b>, Error> {
-        if file.kind != FileKind::Model {
+        if !is_model_file(&file.name) {
             return Err(Error::InvalidArgument(
-                "read_project reads a print file (FileKind::Model)".into(),
+                "read_project reads a print file (a .3mf name)".into(),
             ));
         }
         if options.is_empty() {
@@ -1548,7 +1659,7 @@ where
     ///
     /// [`read_project`](Self::read_project) of the G-code plates alone, which keeps nothing in a
     /// buffer: the plates are in archive order, an empty list means the file holds no G-code, and
-    /// a non-[`FileKind::Model`] file returns an empty list without a request. To get a plate's
+    /// a file that isn't a `.3mf` returns an empty list without a request. To get a plate's
     /// images from the same read, call [`read_plate_images`](Self::read_plate_images) with
     /// `None` instead: it carries this list.
     ///
@@ -1561,7 +1672,7 @@ where
     ///
     /// As [`read_project`](Self::read_project).
     pub async fn read_gcode_plates(&mut self, file: &PrinterFile) -> Result<Vec<u32>, Error> {
-        if file.kind != FileKind::Model {
+        if !is_model_file(&file.name) {
             return Ok(Vec::new());
         }
         // The list is the only part kept, and it is on the heap: nothing goes in the arena.
@@ -1586,7 +1697,7 @@ where
     ///
     /// # Errors
     ///
-    /// As [`read_project`](Self::read_project): a file that isn't a [`FileKind::Model`], or a
+    /// As [`read_project`](Self::read_project): a file that isn't a `.3mf`, or a
     /// `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`]; a file with no
     /// `slice_info.config` is [`Error::NotSliced`].
     pub async fn read_slice_info<'b>(
@@ -1681,7 +1792,7 @@ where
     /// plate is never taken from the running job: for its images, use
     /// [`read_running_job_images`](Self::read_running_job_images).
     ///
-    /// Only a [`FileKind::Model`] file has plate images; any other kind returns none without a
+    /// Only a `.3mf` file (by name) has plate images; any other file returns none without a
     /// request.
     ///
     /// A thin wrapper over [`read_project`](Self::read_project): `Some(n)` asks for plate `n`'s
@@ -1706,7 +1817,7 @@ where
         plate: Option<u32>,
         buf: &'b mut [u8],
     ) -> Result<PlateImages<'b>, Error> {
-        if file.kind != FileKind::Model {
+        if !is_model_file(&file.name) {
             return Ok(PlateImages::NONE);
         }
         let Some(plate) = plate else {
@@ -1835,11 +1946,11 @@ mod tests {
             size: 1,
             storage: None,
         };
-        PrinterFile::from_tunnel(file, FileKind::Model, storage)
+        PrinterFile::from_tunnel(file, storage)
     }
 
     fn ftps_model(path: &str) -> PrinterFile {
-        PrinterFile::from_ftps_path(String::from(path), 1, FileTime::Unknown, FileKind::Model)
+        PrinterFile::from_ftps_path(String::from(path), 1, FileTime::Unknown)
     }
 
     /// The start command `for_file` gives a file on a P1S: its `file` and `url`.
@@ -1937,12 +2048,8 @@ mod tests {
         )));
         assert!(refused(&ftps_model("x.3mf")));
         assert!(refused(&ftps_model("/")));
-        let timelapse = PrinterFile::from_ftps_path(
-            String::from("/timelapse/a.mp4"),
-            1,
-            FileTime::Unknown,
-            FileKind::Timelapse,
-        );
+        let timelapse =
+            PrinterFile::from_ftps_path(String::from("/timelapse/a.mp4"), 1, FileTime::Unknown);
         assert!(refused(&timelapse));
     }
 

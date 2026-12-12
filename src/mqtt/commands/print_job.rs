@@ -641,8 +641,8 @@ impl PrintJobConfig {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidArgument`] for a file whose url the crate can't vouch for: one that isn't
-    /// a [`FileKind::Model`](crate::file_tunnel::FileKind::Model) listing, a card path that isn't
+    /// [`Error::InvalidArgument`] for a file whose url the crate can't vouch for: one whose name
+    /// isn't a `.3mf`, a card path that isn't
     /// absolute, or a tunnel listing that gave no absolute `path`.
     pub fn for_file(file: &PrinterFile, plate_gcode_path: &str) -> Result<Self, Error> {
         let (job_filename, file_location) = file.job_target()?;

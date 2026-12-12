@@ -6,8 +6,8 @@
 use std::sync::atomic::Ordering;
 
 use bambino::client::{
-    DummyFactory, DummyRawIo, DummyTimer, DummyTls, FileKind, FileTime, ModelCheck, PrinterClient,
-    PrinterFile, StorageKind,
+    DummyFactory, DummyRawIo, DummyTimer, DummyTls, FileKind, FileTime, FolderEntry, ModelCheck,
+    PrinterClient, PrinterFile, StorageKind,
 };
 use bambino::error::Error;
 use bambino::ftps::FtpTimestamp;
@@ -91,7 +91,7 @@ async fn test_list_models_keeps_only_3mf_files_at_the_root() {
     assert_eq!(names, ["benchy.gcode.3mf", "UPPER.3MF"]);
     let file = &files[0];
     assert_eq!(file.size, 75230);
-    assert_eq!(file.kind, FileKind::Model);
+    assert_eq!(file.path(), "/benchy.gcode.3mf");
     assert_eq!(file.storage, StorageKind::External);
     assert_eq!(
         file.modified,
@@ -291,7 +291,7 @@ async fn test_list_timelapses_skips_the_thumbnail_directory() {
         .files;
     assert_eq!(files.len(), 1);
     assert_eq!(files[0].name, "video_2025-06-17_12-12-18.mp4");
-    assert_eq!(files[0].kind, FileKind::Timelapse);
+    assert_eq!(files[0].path(), "/timelapse/video_2025-06-17_12-12-18.mp4");
     server.await.expect("FTPS mock panicked");
 }
 
@@ -352,6 +352,125 @@ async fn test_list_files_each_delivers_the_first_directory_before_the_second_fai
     assert!(result.is_err(), "{result:?}");
     let paths: Vec<_> = delivered.iter().map(PrinterFile::path).collect();
     assert_eq!(paths, ["/cache/benchy.gcode.3mf"]);
+    server.await.expect("FTPS mock panicked");
+}
+
+const FOLDER: &str = "drwxr-xr-x    2 1000     1000         4096 Jun 17  2025 sub\r\n\
+-rw-r--r--    1 1000     1000       75230 Jun 17  2025 benchy.gcode.3mf\r\n\
+-rw-r--r--    1 1000     1000         120 Jun 17  2025 notes.gcode\r\n\
+-rw-r--r--    1 1000     1000         421 Jun 17  2025 1_benchy.bbl\r\n\
+-rw-r--r--    1 1000     1000          99 Jun 18  2025 UPPER.3MF\r\n";
+
+#[tokio::test]
+async fn test_list_folder_returns_folders_and_files_unfiltered() {
+    let mut fx = Fixture::new();
+    let server = fx.session(vec![list("/cache", FOLDER)]).await;
+    let listing = fx.client.list_folder("/cache").await.expect("list_folder");
+    let mut folders = Vec::new();
+    let mut files = Vec::new();
+    for entry in &listing.entries {
+        match entry {
+            FolderEntry::Folder(folder) => folders.push(folder),
+            FolderEntry::File(file) => files.push(file),
+            other => panic!("unexpected entry {other:?}"),
+        }
+    }
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].name, "sub");
+    assert_eq!(folders[0].path, "/cache/sub");
+    assert_eq!(
+        folders[0].modified,
+        FileTime::Calendar {
+            at: FtpTimestamp {
+                year: 2025,
+                month: 6,
+                day: 17,
+                hour: 0,
+                minute: 0,
+                second: 0,
+            },
+            year_inferred: false,
+        }
+    );
+    let names: Vec<_> = files.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "benchy.gcode.3mf",
+            "notes.gcode",
+            "1_benchy.bbl",
+            "UPPER.3MF"
+        ]
+    );
+    let paths: Vec<_> = files.iter().map(|f| f.path()).collect();
+    assert_eq!(
+        paths,
+        [
+            "/cache/benchy.gcode.3mf",
+            "/cache/notes.gcode",
+            "/cache/1_benchy.bbl",
+            "/cache/UPPER.3MF"
+        ]
+    );
+    assert_eq!(files[0].size, 75230);
+    assert!(files.iter().all(|f| f.storage == StorageKind::External));
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_list_folder_builds_child_paths_of_a_nested_path_and_the_root() {
+    let mut fx = Fixture::new();
+    let server = fx
+        .session(vec![list("/cache/sub", FOLDER), list("/", FOLDER)])
+        .await;
+    let nested = fx.client.list_folder("/cache/sub").await.expect("nested");
+    let root = fx.client.list_folder("/").await.expect("root");
+    let paths = |listing: &bambino::client::FolderListing| -> Vec<String> {
+        listing
+            .entries
+            .iter()
+            .map(|entry| match entry {
+                FolderEntry::Folder(folder) => folder.path.clone(),
+                FolderEntry::File(file) => file.path().to_string(),
+                other => panic!("unexpected entry {other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(paths(&nested)[0], "/cache/sub/sub");
+    assert_eq!(paths(&nested)[1], "/cache/sub/benchy.gcode.3mf");
+    assert_eq!(paths(&root)[0], "/sub");
+    assert_eq!(paths(&root)[1], "/benchy.gcode.3mf");
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_list_folder_of_a_missing_folder_is_a_550() {
+    let mut fx = Fixture::new();
+    let server = fx
+        .session(vec![Step::ListMissing("/nowhere".to_string())])
+        .await;
+    let result = fx.client.list_folder("/nowhere").await;
+    assert!(
+        matches!(result, Err(Error::FtpReply { code: 550, .. })),
+        "{result:?}"
+    );
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_list_folder_each_delivers_what_list_folder_returns() {
+    let mut fx = Fixture::new();
+    let server = fx
+        .session(vec![list("/cache", FOLDER), list("/cache", FOLDER)])
+        .await;
+    let listed = fx.client.list_folder("/cache").await.expect("list_folder");
+    let mut delivered = Vec::new();
+    fx.client
+        .list_folder_each("/cache", |entry| delivered.push(entry))
+        .await
+        .expect("list_folder_each");
+    assert!(!listed.entries.is_empty());
+    assert_eq!(delivered, listed.entries);
     server.await.expect("FTPS mock panicked");
 }
 
@@ -707,7 +826,6 @@ async fn test_upload_file_returns_the_card_root_file_with_its_mdtm_time() {
     assert_eq!(file.name, "job.3mf");
     assert_eq!(file.path(), "/job.3mf");
     assert_eq!(file.size, 10);
-    assert_eq!(file.kind, FileKind::Model);
     assert_eq!(file.storage, StorageKind::External);
     assert_eq!(
         file.modified,

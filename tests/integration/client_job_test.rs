@@ -238,7 +238,6 @@ async fn test_job_file_from_the_start_command_url() {
     assert_eq!(file.path(), path);
     assert_eq!(file.name, FILE);
     assert_eq!(file.size, 75230);
-    assert_eq!(file.kind, FileKind::Model);
     assert_eq!(file.storage, StorageKind::External);
     assert_eq!(
         file.modified,
