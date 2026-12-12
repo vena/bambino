@@ -828,6 +828,92 @@ async fn test_job_file_over_the_tunnel_is_none_when_the_name_is_listed_twice() {
     assert_eq!(file, None, "a name nobody lists is not found");
 }
 
+/// A broker that reports a `project_file` start echo with `url` for `job.gcode.3mf`, then that file running.
+async fn run_broker_reporting_start(mut server: DuplexStream, url: String) -> DuplexStream {
+    handle_mqtt_handshake(&mut server).await;
+    let _pushall = read_publish_payload(&mut server).await;
+    let mut reports = ReportPublisher::new(SERIAL);
+    let echo = format!(
+        r#"{{"print":{{"command":"project_file","param":"Metadata/plate_1.gcode","file":"job.gcode.3mf","url":"{url}","subtask_name":"job","sequence_id":"20003","reason":"success","result":"success"}}}}"#
+    );
+    reports.publish(&mut server, echo.as_bytes()).await;
+    reports
+        .publish(
+            &mut server,
+            br#"{"print":{"command":"push_status","gcode_state":"RUNNING","gcode_file":"job.gcode.3mf","sequence_id":"1"}}"#,
+        )
+        .await;
+    server
+}
+
+/// Runs `job_file()` on a P2S, with no FTPS, that saw a start echo with `url`, against a tunnel running `steps`.
+async fn job_file_after_start(
+    url: &str,
+    steps: Vec<Step>,
+) -> (Option<bambino::client::PrinterFile>, Vec<Value>) {
+    let url = url.to_owned();
+    let (mqtt_stream, _broker) = spawn_broker(move |s| run_broker_reporting_start(s, url));
+    let (mqtt_factory, _) = MockDataStreamFactory::with_stream(mqtt_stream);
+    let (factory, server) = serve(steps);
+    let mut printer = PrinterClient::new(
+        DummyTlsConnector,
+        mqtt_factory,
+        test_identity(PrinterModel::P2S),
+    )
+    .with_file_tunnel(DummyTlsConnector, factory);
+    printer.poll_telemetry().await.expect("start echo");
+    printer.poll_telemetry().await.expect("gcode_file report");
+    // A second `LIST_INFO` would wait for a reply the script doesn't have.
+    let file = tokio::time::timeout(Duration::from_secs(5), printer.job_file())
+        .await
+        .expect("job_file sent a request the script doesn't expect")
+        .expect("job_file");
+    (file, requests(server).await)
+}
+
+#[tokio::test]
+async fn test_job_file_from_an_internal_url_lists_internal_storage_only() {
+    for url in [
+        "brtc://emmc/job.gcode.3mf",
+        "file:///userdata/model/history/job.gcode.3mf",
+    ] {
+        let (file, seen) = job_file_after_start(
+            url,
+            vec![Step::listing(&format!(
+                "[{},{}]",
+                entry(
+                    "job.gcode.3mf",
+                    "/userdata/model/history/job.gcode.3mf",
+                    7,
+                    99
+                ),
+                entry("other.3mf", "/userdata/model/history/other.3mf", 7, 5)
+            ))],
+        )
+        .await;
+
+        let file = file.unwrap_or_else(|| panic!("{url}: the internal copy is the job's file"));
+        assert_eq!(
+            file.path(),
+            "/userdata/model/history/job.gcode.3mf",
+            "{url}"
+        );
+        assert_eq!(file.storage, StorageKind::Internal, "{url}");
+        assert_eq!(seen.len(), 1, "{url}: one LIST_INFO, not one per storage");
+        assert_eq!(seen[0]["req"]["type"], "model", "{url}");
+        assert_eq!(storage_of(&seen[0]), Some("emmc"), "{url}");
+    }
+}
+
+#[tokio::test]
+async fn test_job_file_from_an_internal_url_is_none_when_internal_storage_is_unavailable() {
+    let (file, seen) =
+        job_file_after_start("brtc://emmc/job.gcode.3mf", vec![Step::unavailable()]).await;
+    assert_eq!(file, None);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(storage_of(&seen[0]), Some("emmc"));
+}
+
 /// A `FILE_UPLOAD` init reply asking for 1 KiB chunks from the start.
 pub(crate) fn upload_init_reply() -> Step {
     Step::json(r#"{"cmdtype":5,"result":1,"sequence":@SEQ@,"reply":{"chunk_size":1,"offset":0}}"#)

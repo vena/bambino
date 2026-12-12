@@ -292,6 +292,83 @@ async fn test_job_file_from_a_file_url_under_the_usb_mount() {
     }
 }
 
+/// A start echo for `FILE` with `url`.
+fn start_echo_with_url(url: &str) -> Vec<u8> {
+    format!(
+        r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"{url}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"20003","reason":"success","result":"success"}}}}"#
+    )
+    .into_bytes()
+}
+
+/// Runs `job_file()` on `model` after `frames`, with FTPS running `steps` and a file tunnel that must not be dialed; returns the file and the dials.
+async fn job_file_with_unused_tunnel(
+    model: PrinterModel,
+    frames: Vec<Vec<u8>>,
+    steps: Vec<Step>,
+) -> (Option<PrinterFile>, Vec<(String, u16)>) {
+    let (ftps, server) = ftps_session(steps).await;
+    let tunnel = MockDataStreamFactory::empty();
+    let dialed = tunnel.dialed.clone();
+    let mut client = client_on_after(model, frames)
+        .await
+        .with_file_tunnel(DummyTlsConnector, tunnel)
+        .with_attached_ftps(ftps);
+    let file = client.job_file().await.expect("job_file");
+    server.await.expect("FTPS mock panicked");
+    let dialed = dialed.lock().await.clone();
+    (file, dialed)
+}
+
+#[tokio::test]
+async fn test_job_file_from_a_card_url_uses_ftps_and_no_tunnel_on_a_tunnel_printer() {
+    // #785: the url says the file is on the card, so the tunnel isn't asked, though P2S and
+    // H2D serve it.
+    let cases = [
+        (
+            PrinterModel::P2S,
+            format!("ftp://{FILE}"),
+            format!("/{FILE}"),
+        ),
+        (
+            PrinterModel::H2D,
+            format!("file:///media/usb0/cache/{FILE}"),
+            format!("/cache/{FILE}"),
+        ),
+    ];
+    for (model, url, path) in cases {
+        let (file, dialed) = job_file_with_unused_tunnel(
+            model,
+            vec![start_echo_with_url(&url), status("RUNNING", FILE)],
+            vec![
+                Step::expect(&format!("SIZE {path}"), "213 75230"),
+                Step::expect(&format!("MDTM {path}"), "213 20251016093015"),
+            ],
+        )
+        .await;
+        assert_eq!(file.expect("file").path(), path, "{model:?}");
+        assert!(dialed.is_empty(), "{model:?}: tunnel dialed {dialed:?}");
+    }
+}
+
+#[tokio::test]
+async fn test_job_file_from_an_internal_url_is_none_without_the_tunnel() {
+    for url in [
+        format!("brtc://emmc/{FILE}"),
+        format!("file:///userdata/model/history/{FILE}"),
+    ] {
+        // FTPS is never connected: a `job_file()` that dialed it would fail instead of returning.
+        let mut client = client_after(vec![start_echo_with_url(&url), status("RUNNING", FILE)])
+            .await
+            .with_ftps(
+                DummyTlsConnector,
+                MockDataStreamFactory::empty(),
+                DummyTimer,
+            );
+        let file = client.job_file().await.expect("job_file");
+        assert_eq!(file, None, "{url}");
+    }
+}
+
 #[tokio::test]
 async fn test_job_file_from_a_bare_gcode_file_at_the_root_without_mdtm() {
     // A screen start: no echo, and `gcode_file` is the bare name. This firmware has no `MDTM`.

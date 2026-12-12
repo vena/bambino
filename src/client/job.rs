@@ -23,8 +23,9 @@
 //!
 //! **Two routes to the images.** The file route finds the job's file with [`job_file`] and reads
 //! it with [`read_plate_images`], passing [`job_plate`]'s plate, so the running job's plate only
-//! ever applies to the running job's file; both calls go through the file tunnel on a printer
-//! that serves it and over FTPS otherwise. [`read_running_job_images`] first asks the port-6000
+//! ever applies to the running job's file; [`job_file`] picks its route from the start command's
+//! `url` (card: FTPS; internal storage: the file tunnel), and [`read_plate_images`] goes through
+//! the file tunnel on a printer that serves it and over FTPS otherwise. [`read_running_job_images`] first asks the port-6000
 //! file tunnel for the running job's members by name ([REF-FILESVC]), which needs no path and
 //! reaches internal storage FTPS can't, and falls back to the file route. The by-name route
 //! needs the plate from [`job_plate`]: it reads one plate's members and cannot tell which plate
@@ -57,7 +58,7 @@ use crate::types::control::PrintStatus;
 use crate::types::telemetry::PrinterTelemetry;
 
 use super::PrinterClient;
-use super::files::{FileTime, PrinterFile};
+use super::files::{FileTime, PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE};
 
 /// Where a running job's plate number came from; see the module doc for the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,16 +102,29 @@ pub struct JobImages<'b> {
 }
 
 /// A `project_file` start command the printer echoed, kept for the job it started.
+///
+/// The `url`'s kind is kept as a [`StartLocation`], because it decides how `job_file` finds the file.
 #[derive(Debug, Clone)]
 pub(crate) struct JobStart {
     /// Last path segment of the echoed `file` (or `url`), matched against `gcode_file`'s.
     file: String,
-    /// The card path the `url` names: an `ftp://` url's path, or a `file://` url's path under the model's card mount; `None` otherwise.
-    path: Option<String>,
+    /// Where the start command's `url` put the file.
+    location: StartLocation,
     plate: u32,
     /// `PrinterClient::connection_generation` when it was seen: a job can end and another start
     /// while disconnected, so a start from an earlier connection is not trusted.
     generation: u32,
+}
+
+/// Where a `project_file` start command's `url` put the file, which decides how `job_file` looks for it.
+#[derive(Debug, Clone)]
+enum StartLocation {
+    /// On the card, at this path: an `ftp://` url's path, or a `file://` url's path under the model's card mount.
+    Card(String),
+    /// On internal storage: a `brtc://emmc/<name>` url, or a `file://` url under `/userdata/`.
+    Internal,
+    /// Any other url, or none: the url names nothing `job_file` can use.
+    Other,
 }
 
 /// The parts of a `project_file` echo the chain reads.
@@ -130,6 +144,16 @@ struct StartEchoFields {
 const FTP_URL_SCHEME: &str = "ftp://";
 /// The `url` scheme of a start command naming a path in the printer's file system (`file:///sdcard/cache/<name>`).
 const FILE_URL_SCHEME: &str = "file://";
+/// The `url` prefix of a start command whose file is on internal storage (`brtc://emmc/<name>`).
+///
+/// Bambuddy's `services/print_storage.py` (`_INTERNAL_FILE_PREFIXES` and the module doc) and
+/// `reference/03_mqtt_telemetry.md` name it as the internal-storage start.
+const BRTC_EMMC_URL_PREFIX: &str = "brtc://emmc/";
+/// The path prefix, in a `file://` start `url`, of a file on internal storage (`file:///userdata/model/history/<name>`).
+///
+/// Bambuddy's `services/print_storage.py` (`_INTERNAL_FILE_PREFIXES`) and
+/// `reference/03_mqtt_telemetry.md` name it.
+const INTERNAL_FILE_ROOT: &str = "/userdata/";
 /// The extension of a job file `job_file` accepts from a bare `gcode_file` name.
 const PROJECT_FILE_EXTENSION: &str = ".3mf";
 
@@ -216,28 +240,38 @@ where
 
     /// Returns the running job's `.3mf` on the printer's storage, or `None` when it can't be found exactly.
     ///
-    /// **Over the file tunnel** (a printer that serves it, with
-    /// [`.with_file_tunnel()`](Self::with_file_tunnel) configured, and no failed connect since the
-    /// last MQTT connection) the job's name is the start command's `file`, or a bare `.3mf`
-    /// `gcode_file`. One `LIST_INFO` per storage lists the models, external then internal (a
-    /// storage answering `17` is skipped), and the file whose name matches is the job's. Exactly
-    /// one match is returned, with its path and storage; none, or several, is `None`. That finds a
-    /// file in a folder of your own and on internal storage, which the FTPS route can't. The
-    /// session is left open (close it with
-    /// [`disconnect_file_tunnel()`](Self::disconnect_file_tunnel)). Not yet run against a printer.
+    /// **The `url` of the start command the printer echoed for this job decides the route**, when
+    /// this client saw one:
     ///
-    /// **Over FTPS** (every other printer, and a tunnel that failed to connect) the path comes from the `url` of the start command the printer echoed for this job, when
-    /// this client saw one, and otherwise from `/` followed by `gcode_file`. A `SIZE` request
-    /// confirms the file is there and gives its size; a file that isn't is `None`, not an error.
+    /// - **On the card** (`ftp://<path>`, or `file://<card mount>/<path>`, the mount being the
+    ///   model's own, `/sdcard` or `/media/usb0`): the file is at `/<path>` and FTPS confirms it, on
+    ///   every model. A `SIZE` request gives its size; a file that isn't there is `None`, not an
+    ///   error. **No tunnel request is made**, even on a printer that serves the tunnel.
+    /// - **On internal storage** (`brtc://emmc/<name>`, or `file:///userdata/...`): FTPS can't
+    ///   reach it. On a printer that serves the file tunnel (with
+    ///   [`.with_file_tunnel()`](Self::with_file_tunnel) configured, and no failed connect since
+    ///   the last MQTT connection), one `LIST_INFO` lists the internal models only, and the file
+    ///   whose name matches is the job's: exactly one match is returned, none or several is `None`
+    ///   (the name alone can't pick between two). A storage answering `17` is `None`. Without the
+    ///   tunnel the result is `None`; FTPS is never tried. The session is left open (close it with
+    ///   [`disconnect_file_tunnel()`](Self::disconnect_file_tunnel)). Not yet run against a printer.
+    /// - **Any other `url`, or no start command seen**: the job's name is the start command's
+    ///   `file`, or a bare `.3mf` `gcode_file`. On a tunnel printer one `LIST_INFO` per storage
+    ///   lists the models, external then internal (a storage answering `17` is skipped), and the
+    ///   name decides as above. That finds a file in a folder of your own, which FTPS can't. On any
+    ///   other printer, and when the tunnel fails to connect, the path is `/` followed by a bare
+    ///   `.3mf` `gcode_file` and `SIZE` confirms it. An unrecognised `url` names no path, so it
+    ///   gives `None` over FTPS.
     ///
-    /// That second rule covers every file Bambu Studio and OrcaSlicer send, which go to the card
+    /// The FTPS rule covers every file Bambu Studio and OrcaSlicer send, which go to the card
     /// root (`url: "ftp://<name>"`), and a print started from the printer's screen of a file at
     /// the root. **A file placed in a folder by hand** and printed from the screen reports only
     /// its bare name (the P1S screen lists every folder but `cache` flattened into one list), so
     /// it gives `None`, unless a *different* file of the same name sits at the root: that one is
     /// returned, and its images are not the job's. `reference/02_ftps.md` [REF-FTPS-OPS] has the
-    /// capture. A `gcode_file` that is a path rather than a bare `.3mf` name, as X1 firmware's
-    /// `/data/Metadata/plate_1.gcode` on internal storage, is `None`.
+    /// capture. The no-start fallback runs only when `gcode_file` is a bare `.3mf` name: a path
+    /// such as X1 firmware's `/data/Metadata/plate_1.gcode`, or the H2C's
+    /// `/data/Metadata/plate_<N>.gcode`, is `None`.
     ///
     /// After `SIZE`, an `MDTM` request gives the file's modification time with an explicit year
     /// ([`FileTime::Calendar`] with `year_inferred: false`), or [`FileTime::Unknown`] on firmware
@@ -262,23 +296,38 @@ where
                         .is_some_and(|ext| ext.eq_ignore_ascii_case(PROJECT_FILE_EXTENSION))
             })
             .map(String::from);
-        let start = self.running_job_start();
-        let name = match start {
-            Some(start) => Some(start.file.clone()),
-            None => bare_name.clone(),
-        };
-        let path = match start {
-            Some(start) => start.path.clone(),
-            None => bare_name.map(|name| format!("/{name}")),
+        let start = self
+            .running_job_start()
+            .map(|start| (start.file.clone(), start.location.clone()));
+        let (name, path) = match start {
+            Some((_, StartLocation::Card(path))) => return self.card_job_file(path).await,
+            Some((name, StartLocation::Internal)) => {
+                if !self.route_through_file_tunnel().await {
+                    return Ok(None);
+                }
+                return self
+                    .tunnel_job_file(&name, Some(StorageKind::Internal))
+                    .await;
+            }
+            Some((name, StartLocation::Other)) => (Some(name), None),
+            None => {
+                let path = bare_name.as_ref().map(|name| format!("/{name}"));
+                (bare_name, path)
+            }
         };
         if let Some(name) = name
             && self.route_through_file_tunnel().await
         {
-            return self.tunnel_job_file(&name).await;
+            return self.tunnel_job_file(&name, None).await;
         }
-        let Some(path) = path else {
-            return Ok(None);
-        };
+        match path {
+            Some(path) => self.card_job_file(path).await,
+            None => Ok(None),
+        }
+    }
+
+    /// Confirms the card file at `path` over FTPS, with its size and modification time, or `None` when it isn't there.
+    async fn card_job_file(&mut self, path: String) -> Result<Option<PrinterFile>, Error> {
         // Both requests are control-channel only and come before any front-of-file read, which
         // usually ends the session.
         let ftps = self.ftps().await?;
@@ -377,18 +426,41 @@ where
         })
     }
 
-    /// Finds the job's `.3mf` named `name` by listing the models on both storages through the file tunnel, which is connected.
+    /// Finds the job's `.3mf` named `name` by listing the models through the file tunnel, which is connected: on both storages, or on `only` when given.
     ///
     /// Exactly one file of that name is the job's; none, or several (the name alone can't say
     /// which), is `None`, never a guess. A storage the printer reports unavailable is skipped.
-    async fn tunnel_job_file(&mut self, name: &str) -> Result<Option<PrinterFile>, Error> {
+    async fn tunnel_job_file(
+        &mut self,
+        name: &str,
+        only: Option<StorageKind>,
+    ) -> Result<Option<PrinterFile>, Error> {
         let mut found = Vec::new();
-        self.tunnel_list_each(FileKind::Model, &mut |file: PrinterFile| {
+        let mut collect = |file: PrinterFile| {
             if file.name == name {
                 found.push(file);
             }
-        })
-        .await?;
+        };
+        match only {
+            None => {
+                self.tunnel_list_each(FileKind::Model, &mut collect).await?;
+            }
+            Some(storage) => {
+                match self
+                    .tunnel_list_files_each(FileKind::Model, storage, &mut collect)
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(Error::TunnelReply {
+                        result: TUNNEL_STORAGE_UNAVAILABLE,
+                        ..
+                    }) => {
+                        log::debug!("job_file: {storage:?} storage is unavailable (17)");
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+        }
         let mut found = found.into_iter();
         match (found.next(), found.next()) {
             (Some(file), None) => Ok(Some(file)),
@@ -457,19 +529,36 @@ where
         Some(ranges)
     }
 
-    /// The card path a start command's `url` names, for `job_file`.
+    /// Classifies a start command's `url` for `job_file`.
     ///
-    /// `ftp://<path>` is `/<path>`. `file://<mount>/<path>` is `/<path>` when `<mount>` is this
-    /// model's card mount (`file:///sdcard/cache/x.3mf` on a P1S is `/cache/x.3mf`, #765). Any
-    /// other url names nothing FTPS can reach.
-    fn card_path_of_start_url(&self, url: &str) -> Option<String> {
+    /// `ftp://<path>` is the card file `/<path>`. `file://<mount>/<path>` is the card file
+    /// `/<path>` when `<mount>` is this model's card mount (`file:///sdcard/cache/x.3mf` on a
+    /// P1S is `/cache/x.3mf`, #765). `brtc://emmc/<name>` and a `file://` url under `/userdata/`
+    /// are internal storage. Any other url names nothing `job_file` can use.
+    fn classify_start_url(&self, url: &str) -> StartLocation {
         if let Some(rest) = url.strip_prefix(FTP_URL_SCHEME) {
-            return Some(format!("/{}", rest.trim_start_matches('/')));
+            return StartLocation::Card(format!("/{}", rest.trim_start_matches('/')));
         }
-        let path = url
-            .strip_prefix(FILE_URL_SCHEME)?
-            .strip_prefix(self.quirks().card_mount_path()?)?;
-        (path.starts_with('/') && path.len() > 1).then(|| String::from(path))
+        if url.starts_with(BRTC_EMMC_URL_PREFIX) {
+            return StartLocation::Internal;
+        }
+        let Some(path) = url.strip_prefix(FILE_URL_SCHEME) else {
+            return StartLocation::Other;
+        };
+        if let Some(card_path) = self
+            .quirks()
+            .card_mount_path()
+            .and_then(|mount| path.strip_prefix(mount))
+            && card_path.starts_with('/')
+            && card_path.len() > 1
+        {
+            return StartLocation::Card(String::from(card_path));
+        }
+        if path.starts_with(INTERNAL_FILE_ROOT) {
+            StartLocation::Internal
+        } else {
+            StartLocation::Other
+        }
     }
 
     /// Records an accepted `project_file` echo as the start of the job it names.
@@ -484,13 +573,13 @@ where
         ) else {
             return;
         };
-        let path = fields
+        let location = fields
             .url
             .as_deref()
-            .and_then(|url| self.card_path_of_start_url(url));
+            .map_or(StartLocation::Other, |url| self.classify_start_url(url));
         self.core.cache.last_job_start = Some(JobStart {
             file: String::from(last_segment(file)),
-            path,
+            location,
             plate,
             generation: self.core.connection_generation,
         });
