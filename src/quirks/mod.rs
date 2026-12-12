@@ -414,14 +414,34 @@ pub(crate) struct SafetyLimits {
 /// each lists the other four, so each model accepts all five ids.
 pub(crate) const X1_P1_SLICED_FOR: &[&str] = &["BL-P001", "BL-P002", "C11", "C12", "C13"];
 
-/// Where the P1 and A1 lines mount the card in their own file system, for a start command's `file://` url.
+/// Where the P1, A1 and X1 lines mount the card in their own file system, for a start command's `file://` url.
 ///
 /// Measured on a P1S (firmware `01.10.00.00`, #765): `file:///sdcard/cache/<name>` and
 /// `file:///sdcard/<name>` start those files, while `ftp://cache/<name>` reaches only the card
 /// root. BambuStudio sets `"ftp_folder": "sdcard/"` for exactly the P1P (`C11`), P1S (`C12`),
 /// A1 mini (`N1`), A1 (`N2S`) and A2L (`N9`) in `resources/printers/<id>.json`, which is why
-/// those rows carry it; only the P1S has been run.
+/// those rows carry it; only the P1S has been run. The X1, X1C and X1E rows carry it on weaker
+/// evidence (owner decision, #782): BambuStudio sets no `ftp_folder` for them, but ha-bambulab
+/// sends `file:///sdcard/<path>` to the X1, X1C and X1E along with the P1 and A1 lines
+/// (`LEGACY_SDCARD_PRINTERS`, `pybambu/const.py`, used by `build_print_project_file_command`),
+/// and the X1C and X1E take a MicroSD card like the P1 and A1 lines. Nobody has measured it
+/// on an X1.
 pub(crate) const SDCARD_MOUNT: Option<&str> = Some("/sdcard");
+
+/// Where the H2D and X2D mount their USB drive in their own file system, for a start command's `file://` url and the file tunnel's paths.
+///
+/// The printer's path to a file is this + its FTPS path. H2D, measured by bambuddy
+/// (`backend/app/services/print_storage.py`, the comment on `_LOCAL_FILE_SCHEME`, firmware
+/// `01.03.00.00`, 2026-08-17): the printer reported `file:///media/usb0/foobar.gcode.3mf` while
+/// that file was listable and downloadable over FTPS. X2D, from open-bamboo-networking's
+/// captures: BambuStudio's plugin sends `file:///media/usb0/cache/<name>.gcode.3mf` for a print
+/// from storage (`research/08.08-print-abi.md`, `bambu_network_start_sdcard_print`), a screen
+/// start reports `url: file:///media/usb0/cache/<file>` (`research/12.01.01-fields-job.md`),
+/// and `LIST_INFO` lists `/media/usb0/cache/…` and `/media/usb0/timelapse/…`
+/// (`research/09.06-commands.md` §9.6.1). BambuStudio's `resources/printers/<id>.json` sets
+/// no `ftp_folder` for either. The other USB-drive models (H2C, H2D Pro, H2S, H3C, P2S)
+/// probably share it, but no source shows it, so their rows leave the mount unknown.
+pub(crate) const MEDIA_USB0_MOUNT: Option<&str> = Some("/media/usb0");
 
 /// A name the slicers give this model in a project's `printer_model`, with the printer type id it stands for.
 ///
@@ -1365,7 +1385,14 @@ impl ModelQuirks {
             })
     }
 
-    /// Where the printer mounts its card in its own file system, such as `/sdcard`; `None` where it isn't known.
+    /// Where the printer mounts its card or USB drive in its own file system, such as `/sdcard`; `None` where it isn't known.
+    ///
+    /// The printer's own path to a file on external storage is this + the file's FTPS path
+    /// (`/cache/x.3mf` is `/sdcard/cache/x.3mf` on a P1S, `/media/usb0/cache/x.3mf` on an H2D).
+    /// `/sdcard` is BambuStudio's `"ftp_folder": "sdcard/"` in `resources/printers/<id>.json`
+    /// (P1P, P1S, A1, A1 mini, A2L), measured on a P1S (#765), and ha-bambulab's url for the X1,
+    /// X1C and X1E, unmeasured. `/media/usb0` is observed on the H2D and X2D only. Every other model is `None` until a source shows its mount;
+    /// `MODEL_MATRIX.csv`'s "Card Mount Path" row records what was searched.
     ///
     /// [`PrintJobConfig::for_file`](crate::mqtt::PrintJobConfig::for_file) starts a card file
     /// listed over FTPS as `file://` + this + the listed path, because `ftp://<path>` reaches only

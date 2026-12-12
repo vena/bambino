@@ -8,7 +8,7 @@ use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_20_MM_S, FEEDRATE_500_MM_S, ModelQuirks,
-    SafetyLimits, SlicerModel, X1_P1_SLICED_FOR,
+    SDCARD_MOUNT, SafetyLimits, SlicerModel, X1_P1_SLICED_FOR,
 };
 
 /// Build volume Z depth (mm) shared by X1, X1C and X1E, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -77,6 +77,8 @@ pub(crate) const X1C: ModelQuirks = ModelQuirks {
     print_without_card: Some(true),
     ai_monitoring: true,
     first_layer_inspect: true,
+    // ha-bambulab's choice, not a measurement (see `SDCARD_MOUNT`).
+    card_mount_path: SDCARD_MOUNT,
     sliced_for: X1_P1_SLICED_FOR,
     slicer_models: &[SlicerModel {
         name: "Bambu Lab X1 Carbon",
@@ -129,6 +131,8 @@ pub(crate) const X1E: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     first_layer_inspect: true,
     print_without_card: Some(true),
+    // ha-bambulab's choice, not a measurement (see `SDCARD_MOUNT`).
+    card_mount_path: SDCARD_MOUNT,
     sliced_for: X1_P1_SLICED_FOR,
     slicer_models: &[SlicerModel {
         name: "Bambu Lab X1E",

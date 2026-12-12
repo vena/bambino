@@ -41,8 +41,15 @@ fn status(gcode_state: &str, gcode_file: &str) -> Vec<u8> {
 async fn client_after(
     frames: Vec<Vec<u8>>,
 ) -> crate::common::client::TestClient<TokioIo<tokio::io::DuplexStream>> {
+    client_on_after(PrinterModel::P1S, frames).await
+}
+
+async fn client_on_after(
+    model: PrinterModel,
+    frames: Vec<Vec<u8>>,
+) -> crate::common::client::TestClient<TokioIo<tokio::io::DuplexStream>> {
     let count = frames.len();
-    let (mut client, task) = with_broker(SERIAL, PrinterModel::P1S, |mut stream| async move {
+    let (mut client, task) = with_broker(SERIAL, model, |mut stream| async move {
         let mut reports = ReportPublisher::new(SERIAL);
         handle_mqtt_handshake(&mut stream).await;
         for frame in frames {
@@ -190,8 +197,18 @@ async fn ftps_session(steps: Vec<Step>) -> (MockFtps, JoinHandle<()>) {
 
 /// Runs `job_file()` after `frames`, against an FTPS session running `steps`.
 async fn job_file_after(frames: Vec<Vec<u8>>, steps: Vec<Step>) -> Option<PrinterFile> {
+    job_file_on_after(PrinterModel::P1S, frames, steps).await
+}
+
+async fn job_file_on_after(
+    model: PrinterModel,
+    frames: Vec<Vec<u8>>,
+    steps: Vec<Step>,
+) -> Option<PrinterFile> {
     let (ftps, server) = ftps_session(steps).await;
-    let mut client = client_after(frames).await.with_attached_ftps(ftps);
+    let mut client = client_on_after(model, frames)
+        .await
+        .with_attached_ftps(ftps);
     let file = client.job_file().await.expect("job_file");
     server.await.expect("FTPS mock panicked");
     file
@@ -251,6 +268,29 @@ async fn test_job_file_from_a_file_url_under_the_card_mount() {
     .expect("file");
     assert_eq!(file.path(), path);
     assert_eq!(file.name, FILE);
+}
+
+#[tokio::test]
+async fn test_job_file_from_a_file_url_under_the_usb_mount() {
+    // #782: the H2D and X2D report a card file as `file:///media/usb0/<card path>`.
+    for model in [PrinterModel::H2D, PrinterModel::X2D] {
+        let echo = format!(
+            r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"file:///media/usb0/cache/{FILE}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"20003","reason":"success","result":"success"}}}}"#
+        )
+        .into_bytes();
+        let path = format!("/cache/{FILE}");
+        let file = job_file_on_after(
+            model,
+            vec![echo, status("RUNNING", FILE)],
+            vec![
+                Step::expect(&format!("SIZE {path}"), "213 75230"),
+                Step::expect(&format!("MDTM {path}"), "213 20251016093015"),
+            ],
+        )
+        .await
+        .expect("file");
+        assert_eq!(file.path(), path, "{model:?}");
+    }
 }
 
 #[tokio::test]

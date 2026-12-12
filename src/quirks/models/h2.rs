@@ -16,7 +16,7 @@ use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_50_MM_S,
-    FEEDRATE_1000_MM_S, ModelQuirks, NozzleLayout, SafetyLimits, SlicerModel,
+    FEEDRATE_1000_MM_S, MEDIA_USB0_MOUNT, ModelQuirks, NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// H2S build volume Z depth (mm) — single-nozzle-only platform, per `MODEL_MATRIX.csv`'s Build Volume row.
@@ -139,17 +139,23 @@ pub(crate) const H2S: ModelQuirks = h2(
     FEEDRATE_30_MM_S,
 );
 /// H2D: dual-nozzle (IDEX) CoreXY.
-pub(crate) const H2D: ModelQuirks = h2(
-    H2_DUAL_VOLUME,
-    NozzleLayout::Dual,
-    H2D_MIN_REMOTE_DRY_FIRMWARE,
-    &["O1D", "O1E"],
-    &[SlicerModel {
-        name: "Bambu Lab H2D",
-        printer_model_id: "O1D",
-    }],
-    FEEDRATE_50_MM_S,
-);
+///
+/// The only H2 row with a card mount: `/media/usb0` is measured on the H2D (see
+/// `MEDIA_USB0_MOUNT`); no source shows it for the H2S, H2D Pro or H2C.
+pub(crate) const H2D: ModelQuirks = ModelQuirks {
+    card_mount_path: MEDIA_USB0_MOUNT,
+    ..h2(
+        H2_DUAL_VOLUME,
+        NozzleLayout::Dual,
+        H2D_MIN_REMOTE_DRY_FIRMWARE,
+        &["O1D", "O1E"],
+        &[SlicerModel {
+            name: "Bambu Lab H2D",
+            printer_model_id: "O1D",
+        }],
+        FEEDRATE_50_MM_S,
+    )
+};
 /// H2D Pro: same kinematics as H2D.
 pub(crate) const H2D_PRO: ModelQuirks = h2(
     H2_DUAL_VOLUME,

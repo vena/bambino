@@ -1923,6 +1923,10 @@ mod tests {
             PrinterModel::A1,
             PrinterModel::A1Mini,
             PrinterModel::A2L,
+            // #782: ha-bambulab's url for the X1 series, unmeasured.
+            PrinterModel::X1,
+            PrinterModel::X1C,
+            PrinterModel::X1E,
         ] {
             let request = ProjectFileRequest::from_config(&config, 1u64, model);
             assert_eq!(request.print.url, "file:///sdcard/cache/x.3mf", "{model:?}");
@@ -1930,6 +1934,16 @@ mod tests {
         config.job_filename = String::from("/x.3mf");
         let root = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
         assert_eq!(root.print.url, "file:///sdcard/x.3mf");
+        // #782: the H2D and X2D mount their USB drive at `/media/usb0`.
+        config.job_filename = String::from("/cache/x.3mf");
+        for model in [PrinterModel::H2D, PrinterModel::X2D] {
+            let request = ProjectFileRequest::from_config(&config, 1u64, model);
+            assert_eq!(
+                request.print.url, "file:///media/usb0/cache/x.3mf",
+                "{model:?}"
+            );
+        }
+        config.job_filename = String::from("/x.3mf");
         // No known mount: `ftp://` names the root file, which is all it can reach.
         let unknown = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P2S);
         assert_eq!(unknown.print.url, "ftp://x.3mf");

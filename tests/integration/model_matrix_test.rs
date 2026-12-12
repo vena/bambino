@@ -169,6 +169,9 @@ fn check(model: PrinterModel, q: &ModelQuirks, matrix: &[Vec<String>]) {
         };
         assert_eq!(q.camera_protocol(), expected, "{model} camera");
     }
+    // An `Unconfirmed` cell is a model whose mount no source shows: the quirk must be `None`.
+    let mount = get("Card Mount Path").map(|v| v.split_whitespace().next().unwrap_or(v));
+    assert_eq!(q.card_mount_path(), mount, "{model} card mount path");
 }
 
 #[test]
