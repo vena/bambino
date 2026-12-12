@@ -286,7 +286,7 @@ pub enum FileTime {
         /// Minute (0-59).
         minute: u8,
     },
-    /// Unix seconds, as the file tunnel reports them.
+    /// Unix seconds, as the file tunnel reports them, or laid over an FTPS folder listing's entry by [`PrinterClient::list_folder`].
     Unix(u64),
     /// The listing gave no time.
     Unknown,
@@ -800,7 +800,8 @@ where
     ///
     /// A listing over the file tunnel needs no reference clock (its times are Unix seconds), so
     /// it never probes, and a supplied reading goes unused by it and stays set for the next FTPS
-    /// listing.
+    /// listing. A folder listing still reads the clock for the entries the tunnel doesn't time
+    /// (see [`list_folder`](Self::list_folder)).
     #[must_use]
     pub fn with_printer_clock_probe(mut self, enabled: bool) -> Self {
         self.core.ftps_clock_probe = enabled;
@@ -1046,8 +1047,9 @@ where
 
     /// Lists one directory of the card as FTPS serves it, folders included, with no kind on its entries.
     ///
-    /// One FTPS `LIST` of exactly `path`: never recursive, never through the file tunnel, never
-    /// merged with another directory, and nothing is filtered by extension. A folder is a
+    /// One FTPS `LIST` of exactly `path`: never recursive, never merged with another directory,
+    /// the entries always from FTPS (the file tunnel only supplies times, below), and nothing is
+    /// filtered by extension. A folder is a
     /// [`FolderEntry::Folder`] with its card path; a file is a [`FolderEntry::File`] holding a
     /// [`PrinterFile`] on [`StorageKind::External`], addressed over FTPS. Pass a folder's
     /// [`path`](FtpsFolder::path) back to list inside it. This is the card as the printer's FTPS
@@ -1062,6 +1064,17 @@ where
     /// host's clock by default, the printer's with
     /// [`with_printer_clock_probe`](Self::with_printer_clock_probe), or a kept reading supplied
     /// with [`set_printer_clock_reading`](Self::set_printer_clock_reading).
+    ///
+    /// **Times from the file tunnel.** On a tunnel printer with a known card mount, a file the
+    /// tunnel also lists gets its Unix-second time ([`FileTime::Unix`]), which supplies the year
+    /// and seconds FTPS leaves out. Both are the printer's clock when the file was written, so
+    /// this **can't correct a clock that was wrong then**. The tunnel lists only some folders (an
+    /// X2D's `type:model` listing returned only `/media/usb0/cache/...`, open-bamboo-networking
+    /// `research/09.06-commands.md` §9.6.1), so other files, and every folder, keep their FTPS
+    /// time. Any tunnel failure falls back silently to FTPS times. The cost is up to two
+    /// `LIST_INFO` requests before the `LIST`, and memory for up to [`FTP_MAX_LISTING_ENTRIES`]
+    /// `(path, time)` pairs held during the listing, which is the one thing
+    /// [`list_folder_each`](Self::list_folder_each) otherwise avoids.
     ///
     /// Returns at most [`FTP_MAX_LISTING_ENTRIES`] entries. To place a listing's memory yourself,
     /// use [`list_folder_each`](Self::list_folder_each).
@@ -1102,6 +1115,7 @@ where
         path: &str,
         mut on_entry: impl FnMut(FolderEntry),
     ) -> Result<(), Error> {
+        let overlay = self.tunnel_card_times().await;
         let reference = self.listing_reference().await?;
         let has_reference = reference.is_some();
         let ftps = self.ftps().await?;
@@ -1116,14 +1130,59 @@ where
                     name: entry.name,
                 }));
             } else {
-                on_entry(FolderEntry::File(PrinterFile::from_ftps(
-                    path,
-                    entry,
-                    has_reference,
-                )));
+                let mut file = PrinterFile::from_ftps(path, entry, has_reference);
+                if let Some((mount, times)) = &overlay {
+                    let built = format!("{mount}{}", file.path());
+                    if let Ok(i) = times.binary_search_by(|(p, _)| p.as_str().cmp(&built)) {
+                        file.modified = FileTime::Unix(times[i].1);
+                    }
+                }
+                on_entry(FolderEntry::File(file));
             }
         })
         .await
+    }
+
+    /// The card mount and the tunnel's `(path, Unix time)` pairs for the card's files, sorted by path, or `None` when there is no overlay.
+    ///
+    /// `None` without a card mount on the model (no tunnel request, no dial) or when the tunnel
+    /// isn't usable. Lists [`FileKind::Model`] then [`FileKind::Timelapse`] on external
+    /// storage; each failure (a `17` included) is logged at `debug` and skipped, so a failure
+    /// never reaches the listing. Files with no path or a time of `0` are left out, and at most
+    /// [`FTP_MAX_LISTING_ENTRIES`] pairs are kept.
+    async fn tunnel_card_times(&mut self) -> Option<(&'static str, Vec<(String, u64)>)> {
+        let mount = self.quirks().card_mount_path()?;
+        if !self.route_through_file_tunnel().await {
+            return None;
+        }
+        let mut times: Vec<(String, u64)> = Vec::new();
+        let mut capped = false;
+        for kind in [FileKind::Model, FileKind::Timelapse] {
+            let result = self
+                .tunnel_list_files_each(kind, StorageKind::External, |file| {
+                    let FileAddress::Tunnel { file } = file.address else {
+                        return;
+                    };
+                    let Some(path) = file.path else { return };
+                    if file.time == 0 {
+                        return;
+                    }
+                    if times.len() < FTP_MAX_LISTING_ENTRIES {
+                        times.push((path, file.time));
+                    } else if !capped {
+                        capped = true;
+                        log::debug!(
+                            "more than {FTP_MAX_LISTING_ENTRIES} tunnel times; ignoring the rest"
+                        );
+                    }
+                })
+                .await;
+            if let Err(e) = result {
+                log::debug!("tunnel {kind:?} times unavailable, using FTPS times: {e}");
+            }
+        }
+        times.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        Some((mount, times))
     }
 
     /// Lists one storage's files of one kind through the file tunnel, as the flat list the printer sent.

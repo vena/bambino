@@ -1407,6 +1407,8 @@ async fn test_card_file_read_over_the_tunnel_probes_the_built_path_and_skips_ftp
     )])
     .await;
     let (tunnel, server) = serve(vec![
+        Step::unavailable(),
+        Step::unavailable(),
         Step::member(b"<Types/>"),
         Step::member(CARD_SLICE_INFO.as_bytes()),
     ]);
@@ -1424,8 +1426,11 @@ async fn test_card_file_read_over_the_tunnel_probes_the_built_path_and_skips_ftp
     // No RETR was scripted: an FTPS data transfer would have found the session over.
     ftps_script.await.expect("FTPS script");
     let seen = requests(server).await;
+    // The listing's two time requests (#786) come first.
+    assert!(seen[..2].iter().all(|r| r["cmdtype"] == 1));
     let paths: Vec<_> = seen
         .iter()
+        .skip(2)
         .map(|r| {
             assert_eq!(r["cmdtype"], 2);
             r["req"]["paths"][0].as_str().unwrap().to_owned()
@@ -1448,7 +1453,11 @@ async fn test_card_file_read_falls_back_to_ftps_when_the_probe_answers_14() {
         FtpStep::RetrStopped("/cache/x.3mf".into(), three_mf),
     ])
     .await;
-    let (tunnel, server) = serve(vec![Step::json(MISSING_AS_14)]);
+    let (tunnel, server) = serve(vec![
+        Step::unavailable(),
+        Step::unavailable(),
+        Step::json(MISSING_AS_14),
+    ]);
     let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
     let file = listed_card_file!(printer, "/cache");
 
@@ -1461,9 +1470,9 @@ async fn test_card_file_read_falls_back_to_ftps_when_the_probe_answers_14() {
     assert_eq!(text, CARD_SLICE_INFO);
     ftps_script.await.expect("FTPS script");
     let seen = requests(server).await;
-    assert_eq!(seen.len(), 1, "only the probe went to the tunnel");
+    assert_eq!(seen.len(), 3, "two listing requests, then only the probe");
     assert_eq!(
-        seen[0]["req"]["paths"][0],
+        seen[2]["req"]["paths"][0],
         "/media/usb0/cache/x.3mf#[Content_Types].xml"
     );
     assert!(printer.is_file_tunnel_connected(), "14 leaves the session");
@@ -1476,7 +1485,11 @@ async fn test_card_thumbnail_is_the_tunnel_member_of_the_built_path() {
         card_line("v.mp4", 1000),
     )])
     .await;
-    let (tunnel, server) = serve(vec![Step::member(b"JPEG")]);
+    let (tunnel, server) = serve(vec![
+        Step::unavailable(),
+        Step::unavailable(),
+        Step::member(b"JPEG"),
+    ]);
     let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
     let file = listed_card_file!(printer, "/timelapse");
 
@@ -1492,9 +1505,9 @@ async fn test_card_thumbnail_is_the_tunnel_member_of_the_built_path() {
     assert_eq!((size, got.as_slice()), (Some(4), &b"JPEG"[..]));
     ftps_script.await.expect("FTPS script");
     let seen = requests(server).await;
-    assert_eq!(seen.len(), 1);
+    assert_eq!(seen.len(), 3);
     assert_eq!(
-        seen[0]["req"]["paths"][0],
+        seen[2]["req"]["paths"][0],
         "/media/usb0/timelapse/v.mp4#thumbnail"
     );
 }
@@ -1507,7 +1520,11 @@ async fn test_card_thumbnail_falls_back_to_the_ftps_cover_on_14() {
         FtpStep::expect("SIZE /timelapse/thumbnail/v.jpg", "213 8"),
     ])
     .await;
-    let (tunnel, server) = serve(vec![Step::json(MISSING_AS_14)]);
+    let (tunnel, server) = serve(vec![
+        Step::unavailable(),
+        Step::unavailable(),
+        Step::json(MISSING_AS_14),
+    ]);
     let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, true);
     let file = listed_card_file!(printer, "/timelapse");
 
@@ -1524,12 +1541,12 @@ async fn test_card_thumbnail_falls_back_to_the_ftps_cover_on_14() {
     ftps_script.await.expect("FTPS script");
     let seen = requests(server).await;
     assert_eq!(
-        seen[0]["req"]["paths"][0],
+        seen[2]["req"]["paths"][0],
         "/media/usb0/timelapse/v.mp4#thumbnail"
     );
 }
 
-/// Reads a cover over FTPS on `model` with the option `on`, and returns how many times the tunnel was dialed.
+/// Reads a cover over FTPS on `model` with the option `on`, and returns how many times the read (not the listing) dialed the tunnel.
 async fn card_cover_dials(model: PrinterModel, on: bool) -> usize {
     let (ftps, ftps_script) = ftps_session(vec![
         FtpStep::List("/timelapse".into(), card_line("v.mp4", 1000)),
@@ -1541,6 +1558,8 @@ async fn card_cover_dials(model: PrinterModel, on: bool) -> usize {
     let dialed = tunnel.dialed.clone();
     let mut printer = routed_client!(model, tunnel, ftps, on);
     let file = listed_card_file!(printer, "/timelapse");
+    // A card-mount model's listing dials the tunnel for times (#786); count after it.
+    let after_listing = dialed.lock().await.len();
 
     let mut got = Vec::new();
     printer
@@ -1553,7 +1572,7 @@ async fn card_cover_dials(model: PrinterModel, on: bool) -> usize {
 
     assert_eq!(got, b"FTPSJPEG");
     ftps_script.await.expect("FTPS script");
-    dialed.lock().await.len()
+    dialed.lock().await.len() - after_listing
 }
 
 #[tokio::test]
@@ -1564,4 +1583,127 @@ async fn test_card_reads_stay_on_ftps_with_the_option_off() {
 #[tokio::test]
 async fn test_card_reads_stay_on_ftps_on_a_model_without_a_card_mount() {
     assert_eq!(card_cover_dials(PrinterModel::P2S, true).await, 0);
+}
+
+// ---- `list_folder` times from the tunnel (#786) ----
+
+/// A card folder of `LIST` lines: two files and a folder, all dated with an explicit year.
+fn overlay_lines() -> Vec<u8> {
+    let mut lines = card_line("a.3mf", 1000);
+    lines.extend(card_line("b.3mf", 2000));
+    lines.extend_from_slice(b"drwxr-xr-x    2 1000     1000         4096 Jun 17  2025 sub\r\n");
+    lines
+}
+
+/// The `(name, modified)` of each entry of a folder listing.
+fn times_of(entries: &[bambino::client::FolderEntry]) -> Vec<(String, FileTime)> {
+    entries
+        .iter()
+        .map(|entry| match entry {
+            bambino::client::FolderEntry::File(f) => (f.name.clone(), f.modified),
+            bambino::client::FolderEntry::Folder(f) => (f.name.clone(), f.modified),
+            other => panic!("unexpected entry {other:?}"),
+        })
+        .collect()
+}
+
+/// Lists `/cache` on an H2D whose tunnel runs `steps`, and returns the entries' times and the tunnel's requests.
+async fn overlay_listing(steps: Vec<Step>) -> (Vec<(String, FileTime)>, Vec<Value>) {
+    let (ftps, ftps_script) =
+        ftps_session(vec![FtpStep::List("/cache".into(), overlay_lines())]).await;
+    let (tunnel, server) = serve(steps);
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, false);
+    let listing = printer.list_folder("/cache").await.expect("listing");
+    ftps_script.await.expect("FTPS script");
+    (times_of(&listing.entries), requests(server).await)
+}
+
+fn is_ftps_calendar(time: FileTime) -> bool {
+    matches!(
+        time,
+        FileTime::Calendar {
+            year_inferred: false,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn test_folder_listing_takes_the_tunnel_time_for_a_matched_file_only() {
+    let model = format!(
+        "[{}]",
+        entry("a.3mf", "/media/usb0/cache/a.3mf", 1_750_000_000, 1000)
+    );
+    // A folder's own path in the tunnel list must not touch the folder entry.
+    let timelapse = format!(
+        "[{}]",
+        entry("sub", "/media/usb0/cache/sub", 1_700_000_000, 0)
+    );
+    let (times, seen) =
+        overlay_listing(vec![Step::listing(&model), Step::listing(&timelapse)]).await;
+
+    assert_eq!(
+        times[0],
+        ("a.3mf".to_owned(), FileTime::Unix(1_750_000_000))
+    );
+    assert!(
+        is_ftps_calendar(times[1].1),
+        "unmatched keeps FTPS: {times:?}"
+    );
+    assert_eq!(times[2].0, "sub");
+    assert!(is_ftps_calendar(times[2].1), "a folder is never overlaid");
+    assert_eq!(seen.len(), 2);
+    assert!(
+        seen.iter()
+            .all(|r| r["cmdtype"] == 1 && storage_of(r).is_none())
+    );
+}
+
+#[tokio::test]
+async fn test_folder_listing_ignores_a_tunnel_time_of_zero() {
+    let model = format!("[{}]", entry("a.3mf", "/media/usb0/cache/a.3mf", 0, 1000));
+    let (times, _) = overlay_listing(vec![Step::listing(&model), Step::listing("[]")]).await;
+
+    assert!(is_ftps_calendar(times[0].1), "{times:?}");
+}
+
+#[tokio::test]
+async fn test_folder_listing_keeps_ftps_times_when_the_tunnel_answers_17() {
+    let (times, seen) = overlay_listing(vec![Step::unavailable(), Step::unavailable()]).await;
+
+    assert_eq!(times.len(), 3);
+    assert!(times.iter().all(|(_, t)| is_ftps_calendar(*t)), "{times:?}");
+    assert_eq!(seen.len(), 2, "both kinds were asked");
+}
+
+#[tokio::test]
+async fn test_folder_listing_keeps_ftps_times_when_the_tunnel_cannot_connect() {
+    let (ftps, ftps_script) =
+        ftps_session(vec![FtpStep::List("/cache".into(), overlay_lines())]).await;
+    let tunnel = MockDataStreamFactory::empty();
+    let dialed = tunnel.dialed.clone();
+    let mut printer = routed_client!(PrinterModel::H2D, tunnel, ftps, false);
+
+    let listing = printer.list_folder("/cache").await.expect("listing");
+
+    let times = times_of(&listing.entries);
+    assert!(times.iter().all(|(_, t)| is_ftps_calendar(*t)), "{times:?}");
+    assert_eq!(dialed.lock().await.len(), 1);
+    ftps_script.await.expect("FTPS script");
+}
+
+#[tokio::test]
+async fn test_folder_listing_makes_no_tunnel_dial_without_a_card_mount() {
+    let (ftps, ftps_script) =
+        ftps_session(vec![FtpStep::List("/cache".into(), overlay_lines())]).await;
+    let tunnel = MockDataStreamFactory::empty();
+    let dialed = tunnel.dialed.clone();
+    let mut printer = routed_client!(PrinterModel::P2S, tunnel, ftps, false);
+
+    let listing = printer.list_folder("/cache").await.expect("listing");
+
+    let times = times_of(&listing.entries);
+    assert!(times.iter().all(|(_, t)| is_ftps_calendar(*t)), "{times:?}");
+    assert!(dialed.lock().await.is_empty());
+    ftps_script.await.expect("FTPS script");
 }
