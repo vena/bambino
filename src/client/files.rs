@@ -1015,6 +1015,13 @@ where
     /// doc. External storage is the cached [`sdcard_status`](Self::sdcard_status); nothing is
     /// asked for it.
     ///
+    /// **Nothing is cached here**: each call asks the printer for the storage list again. A
+    /// caller that keeps the answer chooses how often to ask. BambuStudio's send dialog asks
+    /// each time it opens or changes printer, and ha-bambulab keeps the answer for 300 s and
+    /// asks again at the first media operation after that; neither asks on a timer
+    /// (`reference/08_file_service.md`, `REQUEST_MEDIA_ABILITY`). The external half needs no
+    /// request: it follows the reports [`poll_telemetry()`](Self::poll_telemetry) reads.
+    ///
     /// # Errors
     ///
     /// On a printer that serves the file tunnel: [`Error::NotConfigured`] without

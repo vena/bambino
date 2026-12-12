@@ -647,6 +647,15 @@ where
     /// Requests a full state dump from the printer [REF-MQTT-LIFECYCLE].
     ///
     /// Settles on publish: `pushall` has no echo, the state dump that follows is the answer.
+    /// It arrives through [`poll_telemetry()`](Self::poll_telemetry) like any other report.
+    ///
+    /// **Refreshing a long session is the caller's job.** The client sends one `pushall` at
+    /// connect and none after, so a session lives on the printer's incremental (`msg: 1`)
+    /// reports, and anything a printer sends only in a full dump is as old as the connection.
+    /// A caller that keeps printer state for a long session should call this on a timer.
+    /// BambuStudio does so every 5 minutes for its selected printer, and the P1/A1 caution asks
+    /// for no more often than that; bambuddy and ha-bambulab send one only on a user's refresh
+    /// (`reference/03_mqtt_telemetry.md`, "Refreshing Full State During a Session").
     pub async fn request_pushall(&mut self) -> Result<CommandHandle, Error> {
         self.dispatch(crate::mqtt::PushAllRequest::new).await
     }
@@ -668,6 +677,9 @@ where
     /// it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
     /// dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
     /// [`disconnect_mqtt()`](Self::disconnect_mqtt).
+    ///
+    /// It reads nothing and sends no `pushall`: to refresh a long session's state, see
+    /// [`request_pushall()`](Self::request_pushall).
     pub async fn keepalive_tick(&mut self) -> Result<(), Error> {
         self.ensure_mqtt().await?;
         let mqtt = self.mqtt.as_mut().unwrap();

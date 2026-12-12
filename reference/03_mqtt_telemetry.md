@@ -412,13 +412,23 @@ BambuStudio governs `pushall` with two constants, adjacent at `src/slic3r/GUI/De
 
 | Site | `request_now` | Context |
 | --- | --- | --- |
-| `GUI_App.cpp`, `:2209` | `true` | connection / login established |
-| `DeviceWeb/ViewModels/FilamentManager/FilamentManagerVM.cpp` | `true` | explicit user action |
-| `DeviceCore/DevManager.cpp`, `:96` | default | `keep_alive` periodic |
-| `DeviceManager.cpp` | default | diff-merge recovery |
-| `SelectMachine.cpp`, `SendToPrinter.cpp` | default | dialog selection changed |
+| `GUI_App.cpp`, `GUI_App::init_networking_callbacks` (the subscribe callback and `set_on_local_connect_fn`) | `true` | connection / login established |
+| `DeviceWeb/ViewModels/FilamentManager/FilamentManagerVM.cpp`, `FilamentManagerVM::HandleMachine` | `true` | explicit user action |
+| `DeviceCore/DevManager.cpp`, `DeviceManager::keep_alive` | default | periodic, and while no report has arrived |
+| `DeviceManager.cpp`, `MachineObject::parse_json` | default | diff-merge recovery |
+| `SelectMachine.cpp`, `SendToPrinter.cpp`, each dialog's `on_selection_changed` | default | dialog selection changed |
 
 So connect is not merely *when* a client should pushall — it is an operation the vendor considers important enough to exempt from its own rate limiting. ha-bambulab (`pybambu/bambu_client.py`) and bambuddy (`services/bambu_mqtt.py`, its `on_connect` handler) both pushall on connect too; neither models a floor.
+
+##### Refreshing Full State During a Session
+
+What each upstream does after connect to re-request a full report (checked 2026-12-12). Only BambuStudio refreshes on a timer:
+
+- **BambuStudio.** `DeviceManagerRefresher::on_timer` (`DeviceCore/DevManager.cpp`) calls `DeviceManager::check_pushing`, which calls `DeviceManager::keep_alive` on every tick. `keep_alive` acts on the selected printer only. It sends a pushall when more than `TIMEOUT_FOR_KEEPALIVE` (5 minutes) has passed since the last one it sent, and on every tick while the printer's `m_push_count` is still 0 (no report yet). Both go through `command_request_push_all()` without `request_now`, so the 3-second `REQUEST_PUSH_MIN_TIME` floor applies. Event-driven requests come from `MachineObject::parse_json` when a `msg: 1` delta can't be merged and `is_need_request()` holds, and from the send dialogs' `on_selection_changed`.
+- **bambuddy.** No timer. `BambuMQTTClient._request_push_all` (`backend/app/services/bambu_mqtt.py`) is called from `_on_connect`, and from `_update_state` at print start when the frame carries no `total_layer_num`, then once more at the first layer change if the total is still missing (one-shot, issue #2702 in that repo). `request_status_update` is the user's Force Refresh (`refresh_printer_status`, `api/routes/printers.py`), and the AMS slot routes (`configure_ams_slot`, `reset_ams_slot`, `assign_spool`, `link_spool`, `apply_spoolman_spool_to_slot`) also call it after their command. `execute_hms_action` publishes a pushall after each HMS command.
+- **ha-bambulab.** No timer. `BambuClient.subscribe_and_request_info` (`pybambu/bambu_client.py`) sends it on connect, and `BambuClient.refresh` sends it from the Force Refresh button (`button.py`). The 60-second watchdog (`WatchdogThread.run`, `_on_watchdog_fired`) publishes `pushing` `start`, not `pushall`.
+
+So a client that refreshes on a timer at the 5-minute cadence does what BambuStudio does for its selected printer. The P1/A1 caution above is no faster than that cadence.
 
 ##### Telemetry Update Granularity
 The behavior of the report topic stream differs by hardware family:
