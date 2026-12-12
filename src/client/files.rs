@@ -978,6 +978,93 @@ where
         .await
     }
 
+    /// Lists one storage's files of one kind through the file tunnel, as the flat list the printer sent.
+    ///
+    /// One `LIST_INFO` for `storage`, with the storage label Studio sends for it (none for
+    /// external storage, `emmc` for internal models, `internal` for internal timelapses and
+    /// videos). `LIST_INFO` takes no path and returns a flat list per storage and type
+    /// (BambuStudio `PrinterFileSystem::ListAllFiles`, ha-bambulab `Tcp6000MediaSource.list_files`,
+    /// open-bamboo-networking `run_list_info`), so the listing is flat: bambino passes it on as
+    /// the printer sent it and never builds folders from the entries' [`path`](PrinterFile::path)s.
+    /// Internal storage (H2 series, P2S, X2D) is reachable only this way: FTPS "serves external
+    /// storage only" (bambuddy `services/print_storage.py` module doc). Each file carries
+    /// [`FileTime::Unix`], or [`FileTime::Unknown`] when the printer gave 0.
+    ///
+    /// This never falls back to FTPS, and it ignores the memory of an earlier failed tunnel
+    /// connect: the call is explicit, so it dials. The session is left open; see the module doc.
+    ///
+    /// **A storage the printer answers `17` for isn't empty, it isn't there**, and is returned as
+    /// [`Error::TunnelReply`] with `result` 17, never as an empty list. An H2C with no USB stick
+    /// answers `17` for every label. Match on that error to tell a missing storage from an empty
+    /// one; the session stays usable.
+    ///
+    /// Unverified on hardware: no tunnel printer is available to the project (#637).
+    ///
+    /// Returns at most [`FTP_MAX_LISTING_ENTRIES`] files. To place a listing's memory yourself,
+    /// use [`tunnel_list_files_each`](Self::tunnel_list_files_each).
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::ModelMismatch`], without dialing, on a printer that doesn't serve the tunnel
+    ///   (see [`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support)).
+    /// - [`Error::NotConfigured`] without [`.with_file_tunnel()`](Self::with_file_tunnel), or on a
+    ///   client with no ip or access code.
+    /// - The connect error, such as [`Error::Network`] or a handshake failure, when the tunnel
+    ///   can't be opened.
+    /// - [`Error::TunnelReply`] with `result` 17 for a missing storage, or with another `result`
+    ///   for a refusal. Neither closes the session.
+    /// - A transport failure or a malformed reply, which closes the session; the next tunnel call
+    ///   redials.
+    pub async fn tunnel_list_files(
+        &mut self,
+        kind: FileKind,
+        storage: StorageKind,
+    ) -> Result<Vec<PrinterFile>, Error> {
+        let mut files = Vec::new();
+        let mut capped = false;
+        self.tunnel_list_files_each(kind, storage, |file| {
+            if files.len() < FTP_MAX_LISTING_ENTRIES {
+                files.push(file);
+            } else if !capped {
+                capped = true;
+                log::warn!(
+                    "more than {FTP_MAX_LISTING_ENTRIES} {kind:?} files on {storage:?}; truncating the listing"
+                );
+            }
+        })
+        .await?;
+        Ok(files)
+    }
+
+    /// Lists one storage through the file tunnel like [`tunnel_list_files`](Self::tunnel_list_files), handing each file to `on_file` as it is listed.
+    ///
+    /// Nothing is collected, so the caller decides where files live, and can keep only the ones
+    /// it needs. The request, the flat list, the `17` error and the never-FTPS rule are
+    /// `tunnel_list_files`'. No entry cap applies; every listed file is delivered.
+    ///
+    /// # Errors
+    ///
+    /// As for `tunnel_list_files`. **Nothing is delivered before an error from the reply**, as
+    /// the printer's whole listing arrives in one reply.
+    pub async fn tunnel_list_files_each(
+        &mut self,
+        kind: FileKind,
+        storage: StorageKind,
+        mut on_file: impl FnMut(PrinterFile),
+    ) -> Result<(), Error> {
+        let label = tunnel_storage_label(kind, storage);
+        let result = match self.file_tunnel().await {
+            Ok(mut tunnel) => tunnel.list_files(kind, label).await.map(|files| {
+                for file in files {
+                    on_file(PrinterFile::from_tunnel(file, storage));
+                }
+            }),
+            Err(e) => Err(e),
+        };
+        self.settle_file_tunnel(&result).await;
+        result
+    }
+
     /// Lists `kind` on the external then the internal storage through the file tunnel, which is already connected, and returns the storages answered `17`.
     pub(super) async fn tunnel_list_each(
         &mut self,
@@ -985,36 +1072,23 @@ where
         on_file: &mut impl FnMut(PrinterFile),
     ) -> Result<Vec<StorageKind>, Error> {
         let mut unavailable = Vec::new();
-        let result = match self.file_tunnel().await {
-            Ok(mut tunnel) => {
-                let mut outcome = Ok(());
-                for storage in [StorageKind::External, StorageKind::Internal] {
-                    let label = tunnel_storage_label(kind, storage);
-                    match tunnel.list_files(kind, label).await {
-                        Ok(files) => {
-                            for file in files {
-                                on_file(PrinterFile::from_tunnel(file, storage));
-                            }
-                        }
-                        Err(Error::TunnelReply {
-                            result: TUNNEL_STORAGE_UNAVAILABLE,
-                            ..
-                        }) => {
-                            log::debug!("file tunnel: {storage:?} storage is unavailable (17)");
-                            unavailable.push(storage);
-                        }
-                        Err(e) => {
-                            outcome = Err(e);
-                            break;
-                        }
-                    }
+        for storage in [StorageKind::External, StorageKind::Internal] {
+            match self
+                .tunnel_list_files_each(kind, storage, &mut *on_file)
+                .await
+            {
+                Ok(()) => {}
+                Err(Error::TunnelReply {
+                    result: TUNNEL_STORAGE_UNAVAILABLE,
+                    ..
+                }) => {
+                    log::debug!("file tunnel: {storage:?} storage is unavailable (17)");
+                    unavailable.push(storage);
                 }
-                outcome
+                Err(e) => return Err(e),
             }
-            Err(e) => Err(e),
-        };
-        self.settle_file_tunnel(&result).await;
-        result.map(|()| unavailable)
+        }
+        Ok(unavailable)
     }
 
     /// Whether this call goes through the file tunnel, connecting it first; `false` sends it to FTPS.

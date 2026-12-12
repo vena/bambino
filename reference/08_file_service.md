@@ -154,6 +154,8 @@ Whether a printer *has* internal storage is answerable live: this reply's list h
 
 The reply is `reply.file_lists[]` with `name`, `path`, `time` (Unix seconds), `size`. ha-bambulab also reads an optional per-entry `storage`. Studio rejects a `video`/`model` listing that comes back without `path`, as `FILE_TYPE_ERR` ("old printer that always return timelapses"). `path` is what every later command addresses a file by. **(OBN only)**: `type:model` lists `.3mf` files only.
 
+**The list is flat.** `LIST_INFO` has no path field and no folder concept: one request returns every file of one storage and type, each with its own `path`. bambino hands that list on as the printer sent it (`PrinterClient::tunnel_list_files`) and never rebuilds folders from the entries' `path`s. A storage the printer answers `17` for isn't there; `tunnel_list_files` returns that as an `Error::TunnelReply` with `result` 17, not as an empty list.
+
 #### `SUB_FILE` (2): read members of a stored file without downloading it
 
 This is not a subscription. It reads named members out of a file that `LIST_INFO` listed:
