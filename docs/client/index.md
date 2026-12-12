@@ -2444,6 +2444,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   doc. External storage is the cached [`sdcard_status`](#printerclient); nothing is
   asked for it.
 
+  **Nothing is cached here**: each call asks the printer for the storage list again. A
+  caller that keeps the answer chooses how often to ask. BambuStudio's send dialog asks
+  each time it opens or changes printer, and ha-bambulab keeps the answer for 300 s and
+  asks again at the first media operation after that; neither asks on a timer
+  (`reference/08_file_service.md`, `REQUEST_MEDIA_ABILITY`). The external half needs no
+  request: it follows the reports [`poll_telemetry()`](#printerclient) reads.
+
   # Errors
 
   On a printer that serves the file tunnel: [`Error::NotConfigured`](../error/index.md#error) without
@@ -4581,6 +4588,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Requests a full state dump from the printer [REF-MQTT-LIFECYCLE].
 
   Settles on publish: `pushall` has no echo, the state dump that follows is the answer.
+  It arrives through [`poll_telemetry()`](#printerclient) like any other report.
+
+  **Refreshing a long session is the caller's job.** The client sends one `pushall` at
+  connect and none after, so a session lives on the printer's incremental (`msg: 1`)
+  reports, and anything a printer sends only in a full dump is as old as the connection.
+  A caller that keeps printer state for a long session should call this on a timer.
+  BambuStudio does so every 5 minutes for its selected printer, and the P1/A1 caution asks
+  for no more often than that; bambuddy and ha-bambulab send one only on a user's refresh
+  (`reference/03_mqtt_telemetry.md`, "Refreshing Full State During a Session").
 
 - <span id="printerclient-send-ping"></span>`async fn send_ping(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
@@ -4599,6 +4615,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
   dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
   [`disconnect_mqtt()`](#printerclient).
+
+  It reads nothing and sends no `pushall`: to refresh a long session's state, see
+  [`request_pushall()`](#printerclient).
 
 - <span id="printerclient-serial"></span>`fn serial(&self) -> &str`
 
