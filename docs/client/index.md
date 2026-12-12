@@ -437,6 +437,14 @@ Created by [`PrinterClient::capabilities()`](#printerclient). See the
 
   Auto mode for per-job flow dynamics calibration — see [`ModelQuirks::pa_calibration_auto_support`](../quirks/index.md#modelquirks).
 
+- <span id="capabilities-internal-storage-support"></span>`fn internal_storage_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Internal storage (`emmc`) — see [`ModelQuirks::internal_storage_support`](../quirks/index.md#modelquirks).
+
+- <span id="capabilities-external-storage-support"></span>`fn external_storage_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  External storage — see [`ModelQuirks::external_storage_support`](../quirks/index.md#modelquirks).
+
 - <span id="capabilities-internal-model-read-support"></span>`fn internal_model_read_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
 
   File-tunnel reads of internal-storage models — see [`ModelQuirks::internal_model_read_support`](../quirks/index.md#modelquirks).
@@ -6156,8 +6164,11 @@ stick, per model or in telemetry, so bambino can't either (`reference/08_file_se
 "Naming storages to a user"). BambuStudio's send dialog calls the two "External" and
 "Cache". Its file browser calls them "External" and "Internal".
 
-Which storages a printer has is reported live, not per model:
-[`PrinterClient::upload_storages`](#printerclient) reads both.
+Which storages a printer has is reported live: [`PrinterClient::upload_storages`](#printerclient) reads both.
+For a printer not connected yet, the model's answer is
+[`ModelQuirks::internal_storage_support`](../quirks/index.md#modelquirks)
+and [`external_storage_support`](../quirks/index.md#modelquirks), each
+with its provenance.
 
 - Internal storage exists when the file tunnel's storage list
   ([`FileTunnel::media_ability`](../file_tunnel/index.md)) holds

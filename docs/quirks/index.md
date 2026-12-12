@@ -671,6 +671,44 @@ must adapt to.
   RTSPS model that sends `fun` sets the bit, and a client that tries and fails the handshake
   falls back to FTPS.
 
+- <span id="modelquirks-internal-storage-support"></span>`fn internal_storage_support(&self, ctx: &QuirkContext<'_>) -> Support` — [`QuirkContext`](context/index.md#quirkcontext), [`Support`](#support)
+
+  Returns whether the printer has internal storage (`emmc`) to upload to and print from, with its provenance [REF-FILESVC].
+
+  For a printer not yet connected, such as one in a list of upload targets. A connected
+  client asks the printer itself with
+  [`PrinterClient::upload_storages`](../client/index.md#printerclient), which
+  reads the file tunnel's storage list.
+
+  Reported by `fun2` bit 0, BambuStudio's `is_support_print_with_emmc` (`DeviceManager.cpp`,
+  `parse_new_info`). In LAN mode Studio's print dialog lets a job start with no card when it
+  is set (`SelectMachineDialog::update_show_status`), and passes it to the print job as
+  `could_emmc_print`. The captured P2S, H2C and X2D set it.
+
+  Without a reported bit, the model rule is `Inferred`. No upstream records a model's
+  storages directly, so it follows BambuStudio's per-model `support_print_without_sd`
+  (`resources/printers/*.json`, from each model's first firmware). That is true for X1, X1C,
+  X1E, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C and H3C, and false for P1P, P1S, A1, A1 mini and
+  A2L. bambuddy agrees for the H2 series, P2S and X2D, whose firmware keeps sent files on
+  eMMC (`services/print_storage.py`). It says nothing of the X1 series, P3C or H3C, so those
+  rows rest on Studio alone. The false models also don't serve the file tunnel
+  ([`file_tunnel_support`](#modelquirks)), the only way to reach internal
+  storage. A model with no rule, such as an unrecognized one, is `Assumed(false)`.
+
+- <span id="modelquirks-external-storage-support"></span>`fn external_storage_support(&self) -> Support` — [`Support`](#support)
+
+  Returns whether the printer has external storage (a microSD card slot or a USB port), with its provenance.
+
+  Always `Assumed(true)`. No upstream records it per model, and no telemetry reports the
+  slot rather than the medium. Both upstreams treat every model as having one: bambuddy
+  states that port 990 "on every Bambu model" serves external storage, the SD card or USB
+  stick (`services/print_storage.py`), and BambuStudio's LAN send over FTPS (`SendJob`), the
+  path for every model without the file tunnel, targets it. Over the tunnel, Studio's send
+  dialog (`SendToPrinterDialog::update_storage_list`) shows each non-`emmc` storage label as
+  "External", greyed out when the card state is `NO_SDCARD`. Whether a medium is in the slot is
+  [`PrinterClient::sdcard_status`](../client/index.md#printerclient). Nothing says
+  whether the slot takes a card or a USB stick.
+
 - <span id="modelquirks-supports-store-sent-files"></span>`fn supports_store_sent_files(&self) -> bool`
 
   Returns true if the model can keep sent print files on external storage: X1, X1C, X2D, P2S, P3C, H2S, H2D, H2D Pro, H2C, H3C.

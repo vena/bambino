@@ -182,6 +182,14 @@ Created by [`PrinterClient::capabilities()`](../index.md#printerclient). See the
 
   Auto mode for per-job flow dynamics calibration — see [`ModelQuirks::pa_calibration_auto_support`](../../quirks/index.md#modelquirks).
 
+- <span id="capabilities-internal-storage-support"></span>`fn internal_storage_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Internal storage (`emmc`) — see [`ModelQuirks::internal_storage_support`](../../quirks/index.md#modelquirks).
+
+- <span id="capabilities-external-storage-support"></span>`fn external_storage_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  External storage — see [`ModelQuirks::external_storage_support`](../../quirks/index.md#modelquirks).
+
 - <span id="capabilities-internal-model-read-support"></span>`fn internal_model_read_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
 
   File-tunnel reads of internal-storage models — see [`ModelQuirks::internal_model_read_support`](../../quirks/index.md#modelquirks).
