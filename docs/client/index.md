@@ -491,20 +491,24 @@ Created by [`PrinterClient::capabilities()`](#printerclient). See the
 
 - <span id="capabilities-debug-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
 
-### `Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>`
+### `Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>`
 
 ```rust
-struct Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>
+struct Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>
 where
     MqttRawIO: AsyncIo,
     MqttTls: TlsConnector<MqttRawIO>,
     MqttFactory: RawStreamFactory<MqttRawIO>,
     Timer: TimerProvider,
+    FtpsRawIO: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRawIO>,
+    FtpsFactory: RawStreamFactory<FtpsRawIO>,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO> {
     pub mqtt: super::MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>,
     pub file_tunnel: super::FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>,
+    pub ftps: super::FtpsView<'a, FtpsRawIO, FtpsTls, FtpsFactory, Timer>,
 }
 ```
 
@@ -523,6 +527,10 @@ never touch the network.
 - **`file_tunnel`**: `super::FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>`
 
   The port-6000 file tunnel, on printers that serve it.
+
+- **`ftps`**: `super::FtpsView<'a, FtpsRawIO, FtpsTls, FtpsFactory, Timer>`
+
+  The FTPS session to the SD card, on printers configured with it.
 
 #### Trait Implementations
 
@@ -1513,6 +1521,56 @@ What [`PrinterClient::start_print`](#printerclient) returns: the published comma
 
 - <span id="printstarted-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
+### `FtpsView<'a, FtpsRawIO, FtpsTls, FtpsFactory, Timer>`
+
+```rust
+struct FtpsView<'a, FtpsRawIO, FtpsTls, FtpsFactory, Timer>
+where
+    FtpsRawIO: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRawIO>,
+    FtpsFactory: RawStreamFactory<FtpsRawIO>,
+    Timer: TimerProvider {
+    // [REDACTED: Private Fields]
+}
+```
+
+`PrinterClient`'s FTPS session, borrowed apart from its other channels.
+
+Holds the FTPS slot, the FTPS connector and data-channel factory, the read-only settings and
+the timer. It borrows nothing else, so it can run beside another channel of the same client,
+for example a transfer while [`MqttView::poll_telemetry`](mqtt_view/index.md#mqttview)
+reads and a stop stays one `select!` branch away; get one with [`PrinterClient::channels`](#printerclient).
+`PrinterClient`'s FTPS connect and disconnect run through it.
+
+[`ftps()`](storage/index.md#ftpsview) hands out the [`Ftps`](../ftps/client/index.md#ftps) operations, as [`ftps`](../ftps/index.md#ftps) does,
+rather than the view repeating each one: the session poisons itself after a failure that may
+have left it unusable, and the next `ftps()` redials it. The listings that rebuild a file's
+year or overlay the tunnel's times, [`PrinterClient::list_folder`](#printerclient) and its kin, stay on
+`PrinterClient`, since they read the printer clock or the tunnel.
+
+#### Implementations
+
+- <span id="ftpsview-connect"></span>`async fn connect(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::connect_ftps`](#printerclient).
+
+- <span id="ftpsview-is-connected"></span>`fn is_connected(&self) -> bool`
+
+  Same as [`PrinterClient::is_ftps_connected`](#printerclient).
+
+- <span id="ftpsview-disconnect"></span>`async fn disconnect(&mut self)`
+
+  Same as [`PrinterClient::disconnect_ftps`](#printerclient).
+
+- <span id="ftpsview-ftps"></span>`async fn ftps(&mut self) -> Result<Ftps<'_, FtpsRawIO, FtpsTls, FtpsFactory, Timer>, Error>` — [`Ftps`](../ftps/client/index.md#ftps), [`Error`](../error/index.md#error)
+
+  Same as [`ftps`](../ftps/index.md#ftps): the FTPS operations, connecting first if needed.
+
+  The handle borrows this view for one use. A session that a transport failure poisoned
+  is disconnected and redialed here rather than handed back.
+
+#### Trait Implementations
+
 ### `PreheatHandles`
 
 ```rust
@@ -2211,14 +2269,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   reads `print.ipcam.ipcam_record`. BambuStudio's `command_ipcam_record` sends it with no
   guard, and so does this. **Unverified on hardware**, and the printer's ack is unverified.
 
-- <span id="superprinterclient-channels"></span>`fn channels(&mut self) -> Channels<'_, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>` — [`Channels`](#channels)
+- <span id="superprinterclient-channels"></span>`fn channels(&mut self) -> Channels<'_, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>` — [`Channels`](#channels)
 
   Splits this client into one view per channel, so the channels can work at the same time.
 
   Every other method takes `&mut self`, so one channel's work waits for another's. The
   views borrow different parts of the client, so a consumer can drive them together on
   one task with `join` or `select!`: for example connect MQTT while the file tunnel
-  connects and reads the storage list. Each handshake is mostly waiting on the printer,
+  connects and reads the storage list, or read telemetry and keep a stop ready while an
+  FTPS transfer runs. Each handshake is mostly waiting on the printer,
   and the printers refuse TLS session resumption (`reference/01_network_discovery.md`),
   so overlapping them saves about one handshake. Both sessions are then open at once,
   which on an embedded target costs a TLS session's memory each.
@@ -2240,10 +2299,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Example
 
   A visit that reads the storage list while MQTT connects, then a loop that keeps a stop
-  one branch away while a download runs on the tunnel:
+  one branch away while a download runs on the tunnel (over FTPS, the download is
+  `ftps.ftps().await?.download_file_each(path, sink)` on `channels.ftps`):
 
   ```rust,ignore
-  let Channels { mut mqtt, mut file_tunnel } = printer.channels();
+  let Channels { mut mqtt, mut file_tunnel, .. } = printer.channels();
   let (connected, storages) = join(mqtt.connect(), file_tunnel.media_ability()).await;
 
   let download = file_tunnel.download(&file, |chunk| sink.write(chunk));
@@ -4483,6 +4543,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   disconnected and redialed here rather than handed back. The handle borrows this client
   for one use; FTPS reads and writes are bounded by its timer
   ([`with_timer()`](#printerclient)).
+
+  The handle borrows the whole client, so nothing else on it runs meanwhile. To read
+  telemetry or send a stop while a transfer runs, use the views from
+  [`channels()`](#printerclient).
 
 - <span id="superprinterclient-disconnect-ftps"></span>`async fn disconnect_ftps(&mut self)`
 
