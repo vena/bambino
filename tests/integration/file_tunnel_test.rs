@@ -17,8 +17,8 @@ use crate::common::client::{ACCESS_CODE, SERIAL, spawn_broker, test_identity};
 use crate::common::io::{CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
-const MAGIC_LOGIN: u32 = 0x0101_013F;
-const MAGIC_LOGIN_ACK: u32 = 0x0001_013F;
+pub(crate) const MAGIC_LOGIN: u32 = 0x0101_013F;
+pub(crate) const MAGIC_LOGIN_ACK: u32 = 0x0001_013F;
 pub(crate) const MAGIC_CTRL: u32 = 0x0102_013F;
 pub(crate) const MAGIC_CTRL_REPLY: u32 = 0x0002_013F;
 

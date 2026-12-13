@@ -192,6 +192,23 @@ pub struct UploadStorages {
 }
 
 impl UploadStorages {
+    /// Combines external storage's state with the file tunnel's storage list, as [`PrinterClient::upload_storages`] does.
+    ///
+    /// For a consumer that read the list itself, through
+    /// [`FileTunnelView::media_ability`](super::FileTunnelView::media_ability) beside other work,
+    /// and the external state from [`PrinterClient::sdcard_status`]. Internal storage is present
+    /// when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
+    /// tunnel.
+    #[must_use]
+    pub fn from_storage_list(external: Option<SdcardState>, storage_list: &[String]) -> Self {
+        Self {
+            external,
+            internal: storage_list
+                .iter()
+                .any(|label| label == INTERNAL_STORAGE_LABEL),
+        }
+    }
+
     /// Whether [`PrinterClient::upload_file`] can send to `storage` now, by BambuStudio's test.
     ///
     /// External storage must read [`SdcardState::Normal`]: BambuStudio's LAN `SendJob` sends to
@@ -1195,22 +1212,9 @@ where
         }
     }
 
-    /// Closes the file tunnel session when `result` is an error that may have left it unusable.
-    ///
-    /// A [`Error::TunnelReply`] is a refusal the printer sent in full and leaves the session
-    /// working, also as an [`Error::UploadIncomplete`]'s cause. An [`Error::Cancelled`] is the
-    /// caller's stop, which the tunnel client turned into a `TASK_CANCEL` and poisoned itself
-    /// only if that couldn't be sent (`ensure_file_tunnel` redials a poisoned one). Any other
-    /// error is taken as poisoned, and the next tunnel call redials.
+    /// Runs `FileTunnelView::settle`.
     pub(super) async fn settle_file_tunnel<R>(&mut self, result: &Result<R, Error>) {
-        if let Err(e) = result
-            && !matches!(
-                e.upload_cause(),
-                Error::TunnelReply { .. } | Error::Cancelled
-            )
-        {
-            self.disconnect_file_tunnel().await;
-        }
+        self.file_tunnel_view().settle(result).await;
     }
 
     /// Downloads a listed file, passing each read to `sink` in order, and returns its size.
@@ -1298,6 +1302,13 @@ where
     /// (`reference/08_file_service.md`, `REQUEST_MEDIA_ABILITY`). The external half needs no
     /// request: it follows the reports [`poll_telemetry()`](Self::poll_telemetry) reads.
     ///
+    /// A brief visit that connects and wants both halves can overlap the two handshakes: with
+    /// the views from [`channels()`](Self::channels), read the storage list
+    /// ([`FileTunnelView::media_ability`](super::FileTunnelView::media_ability)) while the MQTT
+    /// view waits for the first report. Once the views are dropped, combine the list with
+    /// [`sdcard_status()`](Self::sdcard_status) through [`UploadStorages::from_storage_list`]
+    /// rather than calling this, which would ask the printer for the list again.
+    ///
     /// # Errors
     ///
     /// On a printer that serves the file tunnel: [`Error::NotConfigured`] without
@@ -1316,8 +1327,7 @@ where
             Err(e) => Err(e),
         };
         self.settle_file_tunnel(&labels).await;
-        let internal = labels?.iter().any(|label| label == INTERNAL_STORAGE_LABEL);
-        Ok(UploadStorages { external, internal })
+        Ok(UploadStorages::from_storage_list(external, &labels?))
     }
 
     /// Uploads a `.3mf` to the printer's storage and returns the file, ready for [`start_print`](Self::start_print).

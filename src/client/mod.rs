@@ -19,6 +19,7 @@ mod ams;
 mod camera;
 mod camera_control;
 pub mod capabilities;
+mod channels;
 pub mod command;
 mod connect;
 pub mod drying;
@@ -55,12 +56,14 @@ pub use crate::types::telemetry::{HeaterTemps, NozzleTemps};
 #[doc(inline)]
 pub use crate::upload::UploadSource;
 pub use capabilities::Capabilities;
+pub use channels::Channels;
 pub use command::{
     AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, CommandResolution,
 };
 pub use connect::ConnectAllOutcome;
 pub use drying::DryingCycle;
 pub use dummy::{DummyFactory, DummyRawIo, DummyTimer, DummyTls, PreConnected};
+pub use file_tunnel::FileTunnelView;
 pub use files::{
     FileTime, FolderEntry, FolderListing, FtpsFolder, ModelCheck, PlateImages, PrinterClockReading,
     PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, UploadStorages,

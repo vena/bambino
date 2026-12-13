@@ -17,8 +17,8 @@ use crate::io::{
 };
 use crate::mqtt::MqttClient;
 
-use super::MqttView;
 use super::PrinterClient;
+use super::{FileTunnelView, MqttView};
 
 /// Races `fut` against `connect_timeout` on `timer`; `None` (or a timer with no real clock) runs it unbounded.
 ///
@@ -600,54 +600,9 @@ where
         Ok(())
     }
 
-    /// Establishes the file tunnel session if not already connected.
-    ///
-    /// Refuses with [`Error::ModelMismatch`], without dialing, when
-    /// [`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support) says the
-    /// printer doesn't serve it. That always covers the chamber-image models, whose port 6000 is
-    /// the camera server: dialing one would hold its single connection for 60 s. A poisoned
-    /// session is disconnected and redialed, as `ensure_ftps()` does. Uses the port-6000 slot
-    /// `.with_file_tunnel()`/`.with_camera()` configure, raced against the connect timeout.
+    /// Runs `FileTunnelView::ensure_file_tunnel`.
     pub(super) async fn ensure_file_tunnel(&mut self) -> Result<(), Error> {
-        if !self.capabilities().file_tunnel_support().is_supported() {
-            return Err(Error::ModelMismatch(
-                "this printer does not serve the port-6000 file tunnel; use FTPS".into(),
-            ));
-        }
-        match &self.file_tunnel {
-            Some(client) if client.is_poisoned() => self.disconnect_file_tunnel().await,
-            Some(_) => return Ok(()),
-            None => {}
-        }
-        let (tls, factory) = self.camera_config.as_ref().ok_or_else(|| {
-            Error::NotConfigured(
-                "file tunnel — call .with_file_tunnel(), which configures the port-6000 connector"
-                    .into(),
-            )
-        })?;
-        let identity = &self.core.config.identity;
-        if identity.ip.is_empty() || identity.access_code.is_empty() {
-            return Err(Error::NotConfigured(
-                "file tunnel needs the printer's ip and access code, which a from_mqtt() client \
-                 doesn't have"
-                    .into(),
-            ));
-        }
-        let mut client = race_against_connect_timeout(
-            &self.timer,
-            self.core.config.connect_timeout,
-            dial_file_tunnel(factory, tls, identity, &self.timer),
-        )
-        .await?;
-        if let Some(max) = self.core.config.file_tunnel_max_frame_size {
-            client = client.with_max_frame_payload(max);
-        }
-        // A tunnel that answers again is worth routing through again.
-        self.core.tunnel.file_tunnel_failed_generation = None;
-        // Like the camera, nothing is moved out of `camera_config`: `disconnect_file_tunnel()`
-        // closes through the same connector, and a later call redials.
-        self.file_tunnel = Some(client);
-        Ok(())
+        self.file_tunnel_view().ensure_file_tunnel().await
     }
 
     /// Eagerly establishes the camera connection.
@@ -1212,5 +1167,64 @@ where
     pub(crate) async fn disconnect(&mut self) {
         self.close_mqtt_session().await;
         self.begin_connection();
+    }
+}
+
+impl<CameraRawIO, CameraTls, CameraFactory, Timer>
+    FileTunnelView<'_, CameraRawIO, CameraTls, CameraFactory, Timer>
+where
+    CameraRawIO: AsyncIo,
+    CameraTls: TlsConnector<CameraRawIO>,
+    CameraFactory: RawStreamFactory<CameraRawIO>,
+    Timer: TimerProvider,
+{
+    /// Establishes the file tunnel session if not already connected.
+    ///
+    /// Refuses with [`Error::ModelMismatch`], without dialing, when the gate copied at the view's
+    /// making (`Capabilities::file_tunnel_support`) says the printer doesn't serve it. That
+    /// always covers the chamber-image models, whose port 6000 is the camera server: dialing
+    /// one would hold its single connection for 60 s. A poisoned session is disconnected and
+    /// redialed, as `ensure_ftps()` does. Uses the port-6000 slot
+    /// `.with_file_tunnel()`/`.with_camera()` configure, raced against the connect timeout.
+    pub(crate) async fn ensure_file_tunnel(&mut self) -> Result<(), Error> {
+        if !self.support.is_supported() {
+            return Err(Error::ModelMismatch(
+                "this printer does not serve the port-6000 file tunnel; use FTPS".into(),
+            ));
+        }
+        match &*self.client {
+            Some(client) if client.is_poisoned() => self.disconnect().await,
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        let (tls, factory) = self.connector.as_ref().ok_or_else(|| {
+            Error::NotConfigured(
+                "file tunnel — call .with_file_tunnel(), which configures the port-6000 connector"
+                    .into(),
+            )
+        })?;
+        let identity = &self.config.identity;
+        if identity.ip.is_empty() || identity.access_code.is_empty() {
+            return Err(Error::NotConfigured(
+                "file tunnel needs the printer's ip and access code, which a from_mqtt() client \
+                 doesn't have"
+                    .into(),
+            ));
+        }
+        let mut client = race_against_connect_timeout(
+            self.timer,
+            self.config.connect_timeout,
+            dial_file_tunnel(factory, tls, identity, self.timer),
+        )
+        .await?;
+        if let Some(max) = self.config.file_tunnel_max_frame_size {
+            client = client.with_max_frame_payload(max);
+        }
+        // A tunnel that answers again is worth routing through again.
+        self.state.file_tunnel_failed_generation = None;
+        // Like the camera, nothing is moved out of `camera_config`: `disconnect()` closes
+        // through the same connector, and a later call redials.
+        *self.client = Some(client);
+        Ok(())
     }
 }

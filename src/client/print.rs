@@ -260,6 +260,11 @@ where
     /// job started holds a stale `IDLE`. Refusing an abort on a stale reading would leave the
     /// printer running while reporting the stop as rejected — the wrong direction to fail for
     /// the abort path. Stop is idempotent, so a no-op stop costs nothing on the other side.
+    ///
+    /// To stop while another channel is busy, such as during a file download, use the MQTT view
+    /// from [`channels()`](Self::channels) and send the stop through the view you read
+    /// telemetry from. Await the send in full: a publish cancelled part-way may not go out, so
+    /// put any timeout on [`await_ack()`](Self::await_ack) instead.
     pub async fn stop_print(&mut self) -> Result<CommandHandle, Error> {
         self.mqtt_view().stop_print().await
     }
