@@ -491,6 +491,41 @@ Created by [`PrinterClient::capabilities()`](#printerclient). See the
 
 - <span id="capabilities-debug-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
 
+### `Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>`
+
+```rust
+struct Channels<'a, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+    CameraRawIO: AsyncIo,
+    CameraTls: TlsConnector<CameraRawIO>,
+    CameraFactory: RawStreamFactory<CameraRawIO> {
+    pub mqtt: super::MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>,
+    pub file_tunnel: super::FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>,
+}
+```
+
+One view per channel of a [`PrinterClient`](#printerclient), from [`PrinterClient::channels`](#printerclient).
+
+Each field borrows a different part of the client, so the views can be used at the same time
+on one task with `join` or `select!`. Take the ones you need; the rest are dropped unused and
+never touch the network.
+
+#### Fields
+
+- **`mqtt`**: `super::MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>`
+
+  The MQTT session: telemetry, command outcomes and print control.
+
+- **`file_tunnel`**: `super::FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>`
+
+  The port-6000 file tunnel, on printers that serve it.
+
+#### Trait Implementations
+
 ### `CommandHandle`
 
 ```rust
@@ -877,6 +912,68 @@ client
 
 #### Trait Implementations
 
+### `FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>`
+
+```rust
+struct FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>
+where
+    CameraRawIO: AsyncIo,
+    CameraTls: TlsConnector<CameraRawIO>,
+    CameraFactory: RawStreamFactory<CameraRawIO>,
+    Timer: TimerProvider {
+    // [REDACTED: Private Fields]
+}
+```
+
+`PrinterClient`'s port-6000 file tunnel, borrowed apart from its other channels.
+
+Holds the tunnel slot, the state the tunnel writes, the read-only settings, the port-6000
+connector and the timer. It borrows nothing else, so it can run beside another channel of
+the same client; get one with [`PrinterClient::channels`](#printerclient). `PrinterClient`'s tunnel methods
+run through it.
+
+**The gate is checked when the view is made.**
+[`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities) is copied in
+then, because the view never reads the telemetry cache. A printer that reports `fun` bit 31
+clear while the view is alive is still dialed by it; before the first report the client
+dials anyway, as [`file_tunnel`](../file_tunnel/index.md) documents.
+
+Each operation connects first if needed and closes the session after an error that may have
+left it unusable, as `PrinterClient`'s tunnel methods do: a refusal the printer sent in full
+([`Error::TunnelReply`](../error/index.md#error)) and [`Error::Cancelled`](../error/index.md#error) keep it.
+
+#### Implementations
+
+- <span id="filetunnelview-connect"></span>`async fn connect(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::connect_file_tunnel`](#printerclient).
+
+- <span id="filetunnelview-is-connected"></span>`fn is_connected(&self) -> bool`
+
+  Same as [`PrinterClient::is_file_tunnel_connected`](#printerclient).
+
+- <span id="filetunnelview-disconnect"></span>`async fn disconnect(&mut self)`
+
+  Same as [`PrinterClient::disconnect_file_tunnel`](#printerclient).
+
+- <span id="filetunnelview-media-ability"></span>`async fn media_ability(&mut self) -> Result<Vec<String>, Error>` — [`Error`](../error/index.md#error)
+
+  Reads the printer's storage list; see [`FileTunnelClient::media_ability`](../file_tunnel/client/index.md#filetunnelclient).
+
+- <span id="filetunnelview-list-files"></span>`async fn list_files(&mut self, kind: FileKind, storage: Option<&str>) -> Result<Vec<TunnelFile>, Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
+
+  Lists one kind of file in one storage; see [`FileTunnelClient::list_files`](../file_tunnel/client/index.md#filetunnelclient).
+
+- <span id="filetunnelview-download"></span>`async fn download(&mut self, file: &TunnelFile, sink: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<u64, Error>` — [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
+
+  Downloads a listed file, passing each read to `sink`; see [`FileTunnelClient::download`](../file_tunnel/client/index.md#filetunnelclient).
+
+- <span id="filetunnelview-delete-file"></span>`async fn delete_file(&mut self, file: &TunnelFile) -> Result<(), Error>` — [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
+
+  Deletes a listed file; see [`FileTunnelClient::delete_file`](../file_tunnel/client/index.md#filetunnelclient).
+
+#### Trait Implementations
+
 ### `FolderListing`
 
 ```rust
@@ -1176,6 +1273,16 @@ Neither field names the medium: bambino can't tell a card from a USB stick (see
   `false`, with nothing asked, on a printer that doesn't serve the file tunnel.
 
 #### Implementations
+
+- <span id="uploadstorages-from-storage-list"></span>`fn from_storage_list(external: Option<SdcardState>, storage_list: &[String]) -> Self` — [`SdcardState`](../types/telemetry/report/index.md#sdcardstate)
+
+  Combines external storage's state with the file tunnel's storage list, as [`PrinterClient::upload_storages`](#printerclient) does.
+
+  For a consumer that read the list itself, through
+  [`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview) beside other work,
+  and the external state from [`PrinterClient::sdcard_status`](#printerclient). Internal storage is present
+  when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
+  tunnel.
 
 - <span id="uploadstorages-accepts"></span>`fn accepts(&self, storage: StorageKind) -> bool` — [`StorageKind`](#storagekind)
 
@@ -2106,6 +2213,58 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   reads `print.ipcam.ipcam_record`. BambuStudio's `command_ipcam_record` sends it with no
   guard, and so does this. **Unverified on hardware**, and the printer's ack is unverified.
 
+- <span id="superprinterclient-channels"></span>`fn channels(&mut self) -> Channels<'_, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>` — [`Channels`](#channels)
+
+  Splits this client into one view per channel, so the channels can work at the same time.
+
+  Every other method takes `&mut self`, so one channel's work waits for another's. The
+  views borrow different parts of the client, so a consumer can drive them together on
+  one task with `join` or `select!`: for example connect MQTT while the file tunnel
+  connects and reads the storage list. Each handshake is mostly waiting on the printer,
+  and the printers refuse TLS session resumption (`reference/01_network_discovery.md`),
+  so overlapping them saves about one handshake. Both sessions are then open at once,
+  which on an embedded target costs a TLS session's memory each.
+
+  **Nothing is opened here.** A view connects when one of its methods is called, as this
+  client does. The file tunnel's gate,
+  [`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities), is
+  checked now and not again while the views live (see [`FileTunnelView`](#filetunnelview)). The client is
+  usable again, with every session the views opened, once they are dropped.
+
+  **Send print control through the view you read from.** A consumer that reads while it
+  may need to stop a print sends [`MqttView::stop_print`](mqtt_view/index.md#mqttview) and the other print-control
+  commands through `channels.mqtt`, not through a second client or MQTT session. On the
+  same session the command's echo is matched to the command, so its outcome arrives as
+  [`TelemetryEvent::Command`](types/index.md#telemetryevent) in the telemetry being read;
+  a second session costs another TLS handshake, and this client would see the echo only
+  as [`TelemetryEvent::Unknown`](types/index.md#telemetryevent).
+
+  # Example
+
+  A visit that reads the storage list while MQTT connects, then a loop that keeps a stop
+  one branch away while a download runs on the tunnel:
+
+  ```rust,ignore
+  let Channels { mut mqtt, mut file_tunnel } = printer.channels();
+  let (connected, storages) = join(mqtt.connect(), file_tunnel.media_ability()).await;
+
+  let download = file_tunnel.download(&file, |chunk| sink.write(chunk));
+  let watch = async {
+      loop {
+          select! {
+              event = mqtt.poll_telemetry() => handle(event?),
+              _ = stop_button.wait() => {
+                  // Await the send in full: a publish cancelled part-way may not go out.
+                  let handle = mqtt.stop_print().await?;
+                  // Bound the wait for the answer instead, with the executor's timeout.
+                  return with_timeout(ANSWER_WAIT, mqtt.await_ack(&handle)).await;
+              }
+          }
+      }
+  };
+  join(download, watch).await;
+  ```
+
 - <span id="superprinterclient-connect-mqtt"></span>`async fn connect_mqtt(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
   Eagerly establishes the MQTT connection.
@@ -2419,6 +2578,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   with [`disconnect_file_tunnel()`](#printerclient) when done, since each live
   TLS session costs memory on embedded targets.
 
+  The handle borrows the whole client, so nothing else on it runs meanwhile. To use the
+  tunnel beside MQTT, for example to read the storage list while the MQTT session connects,
+  use the views from [`channels()`](#printerclient).
+
 - <span id="superprinterclient-connect-file-tunnel"></span>`async fn connect_file_tunnel(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 
   Eagerly establishes the file tunnel session.
@@ -2653,6 +2816,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   asks again at the first media operation after that; neither asks on a timer
   (`reference/08_file_service.md`, `REQUEST_MEDIA_ABILITY`). The external half needs no
   request: it follows the reports [`poll_telemetry()`](#printerclient) reads.
+
+  A brief visit that connects and wants both halves can overlap the two handshakes: with
+  the views from [`channels()`](#printerclient), read the storage list
+  ([`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview)) while the MQTT
+  view waits for the first report. Once the views are dropped, combine the list with
+  [`sdcard_status()`](#printerclient) through [`UploadStorages::from_storage_list`](files/index.md#uploadstorages)
+  rather than calling this, which would ask the printer for the list again.
 
   # Errors
 
@@ -3382,6 +3552,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   job started holds a stale `IDLE`. Refusing an abort on a stale reading would leave the
   printer running while reporting the stop as rejected — the wrong direction to fail for
   the abort path. Stop is idempotent, so a no-op stop costs nothing on the other side.
+
+  To stop while another channel is busy, such as during a file download, use the MQTT view
+  from [`channels()`](#printerclient) and send the stop through the view you read
+  telemetry from. Await the send in full: a publish cancelled part-way may not go out, so
+  put any timeout on [`await_ack()`](#printerclient) instead.
 
 - <span id="superprinterclient-clear-print-error"></span>`async fn clear_print_error(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
