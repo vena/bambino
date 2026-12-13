@@ -301,10 +301,10 @@ where
         }
         // No `ensure_mqtt()` before these: a known outcome (e.g. `ConnectionLost` after
         // `disconnect_mqtt()`) needs no connection, and `poll_until` connects on its own (#351).
-        if let Some(outcome) = self.core.commands.take_known(handle) {
+        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
             return Ok(outcome);
         }
-        if !self.core.commands.is_pending(handle) {
+        if !self.core.mqtt.commands.is_pending(handle) {
             return Err(Error::InvalidArgument(
                 "no outcome held for this command handle".into(),
             ));
@@ -313,7 +313,7 @@ where
         // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
         // the new session, so the wait would only run out its timeout (#730).
         let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.core.commands.take_known(handle) {
+        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
             return Ok(outcome);
         }
         connected?;
@@ -330,16 +330,16 @@ where
                 // The wait consumed the message, so `classify_message` never sees it.
                 let outcome = decode_verdict(&echo);
                 self.apply_echo_side_effects(&echo, &outcome, &payload);
-                self.core.commands.forget(handle);
+                self.core.mqtt.commands.forget(handle);
                 Ok(outcome)
             }
             Err(e) => {
-                if let Some(outcome) = self.core.commands.take_known(handle) {
+                if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
                     return Ok(outcome);
                 }
                 match e {
                     Error::Timeout => {
-                        self.core.commands.forget(handle);
+                        self.core.mqtt.commands.forget(handle);
                         Ok(CommandOutcome::TimedOut)
                     }
                     e => Err(e),
@@ -372,17 +372,17 @@ where
                 "await_reply: this command never echoes".into(),
             ));
         }
-        if let Some(outcome) = self.core.commands.take_known(handle) {
+        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
             return Err(reply_error_for(outcome));
         }
-        if !self.core.commands.is_pending(handle) {
+        if !self.core.mqtt.commands.is_pending(handle) {
             return Err(Error::InvalidArgument(
                 "no outcome held for this command handle".into(),
             ));
         }
         // As in `await_ack`: redial here so a lost command ends the wait at once (#730).
         let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.core.commands.take_known(handle) {
+        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
             return Err(reply_error_for(outcome));
         }
         connected?;
@@ -397,15 +397,15 @@ where
                 // The wait consumed the message, so `classify_message` never sees it.
                 let outcome = decode_verdict(&echo);
                 self.apply_echo_side_effects(&echo, &outcome, &msg.payload);
-                self.core.commands.forget(handle);
+                self.core.mqtt.commands.forget(handle);
                 Ok(msg)
             }
             Err(e) => {
-                if let Some(outcome) = self.core.commands.take_known(handle) {
+                if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
                     return Err(reply_error_for(outcome));
                 }
                 if matches!(e, Error::Timeout) {
-                    self.core.commands.forget(handle);
+                    self.core.mqtt.commands.forget(handle);
                 }
                 Err(e)
             }
@@ -418,16 +418,17 @@ where
     /// re-query per check.
     pub(crate) fn record_version(&mut self, info: &VersionInfo) {
         if let Some(firmware) = info.firmware_version() {
-            self.core.cache.last_firmware = Some(firmware.to_string());
-            self.core.cache.last_firmware_generation = Some(self.core.connection_generation);
+            self.core.mqtt.cache.last_firmware = Some(firmware.to_string());
+            self.core.mqtt.cache.last_firmware_generation =
+                Some(self.core.mqtt.connection_generation);
         }
     }
 
     /// Pops a command outcome that needs no message, recording it as delivered.
     fn next_unanswered_outcome(&mut self) -> Option<TelemetryEvent> {
         let now_ms = self.timer.has_real_clock().then(|| self.timer.now_millis());
-        let resolution = self.core.commands.next_unanswered(now_ms)?;
-        self.core.commands.remember(&resolution);
+        let resolution = self.core.mqtt.commands.next_unanswered(now_ms)?;
+        self.core.mqtt.commands.remember(&resolution);
         Some(TelemetryEvent::Command(resolution, None))
     }
 
@@ -473,13 +474,13 @@ where
         if !is_push && let Some(echo) = parse_command_echo(&msg.payload) {
             let verdict = decode_verdict(&echo);
             self.apply_echo_side_effects(&echo, &verdict, &msg.payload);
-            return match self.core.commands.take_answered(&echo) {
+            return match self.core.mqtt.commands.take_answered(&echo) {
                 Some(handle) => {
                     let resolution = CommandResolution {
                         handle,
                         outcome: verdict,
                     };
-                    self.core.commands.remember(&resolution);
+                    self.core.mqtt.commands.remember(&resolution);
                     TelemetryEvent::Command(resolution, Some(msg))
                 }
                 None => TelemetryEvent::Unknown(msg),
@@ -494,7 +495,7 @@ where
                     .as_ref()
                     .and_then(|print| print.home_flag)
                     .filter(|_| {
-                        self.core.cache.last_cfg.is_none()
+                        self.core.mqtt.cache.last_cfg.is_none()
                             || print_key_count(&msg.payload)
                                 .is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
                     });
@@ -504,12 +505,12 @@ where
                         .as_ref()
                         .is_some_and(|print| print.cfg.is_some());
                 if carries_settings {
-                    self.core.cache.reply_settings = ReplySettings::default();
+                    self.core.mqtt.cache.reply_settings = ReplySettings::default();
                 }
                 if let Some(flag) = settings_home_flag {
-                    self.core.cache.last_settings_home_flag = Some(flag);
-                    self.core.cache.last_settings_home_flag_generation =
-                        Some(self.core.connection_generation);
+                    self.core.mqtt.cache.last_settings_home_flag = Some(flag);
+                    self.core.mqtt.cache.last_settings_home_flag_generation =
+                        Some(self.core.mqtt.connection_generation);
                 }
                 if let Some(lights) = report
                     .print
@@ -520,11 +521,11 @@ where
                         .iter()
                         .filter_map(crate::types::telemetry::LightReport::led_node)
                     {
-                        self.core.cache.reported_lights |= light_bit(node);
+                        self.core.mqtt.cache.reported_lights |= light_bit(node);
                     }
                     if print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
                     {
-                        self.core.cache.lights_list_complete = true;
+                        self.core.mqtt.cache.lights_list_complete = true;
                     }
                 }
                 self.update_telemetry_cache(&report);
@@ -541,13 +542,13 @@ where
     fn update_telemetry_cache(&mut self, report: &TelemetryReport) {
         // Merge field-by-field rather than replacing wholesale — see `DeviceTelemetry`'s
         // `Mergeable` impl.
-        merge_opt(&mut self.core.cache.last_device, report.device());
+        merge_opt(&mut self.core.mqtt.cache.last_device, report.device());
         // Read before the `print` early-return: both accessors check the top level too.
         if let Some(fun2) = report.fun2() {
-            self.core.cache.last_fun2 = Some(fun2.to_string());
+            self.core.mqtt.cache.last_fun2 = Some(fun2.to_string());
         }
         if let Some(fun) = report.fun() {
-            self.core.cache.last_fun = Some(fun.to_string());
+            self.core.mqtt.cache.last_fun = Some(fun.to_string());
         }
         let Some(print) = report.print.as_ref() else {
             return;
@@ -565,67 +566,86 @@ where
         // A push carrying `RefillInfo` carries all of it, and `RefillInfo`'s `Mergeable` impl
         // replaces rather than merges; a push without the key leaves the cache alone.
         merge_opt(
-            &mut self.core.cache.last_refill_info,
+            &mut self.core.mqtt.cache.last_refill_info,
             print.refill_info.as_deref(),
         );
     }
 
     fn update_state_cache(&mut self, print: &PrinterTelemetry) {
         if let Some(flag) = print.home_flag {
-            self.core.cache.last_home_flag = Some(flag);
-            self.core.cache.last_home_flag_generation = Some(self.core.connection_generation);
+            self.core.mqtt.cache.last_home_flag = Some(flag);
+            self.core.mqtt.cache.last_home_flag_generation =
+                Some(self.core.mqtt.connection_generation);
         }
-        keep_new(&mut self.core.cache.last_gcode_state, &print.gcode_state);
-        keep_new(&mut self.core.cache.last_cfg, &print.cfg);
-        keep_new(&mut self.core.cache.last_aux, &print.aux);
+        keep_new(
+            &mut self.core.mqtt.cache.last_gcode_state,
+            &print.gcode_state,
+        );
+        keep_new(&mut self.core.mqtt.cache.last_cfg, &print.cfg);
+        keep_new(&mut self.core.mqtt.cache.last_aux, &print.aux);
         // A frame without the door field leaves the last observed state in place.
         if let Some(open) = print.door_state(self.quirks().door_sensor()) {
-            self.core.cache.last_door_open = Some(open);
+            self.core.mqtt.cache.last_door_open = Some(open);
         }
         if self.quirks().door_sensor() == DoorSensor::Stat
             && let Some(open) = print.top_cover_open()
         {
-            self.core.cache.last_top_cover_open = Some(open);
+            self.core.mqtt.cache.last_top_cover_open = Some(open);
         }
-        keep_new(&mut self.core.cache.last_print_error, &print.print_error);
-        keep_new(&mut self.core.cache.last_job_id, &print.job_id);
-        keep_new(&mut self.core.cache.last_subtask_name, &print.subtask_name);
         keep_new(
-            &mut self.core.cache.last_nozzle_diameter,
+            &mut self.core.mqtt.cache.last_print_error,
+            &print.print_error,
+        );
+        keep_new(&mut self.core.mqtt.cache.last_job_id, &print.job_id);
+        keep_new(
+            &mut self.core.mqtt.cache.last_subtask_name,
+            &print.subtask_name,
+        );
+        keep_new(
+            &mut self.core.mqtt.cache.last_nozzle_diameter,
             &print.nozzle_diameter,
         );
-        keep_new(&mut self.core.cache.last_nozzle_type, &print.nozzle_type);
-        keep_new(&mut self.core.cache.last_sdcard, &print.sdcard_status());
-        keep_new(&mut self.core.cache.last_hms, &print.hms);
         keep_new(
-            &mut self.core.cache.last_support_flow_calibration,
+            &mut self.core.mqtt.cache.last_nozzle_type,
+            &print.nozzle_type,
+        );
+        keep_new(
+            &mut self.core.mqtt.cache.last_sdcard,
+            &print.sdcard_status(),
+        );
+        keep_new(&mut self.core.mqtt.cache.last_hms, &print.hms);
+        keep_new(
+            &mut self.core.mqtt.cache.last_support_flow_calibration,
             &print.support_flow_calibration,
         );
-        keep_new(&mut self.core.cache.last_cali_version, &print.cali_version);
         keep_new(
-            &mut self.core.cache.last_support_filament_remain_edit,
+            &mut self.core.mqtt.cache.last_cali_version,
+            &print.cali_version,
+        );
+        keep_new(
+            &mut self.core.mqtt.cache.last_support_filament_remain_edit,
             &print.support_filament_remain_edit,
         );
         keep_new(
-            &mut self.core.cache.last_support_filament_remain_edit_rfid,
+            &mut self.core.mqtt.cache.last_support_filament_remain_edit_rfid,
             &print.support_filament_remain_edit_rfid,
         );
         let is_push_status = print.command.as_deref() == Some(PUSH_STATUS_COMMAND);
         if print.reports_np_format() {
-            self.core.cache.last_np_format = Some(true);
-        } else if self.core.cache.last_np_format.is_none() && is_push_status {
-            self.core.cache.last_np_format = Some(false);
+            self.core.mqtt.cache.last_np_format = Some(true);
+        } else if self.core.mqtt.cache.last_np_format.is_none() && is_push_status {
+            self.core.mqtt.cache.last_np_format = Some(false);
         }
         if print.reports_np_payload() {
-            self.core.cache.last_np_payload = Some(true);
-        } else if self.core.cache.last_np_payload.is_none() && is_push_status {
-            self.core.cache.last_np_payload = Some(false);
+            self.core.mqtt.cache.last_np_payload = Some(true);
+        } else if self.core.mqtt.cache.last_np_payload.is_none() && is_push_status {
+            self.core.mqtt.cache.last_np_payload = Some(false);
         }
     }
 
     fn update_progress_cache(&mut self, print: &PrinterTelemetry) {
         keep_new(
-            &mut self.core.cache.last_progress.percent,
+            &mut self.core.mqtt.cache.last_progress.percent,
             &print.mc_percent,
         );
         // `mc_remaining_time` is in minutes on the wire, not seconds — both BambuStudio
@@ -633,10 +653,10 @@ where
         // multiply by 60 to reach a seconds value. Convert here so `remaining_secs` is honest
         // about its own name; storing the raw value understated every ETA by 60x.
         if let Some(remaining) = print.mc_remaining_time {
-            self.core.cache.last_progress.remaining_secs = Some(remaining.saturating_mul(60));
+            self.core.mqtt.cache.last_progress.remaining_secs = Some(remaining.saturating_mul(60));
         }
         keep_new(
-            &mut self.core.cache.last_progress.layer_num,
+            &mut self.core.mqtt.cache.last_progress.layer_num,
             &print.layer_num,
         );
         // Some firmware (confirmed on P1S) resets total_layer_num to 0 in the end-of-print
@@ -644,12 +664,12 @@ where
         if let Some(total_layers) = print.total_layers
             && total_layers > 0
         {
-            self.core.cache.last_progress.total_layers = Some(total_layers);
+            self.core.mqtt.cache.last_progress.total_layers = Some(total_layers);
         }
     }
 
     fn update_temperature_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.cache;
+        let cache = &mut self.core.mqtt.cache;
         keep_new(&mut cache.last_bed_temper, &print.bed_temper);
         keep_new(&mut cache.last_bed_target_temper, &print.bed_target_temper);
         keep_new(&mut cache.last_nozzle_temper, &print.nozzle_temper);
@@ -661,7 +681,7 @@ where
     }
 
     fn update_ams_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.cache;
+        let cache = &mut self.core.mqtt.cache;
         // Merged field-by-field rather than replaced wholesale: a partial `print.ams` push
         // (confirmed via wire capture) can carry only a few fields with the unit/tray array
         // omitted entirely, and a partial id-only `vt_tray` push must not wipe cached
@@ -677,7 +697,7 @@ where
     }
 
     fn update_fan_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.cache;
+        let cache = &mut self.core.mqtt.cache;
         keep_new(&mut cache.last_cooling_fan_speed, &print.cooling_fan_speed);
         keep_new(&mut cache.last_big_fan1_speed, &print.big_fan1_speed);
         keep_new(&mut cache.last_big_fan2_speed, &print.big_fan2_speed);
@@ -688,7 +708,7 @@ where
     }
 
     fn update_speed_and_signal_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.cache;
+        let cache = &mut self.core.mqtt.cache;
         keep_new(&mut cache.last_spd_lvl, &print.spd_lvl);
         keep_new(&mut cache.last_spd_mag, &print.spd_mag);
         keep_new(&mut cache.last_wifi_signal, &print.wifi_signal);
@@ -699,17 +719,18 @@ where
     }
 
     fn update_ipcam_cache(&mut self, print: &PrinterTelemetry) {
-        merge_opt(&mut self.core.cache.last_ipcam, print.ipcam.as_deref());
+        merge_opt(&mut self.core.mqtt.cache.last_ipcam, print.ipcam.as_deref());
     }
 
     fn update_xcam_cache(&mut self, print: &PrinterTelemetry) {
-        merge_opt(&mut self.core.cache.last_xcam, print.xcam.as_deref());
+        merge_opt(&mut self.core.mqtt.cache.last_xcam, print.xcam.as_deref());
     }
 
     /// Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// `None` means no telemetry carrying `gcode_state` has been observed yet.
     pub fn print_status(&self) -> Option<PrintStatus> {
         self.core
+            .mqtt
             .cache
             .last_gcode_state
             .as_deref()
@@ -718,7 +739,7 @@ where
 
     /// Returns the active job's name (`subtask_name`) as of the last-observed telemetry; `None` before any carried it.
     pub fn subtask_name(&self) -> Option<&str> {
-        self.core.cache.last_subtask_name.as_deref()
+        self.core.mqtt.cache.last_subtask_name.as_deref()
     }
 
     /// Returns the legacy single-nozzle `(nozzle_diameter, nozzle_type)` strings as of the last-observed telemetry.
@@ -727,21 +748,21 @@ where
     /// under [`device()`](Self::device) instead.
     pub fn legacy_nozzle(&self) -> (Option<&str>, Option<&str>) {
         (
-            self.core.cache.last_nozzle_diameter.as_deref(),
-            self.core.cache.last_nozzle_type.as_deref(),
+            self.core.mqtt.cache.last_nozzle_diameter.as_deref(),
+            self.core.mqtt.cache.last_nozzle_type.as_deref(),
         )
     }
 
     /// Returns the SD-card state as of the last-observed telemetry that carried one — see [`PrinterTelemetry::sdcard_status`].
     pub fn sdcard_status(&self) -> Option<SdcardState> {
-        self.core.cache.last_sdcard
+        self.core.mqtt.cache.last_sdcard
     }
 
     /// Returns the merged `device` telemetry (nozzles, extruders, airduct, chamber controller) as of the last-observed telemetry.
     ///
     /// `None` before any telemetry carried a `device` object, from either wire location.
     pub fn device(&self) -> Option<&DeviceTelemetry> {
-        self.core.cache.last_device.as_ref()
+        self.core.mqtt.cache.last_device.as_ref()
     }
 
     /// Returns the air purifier (APS) state as of the last-observed `device.aps`.
@@ -749,7 +770,7 @@ where
     /// `None` until a `device` object carrying `aps` has been seen. Whether the accessory is
     /// fitted is [`air_purifier_present()`](Self::air_purifier_present).
     pub fn air_purifier(&self) -> Option<&AirPurifierTelemetry> {
-        self.core.cache.last_device.as_ref()?.aps.as_ref()
+        self.core.mqtt.cache.last_device.as_ref()?.aps.as_ref()
     }
 
     /// Returns whether an air purifier (APS) is fitted, from the last-observed `print.aux` bit 37.
@@ -758,7 +779,7 @@ where
     /// reported absence. Which printers accept the accessory is not recorded.
     pub fn air_purifier_present(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.cache.last_aux.as_deref()?,
+            self.core.mqtt.cache.last_aux.as_deref()?,
             bits::AUX_AIR_PURIFIER_BIT,
         )
     }
@@ -770,7 +791,7 @@ where
     /// inlet bindings; ask [`load_extruder_requirement()`](Self::load_extruder_requirement).
     pub fn filament_switch_installed(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.cache.last_aux.as_deref()?,
+            self.core.mqtt.cache.last_aux.as_deref()?,
             bits::AUX_FILAMENT_SWITCH_BIT,
         )
     }
@@ -780,7 +801,7 @@ where
     /// `None` until a frame carrying `fun` has been seen.
     pub fn nozzle_rack_supported(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.cache.last_fun.as_deref()?,
+            self.core.mqtt.cache.last_fun.as_deref()?,
             bits::FUN_NOZZLE_RACK_BIT,
         )
     }
@@ -792,7 +813,7 @@ where
     /// sensor-equipped model's telemetry confirms the door is closed. Also `None` before any
     /// telemetry carrying the model's door field has been observed.
     pub fn is_door_open(&self) -> Option<bool> {
-        self.core.cache.last_door_open
+        self.core.mqtt.cache.last_door_open
     }
 
     /// Returns whether the top cover was open as of the last-observed `stat` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
@@ -805,7 +826,7 @@ where
         if self.quirks().door_sensor() != DoorSensor::Stat {
             return None;
         }
-        self.core.cache.last_top_cover_open
+        self.core.mqtt.cache.last_top_cover_open
     }
 
     /// Returns the printer's mains region as of the last-observed `home_flag` telemetry.
@@ -815,7 +836,7 @@ where
     /// [`PrinterClient::quirks()`](super::PrinterClient::quirks)) to read a printer's bed
     /// ceiling before issuing a command; `set_bed_temperature` uses this same accessor.
     pub fn is_220v_power(&self) -> Option<bool> {
-        self.core.cache.last_home_flag.map(bits::is_220v)
+        self.core.mqtt.cache.last_home_flag.map(bits::is_220v)
     }
 
     /// Returns the decoded active print-error fault as of the last-observed `print_error` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
@@ -824,14 +845,14 @@ where
     /// register reads 0 (no fault)" — both warrant the same caller action, so they are not
     /// distinguished here.
     pub fn active_fault(&self) -> Option<DecodedPrintError> {
-        decode_print_error(self.core.cache.last_print_error?)
+        decode_print_error(self.core.mqtt.cache.last_print_error?)
     }
 
     /// Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// Each field independently tracks its own "last observed" value — see [`PrintProgress`]'s doc
     /// comment.
     pub fn print_progress(&self) -> PrintProgress {
-        self.core.cache.last_progress
+        self.core.mqtt.cache.last_progress
     }
 
     /// Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)); `None` before any telemetry carrying them.
@@ -841,9 +862,9 @@ where
     /// use that method instead if you already have a fresh `TelemetryReport` in hand.
     pub fn bed_temperatures(&self) -> Option<HeaterTemps> {
         decode_bed_temperatures(
-            self.core.cache.last_device.as_ref(),
-            self.core.cache.last_bed_temper,
-            self.core.cache.last_bed_target_temper,
+            self.core.mqtt.cache.last_device.as_ref(),
+            self.core.mqtt.cache.last_bed_temper,
+            self.core.mqtt.cache.last_bed_target_temper,
         )
     }
 
@@ -871,7 +892,7 @@ where
     ///   [`hms()`](Self::hms)/[`active_hms_alerts()`](Self::active_hms_alerts)'s raw-cache +
     ///   opt-in-decoded accessor split.
     pub fn ams(&self) -> Option<&AmsStatusReport> {
-        self.core.cache.last_ams.as_ref()
+        self.core.mqtt.cache.last_ams.as_ref()
     }
 
     /// Returns the global tray ID of the spool currently feeding the active extruder, as of
@@ -884,7 +905,14 @@ where
     /// on single-nozzle models, which may not populate this sub-object at all) or the active
     /// extruder's `snow` is the unmapped sentinel.
     pub fn printing_tray_global_id(&self) -> Option<u8> {
-        let extruder = self.core.cache.last_device.as_ref()?.extruder.as_ref()?;
+        let extruder = self
+            .core
+            .mqtt
+            .cache
+            .last_device
+            .as_ref()?
+            .extruder
+            .as_ref()?;
         let active_idx = extruder.active_extruder_index();
         let info = extruder
             .info
@@ -904,7 +932,7 @@ where
     /// keeps returning the raw values; see its doc comment for why the raw cache is never
     /// proactively scrubbed.
     pub fn sanitized_ams(&self) -> Option<AmsStatusReport> {
-        let mut sanitized = self.core.cache.last_ams.clone()?;
+        let mut sanitized = self.core.mqtt.cache.last_ams.clone()?;
         for unit in sanitized.ams.iter_mut().flatten() {
             // A non-numeric id can't be placed on the bus, so there is no rule to clean it by;
             // treating it as unit 0 used to apply standard-AMS rules to whatever it was.
@@ -924,14 +952,14 @@ where
     /// `None` means no telemetry carrying `print.vt_tray` has been observed yet — including on IDEX
     /// models, which send [`vir_slot()`](Self::vir_slot) instead.
     pub fn vt_tray(&self) -> Option<&VirtualTray> {
-        self.core.cache.last_vt_tray.as_ref()
+        self.core.mqtt.cache.last_vt_tray.as_ref()
     }
 
     /// Returns the cached IDEX external spool holder array as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// `None` means no telemetry carrying `print.vir_slot` has been observed yet — including on
     /// single-nozzle models, which send [`vt_tray()`](Self::vt_tray) instead.
     pub fn vir_slot(&self) -> Option<&[VirtualTray]> {
-        self.core.cache.last_vir_slot.as_deref()
+        self.core.mqtt.cache.last_vir_slot.as_deref()
     }
 
     /// Returns the nozzle temperatures as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)), one entry per nozzle; empty before any telemetry carrying them.
@@ -942,9 +970,9 @@ where
     /// including the undocumented IDEX flat-field routing quirk.
     pub fn nozzle_temperatures(&self) -> Vec<NozzleTemps> {
         decode_nozzle_temperatures(
-            self.core.cache.last_device.as_ref(),
-            self.core.cache.last_nozzle_temper,
-            self.core.cache.last_nozzle_target_temper,
+            self.core.mqtt.cache.last_device.as_ref(),
+            self.core.mqtt.cache.last_nozzle_temper,
+            self.core.mqtt.cache.last_nozzle_target_temper,
         )
     }
 
@@ -957,19 +985,23 @@ where
         if !self.quirks().has_chamber_temperature_sensor() {
             return None;
         }
-        self.core.cache.last_chamber_temper.map(unpack_temperature)
+        self.core
+            .mqtt
+            .cache
+            .last_chamber_temper
+            .map(unpack_temperature)
     }
 
     /// Returns the cached active hardware-alert (HMS) entries as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// `None` means no telemetry carrying `print.hms` has been observed yet.
     pub fn hms(&self) -> Option<&[HmsEntry]> {
-        self.core.cache.last_hms.as_deref()
+        self.core.mqtt.cache.last_hms.as_deref()
     }
 
     /// Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// `None` means no telemetry carrying `print.ipcam` has been observed yet.
     pub fn ipcam(&self) -> Option<&IpcamTelemetry> {
-        self.core.cache.last_ipcam.as_ref()
+        self.core.mqtt.cache.last_ipcam.as_ref()
     }
 
     /// Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
@@ -979,7 +1011,7 @@ where
     /// [`Capabilities::refill_info_support`](super::Capabilities::refill_info_support). Single-source
     /// (BambuStudio); the only capture is an empty array from an H3C and a P3C.
     pub fn refill_info(&self) -> Option<&RefillInfo> {
-        self.core.cache.last_refill_info.as_ref()
+        self.core.mqtt.cache.last_refill_info.as_ref()
     }
 
     /// Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
@@ -989,7 +1021,7 @@ where
     /// is not evidence the model lacks these settings. Use
     /// [`XcamTelemetry::supports_ai_monitoring`] for that question instead.
     pub fn xcam(&self) -> Option<&XcamTelemetry> {
-        self.core.cache.last_xcam.as_ref()
+        self.core.mqtt.cache.last_xcam.as_ref()
     }
 
     /// Returns every cached HMS entry decoded and filtered to genuine faults (mirrors `active_fault()`'s raw-cache-decode-on-access shape).
@@ -997,6 +1029,7 @@ where
     /// action that would differ between those two cases.
     pub fn active_hms_alerts(&self) -> Vec<DecodedHmsAlert> {
         self.core
+            .mqtt
             .cache
             .last_hms
             .as_deref()
@@ -1013,7 +1046,7 @@ where
     /// reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
     /// [REF-CLIM-FANS] — which this handles.
     pub fn fan_speed(&self, fan: FanTarget) -> Option<u8> {
-        let cache = &self.core.cache;
+        let cache = &self.core.mqtt.cache;
         let strings = FanStrings {
             part_cooling: cache.last_cooling_fan_speed.as_deref(),
             aux: cache.last_big_fan1_speed.as_deref(),
@@ -1027,29 +1060,32 @@ where
     /// Not independently controllable (no corresponding `FanTarget` variant/M106 port) — read-only
     /// telemetry.
     pub fn heatbreak_fan_speed(&self) -> Option<u8> {
-        crate::quirks::decode_fan_percentage(self.core.cache.last_heatbreak_fan_speed.as_deref())
+        crate::quirks::decode_fan_percentage(
+            self.core.mqtt.cache.last_heatbreak_fan_speed.as_deref(),
+        )
     }
 
     /// Returns the printer's current print-speed level as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     /// `None` before any telemetry carrying `spd_lvl` has been observed, or if the observed value is
     /// out of the known 1-4 range.
     pub fn print_speed(&self) -> Option<PrintSpeed> {
-        PrintSpeed::from_level(self.core.cache.last_spd_lvl?)
+        PrintSpeed::from_level(self.core.mqtt.cache.last_spd_lvl?)
     }
 
     /// Returns the printer's current print-speed magnitude (percentage of nominal feedrate) as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     pub fn print_speed_magnitude(&self) -> Option<u16> {
-        self.core.cache.last_spd_mag
+        self.core.mqtt.cache.last_spd_mag
     }
 
     /// Returns the raw wireless signal strength string (e.g. `"-52dBm"`) as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
     pub fn wifi_signal(&self) -> Option<&str> {
-        self.core.cache.last_wifi_signal.as_deref()
+        self.core.mqtt.cache.last_wifi_signal.as_deref()
     }
 
     /// Returns whether the printer is on wired Ethernet, per the cached `wifi_signal` sentinel (mirrors `PrinterTelemetry::is_ethernet_active_via_wifi_signal()` but works between polls off the cached value, the same way [`is_all_axes_homed()`](Self::is_all_axes_homed) works off cached `home_flag`).
     pub fn is_ethernet_active_via_wifi_signal(&self) -> bool {
         self.core
+            .mqtt
             .cache
             .last_wifi_signal
             .as_deref()
@@ -1062,7 +1098,11 @@ where
     /// value. `false` before any telemetry carrying `print.net.conf` has been observed; prefer
     /// `is_ethernet_active_via_wifi_signal()` as a fallback for firmware that doesn't send it.
     pub fn is_ethernet_active(&self) -> bool {
-        self.core.cache.last_net_conf.is_some_and(bits::is_wired)
+        self.core
+            .mqtt
+            .cache
+            .last_net_conf
+            .is_some_and(bits::is_wired)
     }
 
     /// Polls telemetry until `done` holds for this client's cache, or `timeout` passes; returns whether `done` was reached.

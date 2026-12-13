@@ -396,6 +396,7 @@ where
     #[must_use]
     pub fn prompt_sound_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .prompt_sound
@@ -406,6 +407,7 @@ where
     #[must_use]
     pub fn auto_recovery_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .auto_recovery
@@ -416,6 +418,7 @@ where
     #[must_use]
     pub fn filament_backup_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .filament_backup
@@ -426,6 +429,7 @@ where
     #[must_use]
     pub fn filament_tangle_detect_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .filament_tangle_detect
@@ -436,6 +440,7 @@ where
     #[must_use]
     pub fn nozzle_blob_detect_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .nozzle_blob_detect
@@ -446,6 +451,7 @@ where
     #[must_use]
     pub fn air_print_detect_enabled(&self) -> Option<bool> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .air_print_detect
@@ -468,6 +474,7 @@ where
     #[must_use]
     pub fn smart_nozzle_blob_detect_mode(&self) -> Option<NozzleBlobDetectMode> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .smart_nozzle_blob_detect
@@ -483,6 +490,7 @@ where
     #[must_use]
     pub fn air_purification_mode(&self) -> Option<AirPurificationMode> {
         self.core
+            .mqtt
             .cache
             .reply_settings
             .air_purification
@@ -509,8 +517,14 @@ where
     /// Whether first-layer inspection is on, as last reported (`print.cfg` bit 12, else `xcam.first_layer_inspector`).
     #[must_use]
     pub fn first_layer_inspection_enabled(&self) -> Option<bool> {
-        self.setting(bits::FIRST_LAYER_INSPECT)
-            .or_else(|| self.core.cache.last_xcam.as_ref()?.first_layer_inspector)
+        self.setting(bits::FIRST_LAYER_INSPECT).or_else(|| {
+            self.core
+                .mqtt
+                .cache
+                .last_xcam
+                .as_ref()?
+                .first_layer_inspector
+        })
     }
 
     /// One camera detector's last reported state: the read-side counterpart of [`set_xcam_detector`](Self::set_xcam_detector).
@@ -535,7 +549,7 @@ where
     /// [`Capabilities::xcam_module_support`](super::Capabilities::xcam_module_support) for that.
     #[must_use]
     pub fn xcam_detector_state(&self, module: XcamModule) -> XcamDetectorState {
-        let xcam = self.core.cache.last_xcam.as_ref();
+        let xcam = self.core.mqtt.cache.last_xcam.as_ref();
         let switch = |enabled| XcamDetectorState {
             enabled,
             sensitivity: None,
@@ -617,7 +631,7 @@ where
                     .and_then(AirPurificationMode::from_code),
             ),
         };
-        self.core.cache.reply_settings.merge(reply);
+        self.core.mqtt.cache.reply_settings.merge(reply);
     }
 
     /// Reads one boolean setting from the cached `cfg`, else the cached settings `home_flag`.
@@ -628,19 +642,19 @@ where
     /// the connect-time pushall refreshes it.
     fn setting(&self, setting: SettingBits) -> Option<bool> {
         setting.read(
-            self.core.cache.last_cfg.as_deref(),
-            self.core.cache.last_settings_home_flag,
+            self.core.mqtt.cache.last_cfg.as_deref(),
+            self.core.mqtt.cache.last_settings_home_flag,
         )
     }
 
     /// Reads a two-bit mode field from the cached `cfg`.
     fn cfg_field(&self, low: u32) -> Option<u32> {
-        bits::hex_field(self.core.cache.last_cfg.as_deref()?, low, 2)
+        bits::hex_field(self.core.mqtt.cache.last_cfg.as_deref()?, low, 2)
     }
 
     /// AI monitoring's state, in the source order [`xcam_detector_state`](Self::xcam_detector_state) documents.
     fn ai_monitoring_state(&self) -> XcamDetectorState {
-        if self.core.cache.last_cfg.is_some() {
+        if self.core.mqtt.cache.last_cfg.is_some() {
             return XcamDetectorState {
                 enabled: self.setting(bits::AI_MONITORING),
                 sensitivity: self
@@ -648,7 +662,7 @@ where
                     .and_then(XcamHaltSensitivity::from_ai_monitoring_code),
             };
         }
-        let Some(xcam) = self.core.cache.last_xcam.as_ref() else {
+        let Some(xcam) = self.core.mqtt.cache.last_xcam.as_ref() else {
             return XcamDetectorState::default();
         };
         let enabled = if xcam.cfg.is_some() {

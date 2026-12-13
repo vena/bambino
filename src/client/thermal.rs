@@ -52,7 +52,7 @@ where
     /// voltage-dependent — 110°C on a 220V-region unit, 120°C on a 110V-region unit, per the
     /// official spec sheet. This is
     /// derived from the most recently observed `home_flag` telemetry
-    /// (`self.core.cache.last_home_flag`, bit 3 — see [`PrinterTelemetry::is_220v_power`](crate::types::PrinterTelemetry::is_220v_power));
+    /// (`self.core.mqtt.cache.last_home_flag`, bit 3 — see [`PrinterTelemetry::is_220v_power`](crate::types::PrinterTelemetry::is_220v_power));
     /// before any `home_flag` has been received (fresh connection, no `pushall` yet) the mains
     /// region is unknown and the X1C/X1 conservatively clamp to 110°C.
     ///

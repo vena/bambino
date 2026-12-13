@@ -218,7 +218,7 @@ where
     /// client connected; [`read_running_job_images`](Self::read_running_job_images) then falls
     /// back to the job's file. See the module doc for the chain.
     pub fn job_plate(&self) -> Option<JobPlate> {
-        let cache = &self.core.cache;
+        let cache = &self.core.mqtt.cache;
         if let Some(plate) = cache.last_plate_idx {
             return Some(JobPlate {
                 plate,
@@ -233,10 +233,10 @@ where
 
     /// The recorded start command, when it started the job now running on this connection.
     fn running_job_start(&self) -> Option<&JobStart> {
-        let cache = &self.core.cache;
+        let cache = &self.core.mqtt.cache;
         let start = cache.last_job_start.as_ref()?;
         let running = cache.last_gcode_file.as_deref().map(last_segment)?;
-        (start.generation == self.core.connection_generation && start.file == running)
+        (start.generation == self.core.mqtt.connection_generation && start.file == running)
             .then_some(start)
     }
 
@@ -292,6 +292,7 @@ where
     pub async fn job_file(&mut self) -> Result<Option<PrinterFile>, Error> {
         let bare_name = self
             .core
+            .mqtt
             .cache
             .last_gcode_file
             .as_deref()
@@ -493,7 +494,8 @@ where
     pub(super) fn file_tunnel_worth_trying(&self) -> bool {
         self.capabilities().file_tunnel_support().is_supported()
             && self.camera_config.is_some()
-            && self.core.file_tunnel_failed_generation != Some(self.core.connection_generation)
+            && self.core.tunnel.file_tunnel_failed_generation
+                != Some(self.core.mqtt.connection_generation)
     }
 
     /// Reads plate `plate`'s images through the file tunnel into `buf`, returning where each landed, or `None` when the tunnel couldn't be used.
@@ -516,7 +518,8 @@ where
         for (slot, name) in ranges.iter_mut().zip(names.iter()) {
             if let Err(e) = self.ensure_file_tunnel().await {
                 log::debug!("file tunnel unavailable, using FTPS: {e}");
-                self.core.file_tunnel_failed_generation = Some(self.core.connection_generation);
+                self.core.tunnel.file_tunnel_failed_generation =
+                    Some(self.core.mqtt.connection_generation);
                 self.disconnect_file_tunnel().await;
                 return None;
             }
@@ -594,11 +597,11 @@ where
             .url
             .as_deref()
             .map_or(StartLocation::Other, |url| self.classify_start_url(url));
-        self.core.cache.last_job_start = Some(JobStart {
+        self.core.mqtt.cache.last_job_start = Some(JobStart {
             file: String::from(last_segment(file)),
             location,
             plate,
-            generation: self.core.connection_generation,
+            generation: self.core.mqtt.connection_generation,
         });
     }
 
@@ -607,7 +610,7 @@ where
     /// A new `gcode_file` drops a `plate_idx` cached for the previous file, and the end of a
     /// job drops its recorded start, so neither can describe the next job.
     pub(super) fn update_job_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.cache;
+        let cache = &mut self.core.mqtt.cache;
         if let Some(file) = &print.gcode_file
             && cache.last_gcode_file.as_ref() != Some(file)
         {

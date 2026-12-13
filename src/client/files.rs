@@ -781,7 +781,7 @@ where
     /// (see [`list_folder`](Self::list_folder)).
     #[must_use]
     pub fn with_printer_clock_probe(mut self, enabled: bool) -> Self {
-        self.core.ftps_clock_probe = enabled;
+        self.core.config.ftps_clock_probe = enabled;
         self
     }
 
@@ -816,7 +816,7 @@ where
     /// `slice_info.config` over FTPS (#629, `reference/02_ftps.md`).
     #[must_use]
     pub fn with_tunnel_reads_of_card_files(mut self, enabled: bool) -> Self {
-        self.core.tunnel_reads_of_card_files = enabled;
+        self.core.config.tunnel_reads_of_card_files = enabled;
         self
     }
 
@@ -830,7 +830,7 @@ where
         file: &PrinterFile,
         path: &str,
     ) -> Option<TunnelFile> {
-        if !self.core.tunnel_reads_of_card_files {
+        if !self.core.config.tunnel_reads_of_card_files {
             return None;
         }
         let mount = self.quirks().card_mount_path()?;
@@ -1187,7 +1187,8 @@ where
             Ok(()) => true,
             Err(e) => {
                 log::debug!("file tunnel unavailable, using FTPS: {e}");
-                self.core.file_tunnel_failed_generation = Some(self.core.connection_generation);
+                self.core.tunnel.file_tunnel_failed_generation =
+                    Some(self.core.mqtt.connection_generation);
                 self.disconnect_file_tunnel().await;
                 false
             }
@@ -1429,7 +1430,7 @@ where
             ModelCheck::Enforce => {
                 let id = read_sliced_for(&mut source).await?;
                 refuse_unaccepted_model(
-                    self.core.identity.model,
+                    self.core.config.identity.model,
                     id.as_deref(),
                     "ModelCheck::Skip",
                 )?;
@@ -2086,7 +2087,7 @@ where
             );
             self.core.ftps_clock_reading = None;
         }
-        if !self.core.ftps_clock_probe {
+        if !self.core.config.ftps_clock_probe {
             return Ok(host_clock());
         }
         let ftps = self.ftps().await?;

@@ -500,7 +500,7 @@ where
             ));
         }
 
-        if self.core.cache.last_np_format == Some(false) {
+        if self.core.mqtt.cache.last_np_format == Some(false) {
             let global_tray =
                 crate::ams::resolve_global_tray_id(normalize_ams_unit_id(ams_id), slot_id)
                     .ok_or_else(|| {
@@ -592,7 +592,7 @@ where
 
     /// The reported `(startup, insert, remaining-capacity)` AMS options, each `None` until seen.
     fn reported_ams_user_options(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
-        let cfg = self.core.cache.last_cfg.as_deref();
+        let cfg = self.core.mqtt.cache.last_cfg.as_deref();
         let ams = self.ams();
         let reported =
             |cfg_bit: u32, flag: Option<bool>| cfg.and_then(|cfg| hex_bit(cfg, cfg_bit)).or(flag);
@@ -613,7 +613,7 @@ where
     /// [`ams_supports_filament_tab_auto_read_rfid`](Self::ams_supports_filament_tab_auto_read_rfid).
     #[must_use]
     pub fn filament_tab_auto_read_rfid(&self) -> Option<bool> {
-        AMS_FILAMENT_TAB_AUTO_READ_RFID.read(self.core.cache.last_cfg.as_deref(), None)
+        AMS_FILAMENT_TAB_AUTO_READ_RFID.read(self.core.mqtt.cache.last_cfg.as_deref(), None)
     }
 
     /// Whether any reported AMS unit supports the filament-tab auto-read RFID option.
@@ -879,7 +879,7 @@ where
     /// [`set_filament_weight`](Self::set_filament_weight) applies.
     #[must_use]
     pub fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support {
-        let cache = &self.core.cache;
+        let cache = &self.core.mqtt.cache;
         match cache.last_support_filament_remain_edit {
             None => Support::Assumed(false),
             Some(false) => Support::Reported(false),
@@ -1034,7 +1034,7 @@ where
         nozzle_diameter: Option<&str>,
     ) -> Result<CommandHandle, Error> {
         self.ensure_mqtt().await?;
-        if !self.core.k_profile_primed {
+        if !self.core.mqtt.k_profile_primed {
             let prime_seq = self.next_sequence_id();
             let prime_req = crate::diagnostics::ExtrusionCaliGetRequest::new(
                 filament_id,
@@ -1045,7 +1045,7 @@ where
             // No echo key: the firmware ignores this request, so an armed write-zombie timer
             // would never be answered (#718).
             self.publish_payload(&payload, None).await?;
-            self.core.k_profile_primed = true;
+            self.core.mqtt.k_profile_primed = true;
         }
         self.dispatch(|seq| {
             crate::diagnostics::ExtrusionCaliGetRequest::new(filament_id, nozzle_diameter, seq)
@@ -1100,6 +1100,6 @@ where
     /// Set to `true` to skip the firmware priming quirk — useful if you handle priming
     /// yourself or target firmware that does not require it.
     pub fn set_k_profile_primed(&mut self, primed: bool) {
-        self.core.k_profile_primed = primed;
+        self.core.mqtt.k_profile_primed = primed;
     }
 }

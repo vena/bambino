@@ -275,12 +275,12 @@ where
         }
         let mqtt_client = race_against_connect_timeout(
             &self.timer,
-            self.core.connect_timeout,
+            self.core.config.connect_timeout,
             dial_mqtt(
                 &self.mqtt_factory,
                 &self.mqtt_tls,
-                &self.core.identity,
-                self.core.mqtt_port,
+                &self.core.config.identity,
+                self.core.config.mqtt_port,
             ),
         )
         .await?;
@@ -307,15 +307,15 @@ where
     ///
     /// Bumping one counter is deliberately preferred over resetting fields one by one: the
     /// previous shape — `disconnect_mqtt()` clearing whatever its author remembered to clear —
-    /// is exactly how `self.core.cache` came to survive a reconnect while `k_profile_primed` did not.
+    /// is exactly how `self.core.mqtt.cache` came to survive a reconnect while `k_profile_primed` did not.
     /// A new connection-scoped cache field opts in by stamping `connection_generation` when it
     /// is written, and cannot be silently forgotten here.
     pub(crate) fn begin_connection(&mut self) {
         // Echoes addressed to the old session can no longer arrive; see
         // `CommandOutcome::ConnectionLost`.
-        self.core.commands.connection_ended();
-        self.core.k_profile_primed = false;
-        self.core.connection_generation = self.core.connection_generation.wrapping_add(1);
+        self.core.mqtt.commands.connection_ended();
+        self.core.mqtt.k_profile_primed = false;
+        self.core.mqtt.connection_generation = self.core.mqtt.connection_generation.wrapping_add(1);
     }
 
     /// Publishes a `pushall` immediately after a connection is established, refilling the
@@ -498,7 +498,7 @@ where
     /// Overrides the default MQTT port (8883).
     #[must_use]
     pub fn with_mqtt_port(mut self, port: u16) -> Self {
-        self.core.mqtt_port = port;
+        self.core.config.mqtt_port = port;
         self
     }
 
@@ -513,7 +513,7 @@ where
     /// one; leave it unset under `PrinterClient`.
     #[must_use]
     pub fn with_connect_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.core.connect_timeout = timeout;
+        self.core.config.connect_timeout = timeout;
         self
     }
 
@@ -580,7 +580,7 @@ where
     /// Overrides the default FTPS port (990).
     #[must_use]
     pub fn with_ftps_port(mut self, port: u16) -> Self {
-        self.core.ftps_port = port;
+        self.core.config.ftps_port = port;
         self
     }
 
@@ -599,7 +599,7 @@ where
     /// Keeps the type parameters; chain onto any construction path.
     #[must_use]
     pub fn with_ftps_allow_unverified_tls_1_2(mut self, allow: bool) -> Self {
-        self.core.ftps_tls_version_check = if allow {
+        self.core.config.ftps_tls_version_check = if allow {
             crate::ftps::TlsVersionCheck::Bypass
         } else {
             crate::ftps::TlsVersionCheck::Enforce
@@ -626,15 +626,15 @@ where
                 "FTPS — call .with_ftps(), .attach_ftps() or .with_attached_ftps()".into(),
             )
         })?;
-        require_dialable(&self.core.identity, "ftps")?;
+        require_dialable(&self.core.config.identity, "ftps")?;
         let (control_stream, fill_buf) = race_against_connect_timeout(
             &self.timer,
-            self.core.connect_timeout,
+            self.core.config.connect_timeout,
             dial_ftps(
                 config,
-                &self.core.identity,
-                self.core.ftps_port,
-                self.core.ftps_tls_version_check,
+                &self.core.config.identity,
+                self.core.config.ftps_port,
+                self.core.config.ftps_tls_version_check,
             ),
         )
         .await?;
@@ -654,9 +654,9 @@ where
             control_stream,
             tls,
             factory,
-            &self.core.identity,
+            &self.core.config.identity,
             timer,
-            self.core.ftps_tls_version_check,
+            self.core.config.ftps_tls_version_check,
             fill_buf,
         ));
     }
@@ -696,16 +696,16 @@ where
                 "camera — call .with_camera(), .attach_camera() or .with_attached_camera()".into(),
             )
         })?;
-        require_dialable(&self.core.identity, "camera")?;
+        require_dialable(&self.core.config.identity, "camera")?;
         let camera_stream = race_against_connect_timeout(
             &self.timer,
-            self.core.connect_timeout,
+            self.core.config.connect_timeout,
             dial_camera(
                 factory,
                 tls,
-                &self.core.identity,
-                self.core.camera_port,
-                self.core.camera_max_frame_size,
+                &self.core.config.identity,
+                self.core.config.camera_port,
+                self.core.config.camera_max_frame_size,
             ),
         )
         .await?;
@@ -743,7 +743,7 @@ where
                     .into(),
             )
         })?;
-        let identity = &self.core.identity;
+        let identity = &self.core.config.identity;
         if identity.ip.is_empty() || identity.access_code.is_empty() {
             return Err(Error::NotConfigured(
                 "file tunnel needs the printer's ip and access code, which a from_mqtt() client \
@@ -753,15 +753,15 @@ where
         }
         let mut client = race_against_connect_timeout(
             &self.timer,
-            self.core.connect_timeout,
+            self.core.config.connect_timeout,
             dial_file_tunnel(factory, tls, identity, &self.timer),
         )
         .await?;
-        if let Some(max) = self.core.file_tunnel_max_frame_size {
+        if let Some(max) = self.core.config.file_tunnel_max_frame_size {
             client = client.with_max_frame_payload(max);
         }
         // A tunnel that answers again is worth routing through again.
-        self.core.file_tunnel_failed_generation = None;
+        self.core.tunnel.file_tunnel_failed_generation = None;
         // Like the camera, nothing is moved out of `camera_config`: `disconnect_file_tunnel()`
         // closes through the same connector, and a later call redials.
         self.file_tunnel = Some(client);
@@ -862,12 +862,12 @@ where
         }
 
         let timer = &self.timer;
-        let timeout = self.core.connect_timeout;
-        let identity = &self.core.identity;
+        let timeout = self.core.config.connect_timeout;
+        let identity = &self.core.config.identity;
 
         let mqtt_wanted = self.mqtt.is_none();
         let (mqtt_factory, mqtt_tls) = (&self.mqtt_factory, &self.mqtt_tls);
-        let mqtt_port = self.core.mqtt_port;
+        let mqtt_port = self.core.config.mqtt_port;
         let mqtt_fut = async move {
             if !mqtt_wanted {
                 return None;
@@ -883,8 +883,8 @@ where
         } else {
             None
         };
-        let ftps_port = self.core.ftps_port;
-        let tls_version_check = self.core.ftps_tls_version_check;
+        let ftps_port = self.core.config.ftps_port;
+        let tls_version_check = self.core.config.ftps_tls_version_check;
         let ftps_fut = async move {
             let config = ftps_slot?;
             Some(
@@ -904,8 +904,8 @@ where
         } else {
             None
         };
-        let camera_port = self.core.camera_port;
-        let max_frame_size = self.core.camera_max_frame_size;
+        let camera_port = self.core.config.camera_port;
+        let max_frame_size = self.core.config.camera_max_frame_size;
         let camera_fut = async move {
             let (tls, factory) = camera_slot?;
             Some(
@@ -1154,7 +1154,7 @@ where
     /// Overrides the default camera port (6000, binary-JPEG only).
     #[must_use]
     pub fn with_camera_port(mut self, port: u16) -> Self {
-        self.core.camera_port = port;
+        self.core.config.camera_port = port;
         self
     }
 
@@ -1164,14 +1164,14 @@ where
     /// next connect.
     #[must_use]
     pub fn with_file_tunnel_max_frame_size(mut self, bytes: usize) -> Self {
-        self.core.file_tunnel_max_frame_size = Some(bytes);
+        self.core.config.file_tunnel_max_frame_size = Some(bytes);
         self
     }
 
     /// Overrides the default maximum accepted camera frame size (see `BinaryCameraStream::with_max_frame_size`).
     #[must_use]
     pub fn with_camera_max_frame_size(mut self, bytes: usize) -> Self {
-        self.core.camera_max_frame_size = Some(bytes);
+        self.core.config.camera_max_frame_size = Some(bytes);
         self
     }
 }

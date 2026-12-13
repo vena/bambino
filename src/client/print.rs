@@ -283,7 +283,7 @@ where
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
         let error_code = error_code.into();
-        let job_id = self.core.cache.last_job_id.clone();
+        let job_id = self.core.mqtt.cache.last_job_id.clone();
         self.dispatch(|seq| {
             crate::mqtt::HmsActionRequest::ignore(error_code, job_id.as_deref(), seq)
         })
@@ -301,7 +301,7 @@ where
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
         let error_code = error_code.into();
-        let job_id = self.core.cache.last_job_id.clone();
+        let job_id = self.core.mqtt.cache.last_job_id.clone();
         self.dispatch(|seq| {
             crate::mqtt::HmsActionRequest::resume(error_code, job_id.as_deref(), seq)
         })
@@ -317,7 +317,7 @@ where
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
         let error_code = error_code.into();
-        let job_id = self.core.cache.last_job_id.clone();
+        let job_id = self.core.mqtt.cache.last_job_id.clone();
         self.dispatch(|seq| crate::mqtt::HmsActionRequest::stop(error_code, job_id.as_deref(), seq))
             .await
     }
@@ -648,7 +648,7 @@ where
             Some(filaments) => self.check_required_materials(filaments, config)?,
             None => Vec::new(),
         };
-        let model = self.core.identity.model;
+        let model = self.core.config.identity.model;
         match &config.sliced_for {
             SlicedFor::NotSupplied => {
                 let id = self.sliced_for_from_printer(config).await?;
@@ -851,7 +851,7 @@ where
             return Err(Error::InvalidArgument(
                 format!(
                     "get_auto_nozzle_mapping: {} has no nozzle rack",
-                    self.core.identity.model
+                    self.core.config.identity.model
                 )
                 .into(),
             ));
@@ -896,7 +896,7 @@ where
         &mut self,
         config: &PrintJobConfig,
     ) -> Result<Option<String>, Error> {
-        let model = self.core.identity.model;
+        let model = self.core.config.identity.model;
         if !self.capabilities().file_tunnel_support().is_supported() {
             let read = self.read_sliced_for_over_ftps(config).await;
             return lookup_outcome(model, config, "FTPS", read);
@@ -979,7 +979,7 @@ where
                 "{} is in a card folder, and this printer's ({}) card mount isn't known, so it \
                  can only be started as ftp://, which reaches the card root alone; move the file \
                  to the root",
-                config.job_filename, self.core.identity.model
+                config.job_filename, self.core.config.identity.model
             )
             .into(),
         ))

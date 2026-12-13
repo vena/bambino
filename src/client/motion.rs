@@ -65,10 +65,10 @@ where
     /// reconnect and the stale value would otherwise persist indefinitely rather than
     /// self-correcting on the next report.
     fn home_flag_this_connection(&self) -> Option<u32> {
-        if self.core.cache.last_home_flag_generation? != self.core.connection_generation {
+        if self.core.mqtt.cache.last_home_flag_generation? != self.core.mqtt.connection_generation {
             return None;
         }
-        self.core.cache.last_home_flag
+        self.core.mqtt.cache.last_home_flag
     }
 
     /// Returns whether `axis` was homed as of the last-observed `home_flag` telemetry.
@@ -234,7 +234,7 @@ where
     /// fields, whose per-nozzle routing is not reliable enough to gate on.
     fn extruding_nozzle_temperature(&self) -> Option<u16> {
         let temps = self.nozzle_temperatures();
-        let device = self.core.cache.last_device.as_ref();
+        let device = self.core.mqtt.cache.last_device.as_ref();
         let extruder = device.and_then(|d| d.extruder.as_ref());
         let has_extruder_info = extruder
             .and_then(|e| e.info.as_deref())
@@ -349,7 +349,7 @@ where
         if self.is_all_axes_homed() == Some(false) {
             log::warn!("not all axes are homed (last-known state) — extrude proceeding anyway");
         }
-        if self.core.cache.last_np_payload == Some(true) {
+        if self.core.mqtt.cache.last_np_payload == Some(true) {
             // Studio's `(int)val`: truncation toward zero (saturating for out-of-range values).
             let whole_mm = length as i32;
             if whole_mm == 0 {
@@ -367,6 +367,7 @@ where
             }
             let extruder_index = self
                 .core
+                .mqtt
                 .cache
                 .last_device
                 .as_ref()

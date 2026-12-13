@@ -192,17 +192,21 @@ pub const KEEPALIVE_TICK_SECS: u32 = 15;
 /// by hand. That copy was written out in seven places, and a field reset where it should have
 /// been carried over is the bug class behind #7 and #346: the compiler catches a missing field
 /// in a struct literal, not a wrong one.
+///
+/// Grouped by who writes each field, so a borrow of one channel's state doesn't conflict with
+/// another's: `config` changes only through builders and setters, `mqtt` through the MQTT
+/// session, `tunnel` through the file tunnel.
 pub(crate) struct ClientCore {
+    pub(crate) config: ClientConfig,
+    pub(crate) mqtt: MqttState,
+    pub(crate) tunnel: TunnelState,
+    /// A printer-clock reading the caller supplied, which FTPS listings use instead of probing; see `set_printer_clock_reading`.
+    pub(crate) ftps_clock_reading: Option<files::PrinterClockReading>,
+}
+
+/// The settings `ClientCore` holds, which change only through builders and setters.
+pub(crate) struct ClientConfig {
     pub(crate) identity: PrinterIdentity,
-    pub(crate) sequence_counter: u64,
-    /// Commands awaiting an echo and outcomes waiting to be delivered — see `command::CommandTracker`.
-    pub(crate) commands: command::CommandTracker,
-    pub(crate) k_profile_primed: bool,
-    /// Monotonic counter bumped on every MQTT connection boundary (attach, lazy dial,
-    /// disconnect). Telemetry that is only trustworthy on the connection it was observed
-    /// under is stamped with this value — see `TelemetryCache::last_home_flag_generation`.
-    pub(crate) connection_generation: u32,
-    pub(crate) cache: telemetry::TelemetryCache,
     /// `None` disables the wall-clock command timeout.
     pub(crate) command_timeout: Option<Duration>,
     /// `None` disables the connect timeout.
@@ -218,11 +222,26 @@ pub(crate) struct ClientCore {
     pub(crate) ftps_clock_probe: bool,
     /// Whether reads of an FTPS-listed card file try the file tunnel first; see `with_tunnel_reads_of_card_files`.
     pub(crate) tunnel_reads_of_card_files: bool,
-    /// A printer-clock reading the caller supplied, which FTPS listings use instead of probing; see `set_printer_clock_reading`.
-    pub(crate) ftps_clock_reading: Option<files::PrinterClockReading>,
     pub(crate) camera_port: u16,
     pub(crate) camera_max_frame_size: Option<usize>,
     pub(crate) file_tunnel_max_frame_size: Option<usize>,
+}
+
+/// The state the MQTT session writes: sequence ids, command tracking and the telemetry cache.
+pub(crate) struct MqttState {
+    pub(crate) sequence_counter: u64,
+    /// Commands awaiting an echo and outcomes waiting to be delivered — see `command::CommandTracker`.
+    pub(crate) commands: command::CommandTracker,
+    pub(crate) k_profile_primed: bool,
+    /// Monotonic counter bumped on every MQTT connection boundary (attach, lazy dial,
+    /// disconnect). Telemetry that is only trustworthy on the connection it was observed
+    /// under is stamped with this value — see `TelemetryCache::last_home_flag_generation`.
+    pub(crate) connection_generation: u32,
+    pub(crate) cache: telemetry::TelemetryCache,
+}
+
+/// The state the file tunnel writes.
+pub(crate) struct TunnelState {
     /// The `connection_generation` on which a file tunnel connect last failed, so routed
     /// operations stop paying the handshake timeout on a printer that doesn't answer.
     pub(crate) file_tunnel_failed_generation: Option<u32>,
@@ -232,24 +251,30 @@ impl ClientCore {
     fn new(identity: PrinterIdentity) -> Self {
         crate::quirks::warn_if_unknown_model(identity.model);
         Self {
-            identity,
-            sequence_counter: SEQUENCE_ID_FLOOR,
-            commands: command::CommandTracker::default(),
-            k_profile_primed: false,
-            connection_generation: 0,
-            cache: telemetry::TelemetryCache::default(),
-            command_timeout: Some(DEFAULT_COMMAND_TIMEOUT),
-            connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
-            mqtt_port: crate::mqtt::MQTTS_PORT,
-            ftps_port: crate::ftps::FTPS_PORT,
-            ftps_tls_version_check: crate::ftps::TlsVersionCheck::Enforce,
-            ftps_clock_probe: false,
-            tunnel_reads_of_card_files: false,
+            config: ClientConfig {
+                identity,
+                command_timeout: Some(DEFAULT_COMMAND_TIMEOUT),
+                connect_timeout: Some(DEFAULT_CONNECT_TIMEOUT),
+                mqtt_port: crate::mqtt::MQTTS_PORT,
+                ftps_port: crate::ftps::FTPS_PORT,
+                ftps_tls_version_check: crate::ftps::TlsVersionCheck::Enforce,
+                ftps_clock_probe: false,
+                tunnel_reads_of_card_files: false,
+                camera_port: CameraProtocol::BinaryJpeg.default_port(),
+                camera_max_frame_size: None,
+                file_tunnel_max_frame_size: None,
+            },
+            mqtt: MqttState {
+                sequence_counter: SEQUENCE_ID_FLOOR,
+                commands: command::CommandTracker::default(),
+                k_profile_primed: false,
+                connection_generation: 0,
+                cache: telemetry::TelemetryCache::default(),
+            },
+            tunnel: TunnelState {
+                file_tunnel_failed_generation: None,
+            },
             ftps_clock_reading: None,
-            camera_port: CameraProtocol::BinaryJpeg.default_port(),
-            camera_max_frame_size: None,
-            file_tunnel_max_frame_size: None,
-            file_tunnel_failed_generation: None,
         }
     }
 }
@@ -463,13 +488,13 @@ where
     /// reaching it wraps back to `SEQUENCE_ID_FLOOR` rather than to 0, so a long session never
     /// drifts into the low range the printer's own `push_status` counter and other clients use.
     pub fn next_sequence_id(&mut self) -> u64 {
-        let next = self.core.sequence_counter + 1;
-        self.core.sequence_counter = if next >= crate::mqtt::commands::TASK_ID_MAX {
+        let next = self.core.mqtt.sequence_counter + 1;
+        self.core.mqtt.sequence_counter = if next >= crate::mqtt::commands::TASK_ID_MAX {
             SEQUENCE_ID_FLOOR
         } else {
             next
         };
-        self.core.sequence_counter
+        self.core.mqtt.sequence_counter
     }
 
     /// Reseeds `sequence_counter` from the clock after a successful MQTT connect.
@@ -488,7 +513,7 @@ where
             .timer
             .unix_millis()
             .unwrap_or_else(|| self.timer.now_millis());
-        self.core.sequence_counter = sequence_id_from_seed(seed);
+        self.core.mqtt.sequence_counter = sequence_id_from_seed(seed);
     }
 
     /// Sets the timeout used by command-response methods like [`get_version()`](Self::get_version) and [`get_k_profiles()`](Self::get_k_profiles); `None` disables it.
@@ -502,13 +527,13 @@ where
     /// The timeout needs a real clock ([`with_timer()`](Self::with_timer)). Without one, and with
     /// `None`, a wait is bounded only by the printer answering or the connection failing.
     pub fn set_command_timeout(&mut self, timeout: Option<Duration>) {
-        self.core.command_timeout = timeout;
+        self.core.config.command_timeout = timeout;
     }
 
     /// Builder form of [`set_command_timeout()`](Self::set_command_timeout).
     #[must_use]
     pub fn with_command_timeout(mut self, timeout: Option<Duration>) -> Self {
-        self.core.command_timeout = timeout;
+        self.core.config.command_timeout = timeout;
         self
     }
 
@@ -567,7 +592,8 @@ where
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {
-        self.poll_until(self.core.command_timeout, matcher).await
+        self.poll_until(self.core.config.command_timeout, matcher)
+            .await
     }
 
     /// Publishes `payload`, whose echo key the caller has already read, on the current session.
@@ -627,7 +653,7 @@ where
         // `next_sequence_id` keeps the counter below `TASK_ID_MAX` (`i32::MAX`), so this is lossless.
         let handle = CommandHandle::new(command, seq as u32, ack);
         let deadline_ms = self.command_deadline_ms();
-        self.core.commands.track(&handle, deadline_ms);
+        self.core.mqtt.commands.track(&handle, deadline_ms);
         Ok(handle)
     }
 
@@ -639,7 +665,7 @@ where
         if !self.timer.has_real_clock() {
             return None;
         }
-        let timeout = self.core.command_timeout?;
+        let timeout = self.core.config.command_timeout?;
         Some(
             self.timer
                 .now_millis()
@@ -692,12 +718,12 @@ where
 
     /// Returns a reference to the printer's unique hardware serial number.
     pub fn serial(&self) -> &str {
-        &self.core.identity.serial
+        &self.core.config.identity.serial
     }
 
     /// Returns the resolved printer hardware model.
     pub fn model(&self) -> PrinterModel {
-        self.core.identity.model
+        self.core.config.identity.model
     }
 
     /// Returns the model quirks for this printer's resolved model.
@@ -713,7 +739,7 @@ where
     /// [`QuirkContext`](crate::quirks::QuirkContext) and cannot be called from here without one
     /// — use [`capabilities()`](Self::capabilities) for those, which supplies it from the cache.
     pub fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
-        self.core.identity.model.quirks()
+        self.core.config.identity.model.quirks()
     }
 
     /// Builds a [`QuirkContext`](crate::quirks::QuirkContext) from this client's cached state.
@@ -730,16 +756,23 @@ where
     #[must_use]
     pub fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
         crate::quirks::QuirkContext::empty()
-            .with_fun2(self.core.cache.last_fun2.as_deref())
+            .with_fun2(self.core.mqtt.cache.last_fun2.as_deref())
             .with_firmware(self.firmware_this_connection())
-            .with_fun(self.core.cache.last_fun.as_deref())
+            .with_fun(self.core.mqtt.cache.last_fun.as_deref())
             .with_home_flag(self.settings_home_flag_this_connection())
-            .with_xcam_cfg(self.core.cache.last_xcam.as_ref().and_then(|xcam| xcam.cfg))
-            .with_support_flow_calibration(self.core.cache.last_support_flow_calibration)
-            .with_cali_version(self.core.cache.last_cali_version)
+            .with_xcam_cfg(
+                self.core
+                    .mqtt
+                    .cache
+                    .last_xcam
+                    .as_ref()
+                    .and_then(|xcam| xcam.cfg),
+            )
+            .with_support_flow_calibration(self.core.mqtt.cache.last_support_flow_calibration)
+            .with_cali_version(self.core.mqtt.cache.last_cali_version)
             .with_reported_lights(
-                self.core.cache.reported_lights,
-                self.core.cache.lights_list_complete,
+                self.core.mqtt.cache.reported_lights,
+                self.core.mqtt.cache.lights_list_complete,
             )
     }
 
@@ -750,10 +783,12 @@ where
     /// this connection, like [`firmware_this_connection`](Self::firmware_this_connection), since
     /// support can change across a reboot.
     fn settings_home_flag_this_connection(&self) -> Option<u32> {
-        if self.core.cache.last_settings_home_flag_generation? != self.core.connection_generation {
+        if self.core.mqtt.cache.last_settings_home_flag_generation?
+            != self.core.mqtt.connection_generation
+        {
             return None;
         }
-        self.core.cache.last_settings_home_flag
+        self.core.mqtt.cache.last_settings_home_flag
     }
 
     /// Returns the cached firmware version only if it was fetched on the current MQTT connection.
@@ -762,10 +797,10 @@ where
     /// that boundary may be the pre-update one, which would answer firmware-gated capabilities
     /// wrongly until the next `get_version()` (#352). Mirrors `home_flag_this_connection`.
     pub(crate) fn firmware_this_connection(&self) -> Option<&str> {
-        if self.core.cache.last_firmware_generation? != self.core.connection_generation {
+        if self.core.mqtt.cache.last_firmware_generation? != self.core.mqtt.connection_generation {
             return None;
         }
-        self.core.cache.last_firmware.as_deref()
+        self.core.mqtt.cache.last_firmware.as_deref()
     }
 
     /// Capability answers for this printer, with its cached telemetry already supplied.
