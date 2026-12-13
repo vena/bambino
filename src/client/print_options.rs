@@ -39,6 +39,7 @@ use crate::types::telemetry::{deserialize_permissive_opt_bool, deserialize_permi
 use crate::types::{XcamDetector, XcamTelemetry};
 use serde::Deserialize;
 
+use super::MqttView;
 use super::hardware::require;
 use super::{CommandHandle, PrinterClient};
 
@@ -587,53 +588,6 @@ where
         self.setting(bits::STORE_SENT_FILES)
     }
 
-    /// Caches the setting values an accepted `print_option` reply carries, for each supported setting.
-    ///
-    /// Called for replies to this client's commands and to other clients' alike. `auto_recovery`
-    /// wins over `option` when both are present, as in BambuStudio's and OrcaSlicer's parsers.
-    pub(super) fn apply_print_option_reply(&mut self, payload: &[u8]) {
-        let Ok(PrintOptionReply { print: fields }) = serde_json::from_slice(payload) else {
-            return;
-        };
-        let caps = self.capabilities();
-        let auto_recovery = fields
-            .auto_recovery
-            .or_else(|| Some((fields.option? >> PRINT_OP_AUTO_RECOVERY) & 1 != 0));
-        let reply = ReplySettings {
-            prompt_sound: if_supported(caps.prompt_sound_support(), fields.sound_enable),
-            auto_recovery: if_supported(caps.auto_recovery_support(), auto_recovery),
-            filament_backup: if_supported(
-                caps.filament_backup_support(),
-                fields.auto_switch_filament,
-            ),
-            filament_tangle_detect: if_supported(
-                caps.filament_tangle_detect_support(),
-                fields.filament_tangle_detect,
-            ),
-            nozzle_blob_detect: if_supported(
-                caps.nozzle_blob_detect_support(),
-                fields.nozzle_blob_detect,
-            ),
-            smart_nozzle_blob_detect: if_supported(
-                caps.smart_nozzle_blob_detect_support(),
-                fields
-                    .nozzle_blob_detect_v2
-                    .and_then(NozzleBlobDetectMode::from_code),
-            ),
-            air_print_detect: if_supported(
-                caps.air_print_detect_support(),
-                fields.air_print_detect,
-            ),
-            air_purification: if_supported(
-                caps.air_purification_support(),
-                fields
-                    .air_purification
-                    .and_then(AirPurificationMode::from_code),
-            ),
-        };
-        self.core.mqtt.cache.reply_settings.merge(reply);
-    }
-
     /// Reads one boolean setting from the cached `cfg`, else the cached settings `home_flag`.
     ///
     /// That `home_flag` skips heartbeat frames on printers that send `cfg` (see
@@ -760,4 +714,59 @@ fn refuse_unless(support: Support, setting: &str) -> Result<(), Error> {
     require(support.is_supported(), || {
         format!("{setting} not available on this printer ({support:?})")
     })
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Caches the setting values an accepted `print_option` reply carries, for each supported setting.
+    ///
+    /// Called for replies to this client's commands and to other clients' alike. `auto_recovery`
+    /// wins over `option` when both are present, as in BambuStudio's and OrcaSlicer's parsers.
+    pub(super) fn apply_print_option_reply(&mut self, payload: &[u8]) {
+        let Ok(PrintOptionReply { print: fields }) = serde_json::from_slice(payload) else {
+            return;
+        };
+        let caps = self.capabilities();
+        let auto_recovery = fields
+            .auto_recovery
+            .or_else(|| Some((fields.option? >> PRINT_OP_AUTO_RECOVERY) & 1 != 0));
+        let reply = ReplySettings {
+            prompt_sound: if_supported(caps.prompt_sound_support(), fields.sound_enable),
+            auto_recovery: if_supported(caps.auto_recovery_support(), auto_recovery),
+            filament_backup: if_supported(
+                caps.filament_backup_support(),
+                fields.auto_switch_filament,
+            ),
+            filament_tangle_detect: if_supported(
+                caps.filament_tangle_detect_support(),
+                fields.filament_tangle_detect,
+            ),
+            nozzle_blob_detect: if_supported(
+                caps.nozzle_blob_detect_support(),
+                fields.nozzle_blob_detect,
+            ),
+            smart_nozzle_blob_detect: if_supported(
+                caps.smart_nozzle_blob_detect_support(),
+                fields
+                    .nozzle_blob_detect_v2
+                    .and_then(NozzleBlobDetectMode::from_code),
+            ),
+            air_print_detect: if_supported(
+                caps.air_print_detect_support(),
+                fields.air_print_detect,
+            ),
+            air_purification: if_supported(
+                caps.air_purification_support(),
+                fields
+                    .air_purification
+                    .and_then(AirPurificationMode::from_code),
+            ),
+        };
+        self.state.cache.reply_settings.merge(reply);
+    }
 }

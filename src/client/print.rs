@@ -5,6 +5,7 @@ use alloc::string::String;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use super::MqttView;
 use super::StorageKind;
 use super::files::{INTERNAL_STORAGE_LABEL, no_progress, project_over_tunnel};
 use super::transfer_keepalive::NoHook;
@@ -241,14 +242,14 @@ where
     /// purpose to document what the firmware does. See `stop_print` for the staleness argument
     /// that applies to any cache-backed gate on this path.
     pub async fn pause_print(&mut self) -> Result<CommandHandle, Error> {
-        self.dispatch(StandardControlRequest::pause).await
+        self.mqtt_view().pause_print().await
     }
 
     /// Resumes a paused print job [REF-MQTT-LIFECYCLE].
     ///
     /// Not state-gated, on the same terms as [`pause_print`](Self::pause_print).
     pub async fn resume_print(&mut self) -> Result<CommandHandle, Error> {
-        self.dispatch(StandardControlRequest::resume).await
+        self.mqtt_view().resume_print().await
     }
 
     /// Aborts/cancels the currently running print job queue [REF-MQTT-LIFECYCLE].
@@ -260,7 +261,7 @@ where
     /// printer running while reporting the stop as rejected — the wrong direction to fail for
     /// the abort path. Stop is idempotent, so a no-op stop costs nothing on the other side.
     pub async fn stop_print(&mut self) -> Result<CommandHandle, Error> {
-        self.dispatch(StandardControlRequest::stop).await
+        self.mqtt_view().stop_print().await
     }
 
     /// Clears active error codes from the printer's diagnostic fault register [REF-MQTT-LIFECYCLE].
@@ -282,12 +283,7 @@ where
         &mut self,
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
-        let error_code = error_code.into();
-        let job_id = self.core.mqtt.cache.last_job_id.clone();
-        self.dispatch(|seq| {
-            crate::mqtt::HmsActionRequest::ignore(error_code, job_id.as_deref(), seq)
-        })
-        .await
+        self.mqtt_view().ignore_error_and_resume(error_code).await
     }
 
     /// Resumes naming the fault being answered — BambuStudio's error-dialog form of `resume`.
@@ -300,12 +296,7 @@ where
         &mut self,
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
-        let error_code = error_code.into();
-        let job_id = self.core.mqtt.cache.last_job_id.clone();
-        self.dispatch(|seq| {
-            crate::mqtt::HmsActionRequest::resume(error_code, job_id.as_deref(), seq)
-        })
-        .await
+        self.mqtt_view().resume_print_after_error(error_code).await
     }
 
     /// Stops naming the fault being answered — BambuStudio's error-dialog form of `stop`.
@@ -316,10 +307,7 @@ where
         &mut self,
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
-        let error_code = error_code.into();
-        let job_id = self.core.mqtt.cache.last_job_id.clone();
-        self.dispatch(|seq| crate::mqtt::HmsActionRequest::stop(error_code, job_id.as_deref(), seq))
-            .await
+        self.mqtt_view().stop_print_after_error(error_code).await
     }
 
     /// Dismisses a non-pausing warning without resuming anything (`idle_ignore`).
@@ -1080,6 +1068,66 @@ where
         )
         .await;
         sliced_for_of_read(read)
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Same as [`PrinterClient::pause_print`](super::PrinterClient::pause_print).
+    pub async fn pause_print(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(StandardControlRequest::pause).await
+    }
+
+    /// Same as [`PrinterClient::resume_print`](super::PrinterClient::resume_print).
+    pub async fn resume_print(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(StandardControlRequest::resume).await
+    }
+
+    /// Same as [`PrinterClient::stop_print`](super::PrinterClient::stop_print).
+    pub async fn stop_print(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(StandardControlRequest::stop).await
+    }
+
+    /// Same as [`PrinterClient::ignore_error_and_resume`](super::PrinterClient::ignore_error_and_resume).
+    pub async fn ignore_error_and_resume(
+        &mut self,
+        error_code: impl Into<u32>,
+    ) -> Result<CommandHandle, Error> {
+        let error_code = error_code.into();
+        let job_id = self.state.cache.last_job_id.clone();
+        self.dispatch(|seq| {
+            crate::mqtt::HmsActionRequest::ignore(error_code, job_id.as_deref(), seq)
+        })
+        .await
+    }
+
+    /// Same as [`PrinterClient::resume_print_after_error`](super::PrinterClient::resume_print_after_error).
+    pub async fn resume_print_after_error(
+        &mut self,
+        error_code: impl Into<u32>,
+    ) -> Result<CommandHandle, Error> {
+        let error_code = error_code.into();
+        let job_id = self.state.cache.last_job_id.clone();
+        self.dispatch(|seq| {
+            crate::mqtt::HmsActionRequest::resume(error_code, job_id.as_deref(), seq)
+        })
+        .await
+    }
+
+    /// Same as [`PrinterClient::stop_print_after_error`](super::PrinterClient::stop_print_after_error).
+    pub async fn stop_print_after_error(
+        &mut self,
+        error_code: impl Into<u32>,
+    ) -> Result<CommandHandle, Error> {
+        let error_code = error_code.into();
+        let job_id = self.state.cache.last_job_id.clone();
+        self.dispatch(|seq| crate::mqtt::HmsActionRequest::stop(error_code, job_id.as_deref(), seq))
+            .await
     }
 }
 

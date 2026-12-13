@@ -24,6 +24,7 @@ use crate::types::DryingMaterial;
 use crate::types::drying::DEFAULT_COMMAND_COOLING_TEMP;
 use crate::types::telemetry::{AmsUnit, AmsUnitModel};
 
+use super::MqttView;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::ids::{
     VALID_AMS_IDS_TEXT, is_ams_3h_id, is_ams_3p_id, is_ams_ht_id, is_valid_ams_id,
@@ -114,15 +115,7 @@ where
     /// Mirrors BambuStudio's `DevDryer::CtrlStopDrying` (`DevDryer.cpp`) exactly —
     /// every field zeroed/defaulted, only `mode: 0` (`Off`) is meaningful.
     pub async fn stop_drying(&mut self, ams_id: u8) -> Result<CommandHandle, Error> {
-        if !is_valid_ams_id(ams_id) {
-            return Err(Error::InvalidArgument(
-                format!("stop_drying: ams_id {ams_id} is not an AMS unit ({VALID_AMS_IDS_TEXT})")
-                    .into(),
-            ));
-        }
-        let ams_id = i32::from(wire_ams_id(ams_id));
-        self.dispatch(|seq| AmsFilamentDryingRequest::stop(ams_id, seq))
-            .await
+        self.mqtt_view().stop_drying(ams_id).await
     }
 }
 
@@ -594,6 +587,27 @@ where
         let ams_id = i32::from(wire_ams_id(self.ams_id));
         self.client
             .dispatch(|seq| AmsFilamentDryingRequest::start(ams_id, params.clone(), seq))
+            .await
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Same as [`PrinterClient::stop_drying`](super::PrinterClient::stop_drying).
+    pub async fn stop_drying(&mut self, ams_id: u8) -> Result<CommandHandle, Error> {
+        if !is_valid_ams_id(ams_id) {
+            return Err(Error::InvalidArgument(
+                format!("stop_drying: ams_id {ams_id} is not an AMS unit ({VALID_AMS_IDS_TEXT})")
+                    .into(),
+            ));
+        }
+        let ams_id = i32::from(wire_ams_id(ams_id));
+        self.dispatch(|seq| AmsFilamentDryingRequest::stop(ams_id, seq))
             .await
     }
 }

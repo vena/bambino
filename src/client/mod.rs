@@ -28,6 +28,7 @@ mod files;
 mod hardware;
 mod job;
 mod motion;
+mod mqtt_view;
 mod print;
 mod print_options;
 mod rack;
@@ -66,6 +67,7 @@ pub use files::{
 };
 pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;
+pub use mqtt_view::MqttView;
 pub use print::PrintStarted;
 pub use thermal::PreheatHandles;
 #[doc(inline)]
@@ -238,6 +240,48 @@ pub(crate) struct MqttState {
     /// under is stamped with this value — see `TelemetryCache::last_home_flag_generation`.
     pub(crate) connection_generation: u32,
     pub(crate) cache: telemetry::TelemetryCache,
+}
+
+impl MqttState {
+    /// Builds the [`QuirkContext`](crate::quirks::QuirkContext) behind `PrinterClient::quirk_context` and `capabilities`.
+    ///
+    /// Reads only this state, so `PrinterClient` and `MqttView` share it.
+    pub(crate) fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
+        crate::quirks::QuirkContext::empty()
+            .with_fun2(self.cache.last_fun2.as_deref())
+            .with_firmware(self.firmware_this_connection())
+            .with_fun(self.cache.last_fun.as_deref())
+            .with_home_flag(self.settings_home_flag_this_connection())
+            .with_xcam_cfg(self.cache.last_xcam.as_ref().and_then(|xcam| xcam.cfg))
+            .with_support_flow_calibration(self.cache.last_support_flow_calibration)
+            .with_cali_version(self.cache.last_cali_version)
+            .with_reported_lights(self.cache.reported_lights, self.cache.lights_list_complete)
+    }
+
+    /// Returns the `home_flag` trusted for capability bits, if observed on the current MQTT connection.
+    ///
+    /// On a printer that sends `cfg` that means a full status report, since those families'
+    /// heartbeat frames carry a partial `home_flag`; on P1 and A1, any status frame. Only from
+    /// this connection, like `firmware_this_connection`, since support can change across a
+    /// reboot.
+    fn settings_home_flag_this_connection(&self) -> Option<u32> {
+        if self.cache.last_settings_home_flag_generation? != self.connection_generation {
+            return None;
+        }
+        self.cache.last_settings_home_flag
+    }
+
+    /// Returns the cached firmware version only if it was fetched on the current MQTT connection.
+    ///
+    /// A firmware update reboots the printer and so ends the connection; a version cached before
+    /// that boundary may be the pre-update one, which would answer firmware-gated capabilities
+    /// wrongly until the next `get_version()` (#352). Mirrors `settings_home_flag_this_connection`.
+    pub(crate) fn firmware_this_connection(&self) -> Option<&str> {
+        if self.cache.last_firmware_generation? != self.connection_generation {
+            return None;
+        }
+        self.cache.last_firmware.as_deref()
+    }
 }
 
 /// The state the file tunnel writes.
@@ -488,32 +532,12 @@ where
     /// reaching it wraps back to `SEQUENCE_ID_FLOOR` rather than to 0, so a long session never
     /// drifts into the low range the printer's own `push_status` counter and other clients use.
     pub fn next_sequence_id(&mut self) -> u64 {
-        let next = self.core.mqtt.sequence_counter + 1;
-        self.core.mqtt.sequence_counter = if next >= crate::mqtt::commands::TASK_ID_MAX {
-            SEQUENCE_ID_FLOOR
-        } else {
-            next
-        };
-        self.core.mqtt.sequence_counter
+        self.mqtt_view().next_sequence_id()
     }
 
-    /// Reseeds `sequence_counter` from the clock after a successful MQTT connect.
-    ///
-    /// Two independent sessions connecting to the same printer must not mint the same ids
-    /// while both have commands in flight. The seed is the platform's wall clock when it has
-    /// one ([`TimerProvider::unix_millis`]); a monotonic clock alone counts from its own epoch
-    /// (timer construction, boot), which two processes started together share. Skipped under a
-    /// timer with no real clock (`DummyTimer`, always 0): reseeding to a constant would recreate
-    /// the collision this exists to prevent, and tests rely on the deterministic default.
+    /// Runs `MqttView::reseed_sequence_counter`.
     pub(crate) fn reseed_sequence_counter(&mut self) {
-        if !self.timer.has_real_clock() {
-            return;
-        }
-        let seed = self
-            .timer
-            .unix_millis()
-            .unwrap_or_else(|| self.timer.now_millis());
-        self.core.mqtt.sequence_counter = sequence_id_from_seed(seed);
+        self.mqtt_view().reseed_sequence_counter()
     }
 
     /// Sets the timeout used by command-response methods like [`get_version()`](Self::get_version) and [`get_k_profiles()`](Self::get_k_profiles); `None` disables it.
@@ -535,6 +559,175 @@ where
     pub fn with_command_timeout(mut self, timeout: Option<Duration>) -> Self {
         self.core.config.command_timeout = timeout;
         self
+    }
+
+    /// Runs `MqttView::publish_payload`.
+    pub(crate) async fn publish_payload(
+        &mut self,
+        payload: &[u8],
+        echo: Option<crate::mqtt::client::EchoKey>,
+    ) -> Result<(), Error> {
+        self.mqtt_view().publish_payload(payload, echo).await
+    }
+
+    /// Runs `MqttView::dispatch`.
+    pub(crate) async fn dispatch<T: Serialize>(
+        &mut self,
+        build: impl FnOnce(u64) -> T,
+    ) -> Result<CommandHandle, Error> {
+        self.mqtt_view().dispatch(build).await
+    }
+
+    /// Requests a full state dump from the printer [REF-MQTT-LIFECYCLE].
+    ///
+    /// Settles on publish: `pushall` has no echo, the state dump that follows is the answer.
+    /// It arrives through [`poll_telemetry()`](Self::poll_telemetry) like any other report.
+    ///
+    /// **Refreshing a long session is the caller's job.** The client sends one `pushall` at
+    /// connect and none after, so a session lives on the printer's incremental (`msg: 1`)
+    /// reports, and anything a printer sends only in a full dump is as old as the connection.
+    /// A caller that keeps printer state for a long session should call this on a timer.
+    /// BambuStudio does so every 5 minutes for its selected printer, and the P1/A1 caution asks
+    /// for no more often than that; bambuddy and ha-bambulab send one only on a user's refresh
+    /// (`reference/03_mqtt_telemetry.md`, "Refreshing Full State During a Session").
+    pub async fn request_pushall(&mut self) -> Result<CommandHandle, Error> {
+        self.mqtt_view().request_pushall().await
+    }
+
+    /// Dispatches a PINGREQ keep-alive frame to maintain connection liveness.
+    pub async fn send_ping(&mut self) -> Result<(), Error> {
+        self.ensure_mqtt().await?;
+        self.mqtt.as_mut().unwrap().send_ping(&self.timer).await
+    }
+
+    /// Keeps the MQTT connection alive and checks its liveness; call every [`KEEPALIVE_TICK_SECS`].
+    ///
+    /// For a loop that races [`poll_telemetry()`](Self::poll_telemetry) against other events
+    /// in `select!`, where a cancelled poll can't be relied on to notice a dead link: sends a
+    /// PINGREQ if one is due, then advances
+    /// [`tick_zombie_check()`](MqttClient::tick_zombie_check) by `KEEPALIVE_TICK_SECS`.
+    ///
+    /// An `Err` from either step means the connection is unusable — a failed write poisons
+    /// it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
+    /// dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
+    /// [`disconnect_mqtt()`](Self::disconnect_mqtt).
+    ///
+    /// It reads nothing and sends no `pushall`: to refresh a long session's state, see
+    /// [`request_pushall()`](Self::request_pushall).
+    pub async fn keepalive_tick(&mut self) -> Result<(), Error> {
+        self.mqtt_view().keepalive_tick().await
+    }
+
+    /// Returns a reference to the printer's unique hardware serial number.
+    pub fn serial(&self) -> &str {
+        &self.core.config.identity.serial
+    }
+
+    /// Returns the resolved printer hardware model.
+    pub fn model(&self) -> PrinterModel {
+        self.core.config.identity.model
+    }
+
+    /// Returns the model quirks for this printer's resolved model.
+    ///
+    /// Equivalent to `client.model().quirks()` but skips the intermediate `model()` call —
+    /// the single entry point for every model-level limit (`nozzle_temp_max()`, axis travel
+    /// bounds, fan/AMS predicates, etc.). `bed_temp_max()` additionally needs the printer's
+    /// mains region, which lives on the client, not the model — see
+    /// [`is_220v_power()`](Self::is_220v_power).
+    ///
+    /// This is the model's static row: it knows the model and nothing about what this printer
+    /// has reported. Quirks whose answer depends on the machine's own report take a
+    /// [`QuirkContext`](crate::quirks::QuirkContext) and cannot be called from here without one
+    /// — use [`capabilities()`](Self::capabilities) for those, which supplies it from the cache.
+    pub fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
+        self.core.config.identity.model.quirks()
+    }
+
+    /// Builds a [`QuirkContext`](crate::quirks::QuirkContext) from this client's cached state.
+    ///
+    /// A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
+    /// carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
+    /// [`get_version()`](Self::get_version)) only as observed on the current connection. Fields
+    /// never observed stay `None`, which quirks read as "the printer didn't say" rather than as
+    /// a denial.
+    ///
+    /// Prefer [`capabilities()`](Self::capabilities) unless you need to hand the context to a
+    /// quirk directly — for instance to ask what a *different* model would answer given this
+    /// printer's report.
+    #[must_use]
+    pub fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
+        self.core.mqtt.quirk_context()
+    }
+
+    /// Capability answers for this printer, with its cached telemetry already supplied.
+    ///
+    /// The entry point for "can this printer do X" — `client.capabilities().foo()` needs no
+    /// arguments and resolves against what the machine has actually reported, where
+    /// `client.quirks().foo(..)` would make you assemble the context yourself. See
+    /// [`Capabilities`] for which questions are answered here and which stay on
+    /// [`quirks()`](Self::quirks).
+    ///
+    /// Cheap to build and a snapshot of the cache, so call it per question rather than holding
+    /// one across a [`poll_telemetry()`](Self::poll_telemetry).
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities<'_> {
+        Capabilities::new(self.quirks(), self.quirk_context())
+    }
+
+    /// Returns direct access to the underlying [`MqttClient`], auto-connecting if needed.
+    ///
+    /// Use this for sending custom MQTT payloads, managing zombie detection via
+    /// [`tick_zombie_check()`](MqttClient::tick_zombie_check), or inspecting
+    /// in-flight state — anything that [`PrinterClient`] doesn't expose directly.
+    ///
+    /// Pipelining multiple commands through this handle before awaiting a response forfeits
+    /// write-zombie coverage beyond the first outstanding command: `tick_zombie_check()` tracks
+    /// only one armed `(sequence_id, elapsed_secs)` pair at a time, so a second `publish_command`
+    /// issued while the first is still unanswered gets no tracking of its own — if the broker
+    /// acks the first but silently drops the second, the second can hang forever undetected.
+    /// The default [`PrinterClient`] request flow awaits each command in turn and isn't affected.
+    pub async fn mqtt(&mut self) -> Result<&mut MqttClient<MqttTls::Stream>, Error> {
+        self.ensure_mqtt().await?;
+        Ok(self.mqtt.as_mut().unwrap())
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Same as [`PrinterClient::next_sequence_id`](PrinterClient::next_sequence_id).
+    pub(crate) fn next_sequence_id(&mut self) -> u64 {
+        let next = self.state.sequence_counter + 1;
+        self.state.sequence_counter = if next >= crate::mqtt::commands::TASK_ID_MAX {
+            SEQUENCE_ID_FLOOR
+        } else {
+            next
+        };
+        self.state.sequence_counter
+    }
+
+    /// Reseeds `sequence_counter` from the clock after a successful MQTT connect.
+    ///
+    /// Two independent sessions connecting to the same printer must not mint the same ids
+    /// while both have commands in flight. The seed is the platform's wall clock when it has
+    /// one ([`TimerProvider::unix_millis`]); a monotonic clock alone counts from its own epoch
+    /// (timer construction, boot), which two processes started together share. Skipped under a
+    /// timer with no real clock (`DummyTimer`, always 0): reseeding to a constant would recreate
+    /// the collision this exists to prevent, and tests rely on the deterministic default.
+    pub(crate) fn reseed_sequence_counter(&mut self) {
+        if !self.timer.has_real_clock() {
+            return;
+        }
+        let seed = self
+            .timer
+            .unix_millis()
+            .unwrap_or_else(|| self.timer.now_millis());
+        self.state.sequence_counter = sequence_id_from_seed(seed);
     }
 
     /// Polls the MQTT stream until `matcher` returns `Some(T)`, buffering non-matching messages for later retrieval via `poll_telemetry()` / `poll_raw()`.
@@ -568,7 +761,7 @@ where
         self.ensure_mqtt().await?;
 
         if let Some(result) = self
-            .mqtt
+            .client
             .as_mut()
             .unwrap()
             .take_pending_matching(&mut matcher)
@@ -576,14 +769,14 @@ where
             return Ok(result);
         }
 
-        let mut wait = WaitBudget::start(&self.timer, timeout);
+        let mut wait = WaitBudget::start(self.timer, timeout);
         loop {
-            let msg = self.mqtt.as_mut().unwrap().poll_wire(&self.timer).await?;
+            let msg = self.client.as_mut().unwrap().poll_wire(self.timer).await?;
             if let Some(result) = matcher(&msg) {
                 return Ok(result);
             }
-            self.mqtt.as_mut().unwrap().push_pending(msg);
-            wait.after_message(&self.timer)?;
+            self.client.as_mut().unwrap().push_pending(msg);
+            wait.after_message(self.timer)?;
         }
     }
 
@@ -592,8 +785,7 @@ where
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {
-        self.poll_until(self.core.config.command_timeout, matcher)
-            .await
+        self.poll_until(self.config.command_timeout, matcher).await
     }
 
     /// Publishes `payload`, whose echo key the caller has already read, on the current session.
@@ -604,10 +796,10 @@ where
         payload: &[u8],
         echo: Option<crate::mqtt::client::EchoKey>,
     ) -> Result<(), Error> {
-        let Some(mqtt) = self.mqtt.as_mut() else {
+        let Some(mqtt) = self.client.as_mut() else {
             return Err(Error::Network(crate::io::SocketError::NotConnected));
         };
-        mqtt.publish_keyed(payload, echo, &self.timer)
+        mqtt.publish_keyed(payload, echo, self.timer)
             .await
             .map(|_packet_id| ())
     }
@@ -653,19 +845,19 @@ where
         // `next_sequence_id` keeps the counter below `TASK_ID_MAX` (`i32::MAX`), so this is lossless.
         let handle = CommandHandle::new(command, seq as u32, ack);
         let deadline_ms = self.command_deadline_ms();
-        self.core.mqtt.commands.track(&handle, deadline_ms);
+        self.state.commands.track(&handle, deadline_ms);
         Ok(handle)
     }
 
     /// Returns the monotonic deadline for a command published now, or `None` when none can be measured.
     ///
     /// `None` without a real clock (`DummyTimer` always reads 0) or with the command timeout
-    /// disabled by [`set_command_timeout(None)`](Self::set_command_timeout).
+    /// disabled by [`set_command_timeout(None)`](PrinterClient::set_command_timeout).
     fn command_deadline_ms(&self) -> Option<u64> {
         if !self.timer.has_real_clock() {
             return None;
         }
-        let timeout = self.core.config.command_timeout?;
+        let timeout = self.config.command_timeout?;
         Some(
             self.timer
                 .now_millis()
@@ -673,166 +865,17 @@ where
         )
     }
 
-    /// Requests a full state dump from the printer [REF-MQTT-LIFECYCLE].
-    ///
-    /// Settles on publish: `pushall` has no echo, the state dump that follows is the answer.
-    /// It arrives through [`poll_telemetry()`](Self::poll_telemetry) like any other report.
-    ///
-    /// **Refreshing a long session is the caller's job.** The client sends one `pushall` at
-    /// connect and none after, so a session lives on the printer's incremental (`msg: 1`)
-    /// reports, and anything a printer sends only in a full dump is as old as the connection.
-    /// A caller that keeps printer state for a long session should call this on a timer.
-    /// BambuStudio does so every 5 minutes for its selected printer, and the P1/A1 caution asks
-    /// for no more often than that; bambuddy and ha-bambulab send one only on a user's refresh
-    /// (`reference/03_mqtt_telemetry.md`, "Refreshing Full State During a Session").
+    /// Same as [`PrinterClient::request_pushall`](PrinterClient::request_pushall).
     pub async fn request_pushall(&mut self) -> Result<CommandHandle, Error> {
         self.dispatch(crate::mqtt::PushAllRequest::new).await
     }
 
-    /// Dispatches a PINGREQ keep-alive frame to maintain connection liveness.
-    pub async fn send_ping(&mut self) -> Result<(), Error> {
-        self.ensure_mqtt().await?;
-        self.mqtt.as_mut().unwrap().send_ping(&self.timer).await
-    }
-
-    /// Keeps the MQTT connection alive and checks its liveness; call every [`KEEPALIVE_TICK_SECS`].
-    ///
-    /// For a loop that races [`poll_telemetry()`](Self::poll_telemetry) against other events
-    /// in `select!`, where a cancelled poll can't be relied on to notice a dead link: sends a
-    /// PINGREQ if one is due, then advances
-    /// [`tick_zombie_check()`](MqttClient::tick_zombie_check) by `KEEPALIVE_TICK_SECS`.
-    ///
-    /// An `Err` from either step means the connection is unusable — a failed write poisons
-    /// it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
-    /// dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
-    /// [`disconnect_mqtt()`](Self::disconnect_mqtt).
-    ///
-    /// It reads nothing and sends no `pushall`: to refresh a long session's state, see
-    /// [`request_pushall()`](Self::request_pushall).
+    /// Same as [`PrinterClient::keepalive_tick`](PrinterClient::keepalive_tick).
     pub async fn keepalive_tick(&mut self) -> Result<(), Error> {
         self.ensure_mqtt().await?;
-        let mqtt = self.mqtt.as_mut().unwrap();
-        mqtt.send_keepalive_if_due(&self.timer).await?;
+        let mqtt = self.client.as_mut().unwrap();
+        mqtt.send_keepalive_if_due(self.timer).await?;
         Ok(mqtt.tick_zombie_check(KEEPALIVE_TICK_SECS)?)
-    }
-
-    /// Returns a reference to the printer's unique hardware serial number.
-    pub fn serial(&self) -> &str {
-        &self.core.config.identity.serial
-    }
-
-    /// Returns the resolved printer hardware model.
-    pub fn model(&self) -> PrinterModel {
-        self.core.config.identity.model
-    }
-
-    /// Returns the model quirks for this printer's resolved model.
-    ///
-    /// Equivalent to `client.model().quirks()` but skips the intermediate `model()` call —
-    /// the single entry point for every model-level limit (`nozzle_temp_max()`, axis travel
-    /// bounds, fan/AMS predicates, etc.). `bed_temp_max()` additionally needs the printer's
-    /// mains region, which lives on the client, not the model — see
-    /// [`is_220v_power()`](Self::is_220v_power).
-    ///
-    /// This is the model's static row: it knows the model and nothing about what this printer
-    /// has reported. Quirks whose answer depends on the machine's own report take a
-    /// [`QuirkContext`](crate::quirks::QuirkContext) and cannot be called from here without one
-    /// — use [`capabilities()`](Self::capabilities) for those, which supplies it from the cache.
-    pub fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
-        self.core.config.identity.model.quirks()
-    }
-
-    /// Builds a [`QuirkContext`](crate::quirks::QuirkContext) from this client's cached state.
-    ///
-    /// A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
-    /// carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
-    /// [`get_version()`](Self::get_version)) only as observed on the current connection. Fields
-    /// never observed stay `None`, which quirks read as "the printer didn't say" rather than as
-    /// a denial.
-    ///
-    /// Prefer [`capabilities()`](Self::capabilities) unless you need to hand the context to a
-    /// quirk directly — for instance to ask what a *different* model would answer given this
-    /// printer's report.
-    #[must_use]
-    pub fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
-        crate::quirks::QuirkContext::empty()
-            .with_fun2(self.core.mqtt.cache.last_fun2.as_deref())
-            .with_firmware(self.firmware_this_connection())
-            .with_fun(self.core.mqtt.cache.last_fun.as_deref())
-            .with_home_flag(self.settings_home_flag_this_connection())
-            .with_xcam_cfg(
-                self.core
-                    .mqtt
-                    .cache
-                    .last_xcam
-                    .as_ref()
-                    .and_then(|xcam| xcam.cfg),
-            )
-            .with_support_flow_calibration(self.core.mqtt.cache.last_support_flow_calibration)
-            .with_cali_version(self.core.mqtt.cache.last_cali_version)
-            .with_reported_lights(
-                self.core.mqtt.cache.reported_lights,
-                self.core.mqtt.cache.lights_list_complete,
-            )
-    }
-
-    /// Returns the `home_flag` trusted for capability bits, if observed on the current MQTT connection.
-    ///
-    /// On a printer that sends `cfg` that means a full status report, since those families'
-    /// heartbeat frames carry a partial `home_flag`; on P1 and A1, any status frame. Only from
-    /// this connection, like [`firmware_this_connection`](Self::firmware_this_connection), since
-    /// support can change across a reboot.
-    fn settings_home_flag_this_connection(&self) -> Option<u32> {
-        if self.core.mqtt.cache.last_settings_home_flag_generation?
-            != self.core.mqtt.connection_generation
-        {
-            return None;
-        }
-        self.core.mqtt.cache.last_settings_home_flag
-    }
-
-    /// Returns the cached firmware version only if it was fetched on the current MQTT connection.
-    ///
-    /// A firmware update reboots the printer and so ends the connection; a version cached before
-    /// that boundary may be the pre-update one, which would answer firmware-gated capabilities
-    /// wrongly until the next `get_version()` (#352). Mirrors `home_flag_this_connection`.
-    pub(crate) fn firmware_this_connection(&self) -> Option<&str> {
-        if self.core.mqtt.cache.last_firmware_generation? != self.core.mqtt.connection_generation {
-            return None;
-        }
-        self.core.mqtt.cache.last_firmware.as_deref()
-    }
-
-    /// Capability answers for this printer, with its cached telemetry already supplied.
-    ///
-    /// The entry point for "can this printer do X" — `client.capabilities().foo()` needs no
-    /// arguments and resolves against what the machine has actually reported, where
-    /// `client.quirks().foo(..)` would make you assemble the context yourself. See
-    /// [`Capabilities`] for which questions are answered here and which stay on
-    /// [`quirks()`](Self::quirks).
-    ///
-    /// Cheap to build and a snapshot of the cache, so call it per question rather than holding
-    /// one across a [`poll_telemetry()`](Self::poll_telemetry).
-    #[must_use]
-    pub fn capabilities(&self) -> Capabilities<'_> {
-        Capabilities::new(self.quirks(), self.quirk_context())
-    }
-
-    /// Returns direct access to the underlying [`MqttClient`], auto-connecting if needed.
-    ///
-    /// Use this for sending custom MQTT payloads, managing zombie detection via
-    /// [`tick_zombie_check()`](MqttClient::tick_zombie_check), or inspecting
-    /// in-flight state — anything that [`PrinterClient`] doesn't expose directly.
-    ///
-    /// Pipelining multiple commands through this handle before awaiting a response forfeits
-    /// write-zombie coverage beyond the first outstanding command: `tick_zombie_check()` tracks
-    /// only one armed `(sequence_id, elapsed_secs)` pair at a time, so a second `publish_command`
-    /// issued while the first is still unanswered gets no tracking of its own — if the broker
-    /// acks the first but silently drops the second, the second can hang forever undetected.
-    /// The default [`PrinterClient`] request flow awaits each command in turn and isn't affected.
-    pub async fn mqtt(&mut self) -> Result<&mut MqttClient<MqttTls::Stream>, Error> {
-        self.ensure_mqtt().await?;
-        Ok(self.mqtt.as_mut().unwrap())
     }
 }
 

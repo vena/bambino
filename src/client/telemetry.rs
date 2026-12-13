@@ -26,6 +26,7 @@ use crate::types::{
     TelemetryReport, VirtualTray, XcamTelemetry,
 };
 
+use super::MqttView;
 use super::PrinterClient;
 use super::command::{
     AckExpectation, CommandEcho, CommandHandle, CommandOutcome, CommandResolution,
@@ -244,27 +245,7 @@ where
     /// }
     /// ```
     pub async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error> {
-        // Messages a command-response wait already read come first: one may be the echo of a
-        // command whose deadline has since passed, and expiring that command before its buffered
-        // echo is seen would report a command the printer answered in time as TimedOut (#350).
-        if let Some(msg) = self.mqtt.as_mut().and_then(|mqtt| mqtt.take_pending()) {
-            return Ok(self.classify_message(msg));
-        }
-        if let Some(event) = self.next_unanswered_outcome() {
-            return Ok(event);
-        }
-        self.ensure_mqtt().await?;
-        // A lazy reconnect inside `ensure_mqtt()` just resolved every pending command.
-        if let Some(event) = self.next_unanswered_outcome() {
-            return Ok(event);
-        }
-        let msg = self
-            .mqtt
-            .as_mut()
-            .unwrap()
-            .poll_telemetry(&self.timer)
-            .await?;
-        Ok(self.classify_message(msg))
+        self.mqtt_view().poll_telemetry().await
     }
 
     /// Waits for the outcome of one command this client published, reading the wire until its echo arrives or its time runs out.
@@ -296,434 +277,15 @@ where
     /// `Ok(CommandOutcome::ConnectionLost)`, which is then not delivered again by
     /// `poll_telemetry()`.
     pub async fn await_ack(&mut self, handle: &CommandHandle) -> Result<CommandOutcome, Error> {
-        if handle.ack() == AckExpectation::SettlesOnPublish {
-            return Ok(CommandOutcome::SettledOnPublish);
-        }
-        // No `ensure_mqtt()` before these: a known outcome (e.g. `ConnectionLost` after
-        // `disconnect_mqtt()`) needs no connection, and `poll_until` connects on its own (#351).
-        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-            return Ok(outcome);
-        }
-        if !self.core.mqtt.commands.is_pending(handle) {
-            return Err(Error::InvalidArgument(
-                "no outcome held for this command handle".into(),
-            ));
-        }
-        // Dial a poisoned session here, not inside `poll_until`: the redial resolves this
-        // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
-        // the new session, so the wait would only run out its timeout (#730).
-        let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-            return Ok(outcome);
-        }
-        connected?;
-        let result = self
-            .poll_until_command_timeout(|msg| {
-                let echo = parse_command_echo(&msg.payload)?;
-                handle
-                    .is_answered_by(&echo)
-                    .then(|| (echo, msg.payload.clone()))
-            })
-            .await;
-        match result {
-            Ok((echo, payload)) => {
-                // The wait consumed the message, so `classify_message` never sees it.
-                let outcome = decode_verdict(&echo);
-                self.apply_echo_side_effects(&echo, &outcome, &payload);
-                self.core.mqtt.commands.forget(handle);
-                Ok(outcome)
-            }
-            Err(e) => {
-                if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-                    return Ok(outcome);
-                }
-                match e {
-                    Error::Timeout => {
-                        self.core.mqtt.commands.forget(handle);
-                        Ok(CommandOutcome::TimedOut)
-                    }
-                    e => Err(e),
-                }
-            }
-        }
+        self.mqtt_view().await_ack(handle).await
     }
 
-    /// Waits for the reply to one command this client published and returns the message that answers it.
-    ///
-    /// The inline methods' counterpart to receiving the same message as
-    /// [`TelemetryEvent::Command`] from [`poll_telemetry()`](Self::poll_telemetry): they decode it
-    /// with the reply type's `from_reply`. Messages read while waiting are buffered, as
-    /// [`await_ack()`](Self::await_ack) does.
-    ///
-    /// # Errors
-    ///
-    /// - [`Error::Timeout`] when no reply arrives within the command timeout.
-    /// - [`Error::InvalidArgument`] for a handle that settles on publish, or one whose outcome is
-    ///   already known and so whose message was delivered elsewhere.
-    /// - [`Error::Network`] with `NotConnected` when the session ended before the reply,
-    ///   including a redial of a poisoned session by this call. The outcome is consumed, so
-    ///   `poll_telemetry()` does not deliver it again.
+    /// Runs `MqttView::await_reply`.
     pub(crate) async fn await_reply(
         &mut self,
         handle: &CommandHandle,
     ) -> Result<MqttMessage, Error> {
-        if handle.ack() == AckExpectation::SettlesOnPublish {
-            return Err(Error::InvalidArgument(
-                "await_reply: this command never echoes".into(),
-            ));
-        }
-        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-            return Err(reply_error_for(outcome));
-        }
-        if !self.core.mqtt.commands.is_pending(handle) {
-            return Err(Error::InvalidArgument(
-                "no outcome held for this command handle".into(),
-            ));
-        }
-        // As in `await_ack`: redial here so a lost command ends the wait at once (#730).
-        let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-            return Err(reply_error_for(outcome));
-        }
-        connected?;
-        let result = self
-            .poll_until_command_timeout(|msg| {
-                let echo = parse_command_echo(&msg.payload)?;
-                handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
-            })
-            .await;
-        match result {
-            Ok((echo, msg)) => {
-                // The wait consumed the message, so `classify_message` never sees it.
-                let outcome = decode_verdict(&echo);
-                self.apply_echo_side_effects(&echo, &outcome, &msg.payload);
-                self.core.mqtt.commands.forget(handle);
-                Ok(msg)
-            }
-            Err(e) => {
-                if let Some(outcome) = self.core.mqtt.commands.take_known(handle) {
-                    return Err(reply_error_for(outcome));
-                }
-                if matches!(e, Error::Timeout) {
-                    self.core.mqtt.commands.forget(handle);
-                }
-                Err(e)
-            }
-        }
-    }
-
-    /// Caches the firmware version and the connection generation a `get_version` reply was read on.
-    ///
-    /// Several capabilities are gated on the OTA version, and a caller should not have to
-    /// re-query per check.
-    pub(crate) fn record_version(&mut self, info: &VersionInfo) {
-        if let Some(firmware) = info.firmware_version() {
-            self.core.mqtt.cache.last_firmware = Some(firmware.to_string());
-            self.core.mqtt.cache.last_firmware_generation =
-                Some(self.core.mqtt.connection_generation);
-        }
-    }
-
-    /// Pops a command outcome that needs no message, recording it as delivered.
-    fn next_unanswered_outcome(&mut self) -> Option<TelemetryEvent> {
-        let now_ms = self.timer.has_real_clock().then(|| self.timer.now_millis());
-        let resolution = self.core.mqtt.commands.next_unanswered(now_ms)?;
-        self.core.mqtt.commands.remember(&resolution);
-        Some(TelemetryEvent::Command(resolution, None))
-    }
-
-    /// Applies the cache updates one command echo carries, whichever path read it.
-    ///
-    /// Shared by `classify_message` and the inline waits (`await_ack`, `await_reply`), which
-    /// consume the message before `classify_message` can see it. `print_option` and the job
-    /// start apply only on [`CommandOutcome::Accepted`]; a `get_version` reply applies whenever
-    /// it parses.
-    fn apply_echo_side_effects(
-        &mut self,
-        echo: &CommandEcho,
-        verdict: &CommandOutcome,
-        payload: &[u8],
-    ) {
-        let accepted = matches!(verdict, CommandOutcome::Accepted);
-        match echo.command() {
-            PromptSoundRequest::COMMAND if accepted => self.apply_print_option_reply(payload),
-            // Whichever client sent it: the printer echoes every start on the report topic.
-            ProjectFileRequest::COMMAND if accepted => self.record_job_start(payload),
-            // Whichever client asked: it describes the same printer.
-            GetVersionRequest::COMMAND => {
-                if let Some(Ok(info)) = VersionInfo::from_reply(payload) {
-                    self.record_version(&info);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Turns one wire message into the event it represents — see [`poll_telemetry()`](Self::poll_telemetry).
-    fn classify_message(&mut self, msg: MqttMessage) -> TelemetryEvent {
-        let report = serde_json::from_slice::<TelemetryReport>(&msg.payload).ok();
-        // The bulk of traffic is telemetry pushes, which say so in `print.command`; only other
-        // frames pay for the second, echo-shaped read.
-        let is_push = report.as_ref().is_some_and(|report| {
-            report
-                .print
-                .as_ref()
-                .and_then(|print| print.command.as_deref())
-                .is_some_and(is_telemetry_command)
-        });
-        if !is_push && let Some(echo) = parse_command_echo(&msg.payload) {
-            let verdict = decode_verdict(&echo);
-            self.apply_echo_side_effects(&echo, &verdict, &msg.payload);
-            return match self.core.mqtt.commands.take_answered(&echo) {
-                Some(handle) => {
-                    let resolution = CommandResolution {
-                        handle,
-                        outcome: verdict,
-                    };
-                    self.core.mqtt.commands.remember(&resolution);
-                    TelemetryEvent::Command(resolution, Some(msg))
-                }
-                None => TelemetryEvent::Unknown(msg),
-            };
-        }
-        match report {
-            Some(report) => {
-                // See `last_settings_home_flag`: a printer that sends `cfg` needs a full
-                // report, one that doesn't (P1, A1) doesn't.
-                let settings_home_flag = report
-                    .print
-                    .as_ref()
-                    .and_then(|print| print.home_flag)
-                    .filter(|_| {
-                        self.core.mqtt.cache.last_cfg.is_none()
-                            || print_key_count(&msg.payload)
-                                .is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
-                    });
-                let carries_settings = settings_home_flag.is_some()
-                    || report
-                        .print
-                        .as_ref()
-                        .is_some_and(|print| print.cfg.is_some());
-                if carries_settings {
-                    self.core.mqtt.cache.reply_settings = ReplySettings::default();
-                }
-                if let Some(flag) = settings_home_flag {
-                    self.core.mqtt.cache.last_settings_home_flag = Some(flag);
-                    self.core.mqtt.cache.last_settings_home_flag_generation =
-                        Some(self.core.mqtt.connection_generation);
-                }
-                if let Some(lights) = report
-                    .print
-                    .as_ref()
-                    .and_then(|print| print.lights_report.as_ref())
-                {
-                    for node in lights
-                        .iter()
-                        .filter_map(crate::types::telemetry::LightReport::led_node)
-                    {
-                        self.core.mqtt.cache.reported_lights |= light_bit(node);
-                    }
-                    if print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
-                    {
-                        self.core.mqtt.cache.lights_list_complete = true;
-                    }
-                }
-                self.update_telemetry_cache(&report);
-                TelemetryEvent::Report(Box::new(report), msg)
-            }
-            None => TelemetryEvent::Unknown(msg),
-        }
-    }
-
-    /// Updates every `last_*` telemetry cache from a freshly-parsed report.
-    /// A field only overwrites its cache when present in `report` — a message that omits a field leaves
-    /// the previously-cached value in place (staleness is intentional; see the `last_*` field docs on
-    /// the struct).
-    fn update_telemetry_cache(&mut self, report: &TelemetryReport) {
-        // Merge field-by-field rather than replacing wholesale — see `DeviceTelemetry`'s
-        // `Mergeable` impl.
-        merge_opt(&mut self.core.mqtt.cache.last_device, report.device());
-        // Read before the `print` early-return: both accessors check the top level too.
-        if let Some(fun2) = report.fun2() {
-            self.core.mqtt.cache.last_fun2 = Some(fun2.to_string());
-        }
-        if let Some(fun) = report.fun() {
-            self.core.mqtt.cache.last_fun = Some(fun.to_string());
-        }
-        let Some(print) = report.print.as_ref() else {
-            return;
-        };
-        // Before `update_state_cache`: it compares against the previous `gcode_state`.
-        self.update_job_cache(print);
-        self.update_state_cache(print);
-        self.update_progress_cache(print);
-        self.update_temperature_cache(print);
-        self.update_ams_cache(print);
-        self.update_fan_cache(print);
-        self.update_speed_and_signal_cache(print);
-        self.update_ipcam_cache(print);
-        self.update_xcam_cache(print);
-        // A push carrying `RefillInfo` carries all of it, and `RefillInfo`'s `Mergeable` impl
-        // replaces rather than merges; a push without the key leaves the cache alone.
-        merge_opt(
-            &mut self.core.mqtt.cache.last_refill_info,
-            print.refill_info.as_deref(),
-        );
-    }
-
-    fn update_state_cache(&mut self, print: &PrinterTelemetry) {
-        if let Some(flag) = print.home_flag {
-            self.core.mqtt.cache.last_home_flag = Some(flag);
-            self.core.mqtt.cache.last_home_flag_generation =
-                Some(self.core.mqtt.connection_generation);
-        }
-        keep_new(
-            &mut self.core.mqtt.cache.last_gcode_state,
-            &print.gcode_state,
-        );
-        keep_new(&mut self.core.mqtt.cache.last_cfg, &print.cfg);
-        keep_new(&mut self.core.mqtt.cache.last_aux, &print.aux);
-        // A frame without the door field leaves the last observed state in place.
-        if let Some(open) = print.door_state(self.quirks().door_sensor()) {
-            self.core.mqtt.cache.last_door_open = Some(open);
-        }
-        if self.quirks().door_sensor() == DoorSensor::Stat
-            && let Some(open) = print.top_cover_open()
-        {
-            self.core.mqtt.cache.last_top_cover_open = Some(open);
-        }
-        keep_new(
-            &mut self.core.mqtt.cache.last_print_error,
-            &print.print_error,
-        );
-        keep_new(&mut self.core.mqtt.cache.last_job_id, &print.job_id);
-        keep_new(
-            &mut self.core.mqtt.cache.last_subtask_name,
-            &print.subtask_name,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_nozzle_diameter,
-            &print.nozzle_diameter,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_nozzle_type,
-            &print.nozzle_type,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_sdcard,
-            &print.sdcard_status(),
-        );
-        keep_new(&mut self.core.mqtt.cache.last_hms, &print.hms);
-        keep_new(
-            &mut self.core.mqtt.cache.last_support_flow_calibration,
-            &print.support_flow_calibration,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_cali_version,
-            &print.cali_version,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_support_filament_remain_edit,
-            &print.support_filament_remain_edit,
-        );
-        keep_new(
-            &mut self.core.mqtt.cache.last_support_filament_remain_edit_rfid,
-            &print.support_filament_remain_edit_rfid,
-        );
-        let is_push_status = print.command.as_deref() == Some(PUSH_STATUS_COMMAND);
-        if print.reports_np_format() {
-            self.core.mqtt.cache.last_np_format = Some(true);
-        } else if self.core.mqtt.cache.last_np_format.is_none() && is_push_status {
-            self.core.mqtt.cache.last_np_format = Some(false);
-        }
-        if print.reports_np_payload() {
-            self.core.mqtt.cache.last_np_payload = Some(true);
-        } else if self.core.mqtt.cache.last_np_payload.is_none() && is_push_status {
-            self.core.mqtt.cache.last_np_payload = Some(false);
-        }
-    }
-
-    fn update_progress_cache(&mut self, print: &PrinterTelemetry) {
-        keep_new(
-            &mut self.core.mqtt.cache.last_progress.percent,
-            &print.mc_percent,
-        );
-        // `mc_remaining_time` is in minutes on the wire, not seconds — both BambuStudio
-        // (`DeviceManager.cpp`) and bambuddy (`notification_service.py`)
-        // multiply by 60 to reach a seconds value. Convert here so `remaining_secs` is honest
-        // about its own name; storing the raw value understated every ETA by 60x.
-        if let Some(remaining) = print.mc_remaining_time {
-            self.core.mqtt.cache.last_progress.remaining_secs = Some(remaining.saturating_mul(60));
-        }
-        keep_new(
-            &mut self.core.mqtt.cache.last_progress.layer_num,
-            &print.layer_num,
-        );
-        // Some firmware (confirmed on P1S) resets total_layer_num to 0 in the end-of-print
-        // frame — only positive values are real, so 0 must not clobber the last known total.
-        if let Some(total_layers) = print.total_layers
-            && total_layers > 0
-        {
-            self.core.mqtt.cache.last_progress.total_layers = Some(total_layers);
-        }
-    }
-
-    fn update_temperature_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.mqtt.cache;
-        keep_new(&mut cache.last_bed_temper, &print.bed_temper);
-        keep_new(&mut cache.last_bed_target_temper, &print.bed_target_temper);
-        keep_new(&mut cache.last_nozzle_temper, &print.nozzle_temper);
-        keep_new(
-            &mut cache.last_nozzle_target_temper,
-            &print.nozzle_target_temper,
-        );
-        keep_new(&mut cache.last_chamber_temper, &print.chamber_temper);
-    }
-
-    fn update_ams_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.mqtt.cache;
-        // Merged field-by-field rather than replaced wholesale: a partial `print.ams` push
-        // (confirmed via wire capture) can carry only a few fields with the unit/tray array
-        // omitted entirely, and a partial id-only `vt_tray` push must not wipe cached
-        // tray_type/tray_color/etc.
-        merge_opt(&mut cache.last_ams, print.ams.as_deref());
-        merge_opt(&mut cache.last_vt_tray, print.vt_tray.as_deref());
-        // Per element by id, so a partial array carrying only one IDEX extruder's entry doesn't
-        // drop the other cached entry.
-        if let Some(incoming) = &print.vir_slot {
-            let cached = cache.last_vir_slot.get_or_insert_with(Vec::new);
-            merge_keyed(cached, incoming, |slot| slot.id.clone());
-        }
-    }
-
-    fn update_fan_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.mqtt.cache;
-        keep_new(&mut cache.last_cooling_fan_speed, &print.cooling_fan_speed);
-        keep_new(&mut cache.last_big_fan1_speed, &print.big_fan1_speed);
-        keep_new(&mut cache.last_big_fan2_speed, &print.big_fan2_speed);
-        keep_new(
-            &mut cache.last_heatbreak_fan_speed,
-            &print.heatbreak_fan_speed,
-        );
-    }
-
-    fn update_speed_and_signal_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.mqtt.cache;
-        keep_new(&mut cache.last_spd_lvl, &print.spd_lvl);
-        keep_new(&mut cache.last_spd_mag, &print.spd_mag);
-        keep_new(&mut cache.last_wifi_signal, &print.wifi_signal);
-        keep_new(
-            &mut cache.last_net_conf,
-            &print.net.as_ref().and_then(|net| net.conf),
-        );
-    }
-
-    fn update_ipcam_cache(&mut self, print: &PrinterTelemetry) {
-        merge_opt(&mut self.core.mqtt.cache.last_ipcam, print.ipcam.as_deref());
-    }
-
-    fn update_xcam_cache(&mut self, print: &PrinterTelemetry) {
-        merge_opt(&mut self.core.mqtt.cache.last_xcam, print.xcam.as_deref());
+        self.mqtt_view().await_reply(handle).await
     }
 
     /// Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
@@ -1151,11 +713,461 @@ where
     /// that command later resolves as [`CommandOutcome::TimedOut`] instead. Don't mix this with
     /// [`poll_telemetry()`](Self::poll_telemetry) while commands are outstanding.
     pub async fn poll_raw(&mut self) -> Result<MqttMessage, Error> {
+        self.mqtt_view().poll_raw().await
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Same as [`PrinterClient::poll_telemetry`](super::PrinterClient::poll_telemetry).
+    pub async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error> {
+        // Messages a command-response wait already read come first: one may be the echo of a
+        // command whose deadline has since passed, and expiring that command before its buffered
+        // echo is seen would report a command the printer answered in time as TimedOut (#350).
+        if let Some(msg) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
+            return Ok(self.classify_message(msg));
+        }
+        if let Some(event) = self.next_unanswered_outcome() {
+            return Ok(event);
+        }
         self.ensure_mqtt().await?;
-        self.mqtt
+        // A lazy reconnect inside `ensure_mqtt()` just resolved every pending command.
+        if let Some(event) = self.next_unanswered_outcome() {
+            return Ok(event);
+        }
+        let msg = self
+            .client
             .as_mut()
             .unwrap()
-            .poll_telemetry(&self.timer)
+            .poll_telemetry(self.timer)
+            .await?;
+        Ok(self.classify_message(msg))
+    }
+
+    /// Same as [`PrinterClient::await_ack`](super::PrinterClient::await_ack).
+    pub async fn await_ack(&mut self, handle: &CommandHandle) -> Result<CommandOutcome, Error> {
+        if handle.ack() == AckExpectation::SettlesOnPublish {
+            return Ok(CommandOutcome::SettledOnPublish);
+        }
+        // No `ensure_mqtt()` before these: a known outcome (e.g. `ConnectionLost` after
+        // `disconnect_mqtt()`) needs no connection, and `poll_until` connects on its own (#351).
+        if let Some(outcome) = self.state.commands.take_known(handle) {
+            return Ok(outcome);
+        }
+        if !self.state.commands.is_pending(handle) {
+            return Err(Error::InvalidArgument(
+                "no outcome held for this command handle".into(),
+            ));
+        }
+        // Dial a poisoned session here, not inside `poll_until`: the redial resolves this
+        // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
+        // the new session, so the wait would only run out its timeout (#730).
+        let connected = self.ensure_mqtt().await;
+        if let Some(outcome) = self.state.commands.take_known(handle) {
+            return Ok(outcome);
+        }
+        connected?;
+        let result = self
+            .poll_until_command_timeout(|msg| {
+                let echo = parse_command_echo(&msg.payload)?;
+                handle
+                    .is_answered_by(&echo)
+                    .then(|| (echo, msg.payload.clone()))
+            })
+            .await;
+        match result {
+            Ok((echo, payload)) => {
+                // The wait consumed the message, so `classify_message` never sees it.
+                let outcome = decode_verdict(&echo);
+                self.apply_echo_side_effects(&echo, &outcome, &payload);
+                self.state.commands.forget(handle);
+                Ok(outcome)
+            }
+            Err(e) => {
+                if let Some(outcome) = self.state.commands.take_known(handle) {
+                    return Ok(outcome);
+                }
+                match e {
+                    Error::Timeout => {
+                        self.state.commands.forget(handle);
+                        Ok(CommandOutcome::TimedOut)
+                    }
+                    e => Err(e),
+                }
+            }
+        }
+    }
+
+    /// Waits for the reply to one command this client published and returns the message that answers it.
+    ///
+    /// The inline methods' counterpart to receiving the same message as
+    /// [`TelemetryEvent::Command`] from [`poll_telemetry()`](Self::poll_telemetry): they decode it
+    /// with the reply type's `from_reply`. Messages read while waiting are buffered, as
+    /// [`await_ack()`](Self::await_ack) does.
+    ///
+    /// # Errors
+    ///
+    /// - [`Error::Timeout`] when no reply arrives within the command timeout.
+    /// - [`Error::InvalidArgument`] for a handle that settles on publish, or one whose outcome is
+    ///   already known and so whose message was delivered elsewhere.
+    /// - [`Error::Network`] with `NotConnected` when the session ended before the reply,
+    ///   including a redial of a poisoned session by this call. The outcome is consumed, so
+    ///   `poll_telemetry()` does not deliver it again.
+    pub(crate) async fn await_reply(
+        &mut self,
+        handle: &CommandHandle,
+    ) -> Result<MqttMessage, Error> {
+        if handle.ack() == AckExpectation::SettlesOnPublish {
+            return Err(Error::InvalidArgument(
+                "await_reply: this command never echoes".into(),
+            ));
+        }
+        if let Some(outcome) = self.state.commands.take_known(handle) {
+            return Err(reply_error_for(outcome));
+        }
+        if !self.state.commands.is_pending(handle) {
+            return Err(Error::InvalidArgument(
+                "no outcome held for this command handle".into(),
+            ));
+        }
+        // As in `await_ack`: redial here so a lost command ends the wait at once (#730).
+        let connected = self.ensure_mqtt().await;
+        if let Some(outcome) = self.state.commands.take_known(handle) {
+            return Err(reply_error_for(outcome));
+        }
+        connected?;
+        let result = self
+            .poll_until_command_timeout(|msg| {
+                let echo = parse_command_echo(&msg.payload)?;
+                handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
+            })
+            .await;
+        match result {
+            Ok((echo, msg)) => {
+                // The wait consumed the message, so `classify_message` never sees it.
+                let outcome = decode_verdict(&echo);
+                self.apply_echo_side_effects(&echo, &outcome, &msg.payload);
+                self.state.commands.forget(handle);
+                Ok(msg)
+            }
+            Err(e) => {
+                if let Some(outcome) = self.state.commands.take_known(handle) {
+                    return Err(reply_error_for(outcome));
+                }
+                if matches!(e, Error::Timeout) {
+                    self.state.commands.forget(handle);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Caches the firmware version and the connection generation a `get_version` reply was read on.
+    ///
+    /// Several capabilities are gated on the OTA version, and a caller should not have to
+    /// re-query per check.
+    pub(crate) fn record_version(&mut self, info: &VersionInfo) {
+        if let Some(firmware) = info.firmware_version() {
+            self.state.cache.last_firmware = Some(firmware.to_string());
+            self.state.cache.last_firmware_generation = Some(self.state.connection_generation);
+        }
+    }
+
+    /// Pops a command outcome that needs no message, recording it as delivered.
+    fn next_unanswered_outcome(&mut self) -> Option<TelemetryEvent> {
+        let now_ms = self.timer.has_real_clock().then(|| self.timer.now_millis());
+        let resolution = self.state.commands.next_unanswered(now_ms)?;
+        self.state.commands.remember(&resolution);
+        Some(TelemetryEvent::Command(resolution, None))
+    }
+
+    /// Applies the cache updates one command echo carries, whichever path read it.
+    ///
+    /// Shared by `classify_message` and the inline waits (`await_ack`, `await_reply`), which
+    /// consume the message before `classify_message` can see it. `print_option` and the job
+    /// start apply only on [`CommandOutcome::Accepted`]; a `get_version` reply applies whenever
+    /// it parses.
+    fn apply_echo_side_effects(
+        &mut self,
+        echo: &CommandEcho,
+        verdict: &CommandOutcome,
+        payload: &[u8],
+    ) {
+        let accepted = matches!(verdict, CommandOutcome::Accepted);
+        match echo.command() {
+            PromptSoundRequest::COMMAND if accepted => self.apply_print_option_reply(payload),
+            // Whichever client sent it: the printer echoes every start on the report topic.
+            ProjectFileRequest::COMMAND if accepted => self.record_job_start(payload),
+            // Whichever client asked: it describes the same printer.
+            GetVersionRequest::COMMAND => {
+                if let Some(Ok(info)) = VersionInfo::from_reply(payload) {
+                    self.record_version(&info);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Turns one wire message into the event it represents — see [`poll_telemetry()`](Self::poll_telemetry).
+    fn classify_message(&mut self, msg: MqttMessage) -> TelemetryEvent {
+        let report = serde_json::from_slice::<TelemetryReport>(&msg.payload).ok();
+        // The bulk of traffic is telemetry pushes, which say so in `print.command`; only other
+        // frames pay for the second, echo-shaped read.
+        let is_push = report.as_ref().is_some_and(|report| {
+            report
+                .print
+                .as_ref()
+                .and_then(|print| print.command.as_deref())
+                .is_some_and(is_telemetry_command)
+        });
+        if !is_push && let Some(echo) = parse_command_echo(&msg.payload) {
+            let verdict = decode_verdict(&echo);
+            self.apply_echo_side_effects(&echo, &verdict, &msg.payload);
+            return match self.state.commands.take_answered(&echo) {
+                Some(handle) => {
+                    let resolution = CommandResolution {
+                        handle,
+                        outcome: verdict,
+                    };
+                    self.state.commands.remember(&resolution);
+                    TelemetryEvent::Command(resolution, Some(msg))
+                }
+                None => TelemetryEvent::Unknown(msg),
+            };
+        }
+        match report {
+            Some(report) => {
+                // See `last_settings_home_flag`: a printer that sends `cfg` needs a full
+                // report, one that doesn't (P1, A1) doesn't.
+                let settings_home_flag = report
+                    .print
+                    .as_ref()
+                    .and_then(|print| print.home_flag)
+                    .filter(|_| {
+                        self.state.cache.last_cfg.is_none()
+                            || print_key_count(&msg.payload)
+                                .is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
+                    });
+                let carries_settings = settings_home_flag.is_some()
+                    || report
+                        .print
+                        .as_ref()
+                        .is_some_and(|print| print.cfg.is_some());
+                if carries_settings {
+                    self.state.cache.reply_settings = ReplySettings::default();
+                }
+                if let Some(flag) = settings_home_flag {
+                    self.state.cache.last_settings_home_flag = Some(flag);
+                    self.state.cache.last_settings_home_flag_generation =
+                        Some(self.state.connection_generation);
+                }
+                if let Some(lights) = report
+                    .print
+                    .as_ref()
+                    .and_then(|print| print.lights_report.as_ref())
+                {
+                    for node in lights
+                        .iter()
+                        .filter_map(crate::types::telemetry::LightReport::led_node)
+                    {
+                        self.state.cache.reported_lights |= light_bit(node);
+                    }
+                    if print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
+                    {
+                        self.state.cache.lights_list_complete = true;
+                    }
+                }
+                self.update_telemetry_cache(&report);
+                TelemetryEvent::Report(Box::new(report), msg)
+            }
+            None => TelemetryEvent::Unknown(msg),
+        }
+    }
+
+    /// Updates every `last_*` telemetry cache from a freshly-parsed report.
+    /// A field only overwrites its cache when present in `report` — a message that omits a field leaves
+    /// the previously-cached value in place (staleness is intentional; see the `last_*` field docs on
+    /// the struct).
+    fn update_telemetry_cache(&mut self, report: &TelemetryReport) {
+        // Merge field-by-field rather than replacing wholesale — see `DeviceTelemetry`'s
+        // `Mergeable` impl.
+        merge_opt(&mut self.state.cache.last_device, report.device());
+        // Read before the `print` early-return: both accessors check the top level too.
+        if let Some(fun2) = report.fun2() {
+            self.state.cache.last_fun2 = Some(fun2.to_string());
+        }
+        if let Some(fun) = report.fun() {
+            self.state.cache.last_fun = Some(fun.to_string());
+        }
+        let Some(print) = report.print.as_ref() else {
+            return;
+        };
+        // Before `update_state_cache`: it compares against the previous `gcode_state`.
+        self.update_job_cache(print);
+        self.update_state_cache(print);
+        self.update_progress_cache(print);
+        self.update_temperature_cache(print);
+        self.update_ams_cache(print);
+        self.update_fan_cache(print);
+        self.update_speed_and_signal_cache(print);
+        self.update_ipcam_cache(print);
+        self.update_xcam_cache(print);
+        // A push carrying `RefillInfo` carries all of it, and `RefillInfo`'s `Mergeable` impl
+        // replaces rather than merges; a push without the key leaves the cache alone.
+        merge_opt(
+            &mut self.state.cache.last_refill_info,
+            print.refill_info.as_deref(),
+        );
+    }
+
+    fn update_state_cache(&mut self, print: &PrinterTelemetry) {
+        if let Some(flag) = print.home_flag {
+            self.state.cache.last_home_flag = Some(flag);
+            self.state.cache.last_home_flag_generation = Some(self.state.connection_generation);
+        }
+        keep_new(&mut self.state.cache.last_gcode_state, &print.gcode_state);
+        keep_new(&mut self.state.cache.last_cfg, &print.cfg);
+        keep_new(&mut self.state.cache.last_aux, &print.aux);
+        // A frame without the door field leaves the last observed state in place.
+        if let Some(open) = print.door_state(self.quirks().door_sensor()) {
+            self.state.cache.last_door_open = Some(open);
+        }
+        if self.quirks().door_sensor() == DoorSensor::Stat
+            && let Some(open) = print.top_cover_open()
+        {
+            self.state.cache.last_top_cover_open = Some(open);
+        }
+        keep_new(&mut self.state.cache.last_print_error, &print.print_error);
+        keep_new(&mut self.state.cache.last_job_id, &print.job_id);
+        keep_new(&mut self.state.cache.last_subtask_name, &print.subtask_name);
+        keep_new(
+            &mut self.state.cache.last_nozzle_diameter,
+            &print.nozzle_diameter,
+        );
+        keep_new(&mut self.state.cache.last_nozzle_type, &print.nozzle_type);
+        keep_new(&mut self.state.cache.last_sdcard, &print.sdcard_status());
+        keep_new(&mut self.state.cache.last_hms, &print.hms);
+        keep_new(
+            &mut self.state.cache.last_support_flow_calibration,
+            &print.support_flow_calibration,
+        );
+        keep_new(&mut self.state.cache.last_cali_version, &print.cali_version);
+        keep_new(
+            &mut self.state.cache.last_support_filament_remain_edit,
+            &print.support_filament_remain_edit,
+        );
+        keep_new(
+            &mut self.state.cache.last_support_filament_remain_edit_rfid,
+            &print.support_filament_remain_edit_rfid,
+        );
+        let is_push_status = print.command.as_deref() == Some(PUSH_STATUS_COMMAND);
+        if print.reports_np_format() {
+            self.state.cache.last_np_format = Some(true);
+        } else if self.state.cache.last_np_format.is_none() && is_push_status {
+            self.state.cache.last_np_format = Some(false);
+        }
+        if print.reports_np_payload() {
+            self.state.cache.last_np_payload = Some(true);
+        } else if self.state.cache.last_np_payload.is_none() && is_push_status {
+            self.state.cache.last_np_payload = Some(false);
+        }
+    }
+
+    fn update_progress_cache(&mut self, print: &PrinterTelemetry) {
+        keep_new(
+            &mut self.state.cache.last_progress.percent,
+            &print.mc_percent,
+        );
+        // `mc_remaining_time` is in minutes on the wire, not seconds — both BambuStudio
+        // (`DeviceManager.cpp`) and bambuddy (`notification_service.py`)
+        // multiply by 60 to reach a seconds value. Convert here so `remaining_secs` is honest
+        // about its own name; storing the raw value understated every ETA by 60x.
+        if let Some(remaining) = print.mc_remaining_time {
+            self.state.cache.last_progress.remaining_secs = Some(remaining.saturating_mul(60));
+        }
+        keep_new(
+            &mut self.state.cache.last_progress.layer_num,
+            &print.layer_num,
+        );
+        // Some firmware (confirmed on P1S) resets total_layer_num to 0 in the end-of-print
+        // frame — only positive values are real, so 0 must not clobber the last known total.
+        if let Some(total_layers) = print.total_layers
+            && total_layers > 0
+        {
+            self.state.cache.last_progress.total_layers = Some(total_layers);
+        }
+    }
+
+    fn update_temperature_cache(&mut self, print: &PrinterTelemetry) {
+        let cache = &mut self.state.cache;
+        keep_new(&mut cache.last_bed_temper, &print.bed_temper);
+        keep_new(&mut cache.last_bed_target_temper, &print.bed_target_temper);
+        keep_new(&mut cache.last_nozzle_temper, &print.nozzle_temper);
+        keep_new(
+            &mut cache.last_nozzle_target_temper,
+            &print.nozzle_target_temper,
+        );
+        keep_new(&mut cache.last_chamber_temper, &print.chamber_temper);
+    }
+
+    fn update_ams_cache(&mut self, print: &PrinterTelemetry) {
+        let cache = &mut self.state.cache;
+        // Merged field-by-field rather than replaced wholesale: a partial `print.ams` push
+        // (confirmed via wire capture) can carry only a few fields with the unit/tray array
+        // omitted entirely, and a partial id-only `vt_tray` push must not wipe cached
+        // tray_type/tray_color/etc.
+        merge_opt(&mut cache.last_ams, print.ams.as_deref());
+        merge_opt(&mut cache.last_vt_tray, print.vt_tray.as_deref());
+        // Per element by id, so a partial array carrying only one IDEX extruder's entry doesn't
+        // drop the other cached entry.
+        if let Some(incoming) = &print.vir_slot {
+            let cached = cache.last_vir_slot.get_or_insert_with(Vec::new);
+            merge_keyed(cached, incoming, |slot| slot.id.clone());
+        }
+    }
+
+    fn update_fan_cache(&mut self, print: &PrinterTelemetry) {
+        let cache = &mut self.state.cache;
+        keep_new(&mut cache.last_cooling_fan_speed, &print.cooling_fan_speed);
+        keep_new(&mut cache.last_big_fan1_speed, &print.big_fan1_speed);
+        keep_new(&mut cache.last_big_fan2_speed, &print.big_fan2_speed);
+        keep_new(
+            &mut cache.last_heatbreak_fan_speed,
+            &print.heatbreak_fan_speed,
+        );
+    }
+
+    fn update_speed_and_signal_cache(&mut self, print: &PrinterTelemetry) {
+        let cache = &mut self.state.cache;
+        keep_new(&mut cache.last_spd_lvl, &print.spd_lvl);
+        keep_new(&mut cache.last_spd_mag, &print.spd_mag);
+        keep_new(&mut cache.last_wifi_signal, &print.wifi_signal);
+        keep_new(
+            &mut cache.last_net_conf,
+            &print.net.as_ref().and_then(|net| net.conf),
+        );
+    }
+
+    fn update_ipcam_cache(&mut self, print: &PrinterTelemetry) {
+        merge_opt(&mut self.state.cache.last_ipcam, print.ipcam.as_deref());
+    }
+
+    fn update_xcam_cache(&mut self, print: &PrinterTelemetry) {
+        merge_opt(&mut self.state.cache.last_xcam, print.xcam.as_deref());
+    }
+
+    /// Same as [`PrinterClient::poll_raw`](super::PrinterClient::poll_raw).
+    pub async fn poll_raw(&mut self) -> Result<MqttMessage, Error> {
+        self.ensure_mqtt().await?;
+        self.client
+            .as_mut()
+            .unwrap()
+            .poll_telemetry(self.timer)
             .await
     }
 }

@@ -22,6 +22,7 @@ use crate::mqtt::commands::{
 use crate::types::VersionInfo;
 use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
+use super::MqttView;
 use super::{CommandHandle, PrinterClient};
 
 use crate::quirks::Support;
@@ -955,12 +956,7 @@ where
     /// [`Error::Timeout`] when no reply arrives; [`Error::Serialization`] when the reply matches
     /// the request but doesn't parse (issue #52).
     pub async fn get_version(&mut self) -> Result<VersionInfo, Error> {
-        let handle = self.request_version().await?;
-        let msg = self.await_reply(&handle).await?;
-        let info = VersionInfo::from_reply(&msg.payload).ok_or_else(|| {
-            Error::ProtocolViolation("get_version reply did not read as a get_version reply".into())
-        })??;
-        Ok(info)
+        self.mqtt_view().get_version().await
     }
 
     /// Sends a `get_version` command without waiting, returning the handle that names it.
@@ -973,7 +969,7 @@ where
     ///
     /// The firmware version cache is updated when the reply is read by `poll_telemetry()`.
     pub async fn request_version(&mut self) -> Result<CommandHandle, Error> {
-        self.dispatch(crate::mqtt::GetVersionRequest::new).await
+        self.mqtt_view().request_version().await
     }
 
     /// Requests a dump of the printer's stored K-profile calibration database [REF-DIAG-KPROF].
@@ -1101,5 +1097,28 @@ where
     /// yourself or target firmware that does not require it.
     pub fn set_k_profile_primed(&mut self, primed: bool) {
         self.core.mqtt.k_profile_primed = primed;
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Same as [`PrinterClient::get_version`](super::PrinterClient::get_version).
+    pub(crate) async fn get_version(&mut self) -> Result<VersionInfo, Error> {
+        let handle = self.request_version().await?;
+        let msg = self.await_reply(&handle).await?;
+        let info = VersionInfo::from_reply(&msg.payload).ok_or_else(|| {
+            Error::ProtocolViolation("get_version reply did not read as a get_version reply".into())
+        })??;
+        Ok(info)
+    }
+
+    /// Same as [`PrinterClient::request_version`](super::PrinterClient::request_version).
+    pub(crate) async fn request_version(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(crate::mqtt::GetVersionRequest::new).await
     }
 }

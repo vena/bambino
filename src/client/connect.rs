@@ -17,6 +17,7 @@ use crate::io::{
 };
 use crate::mqtt::MqttClient;
 
+use super::MqttView;
 use super::PrinterClient;
 
 /// Races `fut` against `connect_timeout` on `timer`; `None` (or a timer with no real clock) runs it unbounded.
@@ -260,140 +261,26 @@ where
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
 {
-    /// Establishes the MQTT connection if not already connected.
-    ///
-    /// Short-circuits when `self.mqtt` is `Some` and healthy. A poisoned session (a failed or
-    /// cancelled write, a malformed or oversized frame) can never recover, so it is
-    /// disconnected first and redialed. Otherwise runs `dial_mqtt` (dial, TLS, handshake) raced
-    /// against the connect timeout. On a [`from_mqtt()`](PrinterClient::from_mqtt)-built client
-    /// the redial fails with the `PreConnected` factory's dial error.
+    /// Runs `MqttView::ensure_mqtt`.
     pub(super) async fn ensure_mqtt(&mut self) -> Result<(), Error> {
-        match &self.mqtt {
-            Some(client) if client.is_poisoned() => self.disconnect_mqtt().await,
-            Some(_) => return Ok(()),
-            None => {}
-        }
-        let mqtt_client = race_against_connect_timeout(
-            &self.timer,
-            self.core.config.connect_timeout,
-            dial_mqtt(
-                &self.mqtt_factory,
-                &self.mqtt_tls,
-                &self.core.config.identity,
-                self.core.config.mqtt_port,
-            ),
-        )
-        .await?;
-        self.install_mqtt(mqtt_client).await;
-        Ok(())
+        self.mqtt_view().ensure_mqtt().await
     }
 
-    /// Installs a freshly dialled MQTT session and runs every per-connection step, in order.
-    ///
-    /// The one install path for a session this client dialled itself (`ensure_mqtt()` and
-    /// `connect_all()`), so a step added here cannot be missed by one of them — `connect_all()`
-    /// once installed the session by hand and skipped both `begin_connection()` and the
-    /// connect-time pushall. The reseed must follow `begin_connection()` and precede the pushall,
-    /// which is the first id the new connection mints.
+    /// Runs `MqttView::install_mqtt`.
     async fn install_mqtt(&mut self, mqtt_client: MqttClient<MqttTls::Stream>) {
-        self.mqtt = Some(mqtt_client);
-        self.begin_connection();
-        self.reseed_sequence_counter();
-        self.publish_connect_pushall().await;
-    }
-
-    /// Marks an MQTT connection boundary, invalidating every cached value whose trustworthiness
-    /// is scoped to a single connection.
-    ///
-    /// Bumping one counter is deliberately preferred over resetting fields one by one: the
-    /// previous shape — `disconnect_mqtt()` clearing whatever its author remembered to clear —
-    /// is exactly how `self.core.mqtt.cache` came to survive a reconnect while `k_profile_primed` did not.
-    /// A new connection-scoped cache field opts in by stamping `connection_generation` when it
-    /// is written, and cannot be silently forgotten here.
-    pub(crate) fn begin_connection(&mut self) {
-        // Echoes addressed to the old session can no longer arrive; see
-        // `CommandOutcome::ConnectionLost`.
-        self.core.mqtt.commands.connection_ended();
-        self.core.mqtt.k_profile_primed = false;
-        self.core.mqtt.connection_generation = self.core.mqtt.connection_generation.wrapping_add(1);
-    }
-
-    /// Publishes a `pushall` immediately after a connection is established, refilling the
-    /// telemetry cache that [`begin_connection()`](Self::begin_connection) just invalidated.
-    ///
-    /// Firmware broadcasts carry only *changed* fields [REF-MQTT-TELEMETRY], so a value that
-    /// happens not to change across the reconnect may never be re-sent on its own — a full
-    /// state dump is the only thing that reliably repopulates the cache. Every reference client
-    /// does this from its own connect handler: BambuStudio (`GUI_App.cpp`,
-    /// `GUI_App::init_networking_callbacks`, `command_request_push_all(true)`,
-    /// with `request_now = true` to bypass its own `REQUEST_PUSH_MIN_TIME` anti-burst floor),
-    /// ha-bambulab (`pybambu/bambu_client.py`), and bambuddy
-    /// (`services/bambu_mqtt.py`). None of them gates it on cache age, and none
-    /// branches on model — don't route this through the quirks engine.
-    ///
-    /// Publishes through `publish_payload` rather than
-    /// [`request_pushall()`](PrinterClient::request_pushall), because the latter re-enters
-    /// `ensure_mqtt()`, which would make this an async recursion.
-    ///
-    /// **Deliberately non-fatal**, for the same reason as
-    /// [`prime_firmware_version()`](Self::prime_firmware_version): a printer that never
-    /// answers still has a usable session, and the accessors already report `None` rather
-    /// than a stale value.
-    async fn publish_connect_pushall(&mut self) {
-        let seq = self.next_sequence_id();
-        let request = crate::mqtt::PushAllRequest::new(seq);
-        let payload = match super::serialize(&request) {
-            Ok(payload) => payload,
-            Err(e) => {
-                log::debug!("connect-time pushall not sent ({e}); cache stays cold");
-                return;
-            }
-        };
-        let echo = crate::mqtt::client::echo_key(&payload);
-        if let Err(e) = self.publish_payload(&payload, echo).await {
-            log::debug!(
-                "connect-time pushall failed ({e:?}); connection-scoped telemetry stays None until the printer reports"
-            );
-        }
+        self.mqtt_view().install_mqtt(mqtt_client).await
     }
 
     /// Eagerly establishes the MQTT connection.
     ///
     /// Idempotent — returns `Ok(())` if already connected.
     pub async fn connect_mqtt(&mut self) -> Result<(), Error> {
-        self.ensure_mqtt().await?;
-        self.prime_firmware_version().await;
-        Ok(())
+        self.mqtt_view().connect().await
     }
 
-    /// Fetches and caches the printer's firmware version, ignoring failure.
-    ///
-    /// Several capabilities are gated on a minimum firmware release
-    /// ([`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support)
-    /// and anything added beside it), and the version is connection-establishment data the same
-    /// way the initial pushall is — bambuddy requests it from its own connect handler, next to
-    /// `_request_push_all()` (`bambu_mqtt.py`). Doing it here means a connected client
-    /// can answer capability questions without the caller knowing to ask for a version first.
-    ///
-    /// **Deliberately non-fatal.** A printer that never answers `get_version` still has a
-    /// perfectly usable MQTT session, and failing the connect over an optional capability lookup
-    /// would turn a missing nicety into an outage. The cached version simply stays `None`, which
-    /// quirks read as "not asked" and resolve from their model rules — see
-    /// [`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support)
-    /// for why that is the safe direction.
-    ///
-    /// Only the explicit connect paths call this. A caller relying on lazy connect — where
-    /// `ensure_mqtt()` runs inside some other command — never pays this round trip, and gets the
-    /// model-rule answer instead.
+    /// Runs `MqttView::prime_firmware_version`.
     pub(crate) async fn prime_firmware_version(&mut self) {
-        if self.firmware_this_connection().is_some() {
-            return;
-        }
-        if let Err(e) = self.get_version().await {
-            log::debug!(
-                "get_version during connect failed ({e:?}); firmware-gated capabilities will use model rules"
-            );
-        }
+        self.mqtt_view().prime_firmware_version().await
     }
 
     /// Returns whether the MQTT session is currently established.
@@ -417,13 +304,9 @@ where
         self.install_mqtt(mqtt).await;
     }
 
-    /// Takes the MQTT session out of its slot, if any, and closes its TLS session before it drops.
+    /// Runs `MqttView::close_mqtt_session`.
     async fn close_mqtt_session(&mut self) {
-        if let Some(mut mqtt) = self.mqtt.take()
-            && let Err(e) = self.mqtt_tls.close(mqtt.stream_mut()).await
-        {
-            log::debug!("MQTT TLS close failed: {e:?}");
-        }
+        self.mqtt_view().close_mqtt_session().await
     }
 
     /// Disconnects the MQTT session, if one exists, and clears it from the client.
@@ -446,8 +329,7 @@ where
     /// recovers a `new()`-built client. Reconnecting there requires
     /// [`.attach_mqtt()`](Self::attach_mqtt) with a fresh `MqttClient`.
     pub async fn disconnect_mqtt(&mut self) {
-        self.close_mqtt_session().await;
-        self.begin_connection();
+        self.mqtt_view().disconnect().await
     }
 
     /// Sets a [`TimerProvider`] for wall-clock command-response timeouts.
@@ -1173,5 +1055,162 @@ where
     pub fn with_camera_max_frame_size(mut self, bytes: usize) -> Self {
         self.core.config.camera_max_frame_size = Some(bytes);
         self
+    }
+}
+
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
+    /// Establishes the MQTT connection if not already connected.
+    ///
+    /// Short-circuits when `self.client` is `Some` and healthy. A poisoned session (a failed or
+    /// cancelled write, a malformed or oversized frame) can never recover, so it is
+    /// disconnected first and redialed. Otherwise runs `dial_mqtt` (dial, TLS, handshake) raced
+    /// against the connect timeout. On a [`from_mqtt()`](PrinterClient::from_mqtt)-built client
+    /// the redial fails with the `PreConnected` factory's dial error.
+    pub(crate) async fn ensure_mqtt(&mut self) -> Result<(), Error> {
+        match &*self.client {
+            Some(client) if client.is_poisoned() => self.disconnect().await,
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        let mqtt_client = race_against_connect_timeout(
+            self.timer,
+            self.config.connect_timeout,
+            dial_mqtt(
+                self.factory,
+                self.tls,
+                &self.config.identity,
+                self.config.mqtt_port,
+            ),
+        )
+        .await?;
+        self.install_mqtt(mqtt_client).await;
+        Ok(())
+    }
+
+    /// Installs a freshly dialled MQTT session and runs every per-connection step, in order.
+    ///
+    /// The one install path for a session this client dialled itself (`ensure_mqtt()` and
+    /// `connect_all()`), so a step added here cannot be missed by one of them — `connect_all()`
+    /// once installed the session by hand and skipped both `begin_connection()` and the
+    /// connect-time pushall. The reseed must follow `begin_connection()` and precede the pushall,
+    /// which is the first id the new connection mints.
+    pub(crate) async fn install_mqtt(&mut self, mqtt_client: MqttClient<MqttTls::Stream>) {
+        *self.client = Some(mqtt_client);
+        self.begin_connection();
+        self.reseed_sequence_counter();
+        self.publish_connect_pushall().await;
+    }
+
+    /// Marks an MQTT connection boundary, invalidating every cached value whose trustworthiness
+    /// is scoped to a single connection.
+    ///
+    /// Bumping one counter is deliberately preferred over resetting fields one by one: the
+    /// previous shape — `disconnect_mqtt()` clearing whatever its author remembered to clear —
+    /// is exactly how the telemetry cache came to survive a reconnect while `k_profile_primed` did not.
+    /// A new connection-scoped cache field opts in by stamping `connection_generation` when it
+    /// is written, and cannot be silently forgotten here.
+    pub(crate) fn begin_connection(&mut self) {
+        // Echoes addressed to the old session can no longer arrive; see
+        // `CommandOutcome::ConnectionLost`.
+        self.state.commands.connection_ended();
+        self.state.k_profile_primed = false;
+        self.state.connection_generation = self.state.connection_generation.wrapping_add(1);
+    }
+
+    /// Publishes a `pushall` immediately after a connection is established, refilling the
+    /// telemetry cache that [`begin_connection()`](Self::begin_connection) just invalidated.
+    ///
+    /// Firmware broadcasts carry only *changed* fields [REF-MQTT-TELEMETRY], so a value that
+    /// happens not to change across the reconnect may never be re-sent on its own — a full
+    /// state dump is the only thing that reliably repopulates the cache. Every reference client
+    /// does this from its own connect handler: BambuStudio (`GUI_App.cpp`,
+    /// `GUI_App::init_networking_callbacks`, `command_request_push_all(true)`,
+    /// with `request_now = true` to bypass its own `REQUEST_PUSH_MIN_TIME` anti-burst floor),
+    /// ha-bambulab (`pybambu/bambu_client.py`), and bambuddy
+    /// (`services/bambu_mqtt.py`). None of them gates it on cache age, and none
+    /// branches on model — don't route this through the quirks engine.
+    ///
+    /// Publishes through `publish_payload` rather than
+    /// [`request_pushall()`](PrinterClient::request_pushall), because the latter re-enters
+    /// `ensure_mqtt()`, which would make this an async recursion.
+    ///
+    /// **Deliberately non-fatal**, for the same reason as
+    /// [`prime_firmware_version()`](Self::prime_firmware_version): a printer that never
+    /// answers still has a usable session, and the accessors already report `None` rather
+    /// than a stale value.
+    async fn publish_connect_pushall(&mut self) {
+        let seq = self.next_sequence_id();
+        let request = crate::mqtt::PushAllRequest::new(seq);
+        let payload = match super::serialize(&request) {
+            Ok(payload) => payload,
+            Err(e) => {
+                log::debug!("connect-time pushall not sent ({e}); cache stays cold");
+                return;
+            }
+        };
+        let echo = crate::mqtt::client::echo_key(&payload);
+        if let Err(e) = self.publish_payload(&payload, echo).await {
+            log::debug!(
+                "connect-time pushall failed ({e:?}); connection-scoped telemetry stays None until the printer reports"
+            );
+        }
+    }
+
+    /// Same as [`PrinterClient::connect_mqtt`](super::PrinterClient::connect_mqtt).
+    pub async fn connect(&mut self) -> Result<(), Error> {
+        self.ensure_mqtt().await?;
+        self.prime_firmware_version().await;
+        Ok(())
+    }
+
+    /// Fetches and caches the printer's firmware version, ignoring failure.
+    ///
+    /// Several capabilities are gated on a minimum firmware release
+    /// ([`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support)
+    /// and anything added beside it), and the version is connection-establishment data the same
+    /// way the initial pushall is — bambuddy requests it from its own connect handler, next to
+    /// `_request_push_all()` (`bambu_mqtt.py`). Doing it here means a connected client
+    /// can answer capability questions without the caller knowing to ask for a version first.
+    ///
+    /// **Deliberately non-fatal.** A printer that never answers `get_version` still has a
+    /// perfectly usable MQTT session, and failing the connect over an optional capability lookup
+    /// would turn a missing nicety into an outage. The cached version simply stays `None`, which
+    /// quirks read as "not asked" and resolve from their model rules — see
+    /// [`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support)
+    /// for why that is the safe direction.
+    ///
+    /// Only the explicit connect paths call this. A caller relying on lazy connect — where
+    /// `ensure_mqtt()` runs inside some other command — never pays this round trip, and gets the
+    /// model-rule answer instead.
+    pub(crate) async fn prime_firmware_version(&mut self) {
+        if self.firmware_this_connection().is_some() {
+            return;
+        }
+        if let Err(e) = self.get_version().await {
+            log::debug!(
+                "get_version during connect failed ({e:?}); firmware-gated capabilities will use model rules"
+            );
+        }
+    }
+
+    /// Takes the MQTT session out of its slot, if any, and closes its TLS session before it drops.
+    pub(crate) async fn close_mqtt_session(&mut self) {
+        if let Some(mut mqtt) = self.client.take()
+            && let Err(e) = self.tls.close(mqtt.stream_mut()).await
+        {
+            log::debug!("MQTT TLS close failed: {e:?}");
+        }
+    }
+
+    /// Same as [`PrinterClient::disconnect_mqtt`](super::PrinterClient::disconnect_mqtt).
+    pub(crate) async fn disconnect(&mut self) {
+        self.close_mqtt_session().await;
+        self.begin_connection();
     }
 }

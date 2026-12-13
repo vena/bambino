@@ -59,6 +59,7 @@ use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::types::control::PrintStatus;
 use crate::types::telemetry::PrinterTelemetry;
 
+use super::MqttView;
 use super::PrinterClient;
 use super::files::{FileTime, PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE};
 
@@ -548,7 +549,15 @@ where
         self.disconnect_file_tunnel().await;
         Some(ranges)
     }
+}
 
+impl<MqttRawIO, MqttTls, MqttFactory, Timer> MqttView<'_, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider,
+{
     /// Classifies a start command's `url` for `job_file`.
     ///
     /// `ftp://<path>` is the card file `/<path>`. `file://<mount>/<path>` is the card file
@@ -597,11 +606,11 @@ where
             .url
             .as_deref()
             .map_or(StartLocation::Other, |url| self.classify_start_url(url));
-        self.core.mqtt.cache.last_job_start = Some(JobStart {
+        self.state.cache.last_job_start = Some(JobStart {
             file: String::from(last_segment(file)),
             location,
             plate,
-            generation: self.core.mqtt.connection_generation,
+            generation: self.state.connection_generation,
         });
     }
 
@@ -610,7 +619,7 @@ where
     /// A new `gcode_file` drops a `plate_idx` cached for the previous file, and the end of a
     /// job drops its recorded start, so neither can describe the next job.
     pub(super) fn update_job_cache(&mut self, print: &PrinterTelemetry) {
-        let cache = &mut self.core.mqtt.cache;
+        let cache = &mut self.state.cache;
         if let Some(file) = &print.gcode_file
             && cache.last_gcode_file.as_ref() != Some(file)
         {
