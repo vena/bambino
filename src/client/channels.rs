@@ -4,7 +4,7 @@ use core::marker::PhantomData;
 
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 
-use super::{FileTunnelView, MqttView, PrinterClient};
+use super::{FileTunnelView, FtpsView, MqttView, PrinterClient};
 
 /// One view per channel of a [`PrinterClient`], from [`PrinterClient::channels`].
 ///
@@ -17,6 +17,9 @@ pub struct Channels<
     MqttTls,
     MqttFactory,
     Timer,
+    FtpsRawIO,
+    FtpsTls,
+    FtpsFactory,
     CameraRawIO,
     CameraTls,
     CameraFactory,
@@ -25,6 +28,9 @@ pub struct Channels<
     MqttTls: TlsConnector<MqttRawIO>,
     MqttFactory: RawStreamFactory<MqttRawIO>,
     Timer: TimerProvider,
+    FtpsRawIO: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRawIO>,
+    FtpsFactory: RawStreamFactory<FtpsRawIO>,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
@@ -33,6 +39,8 @@ pub struct Channels<
     pub mqtt: MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>,
     /// The port-6000 file tunnel, on printers that serve it.
     pub file_tunnel: FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>,
+    /// The FTPS session to the SD card, on printers configured with it.
+    pub ftps: FtpsView<'a, FtpsRawIO, FtpsTls, FtpsFactory, Timer>,
 }
 
 impl<
@@ -76,7 +84,8 @@ where
     /// Every other method takes `&mut self`, so one channel's work waits for another's. The
     /// views borrow different parts of the client, so a consumer can drive them together on
     /// one task with `join` or `select!`: for example connect MQTT while the file tunnel
-    /// connects and reads the storage list. Each handshake is mostly waiting on the printer,
+    /// connects and reads the storage list, or read telemetry and keep a stop ready while an
+    /// FTPS transfer runs. Each handshake is mostly waiting on the printer,
     /// and the printers refuse TLS session resumption (`reference/01_network_discovery.md`),
     /// so overlapping them saves about one handshake. Both sessions are then open at once,
     /// which on an embedded target costs a TLS session's memory each.
@@ -98,10 +107,11 @@ where
     /// # Example
     ///
     /// A visit that reads the storage list while MQTT connects, then a loop that keeps a stop
-    /// one branch away while a download runs on the tunnel:
+    /// one branch away while a download runs on the tunnel (over FTPS, the download is
+    /// `ftps.ftps().await?.download_file_each(path, sink)` on `channels.ftps`):
     ///
     /// ```rust,ignore
-    /// let Channels { mut mqtt, mut file_tunnel } = printer.channels();
+    /// let Channels { mut mqtt, mut file_tunnel, .. } = printer.channels();
     /// let (connected, storages) = join(mqtt.connect(), file_tunnel.media_ability()).await;
     ///
     /// let download = file_tunnel.download(&file, |chunk| sink.write(chunk));
@@ -122,8 +132,19 @@ where
     /// ```
     pub fn channels(
         &mut self,
-    ) -> Channels<'_, MqttRawIO, MqttTls, MqttFactory, Timer, CameraRawIO, CameraTls, CameraFactory>
-    {
+    ) -> Channels<
+        '_,
+        MqttRawIO,
+        MqttTls,
+        MqttFactory,
+        Timer,
+        FtpsRawIO,
+        FtpsTls,
+        FtpsFactory,
+        CameraRawIO,
+        CameraTls,
+        CameraFactory,
+    > {
         let support = self.capabilities().file_tunnel_support();
         Channels {
             mqtt: MqttView {
@@ -142,6 +163,13 @@ where
                 connector: &self.camera_config,
                 timer: &self.timer,
                 support,
+                _raw_io: PhantomData,
+            },
+            ftps: FtpsView {
+                client: &mut self.ftps,
+                connector: &self.ftps_config,
+                config: &self.core.config,
+                timer: &self.timer,
                 _raw_io: PhantomData,
             },
         }

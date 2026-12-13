@@ -16,7 +16,7 @@ use crate::io::{
 use crate::mqtt::MqttClient;
 
 use super::PrinterClient;
-use super::{FileTunnelView, MqttView};
+use super::{FileTunnelView, FtpsView, MqttView};
 
 /// Races `fut` against `connect_timeout` on `timer`; `None` (or a timer with no real clock) runs it unbounded.
 ///
@@ -346,7 +346,7 @@ where
         CameraTls,
         CameraFactory,
     > {
-        self.core.ftps_clock_reading = None;
+        self.core.ftps.clock_reading = None;
         let mut client = PrinterClient {
             mqtt: self.mqtt,
             ftps: self.ftps,
@@ -476,39 +476,9 @@ where
         self
     }
 
-    /// Establishes the FTPS connection if not already connected.
-    ///
-    /// Short-circuits when `self.ftps` is already `Some`. Otherwise runs `dial_ftps` over the
-    /// borrowed `ftps_config`, raced against the connect timeout. Nothing is ever moved out of
-    /// `ftps_config`, so a failed attempt, including a connect timeout on a slow LAN, leaves it
-    /// intact and the next call retries. A poisoned session is disconnected first (through
-    /// `ftps_config`'s connector) and redialed.
+    /// Runs `FtpsView::ensure_ftps`.
     pub(super) async fn ensure_ftps(&mut self) -> Result<(), Error> {
-        match &self.ftps {
-            Some(client) if client.is_poisoned() => self.disconnect_ftps().await,
-            Some(_) => return Ok(()),
-            None => {}
-        }
-        let config = self.ftps_config.as_ref().ok_or_else(|| {
-            Error::NotConfigured(
-                "FTPS — call .with_ftps(), .attach_ftps() or .with_attached_ftps()".into(),
-            )
-        })?;
-        require_dialable(&self.core.config.identity, "ftps")?;
-        let session = race_against_connect_timeout(
-            &self.timer,
-            self.core.config.connect_timeout,
-            dial_ftps(
-                config,
-                &self.timer,
-                &self.core.config.identity,
-                self.core.config.ftps_port,
-                self.core.config.ftps_tls_version_check,
-            ),
-        )
-        .await?;
-        self.ftps = Some(session);
-        Ok(())
+        self.ftps_view().ensure_ftps().await
     }
 
     /// Eagerly establishes the FTPS connection.
@@ -1187,6 +1157,49 @@ where
         // Like the camera, nothing is moved out of `camera_config`: `disconnect()` closes
         // through the same connector, and a later call redials.
         *self.client = Some(client);
+        Ok(())
+    }
+}
+
+impl<FtpsRawIO, FtpsTls, FtpsFactory, Timer> FtpsView<'_, FtpsRawIO, FtpsTls, FtpsFactory, Timer>
+where
+    FtpsRawIO: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRawIO>,
+    FtpsFactory: RawStreamFactory<FtpsRawIO>,
+    Timer: TimerProvider,
+{
+    /// Establishes the FTPS connection if not already connected.
+    ///
+    /// Short-circuits when the slot holds a usable session. Otherwise runs `dial_ftps` over the
+    /// borrowed `ftps_config`, raced against the connect timeout. Nothing is ever moved out of
+    /// `ftps_config`, so a failed attempt, including a connect timeout on a slow LAN, leaves it
+    /// intact and the next call retries. A poisoned session is disconnected first (through
+    /// `ftps_config`'s connector) and redialed.
+    pub(crate) async fn ensure_ftps(&mut self) -> Result<(), Error> {
+        match &*self.client {
+            Some(client) if client.is_poisoned() => self.disconnect().await,
+            Some(_) => return Ok(()),
+            None => {}
+        }
+        let connector = self.connector.as_ref().ok_or_else(|| {
+            Error::NotConfigured(
+                "FTPS — call .with_ftps(), .attach_ftps() or .with_attached_ftps()".into(),
+            )
+        })?;
+        require_dialable(&self.config.identity, "ftps")?;
+        let session = race_against_connect_timeout(
+            self.timer,
+            self.config.connect_timeout,
+            dial_ftps(
+                connector,
+                self.timer,
+                &self.config.identity,
+                self.config.ftps_port,
+                self.config.ftps_tls_version_check,
+            ),
+        )
+        .await?;
+        *self.client = Some(session);
         Ok(())
     }
 }

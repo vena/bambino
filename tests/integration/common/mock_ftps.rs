@@ -1011,6 +1011,10 @@ pub enum Step {
     StorAbandoned(String),
     /// Answers `STOR path` with this reply (for example `553`), opening no transfer.
     StorRefused(String, String),
+    /// Tells the test the script got this far, reading and writing nothing.
+    Notify(tokio::sync::oneshot::Sender<()>),
+    /// Waits for the test's signal before the next step, reading and writing nothing.
+    WaitFor(tokio::sync::oneshot::Receiver<()>),
 }
 
 impl Step {
@@ -1037,6 +1041,8 @@ pub async fn run_script(
                     .await;
             }
             Step::List(path, lines) => ctl.serve_listing(&path, &lines).await,
+            Step::Notify(signal) => signal.send(()).expect("the test stopped listening"),
+            Step::WaitFor(signal) => signal.await.expect("the test dropped the signal"),
             Step::Retr(path, data) => {
                 ctl.serve_data(
                     &format!("RETR {path}\r\n"),

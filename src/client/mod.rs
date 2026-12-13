@@ -72,6 +72,7 @@ pub use job::{JobImages, JobPlate, PlateSource};
 pub use motion::HOMING_WAIT_TIMEOUT;
 pub use mqtt_view::MqttView;
 pub use print::PrintStarted;
+pub use storage::FtpsView;
 pub use thermal::PreheatHandles;
 #[doc(inline)]
 pub use types::{PrintProgress, TelemetryEvent};
@@ -200,13 +201,12 @@ pub const KEEPALIVE_TICK_SECS: u32 = 15;
 ///
 /// Grouped by who writes each field, so a borrow of one channel's state doesn't conflict with
 /// another's: `config` changes only through builders and setters, `mqtt` through the MQTT
-/// session, `tunnel` through the file tunnel.
+/// session, `tunnel` through the file tunnel, `ftps` through FTPS listings.
 pub(crate) struct ClientCore {
     pub(crate) config: ClientConfig,
     pub(crate) mqtt: MqttState,
     pub(crate) tunnel: TunnelState,
-    /// A printer-clock reading the caller supplied, which FTPS listings use instead of probing; see `set_printer_clock_reading`.
-    pub(crate) ftps_clock_reading: Option<files::PrinterClockReading>,
+    pub(crate) ftps: FtpsState,
 }
 
 /// The settings `ClientCore` holds, which change only through builders and setters.
@@ -294,6 +294,12 @@ pub(crate) struct TunnelState {
     pub(crate) file_tunnel_failed_generation: Option<u32>,
 }
 
+/// The state FTPS listings write.
+pub(crate) struct FtpsState {
+    /// A printer-clock reading the caller supplied, which FTPS listings use instead of probing; see `set_printer_clock_reading`.
+    pub(crate) clock_reading: Option<files::PrinterClockReading>,
+}
+
 impl ClientCore {
     fn new(identity: PrinterIdentity) -> Self {
         crate::quirks::warn_if_unknown_model(identity.model);
@@ -321,7 +327,9 @@ impl ClientCore {
             tunnel: TunnelState {
                 file_tunnel_failed_generation: None,
             },
-            ftps_clock_reading: None,
+            ftps: FtpsState {
+                clock_reading: None,
+            },
         }
     }
 }

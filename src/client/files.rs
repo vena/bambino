@@ -2073,19 +2073,19 @@ where
     /// reading is valid on. A reading that is later than this client's timer, so taken on
     /// another timer, is logged, cleared and not used.
     pub fn set_printer_clock_reading(&mut self, reading: Option<PrinterClockReading>) {
-        self.core.ftps_clock_reading = reading;
+        self.core.ftps.clock_reading = reading;
     }
 
     /// The reference clock an FTPS listing rebuilds missing years against, or `None` for none.
     async fn listing_reference(&mut self) -> Result<Option<CurrentDateTime>, Error> {
-        if let Some(reading) = self.core.ftps_clock_reading {
+        if let Some(reading) = self.core.ftps.clock_reading {
             if let Some(reference) = reading.now(self.ftps().await?.timer()) {
                 return Ok(Some(reference));
             }
             log::warn!(
                 "Supplied printer clock reading is later than this client's timer, so it was taken on another timer; clearing it"
             );
-            self.core.ftps_clock_reading = None;
+            self.core.ftps.clock_reading = None;
         }
         if !self.core.config.ftps_clock_probe {
             return Ok(host_clock());
