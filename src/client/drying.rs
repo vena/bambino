@@ -390,7 +390,7 @@ where
     /// asked for. Set them with [`material()`](Self::material) or explicitly.
     ///
     /// [`Error::ModelMismatch`] on a host where
-    /// [`supports_ams_remote_drying()`](PrinterClient::supports_ams_remote_drying) is `false` —
+    /// [`supports_ams_remote_drying()`](crate::client::Telemetry::supports_ams_remote_drying) is `false` —
     /// the printer's own `fun2` bit 5 where it reported one, else the model's rule: never on
     /// A1/A1 Mini, P1P/P1S or X1/X1C, and below the minimum firmware on
     /// H2D/H2D Pro/H2S/H2C/P2S/X2D. Such
@@ -470,7 +470,7 @@ where
             .or_else(|| material.map(|m| m.wire_name().to_string()))
             .unwrap_or_default();
 
-        if !self.client.supports_ams_remote_drying() {
+        if !self.client.telemetry().supports_ams_remote_drying() {
             return Err(Error::ModelMismatch(
                 "AMS drying is screen-only on this host printer — firmware acks this command but does not act on it".into(),
             ));
@@ -502,6 +502,7 @@ where
 
         let unit = self
             .client
+            .telemetry()
             .ams()
             .and_then(|ams| ams.unit(normalize_ams_unit_id(self.ams_id)));
         let unit_model = unit.and_then(AmsUnit::unit_model);

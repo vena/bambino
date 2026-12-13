@@ -317,7 +317,7 @@ printer.stop_drying(0).await?;                  // ams_id only—every other fie
 
 - **The printer can't dry remotely:** A1/A1 Mini, P1P/P1S and X1/X1C, and H2D/H2D Pro/H2S/H2C/P2S/X2D
   below their minimum firmware. That firmware acks the command and then silently discards it instead of
-  driving the AMS heater. `printer.supports_ams_remote_drying()` gives the same answer up front.
+  driving the AMS heater. `printer.telemetry().supports_ams_remote_drying()` gives the same answer up front.
 - **The unit has no heater:** an external spool, an AMS Lite on an A2L (id `6`/`16`), or a unit
   whose reported type can't dry (the original AMS, AMS Lite).
 
@@ -376,7 +376,7 @@ use bambino::client::FileKind;
 
 let mut printer = printer.with_file_tunnel(tls.clone(), TokioRawStreamFactory);
 
-if printer.capabilities().file_tunnel_support().is_supported() {
+if printer.telemetry().capabilities().file_tunnel_support().is_supported() {
     let mut tunnel = printer.file_tunnel().await?; // connects on first use
     let storages = tunnel.media_ability().await?;   // e.g. ["emmc", "udisk"]
     let files = tunnel.list_files(FileKind::Model, Some("emmc")).await?;

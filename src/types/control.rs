@@ -387,7 +387,7 @@ impl From<crate::types::XcamSensitivity> for XcamHaltSensitivity {
     }
 }
 
-/// One camera detector's last reported state, as [`PrinterClient::xcam_detector_state`](crate::client::PrinterClient::xcam_detector_state) answers it.
+/// One camera detector's last reported state, as [`Telemetry::xcam_detector_state`](crate::client::Telemetry::xcam_detector_state) answers it.
 ///
 /// Either field is `None` when no report has carried it yet, when the module's source never
 /// carries it on this printer's generation, or (for `sensitivity`) when the module takes none

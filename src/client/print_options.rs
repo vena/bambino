@@ -41,7 +41,7 @@ use serde::Deserialize;
 
 use super::MqttView;
 use super::hardware::require;
-use super::{CommandHandle, PrinterClient};
+use super::{CommandHandle, PrinterClient, Telemetry};
 
 impl<
     MqttRawIO,
@@ -81,7 +81,7 @@ where
 {
     /// Turns prompt notification sounds on or off.
     ///
-    /// Confirm with [`prompt_sound_enabled()`](Self::prompt_sound_enabled) after the settle
+    /// Confirm with [`prompt_sound_enabled()`](Telemetry::prompt_sound_enabled) after the settle
     /// window described in the module docs.
     ///
     /// # Errors
@@ -90,14 +90,17 @@ where
     /// [`Capabilities::prompt_sound_support`](super::Capabilities::prompt_sound_support) is
     /// `false`.
     pub async fn set_prompt_sound(&mut self, enable: bool) -> Result<CommandHandle, Error> {
-        refuse_unless(self.capabilities().prompt_sound_support(), "prompt sound")?;
+        refuse_unless(
+            self.telemetry().capabilities().prompt_sound_support(),
+            "prompt sound",
+        )?;
         self.dispatch(|seq| PromptSoundRequest::new(enable, seq))
             .await
     }
 
     /// Turns step-loss auto-recovery on or off.
     ///
-    /// Confirm with [`auto_recovery_enabled()`](Self::auto_recovery_enabled) after the settle
+    /// Confirm with [`auto_recovery_enabled()`](Telemetry::auto_recovery_enabled) after the settle
     /// window described in the module docs.
     ///
     /// # Errors
@@ -107,7 +110,7 @@ where
     /// `false`.
     pub async fn set_auto_recovery(&mut self, enable: bool) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().auto_recovery_support(),
+            self.telemetry().capabilities().auto_recovery_support(),
             "step-loss auto-recovery",
         )?;
         self.dispatch(|seq| AutoRecoveryRequest::new(enable, seq))
@@ -116,7 +119,7 @@ where
 
     /// Turns AMS Filament Backup (auto-refill from a matching spool) on or off.
     ///
-    /// Confirm with [`filament_backup_enabled()`](Self::filament_backup_enabled) after the
+    /// Confirm with [`filament_backup_enabled()`](Telemetry::filament_backup_enabled) after the
     /// settle window described in the module docs.
     ///
     /// # Errors
@@ -126,7 +129,7 @@ where
     /// is `false`.
     pub async fn set_filament_backup(&mut self, enable: bool) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().filament_backup_support(),
+            self.telemetry().capabilities().filament_backup_support(),
             "Filament Backup",
         )?;
         self.dispatch(|seq| FilamentBackupRequest::new(enable, seq))
@@ -137,7 +140,7 @@ where
     ///
     /// Refused until the printer has reported support, so poll telemetry after connecting
     /// first. Confirm with
-    /// [`filament_tangle_detect_enabled()`](Self::filament_tangle_detect_enabled) after the
+    /// [`filament_tangle_detect_enabled()`](Telemetry::filament_tangle_detect_enabled) after the
     /// settle window described in the module docs.
     ///
     /// # Errors
@@ -150,7 +153,9 @@ where
         enable: bool,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().filament_tangle_detect_support(),
+            self.telemetry()
+                .capabilities()
+                .filament_tangle_detect_support(),
             "filament tangle detection",
         )?;
         self.dispatch(|seq| FilamentTangleDetectRequest::new(enable, seq))
@@ -160,7 +165,7 @@ where
     /// Turns nozzle blob detection (the original, on/off form) on or off.
     ///
     /// Refused until the printer has reported support, so poll telemetry after connecting
-    /// first. Confirm with [`nozzle_blob_detect_enabled()`](Self::nozzle_blob_detect_enabled)
+    /// first. Confirm with [`nozzle_blob_detect_enabled()`](Telemetry::nozzle_blob_detect_enabled)
     /// after the settle window described in the module docs.
     ///
     /// # Errors
@@ -170,7 +175,7 @@ where
     /// is `false`.
     pub async fn set_nozzle_blob_detect(&mut self, enable: bool) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().nozzle_blob_detect_support(),
+            self.telemetry().capabilities().nozzle_blob_detect_support(),
             "nozzle blob detection",
         )?;
         self.dispatch(|seq| NozzleBlobDetectRequest::new(enable, seq))
@@ -181,7 +186,7 @@ where
     ///
     /// Refused until the printer has reported support, so poll telemetry after connecting
     /// first. Confirm with
-    /// [`smart_nozzle_blob_detect_mode()`](Self::smart_nozzle_blob_detect_mode) after the
+    /// [`smart_nozzle_blob_detect_mode()`](Telemetry::smart_nozzle_blob_detect_mode) after the
     /// settle window described in the module docs.
     ///
     /// # Errors
@@ -194,7 +199,9 @@ where
         mode: NozzleBlobDetectMode,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().smart_nozzle_blob_detect_support(),
+            self.telemetry()
+                .capabilities()
+                .smart_nozzle_blob_detect_support(),
             "smart nozzle blob detection",
         )?;
         self.dispatch(|seq| SmartNozzleBlobDetectRequest::new(mode, seq))
@@ -206,7 +213,7 @@ where
     /// The detector BambuStudio shows in AMS settings on A1/A1 Mini and in print options
     /// elsewhere; not the camera's AI air-printing detector. Refused until the printer has
     /// reported support, so poll telemetry after connecting first. Confirm with
-    /// [`air_print_detect_enabled()`](Self::air_print_detect_enabled) after the settle window
+    /// [`air_print_detect_enabled()`](Telemetry::air_print_detect_enabled) after the settle window
     /// described in the module docs.
     ///
     /// # Errors
@@ -216,7 +223,7 @@ where
     /// is `false`.
     pub async fn set_air_print_detect(&mut self, enable: bool) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().air_print_detect_support(),
+            self.telemetry().capabilities().air_print_detect_support(),
             "air-printing detection",
         )?;
         self.dispatch(|seq| AirPrintDetectRequest::new(enable, seq))
@@ -230,7 +237,7 @@ where
     /// [`set_air_print_detect()`](Self::set_air_print_detect). Single source (BambuStudio); no
     /// capture shows `fun2` bit 32 set. Refused until the printer has reported support, so poll
     /// telemetry after connecting first. Confirm with
-    /// [`non_visual_air_print_detect_enabled()`](Self::non_visual_air_print_detect_enabled) after
+    /// [`non_visual_air_print_detect_enabled()`](Telemetry::non_visual_air_print_detect_enabled) after
     /// the settle window described in the module docs.
     ///
     /// # Errors
@@ -243,7 +250,9 @@ where
         enable: bool,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().non_visual_air_print_detect_support(),
+            self.telemetry()
+                .capabilities()
+                .non_visual_air_print_detect_support(),
             "non-visual air-printing detection",
         )?;
         self.dispatch(|seq| NonVisualAirPrintDetectRequest::new(enable, seq))
@@ -256,7 +265,7 @@ where
     /// [`disable_air_purification()`](Self::disable_air_purification), which answers an error
     /// dialog by stopping purification once, now. Refused until the printer has reported
     /// support, so poll telemetry after connecting first. Confirm with
-    /// [`air_purification_mode()`](Self::air_purification_mode) after the settle window
+    /// [`air_purification_mode()`](Telemetry::air_purification_mode) after the settle window
     /// described in the module docs.
     ///
     /// # Errors
@@ -269,7 +278,7 @@ where
         mode: AirPurificationMode,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().air_purification_support(),
+            self.telemetry().capabilities().air_purification_support(),
             "end-of-print air purification",
         )?;
         self.dispatch(|seq| AirPurificationRequest::new(mode, seq))
@@ -278,7 +287,7 @@ where
 
     /// Sets what the printer does when its door opens mid-print.
     ///
-    /// Confirm with [`door_open_check()`](Self::door_open_check) after the settle window
+    /// Confirm with [`door_open_check()`](Telemetry::door_open_check) after the settle window
     /// described in the module docs.
     ///
     /// [`DoorOpenCheck::SlowDown`] is stricter: BambuStudio never sends it to a firmware not
@@ -297,11 +306,14 @@ where
         mode: DoorOpenCheck,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().door_open_check_support(),
+            self.telemetry().capabilities().door_open_check_support(),
             "door-open check",
         )?;
         if mode == DoorOpenCheck::SlowDown {
-            let support = self.capabilities().door_open_check_slow_down_support();
+            let support = self
+                .telemetry()
+                .capabilities()
+                .door_open_check_slow_down_support();
             if support != Support::Reported(true) {
                 return Err(Error::ModelMismatch(
                     format!("door-open slow-down not reported by this printer ({support:?})")
@@ -315,7 +327,7 @@ where
 
     /// Turns idle heating protection on or off.
     ///
-    /// Probably has no effect while [`idle_heating_protection()`](Self::idle_heating_protection)
+    /// Probably has no effect while [`idle_heating_protection()`](Telemetry::idle_heating_protection)
     /// reads [`IdleHeatingProtection::Unavailable`]. Refused until the printer has reported
     /// support, so poll telemetry after connecting first.
     ///
@@ -329,7 +341,9 @@ where
         enable: bool,
     ) -> Result<CommandHandle, Error> {
         refuse_unless(
-            self.capabilities().idle_heating_protection_support(),
+            self.telemetry()
+                .capabilities()
+                .idle_heating_protection_support(),
             "idle heating protection",
         )?;
         self.dispatch(|seq| IdleHeatingProtectionRequest::new(enable, seq))
@@ -338,7 +352,7 @@ where
 
     /// Sets whether files sent from Bambu Studio, Bambu Handy and MakerWorld are kept on external storage.
     ///
-    /// Confirm with [`store_sent_files_enabled()`](Self::store_sent_files_enabled) after the
+    /// Confirm with [`store_sent_files_enabled()`](Telemetry::store_sent_files_enabled) after the
     /// settle window described in the module docs.
     ///
     /// # Errors
@@ -356,7 +370,7 @@ where
 
     /// Turns one camera detector on or off, optionally setting how eagerly it halts the print.
     ///
-    /// Read the result back through [`xcam_detector_state()`](Self::xcam_detector_state), after
+    /// Read the result back through [`xcam_detector_state()`](Telemetry::xcam_detector_state), after
     /// the settle window described in the module docs. `xcam` arrives only in full status reports.
     /// bambuddy notes the firmware links spaghetti and pile-up sensitivity, so setting one may
     /// change both; that is unconfirmed.
@@ -380,21 +394,22 @@ where
             ));
         }
         refuse_unless(
-            self.capabilities().xcam_module_support(module),
+            self.telemetry().capabilities().xcam_module_support(module),
             module.as_wire(),
         )?;
         self.dispatch(|seq| XcamControlRequest::new(module, enable, sensitivity, seq))
             .await
     }
+}
 
+impl<'a> Telemetry<'a> {
     /// Whether prompt sounds are on, as last reported (`print.cfg` bit 22, else `home_flag` bit 17).
     ///
     /// `None` before any telemetry carrying the setting. See the module docs for the settle
     /// window after a change.
     #[must_use]
     pub fn prompt_sound_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .prompt_sound
@@ -404,8 +419,7 @@ where
     /// Whether step-loss auto-recovery is on, as last reported (`print.cfg` bit 16, else `home_flag` bit 4).
     #[must_use]
     pub fn auto_recovery_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .auto_recovery
@@ -415,8 +429,7 @@ where
     /// Whether AMS Filament Backup is on, as last reported (`print.cfg` bit 18, else `home_flag` bit 10).
     #[must_use]
     pub fn filament_backup_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .filament_backup
@@ -426,8 +439,7 @@ where
     /// Whether filament tangle detection is on, as last reported (`print.cfg` bit 23, else `home_flag` bit 20).
     #[must_use]
     pub fn filament_tangle_detect_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .filament_tangle_detect
@@ -437,8 +449,7 @@ where
     /// Whether on/off nozzle blob detection is on, as last reported (`print.cfg` bit 24, else `home_flag` bit 24).
     #[must_use]
     pub fn nozzle_blob_detect_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .nozzle_blob_detect
@@ -448,8 +459,7 @@ where
     /// Whether non-visual air-printing detection is on, as last reported (`home_flag` bit 28).
     #[must_use]
     pub fn air_print_detect_enabled(&self) -> Option<bool> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .air_print_detect
@@ -471,8 +481,7 @@ where
     /// code `3`.
     #[must_use]
     pub fn smart_nozzle_blob_detect_mode(&self) -> Option<NozzleBlobDetectMode> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .smart_nozzle_blob_detect
@@ -487,8 +496,7 @@ where
     /// code `3`.
     #[must_use]
     pub fn air_purification_mode(&self) -> Option<AirPurificationMode> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .reply_settings
             .air_purification
@@ -515,17 +523,11 @@ where
     /// Whether first-layer inspection is on, as last reported (`print.cfg` bit 12, else `xcam.first_layer_inspector`).
     #[must_use]
     pub fn first_layer_inspection_enabled(&self) -> Option<bool> {
-        self.setting(bits::FIRST_LAYER_INSPECT).or_else(|| {
-            self.core
-                .mqtt
-                .cache
-                .last_xcam
-                .as_ref()?
-                .first_layer_inspector
-        })
+        self.setting(bits::FIRST_LAYER_INSPECT)
+            .or_else(|| self.state.cache.last_xcam.as_ref()?.first_layer_inspector)
     }
 
-    /// One camera detector's last reported state: the read-side counterpart of [`set_xcam_detector`](Self::set_xcam_detector).
+    /// One camera detector's last reported state: the read-side counterpart of [`set_xcam_detector`](PrinterClient::set_xcam_detector).
     ///
     /// Routes each module to the field that reports it on this printer's generation, following
     /// BambuStudio's `DevPrintOptionsParser::ParseDetectionV1_0`:
@@ -547,7 +549,7 @@ where
     /// [`Capabilities::xcam_module_support`](super::Capabilities::xcam_module_support) for that.
     #[must_use]
     pub fn xcam_detector_state(&self, module: XcamModule) -> XcamDetectorState {
-        let xcam = self.core.mqtt.cache.last_xcam.as_ref();
+        let xcam = self.state.cache.last_xcam.as_ref();
         let switch = |enabled| XcamDetectorState {
             enabled,
             sensitivity: None,
@@ -591,21 +593,21 @@ where
     /// `TelemetryCache::last_settings_home_flag`). It is read
     /// from any connection, not just the current one: a setting persists across a reconnect, and
     /// the connect-time pushall refreshes it.
-    fn setting(&self, setting: SettingBits) -> Option<bool> {
+    pub(super) fn setting(&self, setting: SettingBits) -> Option<bool> {
         setting.read(
-            self.core.mqtt.cache.last_cfg.as_deref(),
-            self.core.mqtt.cache.last_settings_home_flag,
+            self.state.cache.last_cfg.as_deref(),
+            self.state.cache.last_settings_home_flag,
         )
     }
 
     /// Reads a two-bit mode field from the cached `cfg`.
-    fn cfg_field(&self, low: u32) -> Option<u32> {
-        bits::hex_field(self.core.mqtt.cache.last_cfg.as_deref()?, low, 2)
+    pub(super) fn cfg_field(&self, low: u32) -> Option<u32> {
+        bits::hex_field(self.state.cache.last_cfg.as_deref()?, low, 2)
     }
 
     /// AI monitoring's state, in the source order [`xcam_detector_state`](Self::xcam_detector_state) documents.
-    fn ai_monitoring_state(&self) -> XcamDetectorState {
-        if self.core.mqtt.cache.last_cfg.is_some() {
+    pub(super) fn ai_monitoring_state(&self) -> XcamDetectorState {
+        if self.state.cache.last_cfg.is_some() {
             return XcamDetectorState {
                 enabled: self.setting(bits::AI_MONITORING),
                 sensitivity: self
@@ -613,7 +615,7 @@ where
                     .and_then(XcamHaltSensitivity::from_ai_monitoring_code),
             };
         }
-        let Some(xcam) = self.core.mqtt.cache.last_xcam.as_ref() else {
+        let Some(xcam) = self.state.cache.last_xcam.as_ref() else {
             return XcamDetectorState::default();
         };
         let enabled = if xcam.cfg.is_some() {
@@ -728,7 +730,7 @@ where
         let Ok(PrintOptionReply { print: fields }) = serde_json::from_slice(payload) else {
             return;
         };
-        let caps = self.capabilities();
+        let caps = self.telemetry().capabilities();
         let auto_recovery = fields
             .auto_recovery
             .or_else(|| Some((fields.option? >> PRINT_OP_AUTO_RECOVERY) & 1 != 0));

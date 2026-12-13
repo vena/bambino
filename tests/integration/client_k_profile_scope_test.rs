@@ -54,7 +54,7 @@ async fn test_single_nozzle_legacy_field_matches_legacy_nozzle() {
     assert_eq!(scope.filament_id, "GFA01");
     assert_eq!(
         Some(scope.nozzle_diameter.as_str()),
-        client.legacy_nozzle().0
+        client.telemetry().legacy_nozzle().0
     );
     assert_eq!(scope.extruder_id, None);
 
@@ -69,7 +69,7 @@ async fn test_single_nozzle_with_per_nozzle_entries_only() {
     let ams = format!(r#","ams":{{"ams":[{{"id":"0","tray":[{TRAY}]}}]}}"#);
     let device = r#","device":{"nozzle":{"info":[{"id":0,"diameter":0.6,"type":"HS00"}]}}"#;
     let (client, _broker) = scoped_client!(PrinterModel::P1S, frame(&ams, device));
-    assert_eq!(client.legacy_nozzle().0, None);
+    assert_eq!(client.telemetry().legacy_nozzle().0, None);
     let scope = client.k_profile_scope(0, 1).expect("scope");
     assert_eq!(scope.nozzle_diameter, "0.6");
 }

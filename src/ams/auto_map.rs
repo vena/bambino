@@ -215,7 +215,7 @@ pub enum MappingNozzles<'a> {
     /// Two extruders: filaments are split by `filament_maps` and units by their extruder binding.
     Dual {
         /// Whether a Filament Track Switch is installed, from `print.aux` bit 29
-        /// ([`PrinterClient::filament_switch_installed`](crate::client::PrinterClient::filament_switch_installed)).
+        /// ([`Telemetry::filament_switch_installed`](crate::client::Telemetry::filament_switch_installed)).
         ///
         /// It decides what a unit reporting extruder `0xE` reaches. With a switch, a unit
         /// bound to an inlet reaches both extruders. Without one, `0xE` means an uninitialized
@@ -272,8 +272,8 @@ impl<'a> MappingNozzles<'a> {
 
 /// Derives an `ams_mapping2` for `filaments` from the AMS telemetry in `ams` and the external spools in `external_spools`.
 ///
-/// `ams` is [`PrinterClient::ams`](crate::client::PrinterClient::ams) and `external_spools` is
-/// [`vir_slot`](crate::client::PrinterClient::vir_slot) (empty on a single-nozzle printer, which
+/// `ams` is [`Telemetry::ams`](crate::client::Telemetry::ams) and `external_spools` is
+/// [`vir_slot`](crate::client::Telemetry::vir_slot) (empty on a single-nozzle printer, which
 /// never maps to its external spool). `nozzles` is the printer's arrangement, from
 /// [`MappingNozzles::for_model`]. `None` for `ams`, or no loaded tray, leaves every filament
 /// unmatched; it is not an error.

@@ -1344,7 +1344,9 @@ fn refuse_if_busy(status: Option<PrintStatus>) -> Result<(), CliError> {
 /// Polls telemetry until the cache holds AMS data (and a print state, if `need_state`) or `RESPONSE_TIMEOUT_SECS` pass; returns whether AMS data arrived.
 async fn wait_for_ams(printer: &mut FtpsPrinter, need_state: bool) -> Result<bool, CliError> {
     let deadline = Instant::now() + Duration::from_secs(RESPONSE_TIMEOUT_SECS);
-    while printer.ams().is_none() || (need_state && printer.print_status().is_none()) {
+    while printer.telemetry().ams().is_none()
+        || (need_state && printer.telemetry().print_status().is_none())
+    {
         let remaining = deadline.saturating_duration_since(Instant::now());
         match ::tokio::time::timeout(remaining, printer.poll_telemetry()).await {
             Ok(event) => {
@@ -1353,7 +1355,7 @@ async fn wait_for_ams(printer: &mut FtpsPrinter, need_state: bool) -> Result<boo
             Err(_) => break,
         }
     }
-    Ok(printer.ams().is_some())
+    Ok(printer.telemetry().ams().is_some())
 }
 
 /// Parses `--bed-type`: one of the wire strings [`BedType::as_wire`] returns.
@@ -1448,7 +1450,7 @@ async fn run_map(
              spool: pass --external-spool.",
         )));
     }
-    refuse_if_busy(printer.print_status())?;
+    refuse_if_busy(printer.telemetry().print_status())?;
 
     let file_name = path
         .file_name()

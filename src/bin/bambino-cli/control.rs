@@ -304,7 +304,7 @@ async fn resolve_dry_unit(client: &mut Printer, ams_id: u8) -> AmsUnitModel {
             c.ams_unit_model(ams_id).is_some()
         })
         .await;
-    if let (Ok(true), Some(model)) = (found, client.ams_unit_model(ams_id)) {
+    if let (Ok(true), Some(model)) = (found, client.telemetry().ams_unit_model(ams_id)) {
         return model;
     }
     eprintln!(

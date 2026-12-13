@@ -10,7 +10,7 @@ use crate::quirks::{
 };
 use crate::types::telemetry::bits;
 
-use super::{CommandHandle, PrinterClient, WaitBudget};
+use super::{CommandHandle, PrinterClient, Telemetry, WaitBudget};
 
 /// How long [`PrinterClient::wait_for_homing`] waits for a homing cycle to complete.
 ///
@@ -53,42 +53,6 @@ where
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
 {
-    /// Returns the cached `home_flag` only if it was observed on the current MQTT connection.
-    ///
-    /// A disconnect may itself be caused by the same event that lost homing — a power cut, a
-    /// physical intervention — so a flag observed before the boundary says nothing about the
-    /// machine on the other side of it. Firmware broadcasts carry only *changed* fields
-    /// [REF-MQTT-TELEMETRY], so an unchanged `home_flag` may never be re-sent after a
-    /// reconnect and the stale value would otherwise persist indefinitely rather than
-    /// self-correcting on the next report.
-    fn home_flag_this_connection(&self) -> Option<u32> {
-        if self.core.mqtt.cache.last_home_flag_generation? != self.core.mqtt.connection_generation {
-            return None;
-        }
-        self.core.mqtt.cache.last_home_flag
-    }
-
-    /// Returns whether `axis` was homed as of the last-observed `home_flag` telemetry.
-    ///
-    /// `None` means no telemetry carrying `home_flag` has been observed **on the current MQTT
-    /// connection** (via [`poll_telemetry()`](Self::poll_telemetry)) — not "unhomed". A
-    /// disconnect/reconnect resets this to `None` until the printer reports again; the two
-    /// cases are deliberately not distinguished, since a caller must handle `None` either way.
-    /// Advisory only: the firmware does not reject motion on unhomed axes [REF-MOTO-HOME].
-    pub fn is_axis_homed(&self, axis: Axis) -> Option<bool> {
-        self.home_flag_this_connection()
-            .map(|flag| bits::is_axis_homed(flag, axis))
-    }
-
-    /// Returns whether X, Y, and Z were all homed as of the last-observed `home_flag` telemetry.
-    ///
-    /// `None` means no telemetry carrying `home_flag` has been observed on the current MQTT
-    /// connection — see [`is_axis_homed()`](Self::is_axis_homed).
-    pub fn is_all_axes_homed(&self) -> Option<bool> {
-        self.home_flag_this_connection()
-            .map(bits::is_all_axes_homed)
-    }
-
     /// Sends a G-code command with model-aware safety validation.
     ///
     /// Rejects, without sending anything, G-code that is unsafe on the active model: partial-axis
@@ -112,7 +76,7 @@ where
     /// // printer.send_gcode("M140 S100").await?;  // -> Err(ModelMismatch)
     /// ```
     pub async fn send_gcode(&mut self, gcode_line: &str) -> Result<CommandHandle, Error> {
-        let mains_220v = self.is_220v_power();
+        let mains_220v = self.telemetry().is_220v_power();
         self.quirks().validate_gcode(gcode_line, mains_220v)?;
         self.send_gcode_raw(gcode_line).await
     }
@@ -183,7 +147,7 @@ where
         distance: f32,
         feedrate: Option<u32>,
     ) -> Result<Option<CommandHandle>, Error> {
-        if self.is_axis_homed(axis) == Some(false) {
+        if self.telemetry().is_axis_homed(axis) == Some(false) {
             log::warn!(
                 "{} axis is not homed (last-known state) — move_relative proceeding anyway",
                 axis
@@ -230,7 +194,7 @@ where
     /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
     /// fields, whose per-nozzle routing is not reliable enough to gate on.
     fn extruding_nozzle_temperature(&self) -> Option<u16> {
-        let temps = self.nozzle_temperatures();
+        let temps = self.telemetry().nozzle_temperatures();
         let device = self.core.mqtt.cache.last_device.as_ref();
         let extruder = device.and_then(|d| d.extruder.as_ref());
         let has_extruder_info = extruder
@@ -343,7 +307,7 @@ where
                 "no nozzle temperature seen yet — extrude proceeding without the {MIN_EXTRUDE_NOZZLE_TEMP} °C check"
             ),
         }
-        if self.is_all_axes_homed() == Some(false) {
+        if self.telemetry().is_all_axes_homed() == Some(false) {
             log::warn!("not all axes are homed (last-known state) — extrude proceeding anyway");
         }
         if self.core.mqtt.cache.last_np_payload == Some(true) {
@@ -432,7 +396,7 @@ where
         loop {
             self.poll_telemetry().await?;
 
-            if let Some(all_homed) = self.is_all_axes_homed() {
+            if let Some(all_homed) = self.telemetry().is_all_axes_homed() {
                 if all_homed && saw_not_all_homed {
                     return Ok(());
                 }
@@ -443,5 +407,43 @@ where
 
             wait.after_message(&self.timer)?;
         }
+    }
+}
+
+impl<'a> Telemetry<'a> {
+    /// Returns the cached `home_flag` only if it was observed on the current MQTT connection.
+    ///
+    /// A disconnect may itself be caused by the same event that lost homing — a power cut, a
+    /// physical intervention — so a flag observed before the boundary says nothing about the
+    /// machine on the other side of it. Firmware broadcasts carry only *changed* fields
+    /// [REF-MQTT-TELEMETRY], so an unchanged `home_flag` may never be re-sent after a
+    /// reconnect and the stale value would otherwise persist indefinitely rather than
+    /// self-correcting on the next report.
+    pub(super) fn home_flag_this_connection(&self) -> Option<u32> {
+        if self.state.cache.last_home_flag_generation? != self.state.connection_generation {
+            return None;
+        }
+        self.state.cache.last_home_flag
+    }
+
+    /// Returns whether `axis` was homed as of the last-observed `home_flag` telemetry.
+    ///
+    /// `None` means no telemetry carrying `home_flag` has been observed **on the current MQTT
+    /// connection** (via [`poll_telemetry()`](PrinterClient::poll_telemetry)) — not "unhomed". A
+    /// disconnect/reconnect resets this to `None` until the printer reports again; the two
+    /// cases are deliberately not distinguished, since a caller must handle `None` either way.
+    /// Advisory only: the firmware does not reject motion on unhomed axes [REF-MOTO-HOME].
+    pub fn is_axis_homed(&self, axis: Axis) -> Option<bool> {
+        self.home_flag_this_connection()
+            .map(|flag| bits::is_axis_homed(flag, axis))
+    }
+
+    /// Returns whether X, Y, and Z were all homed as of the last-observed `home_flag` telemetry.
+    ///
+    /// `None` means no telemetry carrying `home_flag` has been observed on the current MQTT
+    /// connection — see [`is_axis_homed()`](Self::is_axis_homed).
+    pub fn is_all_axes_homed(&self) -> Option<bool> {
+        self.home_flag_this_connection()
+            .map(bits::is_all_axes_homed)
     }
 }

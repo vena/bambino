@@ -319,26 +319,42 @@ async fn test_refill_info_is_cached_and_replaced() {
             }
         })
         .await;
-    assert!(client.refill_info().is_none());
+    assert!(client.telemetry().refill_info().is_none());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.refill_info().expect("cached").groups.len(), 2);
+    assert_eq!(
+        client
+            .telemetry()
+            .refill_info()
+            .expect("cached")
+            .groups
+            .len(),
+        2
+    );
 
     // A push without the key leaves the cache alone.
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.refill_info().expect("cached").groups.len(), 2);
+    assert_eq!(
+        client
+            .telemetry()
+            .refill_info()
+            .expect("cached")
+            .groups
+            .len(),
+        2
+    );
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    let info = client.refill_info().expect("cached");
+    let info = client.telemetry().refill_info().expect("cached");
     assert_eq!(info.groups.len(), 1);
     assert_eq!(info.groups[0].tag.as_deref(), Some("c"));
     assert_eq!(info.groups[0].head(), Some(RefillSlot::new(2, 0)));

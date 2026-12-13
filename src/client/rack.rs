@@ -202,6 +202,7 @@ where
         self.check_rack_motion()?;
         self.check_rack_position(RackPosition::Dock(dock))?;
         let is_hotend = self
+            .telemetry()
             .device()
             .and_then(|device| {
                 let nozzles = device.nozzle.as_ref()?;
@@ -245,7 +246,7 @@ where
     pub async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error> {
         self.check_rack_present()?;
         self.check_not_printing()?;
-        let device = self.device();
+        let device = self.telemetry().device();
         let status = self.rack_status();
         if status != RackStatus::Idle {
             return Err(Error::InvalidState(
@@ -317,7 +318,7 @@ where
     ///
     /// Stricter than BambuStudio, which treats an unobserved state as not printing.
     fn check_not_printing(&self) -> Result<(), Error> {
-        match self.print_status() {
+        match self.telemetry().print_status() {
             Some(PrintStatus::Unknown) | None => Err(Error::InvalidState(
                 "no print state has been observed, so an idle printer can't be confirmed; \
                  poll telemetry (or request_pushall) first"
@@ -356,7 +357,8 @@ where
 
     /// The cached rack status; [`RackStatus::Unknown`] when no `device.holder` was reported.
     fn rack_status(&self) -> RackStatus {
-        self.device()
+        self.telemetry()
+            .device()
             .and_then(|device| device.holder.as_deref())
             .map_or(RackStatus::Unknown, |holder| holder.status())
     }
@@ -364,7 +366,10 @@ where
     /// The guards of a `nozzle_holder_ctrl` move, and that the rack kind matches `direct`.
     fn check_rack_holder_move(&self, direct: bool) -> Result<(), Error> {
         self.check_rack_motion()?;
-        let holder = self.device().and_then(|device| device.holder.as_deref());
+        let holder = self
+            .telemetry()
+            .device()
+            .and_then(|device| device.holder.as_deref());
         let Some(holder) = holder.filter(|holder| holder.rack_type().is_some()) else {
             return Err(Error::InvalidState(
                 "the rack type has not been reported, so the meaning of a holder move is unknown"
@@ -382,6 +387,7 @@ where
             ));
         }
         let reading = self
+            .telemetry()
             .device()
             .and_then(|device| device.nozzle.as_ref())
             .and_then(|nozzles| nozzles.rack_reading_count())

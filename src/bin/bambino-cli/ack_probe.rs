@@ -708,7 +708,7 @@ async fn refuse_if_busy(client: &mut Printer) -> Result<(), CliError> {
         refreshed?;
     }
 
-    match client.print_status() {
+    match client.telemetry().print_status() {
         Some(status) if status.is_busy() => Err(CliError::Other(format!(
             "printer is busy (gcode_state={status:?}) — ack-probe refuses to run during a \
                  print; skip_objects and project_file are destructive in that state"

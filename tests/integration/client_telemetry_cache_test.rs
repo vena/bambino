@@ -45,19 +45,25 @@ async fn test_print_status_cache_from_telemetry() {
         .await;
 
     // No telemetry observed yet — cache must read as unknown-state, not a stale guess.
-    assert_eq!(client.print_status(), None);
+    assert_eq!(client.telemetry().print_status(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse gcode_state report");
-    assert_eq!(client.print_status(), Some(PrintStatus::Running));
+    assert_eq!(
+        client.telemetry().print_status(),
+        Some(PrintStatus::Running)
+    );
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse second report");
-    assert_eq!(client.print_status(), Some(PrintStatus::Unknown));
+    assert_eq!(
+        client.telemetry().print_status(),
+        Some(PrintStatus::Unknown)
+    );
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -79,7 +85,7 @@ async fn test_door_open_none_on_sensorless_model() {
         })
         .await;
 
-    assert_eq!(client.is_door_open(), None);
+    assert_eq!(client.telemetry().is_door_open(), None);
 
     client
         .poll_telemetry()
@@ -87,7 +93,7 @@ async fn test_door_open_none_on_sensorless_model() {
         .expect("poll_telemetry should parse home_flag report");
 
     // Sensorless model must stay None regardless of the observed register.
-    assert_eq!(client.is_door_open(), None);
+    assert_eq!(client.telemetry().is_door_open(), None);
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -116,19 +122,19 @@ async fn test_door_open_cache_from_telemetry_on_sensor_equipped_model() {
     .await;
 
     // No telemetry observed yet — cache must read as unknown, not "closed".
-    assert_eq!(client.is_door_open(), None);
+    assert_eq!(client.telemetry().is_door_open(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first home_flag report");
-    assert_eq!(client.is_door_open(), Some(true));
+    assert_eq!(client.telemetry().is_door_open(), Some(true));
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse second home_flag report");
-    assert_eq!(client.is_door_open(), Some(false));
+    assert_eq!(client.telemetry().is_door_open(), Some(false));
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -165,14 +171,14 @@ async fn test_door_open_cache_survives_message_omitting_home_flag() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first home_flag report");
-    assert_eq!(client.is_door_open(), Some(true));
+    assert_eq!(client.telemetry().is_door_open(), Some(true));
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse second, home_flag-omitting report");
     assert_eq!(
-        client.is_door_open(),
+        client.telemetry().is_door_open(),
         Some(true),
         "a message omitting home_flag must not reset the cached door-open state"
     );
@@ -200,14 +206,14 @@ async fn test_active_fault_cache_from_telemetry() {
         .await;
 
     // No telemetry observed yet.
-    assert_eq!(client.active_fault(), None);
+    assert_eq!(client.telemetry().active_fault(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first print_error report");
     assert_eq!(
-        client.active_fault(),
+        client.telemetry().active_fault(),
         Some(DecodedPrintError {
             code: 0x0500_400C,
             short_code: "0500_400C".to_string(),
@@ -221,7 +227,7 @@ async fn test_active_fault_cache_from_telemetry() {
         .await
         .expect("poll_telemetry should parse second print_error report");
     // 0 collapses to None — same as "never observed" from the caller's perspective.
-    assert_eq!(client.active_fault(), None);
+    assert_eq!(client.telemetry().active_fault(), None);
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -246,14 +252,17 @@ async fn test_print_progress_cache_from_telemetry() {
             })
         .await;
 
-    assert_eq!(client.print_progress(), PrintProgress::default());
+    assert_eq!(
+        client.telemetry().print_progress(),
+        PrintProgress::default()
+    );
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first progress report");
     assert_eq!(
-        client.print_progress(),
+        client.telemetry().print_progress(),
         PrintProgress {
             percent: Some(42),
             // The wire sends 30 *minutes*; the cache converts it to seconds.
@@ -268,7 +277,7 @@ async fn test_print_progress_cache_from_telemetry() {
         .await
         .expect("poll_telemetry should parse second progress report");
     assert_eq!(
-        client.print_progress(),
+        client.telemetry().print_progress(),
         PrintProgress {
             percent: Some(50),
             // Cached from the first push, still in seconds.
@@ -308,7 +317,7 @@ async fn test_print_progress_total_layers_zero_does_not_clobber_cache() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first progress report");
-    assert_eq!(client.print_progress().total_layers, Some(100));
+    assert_eq!(client.telemetry().print_progress().total_layers, Some(100));
 
     client
         .poll_telemetry()
@@ -316,7 +325,7 @@ async fn test_print_progress_total_layers_zero_does_not_clobber_cache() {
         .expect("poll_telemetry should parse total_layer_num reset report");
     // Guards poll_telemetry's `&& total_layers > 0` cache-merge condition (issue #30).
     // dashboard.rs's own end-of-print test only covers the CLI's rendering, not this path.
-    assert_eq!(client.print_progress().total_layers, Some(100));
+    assert_eq!(client.telemetry().print_progress().total_layers, Some(100));
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -343,14 +352,14 @@ async fn test_bed_temperatures_cache_from_telemetry() {
         })
         .await;
 
-    assert_eq!(client.bed_temperatures(), None);
+    assert_eq!(client.telemetry().bed_temperatures(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first bed temperature report");
     assert_eq!(
-        client.bed_temperatures(),
+        client.telemetry().bed_temperatures(),
         Some(HeaterTemps {
             actual: 60,
             target: 65
@@ -362,7 +371,7 @@ async fn test_bed_temperatures_cache_from_telemetry() {
         .await
         .expect("poll_telemetry should parse second bed temperature report");
     assert_eq!(
-        client.bed_temperatures(),
+        client.telemetry().bed_temperatures(),
         Some(HeaterTemps {
             actual: 61,
             target: 65
@@ -394,14 +403,17 @@ async fn test_ams_cache_from_telemetry() {
         })
         .await;
 
-    assert!(client.ams().is_none());
+    assert!(client.telemetry().ams().is_none());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first AMS report");
     assert_eq!(
-        client.ams().and_then(|ams| ams.ams_exist_bits.as_deref()),
+        client
+            .telemetry()
+            .ams()
+            .and_then(|ams| ams.ams_exist_bits.as_deref()),
         Some("1")
     );
 
@@ -410,7 +422,10 @@ async fn test_ams_cache_from_telemetry() {
         .await
         .expect("poll_telemetry should parse second (ams-less) report");
     assert_eq!(
-        client.ams().and_then(|ams| ams.ams_exist_bits.as_deref()),
+        client
+            .telemetry()
+            .ams()
+            .and_then(|ams| ams.ams_exist_bits.as_deref()),
         Some("1")
     );
 
@@ -434,16 +449,20 @@ async fn test_vt_tray_and_vir_slot_cache_from_telemetry() {
         })
         .await;
 
-    assert!(client.vt_tray().is_none());
-    assert!(client.vir_slot().is_none());
+    assert!(client.telemetry().vt_tray().is_none());
+    assert!(client.telemetry().vir_slot().is_none());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse vt_tray/vir_slot report");
-    assert_eq!(client.vt_tray().map(|t| t.id.as_str()), Some("254"));
+    assert_eq!(
+        client.telemetry().vt_tray().map(|t| t.id.as_str()),
+        Some("254")
+    );
     assert_eq!(
         client
+            .telemetry()
             .vir_slot()
             .map(|slots| slots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()),
         Some(vec!["0", "1"])
@@ -495,7 +514,10 @@ async fn test_vt_tray_and_vir_slot_partial_push_preserves_cached_fields() {
         .await
         .expect("poll_telemetry should parse second (partial) vt_tray/vir_slot report");
 
-    let vt_tray = client.vt_tray().expect("vt_tray must still be cached");
+    let vt_tray = client
+        .telemetry()
+        .vt_tray()
+        .expect("vt_tray must still be cached");
     assert_eq!(
         vt_tray.tray_type.as_deref(),
         Some("PLA"),
@@ -507,7 +529,10 @@ async fn test_vt_tray_and_vir_slot_partial_push_preserves_cached_fields() {
         "id-only follow-up must not clobber cached remain"
     );
 
-    let vir_slot = client.vir_slot().expect("vir_slot must still be cached");
+    let vir_slot = client
+        .telemetry()
+        .vir_slot()
+        .expect("vir_slot must still be cached");
     assert_eq!(
         vir_slot.len(),
         2,
@@ -554,6 +579,7 @@ async fn test_nozzle_temperatures_cache_single_nozzle_model() {
 
     assert_eq!(
         client
+            .telemetry()
             .nozzle_temperatures()
             .iter()
             .map(|t| (t.id, t.actual, t.target))
@@ -567,6 +593,7 @@ async fn test_nozzle_temperatures_cache_single_nozzle_model() {
         .expect("poll_telemetry should parse nozzle temperature report");
     assert_eq!(
         client
+            .telemetry()
             .nozzle_temperatures()
             .iter()
             .map(|t| (t.id, t.actual, t.target))
@@ -601,14 +628,14 @@ async fn test_printing_tray_global_id_prefers_snow_field() {
         })
         .await;
 
-    assert_eq!(client.printing_tray_global_id(), None);
+    assert_eq!(client.telemetry().printing_tray_global_id(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse extruder report");
     // ams_id=2, slot_id=1 -> global tray id = 2*4 + 1 = 9
-    assert_eq!(client.printing_tray_global_id(), Some(9));
+    assert_eq!(client.telemetry().printing_tray_global_id(), Some(9));
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -648,7 +675,7 @@ async fn test_printing_tray_global_id_normalizes_the_ams_lite_on_a2l_unit_id() {
     // Normalized 16 -> 6, so 6*4 + 2 = 26. BambuStudio reaches the same 26 by a different
     // route, keying on its AMS_LITE_MIXED unit type and computing a hardcoded 24 + slot.
     assert_eq!(
-        client.printing_tray_global_id(),
+        client.telemetry().printing_tray_global_id(),
         Some(26),
         "an AMS Lite on an A2L must resolve, not read as no-active-tray"
     );
@@ -683,6 +710,7 @@ async fn test_nozzle_temperatures_cache_idex_flat_field_routing_quirk() {
         .expect("poll_telemetry should parse IDEX nozzle report");
     assert_eq!(
         client
+            .telemetry()
             .nozzle_temperatures()
             .iter()
             .map(|t| (t.id, t.actual, t.target))
@@ -711,12 +739,12 @@ async fn test_chamber_temperature_cache() {
                 .await;
         })
         .await;
-    assert_eq!(sensorless_client.chamber_temperature(), None);
+    assert_eq!(sensorless_client.telemetry().chamber_temperature(), None);
     sensorless_client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse chamber temperature report");
-    assert_eq!(sensorless_client.chamber_temperature(), None);
+    assert_eq!(sensorless_client.telemetry().chamber_temperature(), None);
 
     let mut reports2 = ReportPublisher::new(SERIAL);
     let (mut heated_client, broker_task2) =
@@ -731,13 +759,13 @@ async fn test_chamber_temperature_cache() {
         })
         .await;
 
-    assert_eq!(heated_client.chamber_temperature(), None);
+    assert_eq!(heated_client.telemetry().chamber_temperature(), None);
     heated_client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse chamber temperature report");
     assert_eq!(
-        heated_client.chamber_temperature(),
+        heated_client.telemetry().chamber_temperature(),
         Some(HeaterTemps {
             actual: 50,
             target: 60
@@ -767,16 +795,16 @@ async fn test_hms_cache_and_active_alerts() {
         })
         .await;
 
-    assert!(client.hms().is_none());
-    assert!(client.active_hms_alerts().is_empty());
+    assert!(client.telemetry().hms().is_none());
+    assert!(client.telemetry().active_hms_alerts().is_empty());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse HMS report");
-    assert_eq!(client.hms().map(|h| h.len()), Some(2));
+    assert_eq!(client.telemetry().hms().map(|h| h.len()), Some(2));
 
-    let active = client.active_hms_alerts();
+    let active = client.telemetry().active_hms_alerts();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].short_code, "0500_400C");
 
@@ -803,15 +831,18 @@ async fn test_sanitized_ams_clears_stale_fields_without_mutating_raw_cache() {
             })
         .await;
 
-    assert!(client.ams().is_none());
-    assert!(client.sanitized_ams().is_none());
+    assert!(client.telemetry().ams().is_none());
+    assert!(client.telemetry().sanitized_ams().is_none());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse AMS report");
 
-    let raw_tray = &client.ams().unwrap().units()[0].tray.as_ref().unwrap()[0];
+    let raw_tray = &client.telemetry().ams().unwrap().units()[0]
+        .tray
+        .as_ref()
+        .unwrap()[0];
     assert_eq!(
         raw_tray.tray_type.as_deref(),
         Some("PLA"),
@@ -819,7 +850,7 @@ async fn test_sanitized_ams_clears_stale_fields_without_mutating_raw_cache() {
     );
     assert_eq!(raw_tray.remain, Some(42));
 
-    let sanitized = client.sanitized_ams().unwrap();
+    let sanitized = client.telemetry().sanitized_ams().unwrap();
     let sanitized_tray = &sanitized.units()[0].tray.as_ref().unwrap()[0];
     assert_eq!(
         sanitized_tray.tray_type, None,
@@ -828,7 +859,10 @@ async fn test_sanitized_ams_clears_stale_fields_without_mutating_raw_cache() {
     assert_eq!(sanitized_tray.remain, Some(-1));
 
     // Confirm sanitized_ams() didn't mutate the cache it read from.
-    let raw_tray_again = &client.ams().unwrap().units()[0].tray.as_ref().unwrap()[0];
+    let raw_tray_again = &client.telemetry().ams().unwrap().units()[0]
+        .tray
+        .as_ref()
+        .unwrap()[0];
     assert_eq!(raw_tray_again.tray_type.as_deref(), Some("PLA"));
 
     broker_task.await.expect("Broker task panicked");
@@ -854,11 +888,15 @@ async fn test_fan_speed_cache_from_telemetry() {
         .await;
 
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::PartCooling),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::PartCooling),
         None
     );
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary2),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary2),
         None
     );
 
@@ -868,20 +906,28 @@ async fn test_fan_speed_cache_from_telemetry() {
         .expect("poll_telemetry should parse fan speed report");
 
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::PartCooling),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::PartCooling),
         Some(100)
     );
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary),
         Some(53)
     );
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::ChamberExhaust),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::ChamberExhaust),
         Some(0)
     );
-    assert_eq!(client.heatbreak_fan_speed(), Some(100));
+    assert_eq!(client.telemetry().heatbreak_fan_speed(), Some(100));
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary2),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary2),
         Some(75)
     );
 
@@ -915,20 +961,28 @@ async fn test_fan_speed_cache_from_telemetry_x2d_step_encoded() {
         .expect("poll_telemetry should parse fan speed report");
 
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::PartCooling),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::PartCooling),
         Some(100)
     );
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary),
         Some(53)
     );
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::ChamberExhaust),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::ChamberExhaust),
         Some(0)
     );
-    assert_eq!(client.heatbreak_fan_speed(), Some(100));
+    assert_eq!(client.telemetry().heatbreak_fan_speed(), Some(100));
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary2),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary2),
         Some(75)
     );
 
@@ -960,7 +1014,9 @@ async fn test_auxiliary2_fan_negative_state_is_none() {
         .expect("poll_telemetry should parse fan speed report");
 
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary2),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary2),
         None
     );
 
@@ -996,7 +1052,9 @@ async fn test_auxiliary2_fan_packed_state_decodes_low_byte() {
         .expect("poll_telemetry should parse fan speed report");
 
     assert_eq!(
-        client.fan_speed(bambino::client::FanTarget::Auxiliary2),
+        client
+            .telemetry()
+            .fan_speed(bambino::client::FanTarget::Auxiliary2),
         Some(50)
     );
 
@@ -1020,15 +1078,15 @@ async fn test_print_speed_cache_from_telemetry() {
         })
         .await;
 
-    assert_eq!(client.print_speed(), None);
-    assert_eq!(client.print_speed_magnitude(), None);
+    assert_eq!(client.telemetry().print_speed(), None);
+    assert_eq!(client.telemetry().print_speed_magnitude(), None);
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse print speed report");
-    assert_eq!(client.print_speed(), Some(PrintSpeed::Sport));
-    assert_eq!(client.print_speed_magnitude(), Some(124));
+    assert_eq!(client.telemetry().print_speed(), Some(PrintSpeed::Sport));
+    assert_eq!(client.telemetry().print_speed_magnitude(), Some(124));
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -1051,22 +1109,22 @@ async fn test_wifi_signal_cache_from_telemetry() {
         })
         .await;
 
-    assert_eq!(client.wifi_signal(), None);
-    assert!(!client.is_ethernet_active_via_wifi_signal());
+    assert_eq!(client.telemetry().wifi_signal(), None);
+    assert!(!client.telemetry().is_ethernet_active_via_wifi_signal());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse first wifi_signal report");
-    assert_eq!(client.wifi_signal(), Some("-52dBm"));
-    assert!(!client.is_ethernet_active_via_wifi_signal());
+    assert_eq!(client.telemetry().wifi_signal(), Some("-52dBm"));
+    assert!(!client.telemetry().is_ethernet_active_via_wifi_signal());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse second wifi_signal report");
-    assert_eq!(client.wifi_signal(), Some("-90dBm"));
-    assert!(client.is_ethernet_active_via_wifi_signal());
+    assert_eq!(client.telemetry().wifi_signal(), Some("-90dBm"));
+    assert!(client.telemetry().is_ethernet_active_via_wifi_signal());
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -1101,8 +1159,11 @@ async fn test_command_echo_is_unknown_and_leaves_the_cache_untouched() {
 
     let first = client.poll_telemetry().await.expect("first poll failed");
     assert!(matches!(first, TelemetryEvent::Report(..)));
-    assert_eq!(client.is_all_axes_homed(), Some(true));
-    assert_eq!(client.print_status(), Some(PrintStatus::Running));
+    assert_eq!(client.telemetry().is_all_axes_homed(), Some(true));
+    assert_eq!(
+        client.telemetry().print_status(),
+        Some(PrintStatus::Running)
+    );
 
     let echo = client.poll_telemetry().await.expect("echo poll failed");
     assert!(
@@ -1110,12 +1171,12 @@ async fn test_command_echo_is_unknown_and_leaves_the_cache_untouched() {
         "a command echo for a sequence_id this client never sent must route to Unknown"
     );
     assert_eq!(
-        client.is_all_axes_homed(),
+        client.telemetry().is_all_axes_homed(),
         Some(true),
         "a command echo must not clobber the cached home_flag"
     );
     assert_eq!(
-        client.print_status(),
+        client.telemetry().print_status(),
         Some(PrintStatus::Running),
         "a command echo must not clobber the cached gcode_state"
     );
@@ -1159,21 +1220,24 @@ async fn test_print_option_settings_read_cfg_over_home_flag() {
             assert_eq!(sound["print"]["sound_enable"], false);
         })
         .await;
-    assert_eq!(client.prompt_sound_enabled(), None);
+    assert_eq!(client.telemetry().prompt_sound_enabled(), None);
     assert_eq!(
-        client.capabilities().prompt_sound_support(),
+        client.telemetry().capabilities().prompt_sound_support(),
         Support::Inferred(false)
     );
 
     client.poll_telemetry().await.expect("home_flag report");
-    assert_eq!(client.prompt_sound_enabled(), Some(true));
-    assert_eq!(client.filament_backup_enabled(), Some(true));
-    assert_eq!(client.filament_tangle_detect_enabled(), Some(true));
-    assert_eq!(client.auto_recovery_enabled(), Some(false));
-    assert_eq!(client.air_print_detect_enabled(), Some(true));
-    assert_eq!(client.smart_nozzle_blob_detect_mode(), None);
-    assert_eq!(client.air_purification_mode(), None);
-    let caps = client.capabilities();
+    assert_eq!(client.telemetry().prompt_sound_enabled(), Some(true));
+    assert_eq!(client.telemetry().filament_backup_enabled(), Some(true));
+    assert_eq!(
+        client.telemetry().filament_tangle_detect_enabled(),
+        Some(true)
+    );
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
+    assert_eq!(client.telemetry().air_print_detect_enabled(), Some(true));
+    assert_eq!(client.telemetry().smart_nozzle_blob_detect_mode(), None);
+    assert_eq!(client.telemetry().air_purification_mode(), None);
+    let caps = client.telemetry().capabilities();
     assert_eq!(caps.prompt_sound_support(), Support::Reported(true));
     assert_eq!(
         caps.filament_tangle_detect_support(),
@@ -1189,29 +1253,32 @@ async fn test_print_option_settings_read_cfg_over_home_flag() {
     ));
 
     client.poll_telemetry().await.expect("cfg report");
-    assert_eq!(client.prompt_sound_enabled(), Some(false));
-    assert_eq!(client.filament_backup_enabled(), Some(false));
-    assert_eq!(client.filament_tangle_detect_enabled(), Some(false));
-    assert_eq!(client.auto_recovery_enabled(), Some(true));
-    // cfg doesn't carry air-print detection, so home_flag still answers it.
-    assert_eq!(client.air_print_detect_enabled(), Some(true));
+    assert_eq!(client.telemetry().prompt_sound_enabled(), Some(false));
+    assert_eq!(client.telemetry().filament_backup_enabled(), Some(false));
     assert_eq!(
-        client.smart_nozzle_blob_detect_mode(),
+        client.telemetry().filament_tangle_detect_enabled(),
+        Some(false)
+    );
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+    // cfg doesn't carry air-print detection, so home_flag still answers it.
+    assert_eq!(client.telemetry().air_print_detect_enabled(), Some(true));
+    assert_eq!(
+        client.telemetry().smart_nozzle_blob_detect_mode(),
         Some(NozzleBlobDetectMode::Auto)
     );
     assert_eq!(
-        client.air_purification_mode(),
+        client.telemetry().air_purification_mode(),
         Some(AirPurificationMode::Outside)
     );
 
     client.poll_telemetry().await.expect("heartbeat");
     assert_eq!(
-        client.air_print_detect_enabled(),
+        client.telemetry().air_print_detect_enabled(),
         Some(true),
         "once cfg has been seen, a heartbeat's partial home_flag must not answer"
     );
     assert_eq!(
-        client.capabilities().prompt_sound_support(),
+        client.telemetry().capabilities().prompt_sound_support(),
         Support::Reported(true)
     );
 
@@ -1245,9 +1312,9 @@ async fn test_p1s_diff_frame_home_flag_updates_settings() {
         })
         .await;
     client.poll_telemetry().await.expect("full report");
-    assert_eq!(client.auto_recovery_enabled(), Some(false));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
     client.poll_telemetry().await.expect("diff frame");
-    assert_eq!(client.auto_recovery_enabled(), Some(true));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
     broker_task.await.expect("Broker task panicked");
 }
 
@@ -1297,7 +1364,7 @@ async fn test_print_option_reply_feeds_getters_until_next_status_frame() {
         .await;
 
     client.poll_telemetry().await.expect("full report");
-    assert_eq!(client.auto_recovery_enabled(), Some(false));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
     client
         .set_auto_recovery(true)
         .await
@@ -1306,21 +1373,21 @@ async fn test_print_option_reply_feeds_getters_until_next_status_frame() {
     for _ in 0..3 {
         client.poll_telemetry().await.expect("reply");
     }
-    assert_eq!(client.auto_recovery_enabled(), Some(true));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
     assert_eq!(
-        client.prompt_sound_enabled(),
+        client.telemetry().prompt_sound_enabled(),
         Some(false),
         "a reply for a setting the P1S doesn't support must not change the getter"
     );
     assert_eq!(
-        client.filament_backup_enabled(),
+        client.telemetry().filament_backup_enabled(),
         Some(false),
         "a refused reply must not change the getter"
     );
 
     client.poll_telemetry().await.expect("stale full report");
     assert_eq!(
-        client.auto_recovery_enabled(),
+        client.telemetry().auto_recovery_enabled(),
         Some(false),
         "the next status frame replaces the reply's value, stale or not"
     );
@@ -1353,13 +1420,13 @@ async fn test_await_ack_applies_print_option_reply_to_the_getter() {
         .await;
 
     client.poll_telemetry().await.expect("full report");
-    assert_eq!(client.auto_recovery_enabled(), Some(false));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
     let handle = client
         .set_auto_recovery(true)
         .await
         .expect("auto-recovery send");
     client.await_ack(&handle).await.expect("ack");
-    assert_eq!(client.auto_recovery_enabled(), Some(true));
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
     broker_task.await.expect("Broker task panicked");
 }
 
@@ -1392,21 +1459,27 @@ async fn test_safety_and_storage_settings_read_cfg_and_send() {
             assert_eq!(store["system"]["config"], false);
         })
         .await;
-    assert_eq!(client.door_open_check(), None);
+    assert_eq!(client.telemetry().door_open_check(), None);
     assert!(matches!(
         client.set_idle_heating_protection(true).await,
         Err(Error::ModelMismatch(_))
     ));
 
     client.poll_telemetry().await.expect("cfg report");
-    assert_eq!(client.store_sent_files_enabled(), Some(true));
-    assert_eq!(client.door_open_check(), Some(DoorOpenCheck::PausePrint));
+    assert_eq!(client.telemetry().store_sent_files_enabled(), Some(true));
     assert_eq!(
-        client.idle_heating_protection(),
+        client.telemetry().door_open_check(),
+        Some(DoorOpenCheck::PausePrint)
+    );
+    assert_eq!(
+        client.telemetry().idle_heating_protection(),
         Some(IdleHeatingProtection::Unavailable)
     );
     assert_eq!(
-        client.capabilities().idle_heating_protection_support(),
+        client
+            .telemetry()
+            .capabilities()
+            .idle_heating_protection_support(),
         Support::Reported(true)
     );
 
@@ -1468,7 +1541,10 @@ async fn test_xcam_detector_setter_and_first_layer_getter() {
         Err(Error::ModelMismatch(_))
     ));
     client.poll_telemetry().await.expect("report");
-    assert_eq!(client.first_layer_inspection_enabled(), Some(true));
+    assert_eq!(
+        client.telemetry().first_layer_inspection_enabled(),
+        Some(true)
+    );
     assert!(matches!(
         client
             .set_xcam_detector(XcamModule::FodCheck, true, Some(XcamHaltSensitivity::High))
@@ -1502,7 +1578,7 @@ async fn assert_detector_states(
     client.poll_telemetry().await.expect("report");
     for &(module, enabled, sensitivity) in expected {
         assert_eq!(
-            client.xcam_detector_state(module),
+            client.telemetry().xcam_detector_state(module),
             XcamDetectorState {
                 enabled,
                 sensitivity
@@ -1626,9 +1702,12 @@ async fn test_home_flag_goes_cold_across_reconnect_but_mains_region_persists() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry should parse the home_flag report");
-    assert_eq!(client.is_all_axes_homed(), Some(true));
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::X), Some(true));
-    assert_eq!(client.is_220v_power(), Some(true));
+    assert_eq!(client.telemetry().is_all_axes_homed(), Some(true));
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::X),
+        Some(true)
+    );
+    assert_eq!(client.telemetry().is_220v_power(), Some(true));
     first_broker.await.expect("first broker task panicked");
 
     client.disconnect_mqtt().await;
@@ -1637,17 +1716,20 @@ async fn test_home_flag_goes_cold_across_reconnect_but_mains_region_persists() {
     // only *changed* fields — so a flag from the previous connection is not evidence about
     // this machine any more, and would never self-correct if it happens not to change.
     assert_eq!(
-        client.is_all_axes_homed(),
+        client.telemetry().is_all_axes_homed(),
         None,
         "a home_flag observed on a previous connection must not read as a confident Some"
     );
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::X), None);
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::X),
+        None
+    );
 
     // ...but the mains region is a fixed property of the physical printer, so it deliberately
     // does NOT share the homing accessors' fate. A "just clear the whole cache" refactor would
     // reset this to None and silently drop the bed ceiling to the conservative 110 °C clamp.
     assert_eq!(
-        client.is_220v_power(),
+        client.telemetry().is_220v_power(),
         Some(true),
         "mains wiring cannot change across a reconnect to the same unit"
     );
@@ -1668,7 +1750,7 @@ async fn test_home_flag_goes_cold_across_reconnect_but_mains_region_persists() {
     let reconnected = connect_test_mqtt(stream_2, SERIAL).await;
     client.attach_mqtt(reconnected).await;
     assert_eq!(
-        client.is_all_axes_homed(),
+        client.telemetry().is_all_axes_homed(),
         None,
         "re-attaching must not resurrect the pre-disconnect flag"
     );
@@ -1678,7 +1760,7 @@ async fn test_home_flag_goes_cold_across_reconnect_but_mains_region_persists() {
         .await
         .expect("poll_telemetry should parse the post-reconnect home_flag report");
     assert_eq!(
-        client.is_all_axes_homed(),
+        client.telemetry().is_all_axes_homed(),
         Some(true),
         "a flag observed on the current connection must read normally again"
     );
@@ -1750,7 +1832,10 @@ async fn test_door_open_slow_down_gated_on_reported_fun2_bit() {
 
     // Nothing reported yet: the model rule allows the check, but not the slow-down mode.
     assert_eq!(
-        client.capabilities().door_open_check_slow_down_support(),
+        client
+            .telemetry()
+            .capabilities()
+            .door_open_check_slow_down_support(),
         Support::Assumed(false)
     );
     assert!(matches!(
@@ -1760,7 +1845,10 @@ async fn test_door_open_slow_down_gated_on_reported_fun2_bit() {
 
     client.poll_telemetry().await.expect("fun2 clear");
     assert_eq!(
-        client.capabilities().door_open_check_slow_down_support(),
+        client
+            .telemetry()
+            .capabilities()
+            .door_open_check_slow_down_support(),
         Support::Reported(false)
     );
     assert!(matches!(
@@ -1769,7 +1857,10 @@ async fn test_door_open_slow_down_gated_on_reported_fun2_bit() {
     ));
 
     client.poll_telemetry().await.expect("fun2 set");
-    assert_eq!(client.door_open_check(), Some(DoorOpenCheck::SlowDown));
+    assert_eq!(
+        client.telemetry().door_open_check(),
+        Some(DoorOpenCheck::SlowDown)
+    );
     client
         .set_door_open_check(DoorOpenCheck::SlowDown)
         .await
@@ -1810,16 +1901,25 @@ async fn test_non_visual_air_print_detect_setter_getter_and_capability() {
         })
         .await;
 
-    assert_eq!(client.non_visual_air_print_detect_enabled(), None);
+    assert_eq!(
+        client.telemetry().non_visual_air_print_detect_enabled(),
+        None
+    );
     assert!(matches!(
         client.set_non_visual_air_print_detect(true).await,
         Err(Error::ModelMismatch(_))
     ));
 
     client.poll_telemetry().await.expect("clear report");
-    assert_eq!(client.non_visual_air_print_detect_enabled(), Some(false));
     assert_eq!(
-        client.capabilities().non_visual_air_print_detect_support(),
+        client.telemetry().non_visual_air_print_detect_enabled(),
+        Some(false)
+    );
+    assert_eq!(
+        client
+            .telemetry()
+            .capabilities()
+            .non_visual_air_print_detect_support(),
         Support::Reported(false)
     );
     assert!(matches!(
@@ -1828,10 +1928,16 @@ async fn test_non_visual_air_print_detect_setter_getter_and_capability() {
     ));
 
     client.poll_telemetry().await.expect("set report");
-    assert_eq!(client.non_visual_air_print_detect_enabled(), Some(true));
-    assert_eq!(client.air_print_detect_enabled(), None);
     assert_eq!(
-        client.capabilities().non_visual_air_print_detect_support(),
+        client.telemetry().non_visual_air_print_detect_enabled(),
+        Some(true)
+    );
+    assert_eq!(client.telemetry().air_print_detect_enabled(), None);
+    assert_eq!(
+        client
+            .telemetry()
+            .capabilities()
+            .non_visual_air_print_detect_support(),
         Support::Reported(true)
     );
     client
@@ -1863,15 +1969,15 @@ async fn test_top_cover_open_from_stat_bit_24() {
         })
         .await;
 
-    assert_eq!(client.is_top_cover_open(), None);
+    assert_eq!(client.telemetry().is_top_cover_open(), None);
     client.poll_telemetry().await.expect("closed");
-    assert_eq!(client.is_top_cover_open(), Some(false));
-    assert_eq!(client.is_door_open(), Some(false));
+    assert_eq!(client.telemetry().is_top_cover_open(), Some(false));
+    assert_eq!(client.telemetry().is_door_open(), Some(false));
     client.poll_telemetry().await.expect("open");
-    assert_eq!(client.is_top_cover_open(), Some(true));
-    assert_eq!(client.is_door_open(), Some(false));
+    assert_eq!(client.telemetry().is_top_cover_open(), Some(true));
+    assert_eq!(client.telemetry().is_door_open(), Some(false));
     client.poll_telemetry().await.expect("no stat");
-    assert_eq!(client.is_top_cover_open(), Some(true));
+    assert_eq!(client.telemetry().is_top_cover_open(), Some(true));
     broker_task.await.expect("Broker task panicked");
 }
 
@@ -1891,7 +1997,7 @@ async fn test_top_cover_none_without_stat_door_sensor() {
     )
     .await;
     client.poll_telemetry().await.expect("stat report");
-    assert_eq!(client.is_top_cover_open(), None);
+    assert_eq!(client.telemetry().is_top_cover_open(), None);
     broker_task.await.expect("Broker task panicked");
 }
 
@@ -1933,28 +2039,34 @@ async fn test_air_purifier_gear_gated_on_aux_bit_37() {
         .await;
 
     // aux never reported.
-    assert_eq!(client.air_purifier_present(), None);
+    assert_eq!(client.telemetry().air_purifier_present(), None);
     assert!(matches!(
         client.set_air_purifier_gear(PurifierGear::Auto).await,
         Err(Error::ModelMismatch(_))
     ));
 
     client.poll_telemetry().await.expect("aux clear");
-    assert_eq!(client.air_purifier_present(), Some(false));
+    assert_eq!(client.telemetry().air_purifier_present(), Some(false));
     assert!(matches!(
         client.set_air_purifier_gear(PurifierGear::Auto).await,
         Err(Error::ModelMismatch(_))
     ));
 
     client.poll_telemetry().await.expect("aux set");
-    assert_eq!(client.air_purifier_present(), Some(true));
-    let aps = client.air_purifier().expect("device.aps cached");
+    assert_eq!(client.telemetry().air_purifier_present(), Some(true));
+    let aps = client
+        .telemetry()
+        .air_purifier()
+        .expect("device.aps cached");
     assert_eq!(aps.purifier_gear(), Some(PurifierGear::Standard));
     assert_eq!(aps.rpm, Some(800));
 
     client.poll_telemetry().await.expect("frame without aux");
-    assert_eq!(client.air_purifier_present(), Some(true));
-    assert_eq!(client.air_purifier().and_then(|a| a.pm), Some(3));
+    assert_eq!(client.telemetry().air_purifier_present(), Some(true));
+    assert_eq!(
+        client.telemetry().air_purifier().and_then(|a| a.pm),
+        Some(3)
+    );
     client
         .set_air_purifier_gear(PurifierGear::Auto)
         .await
@@ -1990,5 +2102,38 @@ async fn test_set_clock_sends_sntp_and_validates() {
         .set_clock(1_700_000_000, 5, -210)
         .await
         .expect("sntp sent");
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Getters on a `Telemetry` temporary return references that outlive it; a regression to the
+/// `&self` lifetime fails to compile here.
+#[tokio::test]
+async fn test_telemetry_handle_references_outlive_the_temporary() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"subtask_name":"cube","ams":{"ams_exist_bits":"1","tray_exist_bits":"3"}}}"#,
+                )
+                .await;
+        })
+        .await;
+
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry should parse the report");
+
+    let ams = client.telemetry().ams();
+    let name = client.telemetry().subtask_name();
+    let context = client.telemetry().quirk_context();
+    let capabilities = client.telemetry().capabilities();
+    assert_eq!(ams.and_then(|ams| ams.ams_exist_bits.as_deref()), Some("1"));
+    assert_eq!(name, Some("cube"));
+    let _ = (context, capabilities);
+
     broker_task.await.expect("Broker task panicked");
 }

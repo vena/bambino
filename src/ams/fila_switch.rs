@@ -12,7 +12,7 @@ use crate::types::telemetry::{AmsStatusReport, AmsUnit};
 /// What a filament load needs as its `extruder_id`, from the Filament Track Switch's state.
 ///
 /// Returned by
-/// [`PrinterClient::load_extruder_requirement`](crate::client::PrinterClient::load_extruder_requirement).
+/// [`Telemetry::load_extruder_requirement`](crate::client::Telemetry::load_extruder_requirement).
 /// It applies to every load address, external spools included, and never to an unload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]

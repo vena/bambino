@@ -64,7 +64,7 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
 
     // P1S has no chamber sensor, so this accessor is None for the whole replay; the chamber
     // decode is covered by the X1C test below.
-    assert!(client.chamber_temperature().is_none());
+    assert!(client.telemetry().chamber_temperature().is_none());
 
     let mut reports_parsed = 0usize;
     let mut statuses: Vec<PrintStatus> = Vec::new();
@@ -88,13 +88,13 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
             reports_parsed += 1;
         }
 
-        if let Some(status) = client.print_status()
+        if let Some(status) = client.telemetry().print_status()
             && statuses.last() != Some(&status)
         {
             statuses.push(status);
         }
 
-        let progress = client.print_progress();
+        let progress = client.telemetry().print_progress();
         if let Some(percent) = progress.percent {
             assert!(
                 (-1..=100).contains(&percent),
@@ -111,14 +111,14 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
             );
         }
 
-        if let Some(bed) = client.bed_temperatures() {
+        if let Some(bed) = client.telemetry().bed_temperatures() {
             assert!(
                 bed.actual < PLAUSIBLE_MAX_TEMP_C && bed.target < PLAUSIBLE_MAX_TEMP_C,
                 "bed_temperatures implausible at message {i}: {bed:?}"
             );
         }
 
-        for NozzleTemps { id, actual, target } in client.nozzle_temperatures() {
+        for NozzleTemps { id, actual, target } in client.telemetry().nozzle_temperatures() {
             assert!(
                 actual < PLAUSIBLE_MAX_TEMP_C && target < PLAUSIBLE_MAX_TEMP_C,
                 "nozzle_temperatures[{id}] implausible at message {i}: ({actual}, {target})"
@@ -126,11 +126,11 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
         }
 
         for pct in [
-            client.fan_speed(FanTarget::PartCooling),
-            client.fan_speed(FanTarget::Auxiliary),
-            client.fan_speed(FanTarget::ChamberExhaust),
-            client.heatbreak_fan_speed(),
-            client.fan_speed(FanTarget::Auxiliary2),
+            client.telemetry().fan_speed(FanTarget::PartCooling),
+            client.telemetry().fan_speed(FanTarget::Auxiliary),
+            client.telemetry().fan_speed(FanTarget::ChamberExhaust),
+            client.telemetry().heatbreak_fan_speed(),
+            client.telemetry().fan_speed(FanTarget::Auxiliary2),
         ]
         .into_iter()
         .flatten()
@@ -176,14 +176,17 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
     );
 
     // State the capture leaves behind: a healthy single-nozzle P1S on Wi-Fi with one AMS.
-    assert_eq!(client.active_fault(), None);
-    assert!(client.hms().is_some_and(<[_]>::is_empty));
-    assert!(client.active_hms_alerts().is_empty());
-    assert_eq!(client.ams().map(|ams| ams.units().len()), Some(1));
-    assert!(client.vt_tray().is_some());
-    assert!(client.vir_slot().is_none());
-    assert!(client.wifi_signal().is_some());
-    assert!(!client.is_ethernet_active_via_wifi_signal());
+    assert_eq!(client.telemetry().active_fault(), None);
+    assert!(client.telemetry().hms().is_some_and(<[_]>::is_empty));
+    assert!(client.telemetry().active_hms_alerts().is_empty());
+    assert_eq!(
+        client.telemetry().ams().map(|ams| ams.units().len()),
+        Some(1)
+    );
+    assert!(client.telemetry().vt_tray().is_some());
+    assert!(client.telemetry().vir_slot().is_none());
+    assert!(client.telemetry().wifi_signal().is_some());
+    assert!(!client.telemetry().is_ethernet_active_via_wifi_signal());
 
     drop(client);
     broker_task.await.expect("mock broker task panicked");
@@ -203,7 +206,7 @@ async fn test_x1c_chamber_temperature_decode() {
     .await;
 
     // Chamber-equipped model: None before any chamber_temper is observed.
-    assert_eq!(client.chamber_temperature(), None);
+    assert_eq!(client.telemetry().chamber_temperature(), None);
 
     client
         .poll_telemetry()
@@ -211,7 +214,7 @@ async fn test_x1c_chamber_temperature_decode() {
         .expect("poll_telemetry should parse the direct-temperature report");
     // 35.5 rounds to 36 (#461).
     assert_eq!(
-        client.chamber_temperature(),
+        client.telemetry().chamber_temperature(),
         Some(HeaterTemps {
             actual: 36,
             target: 0
@@ -223,7 +226,7 @@ async fn test_x1c_chamber_temperature_decode() {
         .await
         .expect("poll_telemetry should parse the composite-temperature report");
     assert_eq!(
-        client.chamber_temperature(),
+        client.telemetry().chamber_temperature(),
         Some(HeaterTemps {
             actual: 35,
             target: 1

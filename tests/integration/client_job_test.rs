@@ -75,7 +75,7 @@ async fn test_job_plate_from_the_start_command_echo() {
     ])
     .await;
     assert_eq!(
-        client.job_plate(),
+        client.telemetry().job_plate(),
         Some(JobPlate {
             plate: 2,
             source: PlateSource::StartCommand,
@@ -119,7 +119,7 @@ async fn test_await_ack_records_the_job_start() {
     );
     client.poll_telemetry().await.expect("status");
     assert_eq!(
-        client.job_plate(),
+        client.telemetry().job_plate(),
         Some(JobPlate {
             plate: 2,
             source: PlateSource::StartCommand,
@@ -132,7 +132,7 @@ async fn test_await_ack_records_the_job_start() {
 async fn test_job_plate_drops_a_start_for_another_file_or_an_ended_job() {
     // The running file isn't the one the echo started.
     let client = client_after(vec![start_echo(), status("RUNNING", "other.gcode.3mf")]).await;
-    assert_eq!(client.job_plate(), None);
+    assert_eq!(client.telemetry().job_plate(), None);
 
     // The job the echo started has ended: a later job of the same file, started without an echo
     // this client saw, may be another plate.
@@ -143,7 +143,7 @@ async fn test_job_plate_drops_a_start_for_another_file_or_an_ended_job() {
         status("RUNNING", FILE),
     ])
     .await;
-    assert_eq!(client.job_plate(), None);
+    assert_eq!(client.telemetry().job_plate(), None);
 }
 
 #[tokio::test]
@@ -154,7 +154,7 @@ async fn test_job_plate_from_plate_idx_until_the_file_changes() {
     .into_bytes();
     let client = client_after(vec![with_plate_idx.clone()]).await;
     assert_eq!(
-        client.job_plate(),
+        client.telemetry().job_plate(),
         Some(JobPlate {
             plate: 3,
             source: PlateSource::Telemetry,
@@ -163,12 +163,12 @@ async fn test_job_plate_from_plate_idx_until_the_file_changes() {
     // Telemetry outranks the echo.
     let client = client_after(vec![start_echo(), with_plate_idx.clone()]).await;
     assert_eq!(
-        client.job_plate().map(|p| p.source),
+        client.telemetry().job_plate().map(|p| p.source),
         Some(PlateSource::Telemetry)
     );
     // A new file without `plate_idx`: the old value doesn't describe it.
     let client = client_after(vec![with_plate_idx, status("RUNNING", "next.gcode.3mf")]).await;
-    assert_eq!(client.job_plate(), None);
+    assert_eq!(client.telemetry().job_plate(), None);
 }
 
 type MockFtps = FtpsClient<<DummyTlsConnector as TlsConnector<TokioIo<DuplexStream>>>::Stream>;

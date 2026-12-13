@@ -316,7 +316,7 @@ async fn test_pa_capabilities_follow_report_and_gate_the_job_field() {
         },
     )
     .await;
-    let caps = client.capabilities();
+    let caps = client.telemetry().capabilities();
     assert_eq!(caps.pa_mode_support(), Support::Assumed(false));
     assert_eq!(caps.pa_calibration_support(), Support::Assumed(false));
     assert_eq!(caps.k_profile_selection_support(), Support::Assumed(false));
@@ -326,7 +326,7 @@ async fn test_pa_capabilities_follow_report_and_gate_the_job_field() {
         .await
         .expect("poll_telemetry failed");
 
-    let caps = client.capabilities();
+    let caps = client.telemetry().capabilities();
     assert_eq!(caps.pa_mode_support(), Support::Reported(true));
     assert_eq!(caps.pa_calibration_support(), Support::Reported(true));
     assert_eq!(caps.k_profile_selection_support(), Support::Reported(true));
@@ -882,16 +882,16 @@ async fn test_change_filament_requires_extruder_id_behind_a_filament_track_switc
         .await;
 
     assert_eq!(
-        client.load_extruder_requirement(),
+        client.telemetry().load_extruder_requirement(),
         LoadExtruderRequirement::Unknown
     );
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.filament_switch_installed(), Some(true));
+    assert_eq!(client.telemetry().filament_switch_installed(), Some(true));
     assert_eq!(
-        client.load_extruder_requirement(),
+        client.telemetry().load_extruder_requirement(),
         LoadExtruderRequirement::Required
     );
 
@@ -939,7 +939,7 @@ async fn test_change_filament_refuses_loads_while_the_filament_track_switch_is_n
         .await
         .expect("poll_telemetry failed");
     assert_eq!(
-        client.load_extruder_requirement(),
+        client.telemetry().load_extruder_requirement(),
         LoadExtruderRequirement::SwitchNotSetUp
     );
     let err = client
@@ -1572,14 +1572,14 @@ async fn test_reported_fun2_overrides_the_model_rule() {
         })
         .await;
     // Before any telemetry, the P1S screen-only rule stands.
-    assert!(!client.supports_ams_remote_drying());
+    assert!(!client.telemetry().supports_ams_remote_drying());
 
     client
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
 
-    assert!(client.supports_ams_remote_drying());
+    assert!(client.telemetry().supports_ams_remote_drying());
     client
         .dry(0)
         .temp(55)
@@ -1604,7 +1604,7 @@ async fn test_reported_fun2_can_refuse_where_the_quirk_allows() {
                 .await;
         })
         .await;
-    assert!(client.supports_ams_remote_drying());
+    assert!(client.telemetry().supports_ams_remote_drying());
 
     client
         .poll_telemetry()
@@ -1616,11 +1616,16 @@ async fn test_reported_fun2_can_refuse_where_the_quirk_allows() {
     assert!(
         !client
             .quirks()
-            .ams_remote_drying_support(&client.quirk_context())
+            .ams_remote_drying_support(&client.telemetry().quirk_context())
             .is_supported()
     );
-    assert!(!client.supports_ams_remote_drying());
-    assert!(!client.capabilities().supports_ams_remote_drying());
+    assert!(!client.telemetry().supports_ams_remote_drying());
+    assert!(
+        !client
+            .telemetry()
+            .capabilities()
+            .supports_ams_remote_drying()
+    );
     let err = client
         .dry(0)
         .temp(55)
@@ -2186,7 +2191,7 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
         // The report's unit (physical `16`, `info` type nibble 2) is stored as 6; a lookup by
         // either spelling must find it.
         assert_eq!(
-            client.ams_unit_model(id),
+            client.telemetry().ams_unit_model(id),
             Some(AmsUnitModel::AmsLite),
             "ams_unit_model({id})"
         );
@@ -2631,7 +2636,9 @@ async fn test_set_filament_tab_auto_read_rfid_gates() {
         .await
         .expect("poll_telemetry failed");
     assert_eq!(
-        client.ams_supports_filament_tab_auto_read_rfid(),
+        client
+            .telemetry()
+            .ams_supports_filament_tab_auto_read_rfid(),
         Some(false)
     );
     let result = client.set_filament_tab_auto_read_rfid(true).await;
@@ -2667,9 +2674,11 @@ async fn test_set_filament_tab_auto_read_rfid_wire_payload() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.filament_tab_auto_read_rfid(), Some(true));
+    assert_eq!(client.telemetry().filament_tab_auto_read_rfid(), Some(true));
     assert_eq!(
-        client.ams_supports_filament_tab_auto_read_rfid(),
+        client
+            .telemetry()
+            .ams_supports_filament_tab_auto_read_rfid(),
         Some(true)
     );
     client
@@ -3090,7 +3099,7 @@ async fn test_skip_objects_refuses_when_idle() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.print_status(), Some(PrintStatus::Idle));
+    assert_eq!(client.telemetry().print_status(), Some(PrintStatus::Idle));
 
     assert!(matches!(
         client.skip_objects(vec![1, 2]).await,
@@ -3120,7 +3129,7 @@ async fn test_skip_objects_allowed_when_paused() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry failed");
-    assert_eq!(client.print_status(), Some(PrintStatus::Paused));
+    assert_eq!(client.telemetry().print_status(), Some(PrintStatus::Paused));
 
     client
         .skip_objects(vec![3])
@@ -3171,7 +3180,7 @@ async fn test_lifecycle_commands_are_not_state_gated() {
         .await
         .expect("poll_telemetry failed");
     // Cache now definitively reads Idle — the state a gate would refuse on.
-    assert_eq!(client.print_status(), Some(PrintStatus::Idle));
+    assert_eq!(client.telemetry().print_status(), Some(PrintStatus::Idle));
 
     client
         .pause_print()
@@ -3225,6 +3234,7 @@ async fn test_set_led_refuses_a_node_missing_from_a_full_lights_report() {
     // Before any report: allowed in principle.
     assert!(
         client
+            .telemetry()
             .capabilities()
             .light_support(bambino::client::LedNode::Chamber2)
             .is_supported()

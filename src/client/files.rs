@@ -123,7 +123,7 @@ const NO_REFERENCE: CurrentDateTime = CurrentDateTime::new(2024, 12, 31, 23, 59)
 ///   ([`FileTunnel::media_ability`](crate::file_tunnel::FileTunnel::media_ability)) holds
 ///   `emmc`. BambuStudio builds its send dialog's targets from that list and shows every
 ///   other label as "External".
-/// - External storage's state is [`PrinterClient::sdcard_status`]. An H2S has reported
+/// - External storage's state is [`crate::client::Telemetry::sdcard_status`]. An H2S has reported
 ///   `sdcard: true` for its eMMC, so on a printer whose list holds `emmc` the flag may not be
 ///   about a removable medium.
 #[non_exhaustive]
@@ -181,7 +181,7 @@ pub struct FolderListing {
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UploadStorages {
-    /// External storage's state, as [`PrinterClient::sdcard_status`] reports it; `None` until telemetry has carried it.
+    /// External storage's state, as [`crate::client::Telemetry::sdcard_status`] reports it; `None` until telemetry has carried it.
     ///
     /// An H2S has reported `sdcard: true` for its eMMC, so where [`internal`](Self::internal)
     /// is `true` this may describe internal storage instead.
@@ -197,7 +197,7 @@ impl UploadStorages {
     ///
     /// For a consumer that read the list itself, through
     /// [`FileTunnelView::media_ability`](super::FileTunnelView::media_ability) beside other work,
-    /// and the external state from [`PrinterClient::sdcard_status`]. Internal storage is present
+    /// and the external state from [`crate::client::Telemetry::sdcard_status`]. Internal storage is present
     /// when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
     /// tunnel.
     #[must_use]
@@ -1287,7 +1287,7 @@ where
     /// the list BambuStudio's send dialog builds its targets from, and is present when the list
     /// holds `emmc`. On a printer that doesn't serve the tunnel nothing is dialed and it is
     /// `false`. Otherwise the tunnel is connected, and the session is left open; see the module
-    /// doc. External storage is the cached [`sdcard_status`](Self::sdcard_status); nothing is
+    /// doc. External storage is the cached [`sdcard_status`](crate::client::Telemetry::sdcard_status); nothing is
     /// asked for it.
     ///
     /// **Nothing is cached here**: each call asks the printer for the storage list again. A
@@ -1301,7 +1301,7 @@ where
     /// the views from [`channels()`](Self::channels), read the storage list
     /// ([`FileTunnelView::media_ability`](super::FileTunnelView::media_ability)) while the MQTT
     /// view waits for the first report. Once the views are dropped, combine the list with
-    /// [`sdcard_status()`](Self::sdcard_status) through [`UploadStorages::from_storage_list`]
+    /// [`sdcard_status()`](crate::client::Telemetry::sdcard_status) through [`UploadStorages::from_storage_list`]
     /// rather than calling this, which would ask the printer for the list again.
     ///
     /// # Errors
@@ -1310,8 +1310,13 @@ where
     /// [`.with_file_tunnel()`](Self::with_file_tunnel), the tunnel's connect error, and the
     /// storage list's error. There is no FTPS fallback, since FTPS can't see internal storage.
     pub async fn upload_storages(&mut self) -> Result<UploadStorages, Error> {
-        let external = self.sdcard_status();
-        if !self.capabilities().file_tunnel_support().is_supported() {
+        let external = self.telemetry().sdcard_status();
+        if !self
+            .telemetry()
+            .capabilities()
+            .file_tunnel_support()
+            .is_supported()
+        {
             return Ok(UploadStorages {
                 external,
                 internal: false,
@@ -1490,7 +1495,12 @@ where
         size: u64,
         source: impl UploadSource,
     ) -> Result<PrinterFile, Error> {
-        if !self.capabilities().file_tunnel_support().is_supported() {
+        if !self
+            .telemetry()
+            .capabilities()
+            .file_tunnel_support()
+            .is_supported()
+        {
             return Err(Error::NotConfigured(
                 "this printer has no internal storage reachable over LAN: it doesn't serve the \
                  port-6000 file tunnel"

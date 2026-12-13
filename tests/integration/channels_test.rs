@@ -107,7 +107,7 @@ async fn mqtt_and_file_tunnel_connect_at_once_on_one_client() {
     // The sessions the views opened stay on the client, and the report reached its cache.
     assert!(printer.is_mqtt_connected());
     assert!(printer.is_file_tunnel_connected());
-    assert!(printer.print_status().is_some());
+    assert!(printer.telemetry().print_status().is_some());
 
     broker.await.expect("broker panicked");
     tunnel.await.expect("tunnel server panicked");

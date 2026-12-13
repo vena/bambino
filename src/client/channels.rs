@@ -145,7 +145,7 @@ where
         CameraTls,
         CameraFactory,
     > {
-        let support = self.capabilities().file_tunnel_support();
+        let support = self.telemetry().capabilities().file_tunnel_support();
         Channels {
             mqtt: MqttView {
                 client: &mut self.mqtt,

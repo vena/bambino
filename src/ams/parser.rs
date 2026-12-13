@@ -247,7 +247,7 @@ pub fn slot_label(ams_id: u8, slot_id: u8, extruder_count: u8) -> Option<String>
 /// inspect the active extruder carriage and correlate it against the `ams_extruder_map` matrix.
 ///
 /// This is the *fallback* path — prefer
-/// [`crate::client::PrinterClient::printing_tray_global_id`], which decodes
+/// [`crate::client::Telemetry::printing_tray_global_id`], which decodes
 /// `ExtruderInfo::current_ams_slot()` (`snow`) directly and needs no `ams_extruder_map` at all.
 /// This function remains unwired in the crate's own client code: `ams_extruder_map`'s
 /// construction from real wire data is itself an unresolved, unconfirmed design question

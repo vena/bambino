@@ -279,7 +279,7 @@ where
     /// build plate is re-detected and pauses the print again a second later (bambuddy #1869).
     /// `error_code` is the `print_error` register value: pass the
     /// [`DecodedPrintError`](crate::diagnostics::DecodedPrintError) from
-    /// [`active_fault()`](Self::active_fault), or its raw `code`. The cached `job_id` is echoed
+    /// [`active_fault()`](crate::client::Telemetry::active_fault), or its raw `code`. The cached `job_id` is echoed
     /// back, or an empty string before any telemetry carried one. [REF-MQTT-LIFECYCLE]
     pub async fn ignore_error_and_resume(
         &mut self,
@@ -395,7 +395,7 @@ where
         }
         // `None`/`Unknown` pass: an unobserved or unrecognized state can't confirm the job is
         // gone, and refusing on it would fail a legitimate skip on a client that hasn't polled.
-        if let Some(status) = self.print_status()
+        if let Some(status) = self.telemetry().print_status()
             && !matches!(
                 status,
                 PrintStatus::Running | PrintStatus::Paused | PrintStatus::Unknown
@@ -424,7 +424,7 @@ where
     /// The returned [`CommandHandle`] tracks the published command, not a completion signal, but
     /// the run is observable while it happens (verified on a P1S, firmware `01.10.00.00`):
     ///
-    /// - [`print_progress()`](crate::client::PrinterClient::print_progress) tracks it.
+    /// - [`print_progress()`](crate::client::Telemetry::print_progress) tracks it.
     ///   `percent` ramps 0 to 100 and `remaining_secs` counts down. This is one aggregate bar
     ///   across the whole sweep — a single-routine run spans the same full range as a
     ///   multi-routine one, so per-routine progress cannot be derived from it.
@@ -611,7 +611,10 @@ where
     /// [`PrintStarted::findings`].
     pub async fn start_print(&mut self, config: &PrintJobConfig) -> Result<PrintStarted, Error> {
         if config.run_flow_calibration == CalibrationMode::Auto {
-            let support = self.capabilities().pa_calibration_auto_support();
+            let support = self
+                .telemetry()
+                .capabilities()
+                .pa_calibration_auto_support();
             if !support.is_supported() {
                 return Err(Error::ModelMismatch(
                     format!(
@@ -622,7 +625,7 @@ where
             }
         }
         if config.pa_profile_shared_by_type.is_some() {
-            let support = self.capabilities().pa_mode_support();
+            let support = self.telemetry().capabilities().pa_mode_support();
             if !support.is_supported() {
                 return Err(Error::ModelMismatch(
                     format!("PA profile sharing not available on this printer ({support:?})")
@@ -690,7 +693,7 @@ where
         filaments: &PlateFilaments,
         config: &PrintJobConfig,
     ) -> Result<Vec<MappingFinding>, Error> {
-        let Some(ams) = self.ams() else {
+        let Some(ams) = self.telemetry().ams() else {
             return Err(Error::InvalidState(
                 "no AMS report has been received, so the job's mapping can't be checked; \
                  poll telemetry (or request_pushall) first"
@@ -699,9 +702,9 @@ where
         };
         let quirks = self.quirks();
         let external = if quirks.physical_nozzle_count() == 1 {
-            ExternalSpools::Single(self.vt_tray())
+            ExternalSpools::Single(self.telemetry().vt_tray())
         } else {
-            ExternalSpools::PerId(self.vir_slot().unwrap_or(&[]))
+            ExternalSpools::PerId(self.telemetry().vir_slot().unwrap_or(&[]))
         };
         Ok(check_filament_mapping(
             filaments,
@@ -858,9 +861,12 @@ where
                     plate,
                     filament_sequence,
                     ams,
-                    ams_report: self.ams(),
-                    external_spools: self.vir_slot().unwrap_or(&[]),
-                    nozzles: self.device().and_then(|device| device.nozzle.as_ref()),
+                    ams_report: self.telemetry().ams(),
+                    external_spools: self.telemetry().vir_slot().unwrap_or(&[]),
+                    nozzles: self
+                        .telemetry()
+                        .device()
+                        .and_then(|device| device.nozzle.as_ref()),
                 },
                 0,
             )
@@ -887,7 +893,12 @@ where
         config: &PrintJobConfig,
     ) -> Result<Option<String>, Error> {
         let model = self.core.config.identity.model;
-        if !self.capabilities().file_tunnel_support().is_supported() {
+        if !self
+            .telemetry()
+            .capabilities()
+            .file_tunnel_support()
+            .is_supported()
+        {
             let read = self.read_sliced_for_over_ftps(config).await;
             return lookup_outcome(model, config, "FTPS", read);
         }
@@ -896,7 +907,11 @@ where
         if matches!(
             config.file_location,
             JobFileLocation::InternalStorage | JobFileLocation::DevicePath(StorageKind::Internal)
-        ) && self.capabilities().internal_model_read_support() == Support::Reported(false)
+        ) && self
+            .telemetry()
+            .capabilities()
+            .internal_model_read_support()
+            == Support::Reported(false)
         {
             return Err(Error::ModelMismatch(
                 format!(
@@ -977,7 +992,7 @@ where
 
     /// Refuses a mapping the cached telemetry can't confirm: no AMS report yet, or a mapped entry naming a unit and slot (or external spool) the printer doesn't report.
     fn check_mapping_against_telemetry(&self, config: &PrintJobConfig) -> Result<(), Error> {
-        let Some(ams) = self.ams() else {
+        let Some(ams) = self.telemetry().ams() else {
             return Err(Error::InvalidState(
                 "no AMS report has been received, so the job's mapping can't be checked; \
                  poll telemetry (or request_pushall) first"
@@ -988,9 +1003,9 @@ where
         let single_nozzle = quirks.physical_nozzle_count() == 1;
         let external_reported = |id: Option<u8>| {
             if single_nozzle {
-                self.vt_tray().is_some()
+                self.telemetry().vt_tray().is_some()
             } else {
-                self.vir_slot().is_some_and(|trays| {
+                self.telemetry().vir_slot().is_some_and(|trays| {
                     trays.iter().any(|tray| {
                         let tray_id = tray.id.trim().parse::<u8>().ok();
                         tray_id.is_some() && (id.is_none() || tray_id == id)

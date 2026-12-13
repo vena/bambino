@@ -197,7 +197,7 @@ where
     pub(crate) fn file_tunnel_view(
         &mut self,
     ) -> FileTunnelView<'_, CameraRawIO, CameraTls, CameraFactory, Timer> {
-        let support = self.capabilities().file_tunnel_support();
+        let support = self.telemetry().capabilities().file_tunnel_support();
         FileTunnelView {
             client: &mut self.file_tunnel,
             state: &mut self.core.tunnel,

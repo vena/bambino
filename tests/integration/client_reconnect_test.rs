@@ -250,7 +250,7 @@ async fn test_disconnect_and_attach_mqtt_recovers_dead_session() {
         .poll_telemetry()
         .await
         .expect("poll_telemetry should work over the reattached session");
-    assert_eq!(client.wifi_signal(), Some("-60dBm"));
+    assert_eq!(client.telemetry().wifi_signal(), Some("-60dBm"));
 
     broker_task_b.await.expect("Second broker task panicked");
 }

@@ -65,10 +65,13 @@ pub(super) fn draw_dashboard(printer: &Printer, warning: Option<&str>) {
     dwrite!(w, "\x1B[1;1H\x1B[2J");
 
     render_print_status(
-        printer.print_status(),
-        printer.subtask_name(),
-        printer.print_progress(),
-        (printer.print_speed(), printer.print_speed_magnitude()),
+        printer.telemetry().print_status(),
+        printer.telemetry().subtask_name(),
+        printer.telemetry().print_progress(),
+        (
+            printer.telemetry().print_speed(),
+            printer.telemetry().print_speed_magnitude(),
+        ),
         &mut w,
     );
     render_nozzles(printer, &mut w);
@@ -152,6 +155,7 @@ fn render_nozzles(printer: &Printer, w: &mut impl Write) {
     // Installed nozzles from `device.nozzle.info` (rack-stored spares excluded), else one
     // nozzle 0; temperatures from the library's cross-model decode.
     let mut rows: Vec<(u8, String)> = printer
+        .telemetry()
         .device()
         .and_then(|d| d.nozzle.as_ref())
         .and_then(|n| n.info.as_deref())
@@ -167,13 +171,13 @@ fn render_nozzles(printer: &Printer, w: &mut impl Write) {
         })
         .collect();
     if rows.is_empty() {
-        let (diameter, ntype) = printer.legacy_nozzle();
+        let (diameter, ntype) = printer.telemetry().legacy_nozzle();
         rows.push((
             0,
             format!("{}mm {}", diameter.unwrap_or("--"), ntype.unwrap_or("--")),
         ));
     }
-    let temps = printer.nozzle_temperatures();
+    let temps = printer.telemetry().nozzle_temperatures();
 
     dwriteln!(
         w,
@@ -208,14 +212,14 @@ fn render_thermal(printer: &Printer, w: &mut impl Write) {
         w,
         "{:<20} : {}",
         "Heated Bed",
-        heater(printer.bed_temperatures())
+        heater(printer.telemetry().bed_temperatures())
     );
     if printer.quirks().has_chamber_temperature_sensor() {
         dwriteln!(
             w,
             "{:<20} : {}",
             "Chamber",
-            heater(printer.chamber_temperature())
+            heater(printer.telemetry().chamber_temperature())
         );
     }
 }
@@ -226,20 +230,29 @@ fn render_fans_and_system(printer: &Printer, w: &mut impl Write) {
     let mut fans: Vec<(&str, String)> = vec![
         (
             "Part Cooling",
-            pct(printer.fan_speed(FanTarget::PartCooling)),
+            pct(printer.telemetry().fan_speed(FanTarget::PartCooling)),
         ),
-        ("Aux Fan", pct(printer.fan_speed(FanTarget::Auxiliary))),
+        (
+            "Aux Fan",
+            pct(printer.telemetry().fan_speed(FanTarget::Auxiliary)),
+        ),
         (
             "Chamber Fan",
-            pct(printer.fan_speed(FanTarget::ChamberExhaust)),
+            pct(printer.telemetry().fan_speed(FanTarget::ChamberExhaust)),
         ),
-        ("Heatbreak Fan", pct(printer.heatbreak_fan_speed())),
+        (
+            "Heatbreak Fan",
+            pct(printer.telemetry().heatbreak_fan_speed()),
+        ),
     ];
     if FanTarget::Auxiliary2.is_supported_by(quirks) {
-        fans.push(("Aux Fan 2", pct(printer.fan_speed(FanTarget::Auxiliary2))));
+        fans.push((
+            "Aux Fan 2",
+            pct(printer.telemetry().fan_speed(FanTarget::Auxiliary2)),
+        ));
     }
 
-    let sdcard = match printer.sdcard_status() {
+    let sdcard = match printer.telemetry().sdcard_status() {
         Some(SdcardState::Normal) => "Inserted",
         Some(SdcardState::NoSdcard) => "Not Detected",
         Some(SdcardState::Abnormal) => "Abnormal",
@@ -251,9 +264,16 @@ fn render_fans_and_system(printer: &Printer, w: &mut impl Write) {
         Some(false) => "disable",
         None => "--",
     };
-    let ipcam = printer.ipcam();
+    let ipcam = printer.telemetry().ipcam();
     let system: [(&str, String); 4] = [
-        ("WiFi", printer.wifi_signal().unwrap_or("--").to_string()),
+        (
+            "WiFi",
+            printer
+                .telemetry()
+                .wifi_signal()
+                .unwrap_or("--")
+                .to_string(),
+        ),
         ("SD Card", sdcard.to_string()),
         (
             "Recording",
@@ -286,7 +306,7 @@ fn render_fans_and_system(printer: &Printer, w: &mut impl Write) {
 
 fn render_ams(printer: &Printer, w: &mut impl Write) {
     // `sanitized_ams()` applies the library's stale-tray rules, including AMS-HT's.
-    let Some(ams) = printer.sanitized_ams() else {
+    let Some(ams) = printer.telemetry().sanitized_ams() else {
         return;
     };
     for unit in ams.units() {
@@ -343,7 +363,7 @@ fn render_ams(printer: &Printer, w: &mut impl Write) {
 }
 
 fn render_external_spool(printer: &Printer, w: &mut impl Write) {
-    let Some(vt) = printer.vt_tray() else {
+    let Some(vt) = printer.telemetry().vt_tray() else {
         return;
     };
     let Some(material) = vt.material() else {
@@ -365,7 +385,7 @@ fn render_external_spool(printer: &Printer, w: &mut impl Write) {
 }
 
 fn render_diagnostics(printer: &Printer, w: &mut impl Write) {
-    if let Some(fault) = printer.active_fault()
+    if let Some(fault) = printer.telemetry().active_fault()
         && fault.is_genuine_fault
     {
         dwriteln!(
@@ -375,7 +395,7 @@ fn render_diagnostics(printer: &Printer, w: &mut impl Write) {
         );
     }
 
-    let alerts = printer.active_hms_alerts();
+    let alerts = printer.telemetry().active_hms_alerts();
     if !alerts.is_empty() {
         dwriteln!(w, "Active Hardware Alerts:");
         for decoded in &alerts {

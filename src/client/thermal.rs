@@ -59,7 +59,7 @@ where
     /// printer.set_bed_temperature(60).await?;
     /// ```
     pub async fn set_bed_temperature(&mut self, target_temp: u16) -> Result<CommandHandle, Error> {
-        let mains_220v = self.is_220v_power();
+        let mains_220v = self.telemetry().is_220v_power();
         let max = self.quirks().bed_temp_max(mains_220v);
         let target_temp = super::clamp_temp(target_temp, max, "Bed");
         let gcode = format!("M140 S{}", target_temp);

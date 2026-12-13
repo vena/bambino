@@ -395,7 +395,7 @@ pub async fn run(target: &Target, output: &str) -> Result<(), CliError> {
     )
     .await?;
 
-    match client.print_status() {
+    match client.telemetry().print_status() {
         Some(PrintStatus::Idle | PrintStatus::Finished | PrintStatus::Failed) => {}
         other => {
             let state = baseline_rec

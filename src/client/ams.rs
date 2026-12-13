@@ -23,7 +23,7 @@ use crate::types::VersionInfo;
 use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
 use super::MqttView;
-use super::{CommandHandle, PrinterClient};
+use super::{CommandHandle, PrinterClient, Telemetry};
 
 use crate::quirks::Support;
 use crate::types::telemetry::{AmsTray, AmsUnitModel, NozzleInfo};
@@ -124,7 +124,7 @@ where
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for an address no unit answers to, or for a load with
-    /// `extruder_id` `None` when [`load_extruder_requirement`](Self::load_extruder_requirement)
+    /// `extruder_id` `None` when [`load_extruder_requirement`](Telemetry::load_extruder_requirement)
     /// is [`Required`](LoadExtruderRequirement::Required). [`Error::InvalidState`] for any load
     /// while it is [`SwitchNotSetUp`](LoadExtruderRequirement::SwitchNotSetUp). Nothing is
     /// published in either case.
@@ -136,7 +136,7 @@ where
     /// [`unload_rack_ams_slot`](Self::unload_rack_ams_slot).
     ///
     /// `extruder_id` names the hotend a load feeds: `Some(0)` for right/main, `Some(1)` for
-    /// left/deputy. Ask [`load_extruder_requirement`](Self::load_extruder_requirement) which a
+    /// left/deputy. Ask [`load_extruder_requirement`](Telemetry::load_extruder_requirement) which a
     /// load needs. Without a Filament Track Switch, pass `None`: the firmware derives the
     /// hotend from the AMS's own extruder binding, and the payload is byte-identical to the
     /// pre-switch form. With a switch (an H2C, for example) every AMS can reach either hotend,
@@ -179,7 +179,7 @@ where
         }
 
         if slot_id != SLOT_UNLOAD {
-            match self.load_extruder_requirement() {
+            match self.telemetry().load_extruder_requirement() {
                 LoadExtruderRequirement::Required if extruder_id.is_none() => {
                     return Err(Error::InvalidArgument(
                         "change_filament: a Filament Track Switch is installed, so a load must \
@@ -309,7 +309,7 @@ where
     /// nothing is published.
     pub async fn unload_all_rack_ams_slots(&mut self) -> Result<CommandHandle, Error> {
         let mut entries: Vec<(u8, u8)> = Vec::new();
-        if let Some(ams) = self.ams() {
+        if let Some(ams) = self.telemetry().ams() {
             let in_hotend_3h = ams
                 .unit(AMS_3H_UNIT_ID)
                 .and_then(|unit| unit.tray.as_deref())
@@ -324,6 +324,7 @@ where
             entries.extend(in_hotend_3h.map(|slot| (AMS_3H_UNIT_ID, slot)));
             if ams.unit(AMS_3P_UNIT_ID).is_some() {
                 let nozzles = self
+                    .telemetry()
                     .device()
                     .and_then(|device| device.nozzle.as_ref())
                     .and_then(|nozzle| nozzle.info.as_deref())
@@ -364,55 +365,6 @@ where
         }
     }
 
-    /// Whether this printer supports remote AMS drying — the printer-side half of the gate.
-    ///
-    /// Supplies this client's [`quirk_context()`](Self::quirk_context) to
-    /// [`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support),
-    /// which resolves the printer's own reported answer against the model's rules. This is the
-    /// call to gate a UI on: it is the identical value a drying cycle's
-    /// [`send()`](crate::client::DryingCycle::send) checks, so a control offered on the strength
-    /// of it cannot then be refused.
-    ///
-    /// Shorthand for
-    /// [`capabilities().supports_ams_remote_drying()`](crate::client::Capabilities::supports_ams_remote_drying);
-    /// see there for how the answer is resolved and what has to be polled first.
-    #[must_use]
-    pub fn supports_ams_remote_drying(&self) -> bool {
-        self.capabilities().supports_ams_remote_drying()
-    }
-
-    /// Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
-    ///
-    /// One answer covers every load address, external spools included, since BambuStudio asks
-    /// for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
-    /// [`change_filament`](Self::change_filament) applies this before publishing a load. It is
-    /// read from `print.aux` bit 29 ([`filament_switch_installed`](Self::filament_switch_installed))
-    /// and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](crate::types::telemetry::AmsUnit::filament_switch_inlet)),
-    /// so poll telemetry first. Before either has been seen, the answer is
-    /// [`Unknown`](LoadExtruderRequirement::Unknown).
-    ///
-    /// **Unverified on hardware here.** The `aux` bit and the readiness rule follow
-    /// BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
-    /// was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
-    pub fn load_extruder_requirement(&self) -> LoadExtruderRequirement {
-        load_extruder_requirement(self.filament_switch_installed(), self.ams())
-    }
-
-    /// Looks up the cached [`AmsUnitModel`] for the unit at `ams_id`, if one has been observed.
-    ///
-    /// `None` covers three distinct cases that all mean the same thing to a caller — no AMS
-    /// snapshot has arrived yet, no unit answers to this address, or the unit reports a type
-    /// newer than this crate knows — and all three read as "don't assume a capability".
-    ///
-    /// Matches on the unit's own `id`, which is already normalized on deserialize (the A2L's AMS
-    /// Lite reports physical `16` and is stored as `6`), so a caller-supplied physical `16` is
-    /// normalized the same way before comparing.
-    pub fn ams_unit_model(&self, ams_id: u8) -> Option<AmsUnitModel> {
-        self.ams()?
-            .unit(normalize_ams_unit_id(ams_id))?
-            .unit_model()
-    }
-
     /// Derives an `ams_mapping2` for `filaments` from the cached AMS telemetry, as BambuStudio does before every send; does no I/O.
     ///
     /// `filaments` is the plate's filament list, from
@@ -442,12 +394,14 @@ where
     ) -> crate::ams::AmsMappingResult {
         crate::ams::derive_ams_mapping(
             filaments,
-            self.ams(),
-            self.vir_slot().unwrap_or(&[]),
+            self.telemetry().ams(),
+            self.telemetry().vir_slot().unwrap_or(&[]),
             crate::ams::MappingNozzles::for_model(
                 self.quirks().nozzle_layout(),
-                self.device().and_then(|device| device.nozzle.as_ref()),
-                self.filament_switch_installed(),
+                self.telemetry()
+                    .device()
+                    .and_then(|device| device.nozzle.as_ref()),
+                self.telemetry().filament_switch_installed(),
             ),
         )
     }
@@ -489,6 +443,7 @@ where
             ));
         }
         if self
+            .telemetry()
             .ams()
             .and_then(|ams| ams.tray_now.as_deref())
             .is_some_and(|tray_now| tray_now != AMS_TRAY_NOW_UNLOADED)
@@ -569,7 +524,7 @@ where
         option: AmsUserOption,
         enabled: bool,
     ) -> Result<CommandHandle, Error> {
-        let (mut startup, mut insert, mut remain) = self.reported_ams_user_options();
+        let (mut startup, mut insert, mut remain) = self.telemetry().reported_ams_user_options();
         // The option being changed needs no reported value; every other one does.
         let changed = match option {
             AmsUserOption::ReadOnStartup => &mut startup,
@@ -588,57 +543,13 @@ where
             .await
     }
 
-    /// The reported `(startup, insert, remaining-capacity)` AMS options, each `None` until seen.
-    fn reported_ams_user_options(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
-        let cfg = self.core.mqtt.cache.last_cfg.as_deref();
-        let ams = self.ams();
-        let reported =
-            |cfg_bit: u32, flag: Option<bool>| cfg.and_then(|cfg| hex_bit(cfg, cfg_bit)).or(flag);
-        (
-            reported(CFG_AMS_READ_ON_STARTUP, ams.and_then(|a| a.power_on_flag)),
-            reported(CFG_AMS_READ_ON_INSERT, ams.and_then(|a| a.insert_flag)),
-            reported(
-                CFG_AMS_REMAINING_CAPACITY,
-                ams.and_then(|a| a.calibrate_remain_flag),
-            ),
-        )
-    }
-
-    /// The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
-    ///
-    /// `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
-    /// option's state, not whether a unit supports it; see
-    /// [`ams_supports_filament_tab_auto_read_rfid`](Self::ams_supports_filament_tab_auto_read_rfid).
-    #[must_use]
-    pub fn filament_tab_auto_read_rfid(&self) -> Option<bool> {
-        AMS_FILAMENT_TAB_AUTO_READ_RFID.read(self.core.mqtt.cache.last_cfg.as_deref(), None)
-    }
-
-    /// Whether any reported AMS unit supports the filament-tab auto-read RFID option.
-    ///
-    /// `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
-    /// `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
-    /// (`DevFilaAmsSetting.cpp`) is the same any-unit test.
-    #[must_use]
-    pub fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool> {
-        let units = self.ams()?.units();
-        if units.is_empty() {
-            return None;
-        }
-        Some(
-            units
-                .iter()
-                .any(|unit| unit.supports_filament_tab_auto_read_rfid() == Some(true)),
-        )
-    }
-
     /// Sets the AMS "filament tab auto read RFID" option, keeping the other three options as reported.
     ///
     /// Sends `ams_user_setting` with the three base options at their reported values (the same
     /// sources as [`set_ams_user_option`](Self::set_ams_user_option)) and
     /// `filament_tab_auto_read_rfid`, as BambuStudio's `AMSSetting::on_filament_tab_auto_read_rfid`
     /// does. Single-source, no ack evidence, wire framing unverified on hardware. Read the result
-    /// back with [`filament_tab_auto_read_rfid`](Self::filament_tab_auto_read_rfid).
+    /// back with [`filament_tab_auto_read_rfid`](Telemetry::filament_tab_auto_read_rfid).
     ///
     /// # Errors
     ///
@@ -649,7 +560,7 @@ where
         &mut self,
         enabled: bool,
     ) -> Result<CommandHandle, Error> {
-        match self.ams_supports_filament_tab_auto_read_rfid() {
+        match self.telemetry().ams_supports_filament_tab_auto_read_rfid() {
             None => {
                 return Err(Error::InvalidState(
                     "set_filament_tab_auto_read_rfid: no AMS unit has been reported yet; poll \
@@ -665,7 +576,9 @@ where
             }
             Some(true) => {}
         }
-        let (Some(startup), Some(insert), Some(remain)) = self.reported_ams_user_options() else {
+        let (Some(startup), Some(insert), Some(remain)) =
+            self.telemetry().reported_ams_user_options()
+        else {
             return Err(Error::InvalidState(
                 "set_filament_tab_auto_read_rfid: the printer has not reported the AMS's other \
                  options yet; poll telemetry first so they are sent back unchanged"
@@ -783,7 +696,7 @@ where
     /// is not enforced here.
     ///
     /// **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
-    /// [`filament_weight_edit_support`](Self::filament_weight_edit_support). The printer must
+    /// [`filament_weight_edit_support`](Telemetry::filament_weight_edit_support). The printer must
     /// report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
     /// `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
     /// printer that has not reported them is refused too: poll telemetry first. Whether the tray
@@ -837,9 +750,10 @@ where
             0u64,
         )?;
         let rfid_spool = self
+            .telemetry()
             .cached_tray(ams_id, slot_id)
             .is_some_and(is_bambu_spool);
-        let support = self.filament_weight_edit_support(rfid_spool);
+        let support = self.telemetry().filament_weight_edit_support(rfid_spool);
         if !support.is_supported() {
             let reason = match support {
                 Support::Reported(_) | Support::Inferred(_) => format!(
@@ -865,40 +779,6 @@ where
             request
         })
         .await
-    }
-
-    /// Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
-    ///
-    /// BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
-    /// `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
-    /// non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
-    /// flag as `false`; that case is [`Support::Assumed`]`(false)`, a reported `false` is
-    /// [`Support::Reported`]. Reads cached telemetry, so poll it first. This is the check
-    /// [`set_filament_weight`](Self::set_filament_weight) applies.
-    #[must_use]
-    pub fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support {
-        let cache = &self.core.mqtt.cache;
-        match cache.last_support_filament_remain_edit {
-            None => Support::Assumed(false),
-            Some(false) => Support::Reported(false),
-            Some(true) if !rfid_spool => Support::Reported(true),
-            Some(true) => match cache.last_support_filament_remain_edit_rfid {
-                Some(rfid) => Support::Reported(rfid),
-                None => Support::Assumed(false),
-            },
-        }
-    }
-
-    /// The cached tray at `ams_id`/`slot_id`: an AMS slot, or an external holder named by id.
-    fn cached_tray(&self, ams_id: u8, slot_id: u8) -> Option<&AmsTray> {
-        let ams_id = normalize_ams_unit_id(ams_id);
-        if let Some(tray) = self.ams().and_then(|ams| ams.tray(ams_id, slot_id)) {
-            return Some(tray);
-        }
-        let id = ams_id.to_string();
-        self.vir_slot()
-            .and_then(|holders| holders.iter().find(|tray| tray.id == id))
-            .or_else(|| self.vt_tray().filter(|_| is_external_spool_id(ams_id)))
     }
 
     /// Binds a stored K-profile calibration entry to an AMS material slot [REF-AMS-MAP].
@@ -1068,22 +948,22 @@ where
     ) -> Result<crate::diagnostics::KProfileScope, Error> {
         crate::diagnostics::kprofile::CaliSelAddress::new_for(self.quirks(), ams_id, slot_id)?;
         let ams_id = normalize_ams_unit_id(ams_id);
-        let device = self.device();
-        let legacy = self.legacy_nozzle().0;
+        let device = self.telemetry().device();
+        let legacy = self.telemetry().legacy_nozzle().0;
         crate::diagnostics::kprofile_scope::resolve(
             &crate::diagnostics::kprofile_scope::ScopeInputs {
                 ams_id,
                 external: self.quirks().is_external_spool_id(ams_id),
-                tray: self.cached_tray(ams_id, slot_id),
-                any_tray_report: self.ams().is_some()
-                    || self.vt_tray().is_some()
-                    || self.vir_slot().is_some(),
-                ams: self.ams(),
+                tray: self.telemetry().cached_tray(ams_id, slot_id),
+                any_tray_report: self.telemetry().ams().is_some()
+                    || self.telemetry().vt_tray().is_some()
+                    || self.telemetry().vir_slot().is_some(),
+                ams: self.telemetry().ams(),
                 device,
                 legacy_diameter: legacy,
                 layout: self.quirks().nozzle_layout(),
-                rack_supported: self.nozzle_rack_supported(),
-                filament_switch: self.filament_switch_installed(),
+                rack_supported: self.telemetry().nozzle_rack_supported(),
+                filament_switch: self.telemetry().filament_switch_installed(),
             },
         )
     }
@@ -1094,6 +974,135 @@ where
     /// yourself or target firmware that does not require it.
     pub fn set_k_profile_primed(&mut self, primed: bool) {
         self.core.mqtt.k_profile_primed = primed;
+    }
+}
+
+impl<'a> Telemetry<'a> {
+    /// Whether this printer supports remote AMS drying — the printer-side half of the gate.
+    ///
+    /// Supplies this client's [`quirk_context()`](Self::quirk_context) to
+    /// [`ModelQuirks::ams_remote_drying_support`](crate::quirks::ModelQuirks::ams_remote_drying_support),
+    /// which resolves the printer's own reported answer against the model's rules. This is the
+    /// call to gate a UI on: it is the identical value a drying cycle's
+    /// [`send()`](crate::client::DryingCycle::send) checks, so a control offered on the strength
+    /// of it cannot then be refused.
+    ///
+    /// Shorthand for
+    /// [`capabilities().supports_ams_remote_drying()`](crate::client::Capabilities::supports_ams_remote_drying);
+    /// see there for how the answer is resolved and what has to be polled first.
+    #[must_use]
+    pub fn supports_ams_remote_drying(&self) -> bool {
+        self.capabilities().supports_ams_remote_drying()
+    }
+
+    /// Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
+    ///
+    /// One answer covers every load address, external spools included, since BambuStudio asks
+    /// for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
+    /// [`change_filament`](PrinterClient::change_filament) applies this before publishing a load. It is
+    /// read from `print.aux` bit 29 ([`filament_switch_installed`](Self::filament_switch_installed))
+    /// and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](crate::types::telemetry::AmsUnit::filament_switch_inlet)),
+    /// so poll telemetry first. Before either has been seen, the answer is
+    /// [`Unknown`](LoadExtruderRequirement::Unknown).
+    ///
+    /// **Unverified on hardware here.** The `aux` bit and the readiness rule follow
+    /// BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
+    /// was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
+    pub fn load_extruder_requirement(&self) -> LoadExtruderRequirement {
+        load_extruder_requirement(self.filament_switch_installed(), self.ams())
+    }
+
+    /// Looks up the cached [`AmsUnitModel`] for the unit at `ams_id`, if one has been observed.
+    ///
+    /// `None` covers three distinct cases that all mean the same thing to a caller — no AMS
+    /// snapshot has arrived yet, no unit answers to this address, or the unit reports a type
+    /// newer than this crate knows — and all three read as "don't assume a capability".
+    ///
+    /// Matches on the unit's own `id`, which is already normalized on deserialize (the A2L's AMS
+    /// Lite reports physical `16` and is stored as `6`), so a caller-supplied physical `16` is
+    /// normalized the same way before comparing.
+    pub fn ams_unit_model(&self, ams_id: u8) -> Option<AmsUnitModel> {
+        self.ams()?
+            .unit(normalize_ams_unit_id(ams_id))?
+            .unit_model()
+    }
+
+    /// The reported `(startup, insert, remaining-capacity)` AMS options, each `None` until seen.
+    pub(super) fn reported_ams_user_options(&self) -> (Option<bool>, Option<bool>, Option<bool>) {
+        let cfg = self.state.cache.last_cfg.as_deref();
+        let ams = self.ams();
+        let reported =
+            |cfg_bit: u32, flag: Option<bool>| cfg.and_then(|cfg| hex_bit(cfg, cfg_bit)).or(flag);
+        (
+            reported(CFG_AMS_READ_ON_STARTUP, ams.and_then(|a| a.power_on_flag)),
+            reported(CFG_AMS_READ_ON_INSERT, ams.and_then(|a| a.insert_flag)),
+            reported(
+                CFG_AMS_REMAINING_CAPACITY,
+                ams.and_then(|a| a.calibrate_remain_flag),
+            ),
+        )
+    }
+
+    /// The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
+    ///
+    /// `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
+    /// option's state, not whether a unit supports it; see
+    /// [`ams_supports_filament_tab_auto_read_rfid`](Self::ams_supports_filament_tab_auto_read_rfid).
+    #[must_use]
+    pub fn filament_tab_auto_read_rfid(&self) -> Option<bool> {
+        AMS_FILAMENT_TAB_AUTO_READ_RFID.read(self.state.cache.last_cfg.as_deref(), None)
+    }
+
+    /// Whether any reported AMS unit supports the filament-tab auto-read RFID option.
+    ///
+    /// `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
+    /// `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
+    /// (`DevFilaAmsSetting.cpp`) is the same any-unit test.
+    #[must_use]
+    pub fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool> {
+        let units = self.ams()?.units();
+        if units.is_empty() {
+            return None;
+        }
+        Some(
+            units
+                .iter()
+                .any(|unit| unit.supports_filament_tab_auto_read_rfid() == Some(true)),
+        )
+    }
+
+    /// Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
+    ///
+    /// BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
+    /// `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
+    /// non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
+    /// flag as `false`; that case is [`Support::Assumed`]`(false)`, a reported `false` is
+    /// [`Support::Reported`]. Reads cached telemetry, so poll it first. This is the check
+    /// [`set_filament_weight`](PrinterClient::set_filament_weight) applies.
+    #[must_use]
+    pub fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support {
+        let cache = &self.state.cache;
+        match cache.last_support_filament_remain_edit {
+            None => Support::Assumed(false),
+            Some(false) => Support::Reported(false),
+            Some(true) if !rfid_spool => Support::Reported(true),
+            Some(true) => match cache.last_support_filament_remain_edit_rfid {
+                Some(rfid) => Support::Reported(rfid),
+                None => Support::Assumed(false),
+            },
+        }
+    }
+
+    /// The cached tray at `ams_id`/`slot_id`: an AMS slot, or an external holder named by id.
+    pub(super) fn cached_tray(&self, ams_id: u8, slot_id: u8) -> Option<&'a AmsTray> {
+        let ams_id = normalize_ams_unit_id(ams_id);
+        if let Some(tray) = self.ams().and_then(|ams| ams.tray(ams_id, slot_id)) {
+            return Some(tray);
+        }
+        let id = ams_id.to_string();
+        self.vir_slot()
+            .and_then(|holders| holders.iter().find(|tray| tray.id == id))
+            .or_else(|| self.vt_tray().filter(|_| is_external_spool_id(ams_id)))
     }
 }
 

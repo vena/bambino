@@ -277,7 +277,7 @@ async fn send_command(client: &mut Printer, test: ProbeTest) -> Result<(), Error
 /// to gate print starts the firmware itself refuses when busy; the probe sends motion the firmware
 /// doesn't refuse, and `PrintStatus::is_busy`'s doc puts this burden on safety callers.
 fn printer_not_confirmed_idle(client: &Printer) -> bool {
-    match client.print_status() {
+    match client.telemetry().print_status() {
         Some(PrintStatus::Unknown) | None => true,
         Some(status) => status.is_busy(),
     }
@@ -304,7 +304,9 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
     // Warm up the home_flag/gcode_state cache (a single poll may land on a partial
     // telemetry delta carrying neither). mc_print_sub_stage is recorded opportunistically
     // for context only — it does not gate any branch below, see the doc comment.
-    let warm = |c: &Printer| c.print_status().is_some() && c.is_all_axes_homed().is_some();
+    let warm = |c: &Printer| {
+        c.telemetry().print_status().is_some() && c.telemetry().is_all_axes_homed().is_some()
+    };
     let mut sub_stage_at_start = None;
     if !warm(client) {
         poll_events_for(
@@ -330,11 +332,11 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
     if printer_not_confirmed_idle(client) {
         return Ok(format!(
             "refused: printer busy or could not be confirmed idle (gcode_state={:?})",
-            client.print_status()
+            client.telemetry().print_status()
         ));
     }
 
-    if client.is_all_axes_homed() == Some(true) {
+    if client.telemetry().is_all_axes_homed() == Some(true) {
         return Ok("already homed, no action".to_string());
     }
 
@@ -355,7 +357,7 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
             if printer_not_confirmed_idle(client) {
                 return Ok(format!(
                     "refused after wait: printer busy or could not be confirmed idle (gcode_state={:?})",
-                    client.print_status()
+                    client.telemetry().print_status()
                 ));
             }
             client.home_all().await?;
@@ -448,7 +450,7 @@ async fn run_pushall_capture(client: &mut Printer) -> Option<serde_json::Value> 
 /// (see `client/motion.rs`), and `MoveZUnhomed`/`MoveXUnhomed` move fixed distances regardless
 /// of what's under the nozzle — mirrors `ack_probe.rs::refuse_if_busy`.
 fn refuse_if_busy(client: &Printer) -> Result<(), CliError> {
-    match client.print_status() {
+    match client.telemetry().print_status() {
         Some(status) if status.is_busy() => Err(CliError::Other(format!(
             "printer is busy (gcode_state={status:?}) — probe refuses to run its default \
                  test sweep during a print; HomeAxes/MoveZUnhomed/MoveXUnhomed and friends can \

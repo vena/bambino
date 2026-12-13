@@ -60,8 +60,8 @@ use crate::types::control::PrintStatus;
 use crate::types::telemetry::PrinterTelemetry;
 
 use super::MqttView;
-use super::PrinterClient;
 use super::files::{FileTime, PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE};
+use super::{PrinterClient, Telemetry};
 
 /// Where a running job's plate number came from; see the module doc for the chain.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -210,34 +210,6 @@ where
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
 {
-    /// Returns the running job's plate from the sources that need no file read, or `None` when none of them knows it.
-    ///
-    /// Reads cached telemetry only. `None` is common on P1/A1 for a print started before this
-    /// client connected; [`read_running_job_images`](Self::read_running_job_images) then falls
-    /// back to the job's file. See the module doc for the chain.
-    pub fn job_plate(&self) -> Option<JobPlate> {
-        let cache = &self.core.mqtt.cache;
-        if let Some(plate) = cache.last_plate_idx {
-            return Some(JobPlate {
-                plate,
-                source: PlateSource::Telemetry,
-            });
-        }
-        self.running_job_start().map(|start| JobPlate {
-            plate: start.plate,
-            source: PlateSource::StartCommand,
-        })
-    }
-
-    /// The recorded start command, when it started the job now running on this connection.
-    fn running_job_start(&self) -> Option<&JobStart> {
-        let cache = &self.core.mqtt.cache;
-        let start = cache.last_job_start.as_ref()?;
-        let running = cache.last_gcode_file.as_deref().map(last_segment)?;
-        (start.generation == self.core.mqtt.connection_generation && start.file == running)
-            .then_some(start)
-    }
-
     /// Returns the running job's `.3mf` on the printer's storage, or `None` when it can't be found exactly.
     ///
     /// **The `url` of the start command the printer echoed for this job decides the route**, when
@@ -303,6 +275,7 @@ where
             })
             .map(String::from);
         let start = self
+            .telemetry()
             .running_job_start()
             .map(|start| (start.file.clone(), start.location.clone()));
         let (name, path) = match start {
@@ -371,13 +344,13 @@ where
     /// (`mem:/16`, the read Bambu Studio's skip-objects dialog makes), so it needs no file path
     /// and reaches internal storage. It is taken when
     /// [`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support) allows,
-    /// `.with_file_tunnel()` is configured, and [`job_plate`](Self::job_plate) knows the plate.
+    /// `.with_file_tunnel()` is configured, and [`job_plate`](Telemetry::job_plate) knows the plate.
     /// The session is disconnected afterwards, so no TLS session lingers; that includes a session
     /// the caller had opened with [`file_tunnel()`](Self::file_tunnel). This route never learns
     /// the job's file, so [`JobImages::file`] is `None`.
     ///
     /// The file route ([`job_file`](Self::job_file), then
-    /// [`read_plate_images`](Self::read_plate_images) with [`job_plate`](Self::job_plate)'s
+    /// [`read_plate_images`](Self::read_plate_images) with [`job_plate`](Telemetry::job_plate)'s
     /// plate; `job_file` routes by the start command's `url`, and `read_plate_images` follows the
     /// file it returns) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
     /// none of the images. A failed connect is remembered until the next MQTT connection, so a
@@ -397,7 +370,7 @@ where
         &mut self,
         buf: &'b mut [u8],
     ) -> Result<JobImages<'b>, Error> {
-        let plate = self.job_plate();
+        let plate = self.telemetry().job_plate();
         if let Some(plate) = plate
             && self.file_tunnel_worth_trying()
             && let Some(ranges) = self.read_tunnel_job_images(plate.plate, buf).await
@@ -490,7 +463,10 @@ where
 
     /// Whether a routed operation should try the file tunnel before FTPS.
     pub(super) fn file_tunnel_worth_trying(&self) -> bool {
-        self.capabilities().file_tunnel_support().is_supported()
+        self.telemetry()
+            .capabilities()
+            .file_tunnel_support()
+            .is_supported()
             && self.camera_config.is_some()
             && self.core.tunnel.file_tunnel_failed_generation
                 != Some(self.core.mqtt.connection_generation)
@@ -545,6 +521,36 @@ where
         }
         self.disconnect_file_tunnel().await;
         Some(ranges)
+    }
+}
+
+impl<'a> Telemetry<'a> {
+    /// Returns the running job's plate from the sources that need no file read, or `None` when none of them knows it.
+    ///
+    /// Reads cached telemetry only. `None` is common on P1/A1 for a print started before this
+    /// client connected; [`read_running_job_images`](PrinterClient::read_running_job_images) then falls
+    /// back to the job's file. See the module doc for the chain.
+    pub fn job_plate(&self) -> Option<JobPlate> {
+        let cache = &self.state.cache;
+        if let Some(plate) = cache.last_plate_idx {
+            return Some(JobPlate {
+                plate,
+                source: PlateSource::Telemetry,
+            });
+        }
+        self.running_job_start().map(|start| JobPlate {
+            plate: start.plate,
+            source: PlateSource::StartCommand,
+        })
+    }
+
+    /// The recorded start command, when it started the job now running on this connection.
+    pub(super) fn running_job_start(&self) -> Option<&'a JobStart> {
+        let cache = &self.state.cache;
+        let start = cache.last_job_start.as_ref()?;
+        let running = cache.last_gcode_file.as_deref().map(last_segment)?;
+        (start.generation == self.state.connection_generation && start.file == running)
+            .then_some(start)
     }
 }
 

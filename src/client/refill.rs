@@ -240,7 +240,7 @@ where
     /// Resets the group whose `RefillInfo` `tag` is `group_tag`.
     ///
     /// BambuStudio's comment says a reset drops the manually added members only. Find the tag in
-    /// [`refill_info()`](Self::refill_info) via
+    /// [`refill_info()`](crate::client::Telemetry::refill_info) via
     /// [`RefillGroup::tag`](crate::types::RefillGroup::tag).
     ///
     /// # Errors
@@ -281,7 +281,7 @@ where
 
     /// Refuses unless `fun2` bits 25 and 26 are reported.
     fn require_refill(&self) -> Result<(), Error> {
-        let support = self.capabilities().refill_manual_edit_support();
+        let support = self.telemetry().capabilities().refill_manual_edit_support();
         require(support.is_supported(), || {
             format!("refill groups are not editable on this printer ({support:?})")
         })

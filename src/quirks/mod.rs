@@ -1142,7 +1142,7 @@ impl ModelQuirks {
     /// path for every model without the file tunnel, targets it. Over the tunnel, Studio's send
     /// dialog (`SendToPrinterDialog::update_storage_list`) shows each non-`emmc` storage label as
     /// "External", greyed out when the card state is `NO_SDCARD`. Whether a medium is in the slot is
-    /// [`PrinterClient::sdcard_status`](crate::client::PrinterClient::sdcard_status). Nothing says
+    /// [`Telemetry::sdcard_status`](crate::client::Telemetry::sdcard_status). Nothing says
     /// whether the slot takes a card or a USB stick.
     #[must_use]
     pub fn external_storage_support(&self) -> Support {
@@ -1451,7 +1451,7 @@ impl ModelQuirks {
     ///
     /// Takes a [`QuirkContext`] so there is one answer to this question and not two that can
     /// disagree — the failure #240 fixed. Prefer
-    /// [`PrinterClient::capabilities`](crate::client::PrinterClient::capabilities), which builds
+    /// [`Telemetry::capabilities`](crate::client::Telemetry::capabilities), which builds
     /// the context from cached telemetry for you.
     #[must_use]
     pub fn ams_remote_drying_support(&self, ctx: &QuirkContext) -> Support {

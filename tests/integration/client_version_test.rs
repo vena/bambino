@@ -256,7 +256,7 @@ async fn test_request_version_reply_arrives_as_a_command_event() {
 
     let handle = client.request_version().await.expect("request_version");
     assert_eq!(handle.ack(), AckExpectation::Echoes);
-    assert_eq!(client.quirk_context().firmware, None);
+    assert_eq!(client.telemetry().quirk_context().firmware, None);
 
     match client.poll_telemetry().await.expect("poll_telemetry") {
         TelemetryEvent::Command(resolution, Some(msg)) => {
@@ -271,7 +271,10 @@ async fn test_request_version_reply_arrives_as_a_command_event() {
         }
         other => panic!("expected a Command event with its message, got {other:?}"),
     }
-    assert_eq!(client.quirk_context().firmware, Some("01.09.00.00"));
+    assert_eq!(
+        client.telemetry().quirk_context().firmware,
+        Some("01.09.00.00")
+    );
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -297,7 +300,10 @@ async fn test_another_clients_version_reply_is_unknown_but_still_sets_the_firmwa
         }
         other => panic!("expected Unknown, got {other:?}"),
     }
-    assert_eq!(client.quirk_context().firmware, Some("01.10.00.00"));
+    assert_eq!(
+        client.telemetry().quirk_context().firmware,
+        Some("01.10.00.00")
+    );
 
     broker_task.await.expect("Broker task panicked");
 }

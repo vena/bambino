@@ -38,7 +38,7 @@ Two exact sources remain, both checked on the P1S (2026-10-15, plate 2 of a two-
 *   **The start command's echo.** The printer echoes the `project_file` command on the report topic with `"param":"Metadata/plate_2.gcode"`, `file`, `url` and `"result":"success"`, before `gcode_state` leaves `IDLE`. Exact, but only a client connected at that moment sees it, and **a print started from the printer's screen produces none** (P1S, plate 2 of the same two-plate file chosen on the screen: no `project_file` frame, `gcode_file` and `subtask_name` both `multi2.gcode.3mf`). For such a print the file is the only source, and a file with G-code for several plates leaves the plate unknown.
 *   **The file.** The sent `.3mf` keeps every plate's images under their own numbers (`plate_1.png`, `plate_2.png`, `pick_1.png`, `pick_2.png`), so the images can't tell which plate prints, but it holds G-code, and a `Metadata/plate_N.gcode.md5`, for the sent plate only. Both exporters write all the `.md5` members in one loop before the first `.gcode`, just past the front section (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]). A file with G-code for one plate names the plate being printed; one with several can't say. Checked on the P1S with the same project exported through Bambu Studio's "Export all plate sliced file": `gcode_plates` read `[1, 2]` from the first 28 672 bytes (`bambino-cli files job`).
 
-`PrinterClient::job_plate` and `read_running_job_images` (`src/client/job.rs`) use, in order: `plate_idx`, the echoed start command for the running `gcode_file`, the file's single G-code plate, and otherwise no plate at all.
+`Telemetry::job_plate` and `read_running_job_images` (`src/client/job.rs`) use, in order: `plate_idx`, the echoed start command for the running `gcode_file`, the file's single G-code plate, and otherwise no plate at all.
 
 **`subtask_name` also carries the printer's own internal jobs.** A consumer asking "is this a real user print?" must filter these four names out:
 
@@ -904,7 +904,7 @@ Switches one camera detector. The wrapper is `xcam`, not `print` (BambuStudio `D
 | `fod_check` | Foreign object | no | `fun2` bit 13 |
 | `model_movement_check` | Displacement | no | `fun2` bit 14 |
 
-Values read back from `print.xcam` (see the `xcam.cfg` decoding in `src/types/telemetry/xcam.rs`), and first-layer inspection from `print.cfg` bit 12. `PrinterClient::xcam_detector_state` does the routing. AI monitoring (`printing_monitor`) is a separate switch from spaghetti detection, not `xcam.cfg` bit 7: BambuStudio (`DevPrintOptionsParser::ParseDetectionV1_0`) reads it from `print.cfg` bit 15 with sensitivity in bits 13-14, the only field that reports `never_halt`. Without `print.cfg` it reads `xcam.printing_monitor`, else `xcam.spaghetti_detector` (neither when `xcam.cfg` is present), with sensitivity from `xcam.halt_print_sensitivity`, else `medium` when the oldest generation sends `print_halt: true`. BambuStudio reads the reply's `module_name` and `control`/`enable` under `print`. A P1S doesn't reply at all (`ack-probe`, 2026-10-07), so the reply's wrapper on a supporting model is still unknown. bambuddy says the firmware links spaghetti and pile-up sensitivity; that is unconfirmed.
+Values read back from `print.xcam` (see the `xcam.cfg` decoding in `src/types/telemetry/xcam.rs`), and first-layer inspection from `print.cfg` bit 12. `Telemetry::xcam_detector_state` does the routing. AI monitoring (`printing_monitor`) is a separate switch from spaghetti detection, not `xcam.cfg` bit 7: BambuStudio (`DevPrintOptionsParser::ParseDetectionV1_0`) reads it from `print.cfg` bit 15 with sensitivity in bits 13-14, the only field that reports `never_halt`. Without `print.cfg` it reads `xcam.printing_monitor`, else `xcam.spaghetti_detector` (neither when `xcam.cfg` is present), with sensitivity from `xcam.halt_print_sensitivity`, else `medium` when the oldest generation sends `print_halt: true`. BambuStudio reads the reply's `module_name` and `control`/`enable` under `print`. A P1S doesn't reply at all (`ack-probe`, 2026-10-07), so the reply's wrapper on a supporting model is still unknown. bambuddy says the firmware links spaghetti and pile-up sensitivity; that is unconfirmed.
 
 ##### Configure Enclosure Buzzer Mode (`buzzer_ctrl`)
 Controls the operating behavior of the physical fire alarm buzzer module. Supported on: `H2S`, `H2D`, `H2D Pro`, `H2C`.
@@ -1223,7 +1223,7 @@ Because an ack confirms receipt only, whether a command took effect has to be re
 
 | Command (bambino method) | Effect signal | Refusal signal |
 | :--- | :--- | :--- |
-| `pause`/`resume`/`stop` (`pause_print`, `resume_print`, `stop_print`) | `print.gcode_state` (`PrinterClient::print_status`) | `print_error`, HMS |
+| `pause`/`resume`/`stop` (`pause_print`, `resume_print`, `stop_print`) | `print.gcode_state` (`Telemetry::print_status`) | `print_error`, HMS |
 | `project_file` (`start_print`) | `gcode_state` leaving `IDLE`/`FINISH`, `subtask_name` | `print_error` (e.g. `0500_4003` on replay, §3.4), HMS |
 | `gcode_line` homing (`home_axes`) | `home_flag` bits 0-2 (`is_all_axes_homed`, `wait_for_homing`) | HMS |
 | `gcode_line` motion (`move_relative`, `extrude`) | none reported — no absolute position over MQTT | HMS |

@@ -89,7 +89,10 @@ where
     /// Before a full status report has listed the printer's lights, every node is allowed.
     pub async fn set_led(&mut self, node: LedNode, turn_on: bool) -> Result<CommandHandle, Error> {
         require(
-            self.capabilities().light_support(node).is_supported(),
+            self.telemetry()
+                .capabilities()
+                .light_support(node)
+                .is_supported(),
             || format!("{node} light not available on this printer"),
         )?;
         self.dispatch(|seq| crate::mqtt::commands::LedCtrlRequest::new(node, turn_on, seq))
@@ -110,7 +113,7 @@ where
     /// Sets the air purifier (APS) gear.
     ///
     /// Refused unless the printer has reported the accessory fitted (`print.aux` bit 37, see
-    /// [`air_purifier_present()`](Self::air_purifier_present)), so poll telemetry after
+    /// [`air_purifier_present()`](crate::client::Telemetry::air_purifier_present)), so poll telemetry after
     /// connecting first.
     ///
     /// # Errors
@@ -120,9 +123,10 @@ where
         &mut self,
         gear: PurifierGear,
     ) -> Result<CommandHandle, Error> {
-        require(self.air_purifier_present() == Some(true), || {
-            "air purifier not reported fitted by this printer".into()
-        })?;
+        require(
+            self.telemetry().air_purifier_present() == Some(true),
+            || "air purifier not reported fitted by this printer".into(),
+        )?;
         self.dispatch(|seq| crate::mqtt::commands::PartControlRequest::air_purifier(gear, seq))
             .await
     }

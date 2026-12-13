@@ -55,8 +55,11 @@ async fn test_home_flag_cache_and_advisory_warnings() {
         .await;
 
     // No telemetry observed yet — cache must read as unknown, not "unhomed".
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::X), None);
-    assert_eq!(client.is_all_axes_homed(), None);
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::X),
+        None
+    );
+    assert_eq!(client.telemetry().is_all_axes_homed(), None);
 
     let event = client
         .poll_telemetry()
@@ -64,10 +67,19 @@ async fn test_home_flag_cache_and_advisory_warnings() {
         .expect("poll_telemetry should parse home_flag report");
     assert!(event.report().is_some());
 
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::X), Some(true));
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::Y), Some(true));
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::Z), Some(false));
-    assert_eq!(client.is_all_axes_homed(), Some(false));
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::X),
+        Some(true)
+    );
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::Y),
+        Some(true)
+    );
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::Z),
+        Some(false)
+    );
+    assert_eq!(client.telemetry().is_all_axes_homed(), Some(false));
 
     client
         .move_relative(bambino::client::Axis::Z, 5.0, Some(1000))
@@ -107,9 +119,18 @@ async fn test_home_flag_bit31_set_deserializes_as_negative_wire_value() {
         .expect("negative home_flag must still parse via deserialize_signed_as_u32");
     assert!(event.report().is_some());
 
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::X), Some(true));
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::Y), Some(true));
-    assert_eq!(client.is_axis_homed(bambino::client::Axis::Z), Some(false));
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::X),
+        Some(true)
+    );
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::Y),
+        Some(true)
+    );
+    assert_eq!(
+        client.telemetry().is_axis_homed(bambino::client::Axis::Z),
+        Some(false)
+    );
 
     broker_task.await.expect("Broker task panicked");
 }

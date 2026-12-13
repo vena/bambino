@@ -74,7 +74,8 @@ where
     /// - [`Error::InvalidArgument`] when `camera_id` is not in that list.
     pub async fn set_liveview_camera(&mut self, camera_id: i32) -> Result<CommandHandle, Error> {
         check_camera_id(
-            self.ipcam()
+            self.telemetry()
+                .ipcam()
                 .and_then(|ipcam| ipcam.support_liveview_cams.as_deref()),
             "support_liveview_cams",
             camera_id,
@@ -99,7 +100,8 @@ where
         enabled: bool,
     ) -> Result<CommandHandle, Error> {
         check_camera_id(
-            self.ipcam()
+            self.telemetry()
+                .ipcam()
                 .and_then(|ipcam| ipcam.support_record_cams.as_deref()),
             "support_record_cams",
             camera_id,

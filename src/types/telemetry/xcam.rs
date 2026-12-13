@@ -98,7 +98,7 @@ pub struct XcamTelemetry {
     ///
     /// AI monitoring is its own switch, not `cfg`'s spaghetti detector, and newer firmware
     /// reports it in the top-level `print.cfg` (bit 15) instead. Read it through
-    /// [`PrinterClient::xcam_detector_state`](crate::client::PrinterClient::xcam_detector_state),
+    /// [`Telemetry::xcam_detector_state`](crate::client::Telemetry::xcam_detector_state),
     /// which sees both containers.
     pub printing_monitor: Option<bool>,
 
@@ -112,7 +112,7 @@ pub struct XcamTelemetry {
     ///
     /// bambuddy reports it as reliably stale (`bambu_mqtt.py`, "it's always stale"). No `cfg`
     /// detector stands in for it; the top-level `print.cfg` bits 13-14 do, and
-    /// [`PrinterClient::xcam_detector_state`](crate::client::PrinterClient::xcam_detector_state)
+    /// [`Telemetry::xcam_detector_state`](crate::client::Telemetry::xcam_detector_state)
     /// prefers them.
     pub halt_print_sensitivity: Option<String>,
 

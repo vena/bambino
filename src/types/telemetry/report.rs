@@ -319,7 +319,7 @@ pub struct PrinterTelemetry {
     /// AI detection settings (spaghetti detection, first-layer inspection, etc.).
     ///
     /// Appears to be pushall-only — no incremental `msg: 1` frame in this repo's captures
-    /// carries it. Prefer [`crate::client::PrinterClient::xcam`], which caches and merges it.
+    /// carries it. Prefer [`crate::client::Telemetry::xcam`], which caches and merges it.
     pub xcam: Option<Box<XcamTelemetry>>,
 
     /// AMS expansion bus status container [REF-AMS-DECODE].
@@ -350,7 +350,7 @@ pub struct PrinterTelemetry {
     /// The AMS refill groups (`print.RefillInfo`), on firmware whose `fun2` bit 25 is set.
     ///
     /// A push carrying the key replaces the whole list. Single-source (BambuStudio); the only
-    /// capture is an empty array from an H3C and a P3C. Prefer [`crate::client::PrinterClient::refill_info`], which caches it.
+    /// capture is an empty array from an H3C and a P3C. Prefer [`crate::client::Telemetry::refill_info`], which caches it.
     #[serde(rename = "RefillInfo", default)]
     pub refill_info: Option<Box<RefillInfo>>,
 
@@ -532,7 +532,7 @@ pub struct PrinterTelemetry {
     /// (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
     /// fields only when it is set; a Bambu RFID spool also needs
     /// [`support_filament_remain_edit_rfid`](Self::support_filament_remain_edit_rfid). Read it
-    /// with [`PrinterClient::filament_weight_edit_support`](crate::client::PrinterClient::filament_weight_edit_support).
+    /// with [`Telemetry::filament_weight_edit_support`](crate::client::Telemetry::filament_weight_edit_support).
     /// BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
     /// string, like every other boolean here. No capture in this repo carries it.
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]

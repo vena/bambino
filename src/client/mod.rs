@@ -73,6 +73,7 @@ pub use motion::HOMING_WAIT_TIMEOUT;
 pub use mqtt_view::MqttView;
 pub use print::PrintStarted;
 pub use storage::FtpsView;
+pub use telemetry::Telemetry;
 pub use thermal::PreheatHandles;
 #[doc(inline)]
 pub use types::{PrintProgress, TelemetryEvent};
@@ -246,9 +247,9 @@ pub(crate) struct MqttState {
 }
 
 impl MqttState {
-    /// Builds the [`QuirkContext`](crate::quirks::QuirkContext) behind `PrinterClient::quirk_context` and `capabilities`.
+    /// Builds the [`QuirkContext`](crate::quirks::QuirkContext) behind `Telemetry::quirk_context` and `Telemetry::capabilities`.
     ///
-    /// Reads only this state, so `PrinterClient` and `MqttView` share it.
+    /// Reads only this state, so `Telemetry` and the MQTT view's own checks share it.
     pub(crate) fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
         crate::quirks::QuirkContext::empty()
             .with_fun2(self.cache.last_fun2.as_deref())
@@ -643,45 +644,27 @@ where
     /// the single entry point for every model-level limit (`nozzle_temp_max()`, axis travel
     /// bounds, fan/AMS predicates, etc.). `bed_temp_max()` additionally needs the printer's
     /// mains region, which lives on the client, not the model — see
-    /// [`is_220v_power()`](Self::is_220v_power).
+    /// [`is_220v_power()`](Telemetry::is_220v_power).
     ///
     /// This is the model's static row: it knows the model and nothing about what this printer
     /// has reported. Quirks whose answer depends on the machine's own report take a
     /// [`QuirkContext`](crate::quirks::QuirkContext) and cannot be called from here without one
-    /// — use [`capabilities()`](Self::capabilities) for those, which supplies it from the cache.
+    /// — use [`Telemetry::capabilities()`] for those, which supplies it from the cache.
     pub fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
         self.core.config.identity.model.quirks()
     }
 
-    /// Builds a [`QuirkContext`](crate::quirks::QuirkContext) from this client's cached state.
+    /// Returns a read-only [`Telemetry`] handle over this client's telemetry cache.
     ///
-    /// A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
-    /// carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
-    /// [`get_version()`](Self::get_version)) only as observed on the current connection. Fields
-    /// never observed stay `None`, which quirks read as "the printer didn't say" rather than as
-    /// a denial.
-    ///
-    /// Prefer [`capabilities()`](Self::capabilities) unless you need to hand the context to a
-    /// quirk directly — for instance to ask what a *different* model would answer given this
-    /// printer's report.
+    /// Cheap to build and a snapshot: call it per question rather than holding one across a
+    /// [`poll_telemetry()`](Self::poll_telemetry). The borrow checker enforces that, since
+    /// polling needs `&mut self`.
     #[must_use]
-    pub fn quirk_context(&self) -> crate::quirks::QuirkContext<'_> {
-        self.core.mqtt.quirk_context()
-    }
-
-    /// Capability answers for this printer, with its cached telemetry already supplied.
-    ///
-    /// The entry point for "can this printer do X" — `client.capabilities().foo()` needs no
-    /// arguments and resolves against what the machine has actually reported, where
-    /// `client.quirks().foo(..)` would make you assemble the context yourself. See
-    /// [`Capabilities`] for which questions are answered here and which stay on
-    /// [`quirks()`](Self::quirks).
-    ///
-    /// Cheap to build and a snapshot of the cache, so call it per question rather than holding
-    /// one across a [`poll_telemetry()`](Self::poll_telemetry).
-    #[must_use]
-    pub fn capabilities(&self) -> Capabilities<'_> {
-        Capabilities::new(self.quirks(), self.quirk_context())
+    pub fn telemetry(&self) -> Telemetry<'_> {
+        Telemetry {
+            state: &self.core.mqtt,
+            config: &self.core.config,
+        }
     }
 
     /// Returns direct access to the underlying [`MqttClient`], auto-connecting if needed.
@@ -699,6 +682,39 @@ where
     pub async fn mqtt(&mut self) -> Result<&mut MqttClient<MqttTls::Stream>, Error> {
         self.ensure_mqtt().await?;
         Ok(self.mqtt.as_mut().unwrap())
+    }
+}
+
+impl<'a> Telemetry<'a> {
+    /// Builds a [`QuirkContext`](crate::quirks::QuirkContext) from this client's cached state.
+    ///
+    /// A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
+    /// carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
+    /// [`get_version()`](PrinterClient::get_version)) only as observed on the current connection. Fields
+    /// never observed stay `None`, which quirks read as "the printer didn't say" rather than as
+    /// a denial.
+    ///
+    /// Prefer [`capabilities()`](Self::capabilities) unless you need to hand the context to a
+    /// quirk directly — for instance to ask what a *different* model would answer given this
+    /// printer's report.
+    #[must_use]
+    pub fn quirk_context(&self) -> crate::quirks::QuirkContext<'a> {
+        self.state.quirk_context()
+    }
+
+    /// Capability answers for this printer, with its cached telemetry already supplied.
+    ///
+    /// The entry point for "can this printer do X" — `client.telemetry().capabilities().foo()` needs no
+    /// arguments and resolves against what the machine has actually reported, where
+    /// `client.quirks().foo(..)` would make you assemble the context yourself. See
+    /// [`Capabilities`] for which questions are answered here and which stay on
+    /// [`quirks()`](PrinterClient::quirks).
+    ///
+    /// Cheap to build and a snapshot of the cache, so call it per question rather than holding
+    /// one across a [`poll_telemetry()`](PrinterClient::poll_telemetry); see [`PrinterClient::telemetry()`].
+    #[must_use]
+    pub fn capabilities(&self) -> Capabilities<'a> {
+        Capabilities::new(self.quirks(), self.quirk_context())
     }
 }
 

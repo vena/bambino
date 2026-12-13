@@ -523,7 +523,7 @@ With an FTS fitted the situation inverts. Every AMS reports its extruder as "not
 - **Installed** is `print.aux` bit 29 (`DevFilaSwitch::ParseFilaSwitchInfo`, `DevFilaSwitch.cpp`). bambuddy instead treats the presence of `print.device.fila_switch` as installed; BambuStudio is authoritative.
 - **Ready** means installed, and every AMS unit has a switcher position. `ParseAmsInfo` (`DevFilaSystem.cpp`) sets one only for a unit reporting extruder `0xE` with `bind_switch_in` `0` (In-B) or `1` (In-A). A unit with a fixed extruder or no `info` has none. An empty unit list is ready. bambuddy's `ready` (`api/routes/printers.py`, `printer_manager.py`) likewise requires an inlet binding for every AMS unit.
 
-Omit the key entirely rather than sending a default when the target hotend is unknown; a wrong explicit value feeds the wrong nozzle. bambino's `PrinterClient::load_extruder_requirement` applies the rule above, and `change_filament` refuses a load it would send without a needed `extruder_id`, or any load while the switch is not set up.
+Omit the key entirely rather than sending a default when the target hotend is unknown; a wrong explicit value feeds the wrong nozzle. bambino's `Telemetry::load_extruder_requirement` applies the rule above, and `change_filament` refuses a load it would send without a needed `extruder_id`, or any load while the switch is not set up.
 
 **Verification source:** BambuStudio's `DevFilaSwitch.cpp`, `DevFilaSystem.cpp` and the load/unload call sites above. bambuddy commit `9500c046` ("Ask which nozzle to feed when a Filament Track Switch is fitted"), whose `ams_load_filament` attaches `extruder_id` only when the caller supplies one, verified on an H2C-1 with AMS-A slot 3 across all four load/unload combinations.
 

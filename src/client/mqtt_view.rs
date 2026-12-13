@@ -5,7 +5,7 @@ use core::marker::PhantomData;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::MqttClient;
 
-use super::{Capabilities, ClientConfig, MqttState, PrinterClient};
+use super::{ClientConfig, MqttState, PrinterClient, Telemetry};
 
 /// `PrinterClient`'s MQTT session, borrowed apart from its other channels.
 ///
@@ -14,9 +14,9 @@ use super::{Capabilities, ClientConfig, MqttState, PrinterClient};
 /// nothing else, so it can run beside another channel of the same client. `PrinterClient`'s
 /// MQTT methods run through it, so each is implemented once.
 ///
-/// While a view is alive the client is borrowed: its cache getters, such as
-/// [`print_status()`](PrinterClient::print_status), are available again once the view is
-/// dropped.
+/// While a view is alive the client is borrowed, but the telemetry cache stays readable
+/// through [`telemetry()`](Self::telemetry), for instance
+/// [`print_status()`](Telemetry::print_status).
 ///
 /// [`poll_telemetry()`](Self::poll_telemetry) is safe to cancel, so a wait is built from it with
 /// the executor's own timeout or `select!`, which also keeps a stop one branch away. A command's
@@ -51,9 +51,16 @@ where
         self.config.identity.model.quirks()
     }
 
-    /// Capability answers from the cached telemetry, as `PrinterClient::capabilities` returns them.
-    pub(crate) fn capabilities(&self) -> Capabilities<'_> {
-        Capabilities::new(self.quirks(), self.state.quirk_context())
+    /// Returns a read-only [`Telemetry`] handle over the cache this view writes.
+    ///
+    /// A snapshot, as [`PrinterClient::telemetry()`] returns: reports carry only changed fields,
+    /// so merged state such as [`sdcard_status()`](Telemetry::sdcard_status) comes from here.
+    #[must_use]
+    pub fn telemetry(&self) -> Telemetry<'_> {
+        Telemetry {
+            state: &*self.state,
+            config: self.config,
+        }
     }
 
     /// The firmware version cached on the current connection; see `MqttState::firmware_this_connection`.

@@ -26,14 +26,13 @@ use crate::types::{
     TelemetryReport, VirtualTray, XcamTelemetry,
 };
 
-use super::MqttView;
-use super::PrinterClient;
 use super::command::{
     AckExpectation, CommandEcho, CommandHandle, CommandOutcome, CommandResolution,
     PUSH_STATUS_COMMAND, decode_verdict, is_telemetry_command, parse_command_echo,
 };
 use super::print_options::ReplySettings;
 use super::types::{PrintProgress, TelemetryEvent};
+use super::{ClientConfig, MqttState, MqttView, PrinterClient};
 use crate::mqtt::commands::{GetVersionRequest, ProjectFileRequest, PromptSoundRequest};
 use crate::types::VersionInfo;
 use crate::types::control::{PrintSpeed, PrintStatus};
@@ -162,6 +161,26 @@ fn reply_error_for(outcome: CommandOutcome) -> Error {
     }
 }
 
+/// A read-only snapshot of the telemetry cache, with the model's quirks.
+///
+/// Obtain it from [`PrinterClient::telemetry()`] or, while the client is split by
+/// [`channels()`](PrinterClient::channels), from [`MqttView::telemetry()`]. Reports carry only
+/// changed fields, so merged state such as [`sdcard_status()`](Self::sdcard_status) comes from
+/// here rather than from the last report. The handle is `Copy`, and the references its getters
+/// return outlive it.
+#[derive(Clone, Copy)]
+pub struct Telemetry<'a> {
+    pub(crate) state: &'a MqttState,
+    pub(crate) config: &'a ClientConfig,
+}
+
+impl Telemetry<'_> {
+    /// Returns the model quirks row, as [`PrinterClient::quirks()`] does.
+    pub(crate) fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
+        self.config.identity.model.quirks()
+    }
+}
+
 impl<
     MqttRawIO,
     MqttTls,
@@ -285,11 +304,61 @@ where
         self.mqtt_view().await_reply(handle).await
     }
 
-    /// Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Polls telemetry until `done` holds for this client's cache (read through a [`Telemetry`] handle), or `timeout` passes; returns whether `done` was reached.
+    ///
+    /// `done` is checked before each poll, so an already-satisfied condition returns at once
+    /// without touching the wire. Events read along the way update the cache as
+    /// [`poll_telemetry()`](Self::poll_telemetry) always does, and are otherwise dropped — use
+    /// `poll_telemetry()` directly to see them.
+    ///
+    /// `timeout` is measured on this client's timer and checked between messages, so on a link
+    /// that goes silent the wait can overrun it by up to one read deadline (30s). Without a real
+    /// clock ([`with_timer()`](Self::with_timer)) the elapsed time can't be measured and the
+    /// wait ends after the same 200-message backstop `get_version()` uses.
+    pub async fn poll_telemetry_until(
+        &mut self,
+        timeout: core::time::Duration,
+        mut done: impl FnMut(Telemetry<'_>) -> bool,
+    ) -> Result<bool, Error> {
+        let mut wait = super::WaitBudget::start(&self.timer, Some(timeout));
+        loop {
+            if done(self.telemetry()) {
+                return Ok(true);
+            }
+            self.poll_telemetry().await?;
+            if let Err(Error::Timeout) = wait.after_message(&self.timer) {
+                return Ok(done(self.telemetry()));
+            }
+        }
+    }
+
+    /// Requests a full state dump and waits until the cache holds a `gcode_state`, or `timeout` passes; returns whether it does.
+    ///
+    /// A `pushall` reply carries `gcode_state`, so this waits for the reply on a cold cache; on a
+    /// cache that already holds one it returns at once without waiting for the new dump. For
+    /// a field that only some frames carry (an AMS unit's type, say), follow this with
+    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) on that field.
+    pub async fn refresh_state(&mut self, timeout: core::time::Duration) -> Result<bool, Error> {
+        self.request_pushall().await?;
+        self.poll_telemetry_until(timeout, |t| t.print_status().is_some())
+            .await
+    }
+
+    /// Pulls the next raw MQTT message without deserialization.
+    ///
+    /// Bypasses command-outcome tracking: an echo read here is not matched to its command, so
+    /// that command later resolves as [`CommandOutcome::TimedOut`] instead. Don't mix this with
+    /// [`poll_telemetry()`](Self::poll_telemetry) while commands are outstanding.
+    pub async fn poll_raw(&mut self) -> Result<MqttMessage, Error> {
+        self.mqtt_view().poll_raw().await
+    }
+}
+
+impl<'a> Telemetry<'a> {
+    /// Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `gcode_state` has been observed yet.
     pub fn print_status(&self) -> Option<PrintStatus> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .last_gcode_state
             .as_deref()
@@ -297,39 +366,39 @@ where
     }
 
     /// Returns the active job's name (`subtask_name`) as of the last-observed telemetry; `None` before any carried it.
-    pub fn subtask_name(&self) -> Option<&str> {
-        self.core.mqtt.cache.last_subtask_name.as_deref()
+    pub fn subtask_name(&self) -> Option<&'a str> {
+        self.state.cache.last_subtask_name.as_deref()
     }
 
     /// Returns the legacy single-nozzle `(nozzle_diameter, nozzle_type)` strings as of the last-observed telemetry.
     ///
     /// Pre-IDEX models report the fitted nozzle this way; newer ones report per-nozzle entries
     /// under [`device()`](Self::device) instead.
-    pub fn legacy_nozzle(&self) -> (Option<&str>, Option<&str>) {
+    pub fn legacy_nozzle(&self) -> (Option<&'a str>, Option<&'a str>) {
         (
-            self.core.mqtt.cache.last_nozzle_diameter.as_deref(),
-            self.core.mqtt.cache.last_nozzle_type.as_deref(),
+            self.state.cache.last_nozzle_diameter.as_deref(),
+            self.state.cache.last_nozzle_type.as_deref(),
         )
     }
 
     /// Returns the SD-card state as of the last-observed telemetry that carried one — see [`PrinterTelemetry::sdcard_status`].
     pub fn sdcard_status(&self) -> Option<SdcardState> {
-        self.core.mqtt.cache.last_sdcard
+        self.state.cache.last_sdcard
     }
 
     /// Returns the merged `device` telemetry (nozzles, extruders, airduct, chamber controller) as of the last-observed telemetry.
     ///
     /// `None` before any telemetry carried a `device` object, from either wire location.
-    pub fn device(&self) -> Option<&DeviceTelemetry> {
-        self.core.mqtt.cache.last_device.as_ref()
+    pub fn device(&self) -> Option<&'a DeviceTelemetry> {
+        self.state.cache.last_device.as_ref()
     }
 
     /// Returns the air purifier (APS) state as of the last-observed `device.aps`.
     ///
     /// `None` until a `device` object carrying `aps` has been seen. Whether the accessory is
     /// fitted is [`air_purifier_present()`](Self::air_purifier_present).
-    pub fn air_purifier(&self) -> Option<&AirPurifierTelemetry> {
-        self.core.mqtt.cache.last_device.as_ref()?.aps.as_ref()
+    pub fn air_purifier(&self) -> Option<&'a AirPurifierTelemetry> {
+        self.state.cache.last_device.as_ref()?.aps.as_ref()
     }
 
     /// Returns whether an air purifier (APS) is fitted, from the last-observed `print.aux` bit 37.
@@ -338,7 +407,7 @@ where
     /// reported absence. Which printers accept the accessory is not recorded.
     pub fn air_purifier_present(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.mqtt.cache.last_aux.as_deref()?,
+            self.state.cache.last_aux.as_deref()?,
             bits::AUX_AIR_PURIFIER_BIT,
         )
     }
@@ -350,7 +419,7 @@ where
     /// inlet bindings; ask [`load_extruder_requirement()`](Self::load_extruder_requirement).
     pub fn filament_switch_installed(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.mqtt.cache.last_aux.as_deref()?,
+            self.state.cache.last_aux.as_deref()?,
             bits::AUX_FILAMENT_SWITCH_BIT,
         )
     }
@@ -360,22 +429,22 @@ where
     /// `None` until a frame carrying `fun` has been seen.
     pub fn nozzle_rack_supported(&self) -> Option<bool> {
         bits::hex_bit(
-            self.core.mqtt.cache.last_fun.as_deref()?,
+            self.state.cache.last_fun.as_deref()?,
             bits::FUN_NOZZLE_RACK_BIT,
         )
     }
 
-    /// Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// Returns `None` on models without a door sensor (`ModelQuirks::door_sensor()` is
     /// `DoorSensor::None`, e.g. A1/A2) — distinct from `Some(false)`, which means a
     /// sensor-equipped model's telemetry confirms the door is closed. Also `None` before any
     /// telemetry carrying the model's door field has been observed.
     pub fn is_door_open(&self) -> Option<bool> {
-        self.core.mqtt.cache.last_door_open
+        self.state.cache.last_door_open
     }
 
-    /// Returns whether the top cover was open as of the last-observed `stat` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns whether the top cover was open as of the last-observed `stat` telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// Reads `stat` bit 24 [REF-NET-DOOR], so `None` unless the model's door sensor is
     /// `DoorSensor::Stat` (H2/P2/X2 series), and before any `stat` has been observed. Distinct
@@ -385,7 +454,7 @@ where
         if self.quirks().door_sensor() != DoorSensor::Stat {
             return None;
         }
-        self.core.mqtt.cache.last_top_cover_open
+        self.state.cache.last_top_cover_open
     }
 
     /// Returns the printer's mains region as of the last-observed `home_flag` telemetry.
@@ -395,39 +464,39 @@ where
     /// [`PrinterClient::quirks()`](super::PrinterClient::quirks)) to read a printer's bed
     /// ceiling before issuing a command; `set_bed_temperature` uses this same accessor.
     pub fn is_220v_power(&self) -> Option<bool> {
-        self.core.mqtt.cache.last_home_flag.map(bits::is_220v)
+        self.state.cache.last_home_flag.map(bits::is_220v)
     }
 
-    /// Returns the decoded active print-error fault as of the last-observed `print_error` telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the decoded active print-error fault as of the last-observed `print_error` telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// `None` covers both "no telemetry carrying `print_error` observed yet" and "the
     /// register reads 0 (no fault)" — both warrant the same caller action, so they are not
     /// distinguished here.
     pub fn active_fault(&self) -> Option<DecodedPrintError> {
-        decode_print_error(self.core.mqtt.cache.last_print_error?)
+        decode_print_error(self.state.cache.last_print_error?)
     }
 
-    /// Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// Each field independently tracks its own "last observed" value — see [`PrintProgress`]'s doc
     /// comment.
     pub fn print_progress(&self) -> PrintProgress {
-        self.core.mqtt.cache.last_progress
+        self.state.cache.last_progress
     }
 
-    /// Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)); `None` before any telemetry carrying them.
+    /// Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)); `None` before any telemetry carrying them.
     ///
     /// Shares its cross-model decode logic with
     /// [`TelemetryReport::bed_temperatures()`](crate::types::TelemetryReport::bed_temperatures) —
     /// use that method instead if you already have a fresh `TelemetryReport` in hand.
     pub fn bed_temperatures(&self) -> Option<HeaterTemps> {
         decode_bed_temperatures(
-            self.core.mqtt.cache.last_device.as_ref(),
-            self.core.mqtt.cache.last_bed_temper,
-            self.core.mqtt.cache.last_bed_target_temper,
+            self.state.cache.last_device.as_ref(),
+            self.state.cache.last_bed_temper,
+            self.state.cache.last_bed_target_temper,
         )
     }
 
-    /// Returns the cached AMS/tray status report as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached AMS/tray status report as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `print.ams` has been observed yet.
     ///
     /// This is the **raw** merged cache — every field independently keeps its most recently
@@ -450,12 +519,12 @@ where
     /// - Call [`sanitized_ams()`](Self::sanitized_ams) for a cloned, scrubbed copy — mirrors
     ///   [`hms()`](Self::hms)/[`active_hms_alerts()`](Self::active_hms_alerts)'s raw-cache +
     ///   opt-in-decoded accessor split.
-    pub fn ams(&self) -> Option<&AmsStatusReport> {
-        self.core.mqtt.cache.last_ams.as_ref()
+    pub fn ams(&self) -> Option<&'a AmsStatusReport> {
+        self.state.cache.last_ams.as_ref()
     }
 
     /// Returns the global tray ID of the spool currently feeding the active extruder, as of
-    /// the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// Prefers `device.extruder.info[active].snow`, BambuStudio's own preferred resolution
     /// method (`ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`) — no
@@ -464,14 +533,7 @@ where
     /// on single-nozzle models, which may not populate this sub-object at all) or the active
     /// extruder's `snow` is the unmapped sentinel.
     pub fn printing_tray_global_id(&self) -> Option<u8> {
-        let extruder = self
-            .core
-            .mqtt
-            .cache
-            .last_device
-            .as_ref()?
-            .extruder
-            .as_ref()?;
+        let extruder = self.state.cache.last_device.as_ref()?.extruder.as_ref()?;
         let active_idx = extruder.active_extruder_index();
         let info = extruder
             .info
@@ -491,7 +553,7 @@ where
     /// keeps returning the raw values; see its doc comment for why the raw cache is never
     /// proactively scrubbed.
     pub fn sanitized_ams(&self) -> Option<AmsStatusReport> {
-        let mut sanitized = self.core.mqtt.cache.last_ams.clone()?;
+        let mut sanitized = self.state.cache.last_ams.clone()?;
         for unit in sanitized.ams.iter_mut().flatten() {
             // A non-numeric id can't be placed on the bus, so there is no rule to clean it by;
             // treating it as unit 0 used to apply standard-AMS rules to whatever it was.
@@ -507,21 +569,21 @@ where
         Some(sanitized)
     }
 
-    /// Returns the cached virtual/external spool holder state (single-nozzle models) as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached virtual/external spool holder state (single-nozzle models) as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `print.vt_tray` has been observed yet — including on IDEX
     /// models, which send [`vir_slot()`](Self::vir_slot) instead.
-    pub fn vt_tray(&self) -> Option<&VirtualTray> {
-        self.core.mqtt.cache.last_vt_tray.as_ref()
+    pub fn vt_tray(&self) -> Option<&'a VirtualTray> {
+        self.state.cache.last_vt_tray.as_ref()
     }
 
-    /// Returns the cached IDEX external spool holder array as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached IDEX external spool holder array as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `print.vir_slot` has been observed yet — including on
     /// single-nozzle models, which send [`vt_tray()`](Self::vt_tray) instead.
-    pub fn vir_slot(&self) -> Option<&[VirtualTray]> {
-        self.core.mqtt.cache.last_vir_slot.as_deref()
+    pub fn vir_slot(&self) -> Option<&'a [VirtualTray]> {
+        self.state.cache.last_vir_slot.as_deref()
     }
 
-    /// Returns the nozzle temperatures as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)), one entry per nozzle; empty before any telemetry carrying them.
+    /// Returns the nozzle temperatures as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)), one entry per nozzle; empty before any telemetry carrying them.
     ///
     /// Single-nozzle models return one entry (`id` 0); IDEX models return one entry per physical
     /// nozzle. Same decode as
@@ -529,13 +591,13 @@ where
     /// including the undocumented IDEX flat-field routing quirk.
     pub fn nozzle_temperatures(&self) -> Vec<NozzleTemps> {
         decode_nozzle_temperatures(
-            self.core.mqtt.cache.last_device.as_ref(),
-            self.core.mqtt.cache.last_nozzle_temper,
-            self.core.mqtt.cache.last_nozzle_target_temper,
+            self.state.cache.last_device.as_ref(),
+            self.state.cache.last_nozzle_temper,
+            self.state.cache.last_nozzle_target_temper,
         )
     }
 
-    /// Returns the chamber's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the chamber's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// `None` on models without a chamber temperature sensor
     /// (`ModelQuirks::has_chamber_temperature_sensor()` is `false`, e.g. A1/A1 Mini/A2L/P1P/
@@ -544,51 +606,46 @@ where
         if !self.quirks().has_chamber_temperature_sensor() {
             return None;
         }
-        self.core
-            .mqtt
-            .cache
-            .last_chamber_temper
-            .map(unpack_temperature)
+        self.state.cache.last_chamber_temper.map(unpack_temperature)
     }
 
-    /// Returns the cached active hardware-alert (HMS) entries as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached active hardware-alert (HMS) entries as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `print.hms` has been observed yet.
-    pub fn hms(&self) -> Option<&[HmsEntry]> {
-        self.core.mqtt.cache.last_hms.as_deref()
+    pub fn hms(&self) -> Option<&'a [HmsEntry]> {
+        self.state.cache.last_hms.as_deref()
     }
 
-    /// Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` means no telemetry carrying `print.ipcam` has been observed yet.
-    pub fn ipcam(&self) -> Option<&IpcamTelemetry> {
-        self.core.mqtt.cache.last_ipcam.as_ref()
+    pub fn ipcam(&self) -> Option<&'a IpcamTelemetry> {
+        self.state.cache.last_ipcam.as_ref()
     }
 
-    /// Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// `None` means no telemetry carrying `print.RefillInfo` has been observed yet: printers
     /// without `fun2` bit 25 never send it, so it is not evidence of there being no groups. See
     /// [`Capabilities::refill_info_support`](super::Capabilities::refill_info_support). Single-source
     /// (BambuStudio); the only capture is an empty array from an H3C and a P3C.
-    pub fn refill_info(&self) -> Option<&RefillInfo> {
-        self.core.mqtt.cache.last_refill_info.as_ref()
+    pub fn refill_info(&self) -> Option<&'a RefillInfo> {
+        self.state.cache.last_refill_info.as_ref()
     }
 
-    /// Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     ///
     /// `None` means no telemetry carrying `print.xcam` has been observed yet. Because `xcam`
     /// appears to be pushall-only, that can persist for a long stretch of incremental frames — it
     /// is not evidence the model lacks these settings. Use
     /// [`XcamTelemetry::supports_ai_monitoring`] for that question instead.
-    pub fn xcam(&self) -> Option<&XcamTelemetry> {
-        self.core.mqtt.cache.last_xcam.as_ref()
+    pub fn xcam(&self) -> Option<&'a XcamTelemetry> {
+        self.state.cache.last_xcam.as_ref()
     }
 
     /// Returns every cached HMS entry decoded and filtered to genuine faults (mirrors `active_fault()`'s raw-cache-decode-on-access shape).
     /// Empty when nothing is cached or nothing currently decodes as a genuine fault — there's no caller
     /// action that would differ between those two cases.
     pub fn active_hms_alerts(&self) -> Vec<DecodedHmsAlert> {
-        self.core
-            .mqtt
+        self.state
             .cache
             .last_hms
             .as_deref()
@@ -599,13 +656,13 @@ where
             .collect()
     }
 
-    /// Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)); `None` before any telemetry carrying it.
+    /// Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)); `None` before any telemetry carrying it.
     ///
     /// [`FanTarget::Auxiliary2`] (X2D/P2S, port 10; right on the X2D, left on the P2S)
     /// reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
     /// [REF-CLIM-FANS] — which this handles.
     pub fn fan_speed(&self, fan: FanTarget) -> Option<u8> {
-        let cache = &self.core.mqtt.cache;
+        let cache = &self.state.cache;
         let strings = FanStrings {
             part_cooling: cache.last_cooling_fan_speed.as_deref(),
             aux: cache.last_big_fan1_speed.as_deref(),
@@ -619,32 +676,29 @@ where
     /// Not independently controllable (no corresponding `FanTarget` variant/M106 port) — read-only
     /// telemetry.
     pub fn heatbreak_fan_speed(&self) -> Option<u8> {
-        crate::quirks::decode_fan_percentage(
-            self.core.mqtt.cache.last_heatbreak_fan_speed.as_deref(),
-        )
+        crate::quirks::decode_fan_percentage(self.state.cache.last_heatbreak_fan_speed.as_deref())
     }
 
-    /// Returns the printer's current print-speed level as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the printer's current print-speed level as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// `None` before any telemetry carrying `spd_lvl` has been observed, or if the observed value is
     /// out of the known 1-4 range.
     pub fn print_speed(&self) -> Option<PrintSpeed> {
-        PrintSpeed::from_level(self.core.mqtt.cache.last_spd_lvl?)
+        PrintSpeed::from_level(self.state.cache.last_spd_lvl?)
     }
 
-    /// Returns the printer's current print-speed magnitude (percentage of nominal feedrate) as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
+    /// Returns the printer's current print-speed magnitude (percentage of nominal feedrate) as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     pub fn print_speed_magnitude(&self) -> Option<u16> {
-        self.core.mqtt.cache.last_spd_mag
+        self.state.cache.last_spd_mag
     }
 
-    /// Returns the raw wireless signal strength string (e.g. `"-52dBm"`) as of the last-observed telemetry (via [`poll_telemetry()`](Self::poll_telemetry)).
-    pub fn wifi_signal(&self) -> Option<&str> {
-        self.core.mqtt.cache.last_wifi_signal.as_deref()
+    /// Returns the raw wireless signal strength string (e.g. `"-52dBm"`) as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
+    pub fn wifi_signal(&self) -> Option<&'a str> {
+        self.state.cache.last_wifi_signal.as_deref()
     }
 
     /// Returns whether the printer is on wired Ethernet, per the cached `wifi_signal` sentinel (mirrors `PrinterTelemetry::is_ethernet_active_via_wifi_signal()` but works between polls off the cached value, the same way [`is_all_axes_homed()`](Self::is_all_axes_homed) works off cached `home_flag`).
     pub fn is_ethernet_active_via_wifi_signal(&self) -> bool {
-        self.core
-            .mqtt
+        self.state
             .cache
             .last_wifi_signal
             .as_deref()
@@ -657,60 +711,7 @@ where
     /// value. `false` before any telemetry carrying `print.net.conf` has been observed; prefer
     /// `is_ethernet_active_via_wifi_signal()` as a fallback for firmware that doesn't send it.
     pub fn is_ethernet_active(&self) -> bool {
-        self.core
-            .mqtt
-            .cache
-            .last_net_conf
-            .is_some_and(bits::is_wired)
-    }
-
-    /// Polls telemetry until `done` holds for this client's cache, or `timeout` passes; returns whether `done` was reached.
-    ///
-    /// `done` is checked before each poll, so an already-satisfied condition returns at once
-    /// without touching the wire. Events read along the way update the cache as
-    /// [`poll_telemetry()`](Self::poll_telemetry) always does, and are otherwise dropped — use
-    /// `poll_telemetry()` directly to see them.
-    ///
-    /// `timeout` is measured on this client's timer and checked between messages, so on a link
-    /// that goes silent the wait can overrun it by up to one read deadline (30s). Without a real
-    /// clock ([`with_timer()`](Self::with_timer)) the elapsed time can't be measured and the
-    /// wait ends after the same 200-message backstop `get_version()` uses.
-    pub async fn poll_telemetry_until(
-        &mut self,
-        timeout: core::time::Duration,
-        mut done: impl FnMut(&Self) -> bool,
-    ) -> Result<bool, Error> {
-        let mut wait = super::WaitBudget::start(&self.timer, Some(timeout));
-        loop {
-            if done(self) {
-                return Ok(true);
-            }
-            self.poll_telemetry().await?;
-            if let Err(Error::Timeout) = wait.after_message(&self.timer) {
-                return Ok(done(self));
-            }
-        }
-    }
-
-    /// Requests a full state dump and waits until the cache holds a `gcode_state`, or `timeout` passes; returns whether it does.
-    ///
-    /// A `pushall` reply carries `gcode_state`, so this waits for the reply on a cold cache; on a
-    /// cache that already holds one it returns at once without waiting for the new dump. For
-    /// a field that only some frames carry (an AMS unit's type, say), follow this with
-    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) on that field.
-    pub async fn refresh_state(&mut self, timeout: core::time::Duration) -> Result<bool, Error> {
-        self.request_pushall().await?;
-        self.poll_telemetry_until(timeout, |client| client.print_status().is_some())
-            .await
-    }
-
-    /// Pulls the next raw MQTT message without deserialization.
-    ///
-    /// Bypasses command-outcome tracking: an echo read here is not matched to its command, so
-    /// that command later resolves as [`CommandOutcome::TimedOut`] instead. Don't mix this with
-    /// [`poll_telemetry()`](Self::poll_telemetry) while commands are outstanding.
-    pub async fn poll_raw(&mut self) -> Result<MqttMessage, Error> {
-        self.mqtt_view().poll_raw().await
+        self.state.cache.last_net_conf.is_some_and(bits::is_wired)
     }
 }
 
