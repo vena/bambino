@@ -70,7 +70,7 @@ pub(crate) const FTP_CMD_TYPE_BINARY: &str = "TYPE I";
 /// no_std/Embassy target hits the uncatchable `alloc_error_handler` abort, not a recoverable
 /// `Result`. Chosen generously for legitimate large downloads (multi-hundred-MB timelapse videos)
 /// while still bounding worst case. Fixed, not yet caller-configurable — unlike camera's
-/// `with_max_frame_size`, there is currently no `FtpsClient` builder to lower this for
+/// `with_max_frame_size`, there is currently no `Ftps` builder to lower this for
 /// embedded targets with tighter memory budgets.
 pub(crate) const FTPS_MAX_TRANSFER_BYTES: usize = 512 * 1024 * 1024;
 
@@ -221,7 +221,7 @@ pub(crate) async fn write_bounded<T: TimerProvider, E: embedded_io_async::Error>
 /// any further socket read. **Callers must pass the same `fill_buf` across every call against
 /// a given stream for the life of that stream, not just within one `read_response` call** —
 /// see `read_response`'s doc comment for a concrete failure this caused when that scoping was
-/// too narrow, and `FtpsClient::control_fill_buf` for how the sole caller now satisfies
+/// too narrow, and `FtpsClient`'s `control_fill_buf` for how the sole caller now satisfies
 /// this (a struct field threaded through every method, not a local per-response variable).
 ///
 /// **Partial-progress persistence on error:** bytes pulled off the socket are never moved into
@@ -473,7 +473,7 @@ pub(crate) fn validate_ftp_path_bytes(path: &str) -> Result<(), Error> {
 
 /// Validates a caller-supplied FTP path argument before it is interpolated into a command line.
 ///
-/// Every path-taking method on `FtpsClient` sends `format!("CMD {}", path)` followed by a
+/// Every path-taking method on `Ftps` sends `format!("CMD {}", path)` followed by a
 /// single trailing CRLF (`write_command`). If `path` itself contains `\r` or `\n`, the bytes
 /// written to the control channel contain an embedded line break that the FTP server parses as
 /// a *second*, caller/attacker-controlled command — invisible to whoever called the original

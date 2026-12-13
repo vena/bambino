@@ -820,7 +820,7 @@ pub trait TlsConnector<RawStream: AsyncIo> {
     ///
     /// Platforms that cannot inspect the negotiated version return `None`. This does **not**
     /// mean "skip validation" — a caller enforcing a specific version (e.g.
-    /// `FtpsClient::require_tls_1_2_if_enforced`, which P2S/X2D need) treats an
+    /// `ftps::client::require_tls_1_2_if_enforced`, which P2S/X2D need) treats an
     /// undetermined `None` as a failure to confirm the required version and rejects the
     /// connection, the same as a confirmed wrong version. `None` only means "this platform
     /// has nothing useful to report" — whether that's fail-open or fail-closed is entirely
@@ -870,7 +870,7 @@ pub trait TlsConnector<RawStream: AsyncIo> {
 /// Dials a fresh, un-encrypted (pre-TLS) raw stream to a host:port.
 ///
 /// Protocol-neutral by design: MQTT's lazy connect (`PrinterClient::ensure_mqtt`) and FTPS's
-/// per-transfer passive data channel (`FtpsClient::list_directory`/`upload_file`/
+/// per-transfer passive data channel (`Ftps::list_directory`/`upload_file`/
 /// `download_file`) both just need "give me a raw stream to host:port" with no
 /// protocol-specific semantics in the trait itself — confirmed by every implementor
 /// (`TokioRawStreamFactory`, `EspIdfRawStreamFactory`, `EmbassyRawStreamFactory`) having zero
@@ -886,7 +886,7 @@ pub trait RawStreamFactory<RawIO: AsyncIo> {
 
     /// Arranges for `stream`'s connection to end with a TCP RST, not a FIN, when it is dropped.
     ///
-    /// Only for a download stopped early (`FtpsClient::download_prefix`): a Bambu printer ignores
+    /// Only for a download stopped early (`Ftps::download_prefix`): a Bambu printer ignores
     /// a FIN on a data channel and sends the rest of the file, but stops at once on an RST (P1S,
     /// GitHub issue #629). Every other teardown keeps its FIN, which protects data the printer
     /// has not read yet.

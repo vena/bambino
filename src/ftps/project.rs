@@ -6,7 +6,7 @@
 //! `pick_N.png`), stored uncompressed, then `Metadata/plate_N.json`, and only then the model,
 //! G-code and configs. So the plate and pick images sit in the first few tens of KB of a file
 //! that can be tens of MB, and [`front_members`] reads them from a prefix of the file
-//! ([`FtpsClient::read_front_members`](crate::ftps::FtpsClient::read_front_members) fetches one).
+//! ([`Ftps::read_front_members`](crate::ftps::Ftps::read_front_members) fetches one).
 //!
 //! Every entry these slicers write sets general-purpose flag bit 3 (sizes in a data descriptor
 //! after the data, not in the local header), so the walk can't skip an entry by its header. It
@@ -312,7 +312,7 @@ pub fn gcode_plates(prefix: &[u8]) -> Result<Vec<u32>, Error> {
     }
 }
 
-/// The start of a job's `.3mf` and the plates it holds G-code for, from [`FtpsClient::read_job_prefix`](crate::ftps::FtpsClient::read_job_prefix).
+/// The start of a job's `.3mf` and the plates it holds G-code for, from [`Ftps::read_job_prefix`](crate::ftps::Ftps::read_job_prefix).
 #[derive(Debug)]
 pub struct JobPrefix<'a> {
     /// The bytes read, from offset 0. Pass them to [`front_members`] for plate images.

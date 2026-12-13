@@ -41,7 +41,6 @@ pub type TestClient<IO> = PrinterClient<
     DummyRawIo,
     DummyTls,
     DummyFactory,
-    DummyTimer,
     DummyRawIo,
     DummyTls,
     DummyFactory,

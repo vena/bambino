@@ -21,7 +21,7 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use bambino::client::{DummyTimer, FileKind, FolderEntry, ModelCheck, PrinterClient, StorageKind};
+use bambino::client::{FileKind, FolderEntry, ModelCheck, PrinterClient, StorageKind};
 use bambino::error::Error;
 use bambino::io::{TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
@@ -214,7 +214,7 @@ async fn test_ftps_upload_pings_and_buffers_telemetry_for_later_polls() {
         test_identity(PrinterModel::P1S),
     )
     .with_timer(timer)
-    .with_ftps(DummyTlsConnector, ftps.factory(), DummyTimer);
+    .with_ftps(DummyTlsConnector, ftps.factory());
     // Dials the session without `connect_mqtt()`, whose version request waits out its timeout.
     client.request_pushall().await.expect("mqtt");
     let data = vec![0x5a; 3 * 65536];
@@ -260,7 +260,7 @@ async fn test_ftps_download_pings_and_buffers_telemetry_for_later_polls() {
         test_identity(PrinterModel::P1S),
     )
     .with_timer(timer)
-    .with_ftps(DummyTlsConnector, ftps.factory(), DummyTimer);
+    .with_ftps(DummyTlsConnector, ftps.factory());
     // Dials the session without `connect_mqtt()`, whose version request waits out its timeout.
     client.request_pushall().await.expect("mqtt");
     let body = vec![7u8; 20_000];
@@ -317,7 +317,7 @@ async fn test_upload_survives_an_mqtt_failure_and_the_next_command_redials() {
         test_identity(PrinterModel::P1S),
     )
     .with_timer(timer)
-    .with_ftps(DummyTlsConnector, ftps.factory(), DummyTimer);
+    .with_ftps(DummyTlsConnector, ftps.factory());
     // Dials the session without `connect_mqtt()`, whose version request waits out its timeout.
     client.request_pushall().await.expect("mqtt");
     // The broker has hung up: the first PINGREQ the transfer sends fails to write.
@@ -364,7 +364,7 @@ async fn test_ftps_upload_without_an_mqtt_session_dials_none() {
     let mut ftps = FtpsSide::new();
     let mut client = PrinterClient::new(DummyTlsConnector, mqtt, test_identity(PrinterModel::P1S))
         .with_timer(timer)
-        .with_ftps(DummyTlsConnector, ftps.factory(), DummyTimer);
+        .with_ftps(DummyTlsConnector, ftps.factory());
     let data = vec![0x5a; 2 * 65536];
     let server = ftps
         .session(vec![

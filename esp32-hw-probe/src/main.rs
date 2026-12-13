@@ -184,7 +184,6 @@ type Client = PrinterClient<
     EspIdfTcpStream,
     EspIdfTlsConnector,
     EspIdfRawStreamFactory,
-    EspIdfTimer,
 >;
 
 fn heap(label: &str) {
@@ -426,7 +425,6 @@ async fn run(
 ) -> Result<(), String> {
     let timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
     let client_timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
-    let ftps_timer = EspIdfTimer::new().map_err(|e| format!("timer: {e:?}"))?;
     let identity = PrinterIdentity::new(PRINTER_IP, PRINTER_SERIAL, access_code);
     log::info!("model resolved from the serial: {:?}", identity.model);
     let mut printer: Client = PrinterClient::new(
@@ -435,11 +433,7 @@ async fn run(
         identity,
     )
     .with_timer(client_timer)
-    .with_ftps(
-        EspIdfTlsConnector::unverified(),
-        EspIdfRawStreamFactory,
-        ftps_timer,
-    );
+    .with_ftps(EspIdfTlsConnector::unverified(), EspIdfRawStreamFactory);
 
     let name = path.rsplit('/').next().unwrap_or(path);
     let redact = Redact::new(name);

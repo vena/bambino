@@ -17,11 +17,11 @@ use bambino::client::{
     CommandOutcome, FileKind, FileTime, FolderEntry, ModelCheck, PrintStatus, PrinterClient,
     PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, UploadSource,
 };
-use bambino::ftps::CurrentDateTime;
 use bambino::ftps::project::{
     ImageKinds, PlateFilament, PlateSelection, ProjectReadOptions, front_members,
     pick_image_member, plate_image_member, read_plate_filaments, read_sliced_for,
 };
+use bambino::ftps::{CurrentDateTime, Ftps};
 use bambino::io::TlsVersions;
 use bambino::io::TokioIo;
 use bambino::io::tokio::TokioTlsConnector;
@@ -323,6 +323,14 @@ type FtpsPrinter = PrinterClient<
     TokioIo<::tokio::net::TcpStream>,
     TokioTlsConnector,
     TokioRawStreamFactory,
+>;
+
+/// The FTPS handle `PrinterClient::ftps()` returns for [`FtpsPrinter`].
+type TokioFtps<'a> = Ftps<
+    'a,
+    TokioIo<::tokio::net::TcpStream>,
+    TokioTlsConnector,
+    TokioRawStreamFactory,
     TokioTimer,
 >;
 
@@ -335,7 +343,6 @@ type CatalogPrinter = PrinterClient<
     TokioIo<::tokio::net::TcpStream>,
     TokioTlsConnector,
     TokioRawStreamFactory,
-    TokioTimer,
     TokioIo<::tokio::net::TcpStream>,
     TokioTlsConnector,
     TokioRawStreamFactory,
@@ -478,7 +485,7 @@ pub async fn run(
     let ftps_tls = build_cli_tls_connector(model.quirks().ftps_tls_versions())?;
 
     let mut printer = printer
-        .with_ftps(ftps_tls, TokioRawStreamFactory, TokioTimer::new())
+        .with_ftps(ftps_tls, TokioRawStreamFactory)
         .with_ftps_allow_unverified_tls_1_2(allow_unverified_tls_1_2);
 
     // `map` is MQTT-first and opens FTPS only to upload, so it skips the FTPS login below.
@@ -539,7 +546,7 @@ pub async fn run(
         other => other,
     };
 
-    let client = printer.ftps().await?;
+    let mut client = printer.ftps().await?;
 
     println!("FTPS connection authenticated. Executing operational action...\n");
 
@@ -745,7 +752,7 @@ pub async fn run(
                 println!("Success: Target file successfully removed.");
             }
             FilesAction::ClockCheck => {
-                run_clock_check(client).await?;
+                run_clock_check(&mut client).await?;
             }
             FilesAction::Space => {
                 println!("Querying hardware storage space evaluations...");
@@ -988,7 +995,7 @@ fn print_catalog_table(rows: &[CatalogRow]) {
 /// readable — see `FilesAction::ClockCheck`'s doc comment for why this exists:
 /// LAN-mode NTP sync is unreliable, so `list_directory`'s year-rollover math can't be trusted
 /// without checking the printer's clock first.
-async fn run_clock_check(client: &mut bambino::io::tokio::TokioFtpsClient) -> Result<(), Error> {
+async fn run_clock_check(client: &mut TokioFtps<'_>) -> Result<(), Error> {
     const PROBE_PATH: &str = "/bambino_clock_probe.txt";
     let payload = b"bambino clock probe";
 

@@ -9,7 +9,7 @@
 
 use bambino::client::DummyTimer;
 use bambino::error::Error;
-use bambino::ftps::{CurrentDateTime, FtpTimestamp, FtpsClient, TlsVersionCheck};
+use bambino::ftps::{CurrentDateTime, FtpTimestamp, Ftps, FtpsClient, TlsVersionCheck};
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
 
@@ -42,9 +42,33 @@ fn setup() -> SetupResult {
     (client_control, server_control, data_container, factory)
 }
 
-/// The FTPS client every test here connects, over `Tls`.
-type TestFtps<Tls> =
-    FtpsClient<TokioIo<tokio::io::DuplexStream>, Tls, MockDataStreamFactory, DummyTimer>;
+/// The raw stream type every test here dials.
+type Raw = TokioIo<tokio::io::DuplexStream>;
+
+/// The FTPS session every test here connects, with the connector, factory and timer it runs against, over `Tls`.
+struct TestFtps<Tls: TlsConnector<Raw>> {
+    session: FtpsClient<Tls::Stream>,
+    tls: Tls,
+    factory: MockDataStreamFactory,
+    timer: DummyTimer,
+}
+
+impl<Tls: TlsConnector<Raw>> TestFtps<Tls> {
+    /// The operations, borrowing this session and its parts for one use.
+    fn ftps(&mut self) -> Ftps<'_, Raw, Tls, MockDataStreamFactory, DummyTimer> {
+        Ftps::new(&mut self.session, &self.tls, &self.factory, &self.timer)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.session.is_poisoned()
+    }
+
+    async fn disconnect(self) {
+        self.session
+            .disconnect::<Raw, Tls, DummyTimer>(&self.tls, &self.timer)
+            .await;
+    }
+}
 
 /// Helper: connects an FTPS client as `model` over `tls`, returning the handshake's result.
 async fn try_connect_with<Tls: TlsConnector<TokioIo<tokio::io::DuplexStream>>>(
@@ -54,15 +78,21 @@ async fn try_connect_with<Tls: TlsConnector<TokioIo<tokio::io::DuplexStream>>>(
     model: PrinterModel,
     tls_version_check: TlsVersionCheck,
 ) -> Result<TestFtps<Tls>, Error> {
-    FtpsClient::connect(
+    let timer = DummyTimer;
+    let session = FtpsClient::connect(
         TokioIo::new(client_control),
-        tls,
-        factory,
-        test_identity(model),
-        DummyTimer,
+        &tls,
+        &test_identity(model),
+        &timer,
         tls_version_check,
     )
-    .await
+    .await?;
+    Ok(TestFtps {
+        session,
+        tls,
+        factory,
+        timer,
+    })
 }
 
 /// Helper: connects an FTPS client as `model` over `tls`, enforcing the TLS version check.
@@ -134,6 +164,7 @@ async fn test_ftps_client_lifecycle_and_operations() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let list = client
+        .ftps()
         .list_directory("/model", REF_NOW)
         .await
         .expect("LIST failed");
@@ -146,16 +177,22 @@ async fn test_ftps_client_lifecycle_and_operations() {
     assert_eq!(list[0].name, "job.3mf");
     assert_eq!(list[0].size, 102400);
 
-    let space = client.get_available_space().await.expect("AVBL failed");
+    let space = client
+        .ftps()
+        .get_available_space()
+        .await
+        .expect("AVBL failed");
     assert_eq!(space, 107_374_182_400);
 
     let size = client
+        .ftps()
         .get_file_size("/model/job.3mf")
         .await
         .expect("SIZE failed");
     assert_eq!(size, 102400);
 
     client
+        .ftps()
         .upload_file("/model/job.3mf", b"MOCK_UPLOAD_DATA")
         .await
         .expect("STOR upload failed");
@@ -169,6 +206,7 @@ async fn test_ftps_client_lifecycle_and_operations() {
     );
 
     client
+        .ftps()
         .delete_file("/model/job.3mf")
         .await
         .expect("DELE failed");
@@ -195,6 +233,7 @@ async fn test_ftps_upload_multi_chunk_reassembles_correctly() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     client
+        .ftps()
         .upload_file("/model/big.bin", &payload)
         .await
         .expect("multi-chunk STOR upload failed");
@@ -220,6 +259,7 @@ async fn test_ftps_a1_plaintext_data_channel() {
     let mut client = connect_client(client_control, factory, PrinterModel::A1).await;
 
     let list = client
+        .ftps()
         .list_directory("/", REF_NOW)
         .await
         .expect("LIST failed on A1 plaintext path");
@@ -243,6 +283,7 @@ async fn test_ftps_download_file() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let data = client
+        .ftps()
         .download_file("/model/job.3mf")
         .await
         .expect("RETR download failed");
@@ -273,6 +314,7 @@ async fn test_ftps_download_prefix_stops_early_and_ends_the_session() {
 
         let mut buf = [0u8; 8];
         let n = client
+            .ftps()
             .download_prefix("/model/job.3mf", &mut buf)
             .await
             .expect("prefix read failed");
@@ -288,7 +330,7 @@ async fn test_ftps_download_prefix_stops_early_and_ends_the_session() {
         );
         assert!(
             matches!(
-                client.get_available_space().await,
+                client.ftps().get_available_space().await,
                 Err(Error::ProtocolViolation(_))
             ),
             "{model:?}: no command may follow an early stop"
@@ -326,6 +368,7 @@ async fn test_ftps_read_front_members_stops_after_the_members() {
 
         let mut buf = vec![0u8; buf_len];
         let result = client
+            .ftps()
             .read_front_members(
                 "/model/job.3mf",
                 &mut buf,
@@ -363,6 +406,7 @@ async fn test_ftps_download_prefix_of_a_short_file_keeps_the_session() {
 
     let mut buf = [0u8; 256];
     let n = client
+        .ftps()
         .download_prefix("/model/job.3mf", &mut buf)
         .await
         .expect("prefix read failed");
@@ -370,6 +414,7 @@ async fn test_ftps_download_prefix_of_a_short_file_keeps_the_session() {
     assert_eq!(aborted.load(std::sync::atomic::Ordering::SeqCst), 0);
     assert!(!client.is_poisoned());
     client
+        .ftps()
         .get_available_space()
         .await
         .expect("AVBL after a completed prefix read");
@@ -384,7 +429,10 @@ async fn test_ftps_download_prefix_rejects_an_empty_buffer() {
     let server_handle = tokio::spawn(mock_ftps::run_mock_server_disconnect(server_control));
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.download_prefix("/model/job.3mf", &mut []).await;
+    let result = client
+        .ftps()
+        .download_prefix("/model/job.3mf", &mut [])
+        .await;
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),
         "{result:?}"
@@ -411,6 +459,7 @@ async fn test_ftps_download_with_coalesced_replies_in_one_write() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let data = client
+        .ftps()
         .download_file("/model/job.3mf")
         .await
         .expect("RETR download failed with 150/226 delivered in a single socket read");
@@ -451,7 +500,7 @@ async fn test_ftps_download_size_mismatch_returns_protocol_violation() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.download_file("/model/job.3mf").await;
+    let result = client.ftps().download_file("/model/job.3mf").await;
     assert!(
         matches!(result, Err(Error::ProtocolViolation(_))),
         "Expected ProtocolViolation on a downloaded-size/SIZE mismatch, got {:?}",
@@ -473,33 +522,38 @@ async fn test_ftps_directory_operations() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     client
+        .ftps()
         .create_directory("/model/subdir")
         .await
         .expect("MKD failed");
 
     client
+        .ftps()
         .create_directory("/model/other")
         .await
         .expect("MKD answered 250 (as a P1S does) must succeed");
 
     client
+        .ftps()
         .remove_directory("/model/subdir")
         .await
         .expect("RMD failed");
 
     client
+        .ftps()
         .rename_file("/model/old.3mf", "/model/new.3mf")
         .await
         .expect("RNFR/RNTO failed");
 
     // A 550 for a target the parent listing no longer shows is "already gone".
     client
+        .ftps()
         .remove_directory("/model/gone")
         .await
         .expect("RMD on absent directory should be idempotent");
 
     // A 550 for a target the parent listing still shows is a refusal, not success.
-    let refused = client.delete_file("/model/full").await;
+    let refused = client.ftps().delete_file("/model/full").await;
     assert!(
         matches!(
             refused,
@@ -512,7 +566,7 @@ async fn test_ftps_directory_operations() {
         "a refused DELE must not report success: {refused:?}"
     );
 
-    let refused = client.delete_file("/model/leap").await;
+    let refused = client.ftps().delete_file("/model/leap").await;
     assert!(
         matches!(
             refused,
@@ -540,7 +594,7 @@ async fn test_ftps_avbl_failure_returns_error_without_stat_fallback() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.get_available_space().await;
+    let result = client.ftps().get_available_space().await;
     assert!(
         matches!(
             result,
@@ -565,6 +619,7 @@ async fn test_ftps_mdtm_success() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let result = client
+        .ftps()
         .modification_time("/model/job.3mf")
         .await
         .expect("MDTM should succeed");
@@ -592,6 +647,7 @@ async fn test_ftps_mdtm_unsupported_returns_none() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let result = client
+        .ftps()
         .modification_time("/model/job.3mf")
         .await
         .expect("unsupported MDTM should degrade to Ok(None), not Err");
@@ -608,7 +664,7 @@ async fn test_ftps_mdtm_not_found_returns_error() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.modification_time("/model/gone.3mf").await;
+    let result = client.ftps().modification_time("/model/gone.3mf").await;
     assert!(
         matches!(
             result,
@@ -633,7 +689,7 @@ async fn test_ftps_mdtm_malformed_body_returns_error() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.modification_time("/model/job.3mf").await;
+    let result = client.ftps().modification_time("/model/job.3mf").await;
     assert!(
         matches!(result, Err(Error::ProtocolViolation(_))),
         "expected ProtocolViolation on a malformed 213 body, got {:?}",
@@ -665,7 +721,7 @@ async fn test_ftps_data_channel_failure_poisons_client() {
     )
     .await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(bambino::error::Error::Network(_))),
         "Expected the data-channel TLS connect failure to surface as Network, got {:?}",
@@ -675,7 +731,7 @@ async fn test_ftps_data_channel_failure_poisons_client() {
     // The control channel now has an unread 150 reply pending with no matching final reply ever
     // coming — the client must be poisoned, not left in a state where the next command could
     // hang waiting for that reply or misread it as its own response.
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(
             next_result,
@@ -703,14 +759,14 @@ async fn test_ftps_single_reply_command_failure_poisons_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.delete_file("/model/job.3mf").await;
+    let result = client.ftps().delete_file("/model/job.3mf").await;
     assert!(
         matches!(result, Err(Error::Network(_))),
         "Expected the dropped connection to surface as Network, got {:?}",
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(next_result, Err(Error::ProtocolViolation(_))),
         "Expected the poisoned client to reject the next command with ProtocolViolation, got {:?}",
@@ -732,7 +788,7 @@ async fn test_ftps_delete_550_recheck_failure_poisons_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.delete_file("/model/job.3mf").await;
+    let result = client.ftps().delete_file("/model/job.3mf").await;
     assert!(
         matches!(result, Err(Error::Network(_))),
         "Expected the dropped re-check listing to surface as Network, got {result:?}"
@@ -756,14 +812,17 @@ async fn test_ftps_rename_file_mid_sequence_failure_poisons_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.rename_file("/model/old.3mf", "/model/new.3mf").await;
+    let result = client
+        .ftps()
+        .rename_file("/model/old.3mf", "/model/new.3mf")
+        .await;
     assert!(
         matches!(result, Err(Error::Network(_))),
         "Expected the dropped connection to surface as Network, got {:?}",
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(next_result, Err(Error::ProtocolViolation(_))),
         "Expected the poisoned client to reject the next command with ProtocolViolation, got {:?}",
@@ -789,6 +848,7 @@ async fn test_ftps_list_directory_426_recovery() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let list = client
+        .ftps()
         .list_directory("/model", REF_NOW)
         .await
         .expect("LIST should tolerate 426 confirmation");
@@ -813,7 +873,7 @@ async fn test_ftps_list_directory_426_with_truncated_entry_rejected() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(Error::ProtocolViolation(_))),
         "a 426-aborted LIST cut mid-entry must error, not return a silently short listing, got {:?}",
@@ -836,7 +896,7 @@ async fn test_ftps_list_directory_426_with_empty_payload_rejected() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(Error::ProtocolViolation(_))),
         "a 426-aborted LIST with no data must error, not return an empty listing, got {:?}",
@@ -860,6 +920,7 @@ async fn test_ftps_list_directory_skips_non_utf8_line() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let list = client
+        .ftps()
         .list_directory("/model", REF_NOW)
         .await
         .expect("LIST with one non-UTF-8 line should still succeed");
@@ -900,7 +961,10 @@ async fn test_ftps_list_directory_into_replaces_and_clears_on_error() {
         let (client_control, server_control, data_container, factory) = setup();
         let server_handle = tokio::spawn(server(server_control, data_container.clone()));
         let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
-        let result = client.list_directory_into("/model", REF_NOW, files).await;
+        let result = client
+            .ftps()
+            .list_directory_into("/model", REF_NOW, files)
+            .await;
         server_handle.await.expect("Mock server panicked");
         result
     }
@@ -932,6 +996,7 @@ where
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
     let mut entries = Vec::new();
     let result = client
+        .ftps()
         .list_directory_each("/model", REF_NOW, |entry| entries.push(entry))
         .await;
     server_handle.await.expect("Mock server panicked");
@@ -987,6 +1052,7 @@ async fn test_ftps_upload_426_recovery_via_size() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     client
+        .ftps()
         .upload_file("/model/job.3mf", PAYLOAD)
         .await
         .expect("Upload should succeed via 426 + SIZE verification recovery");
@@ -1005,7 +1071,10 @@ async fn test_ftps_upload_size_mismatch_returns_disk_failure() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
+    let result = client
+        .ftps()
+        .upload_file("/model/job.3mf", b"TEST_DATA")
+        .await;
     assert!(
         matches!(&result, Err(e @ Error::UploadIncomplete { .. }) if matches!(e.upload_cause(), Error::DiskWriteFailure)),
         "Expected UploadIncomplete(DiskWriteFailure) on SIZE mismatch, got {:?}",
@@ -1055,14 +1124,17 @@ async fn test_ftps_upload_data_failure_keeps_its_error_kind() {
         )
         .await;
 
-        let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
+        let result = client
+            .ftps()
+            .upload_file("/model/job.3mf", b"TEST_DATA")
+            .await;
         assert!(
             matches!(&result, Err(e @ Error::UploadIncomplete { .. })
                 if matches!(e.upload_cause(), Error::Network(s) if *s == expected)),
             "write {write_error:?}, flush {flush_error:?}: {result:?}"
         );
 
-        let next_result = client.get_available_space().await;
+        let next_result = client.ftps().get_available_space().await;
         assert!(
             matches!(next_result, Err(Error::ProtocolViolation(_))),
             "Expected the poisoned client to reject the next command, got {next_result:?}"
@@ -1087,14 +1159,14 @@ async fn test_ftps_list_initial_negotiation_failure_poisons_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(Error::Network(_))),
         "Expected the dropped connection to surface as Network, got {:?}",
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(next_result, Err(Error::ProtocolViolation(_))),
         "Expected the poisoned client to reject the next command with ProtocolViolation, got {:?}",
@@ -1119,14 +1191,14 @@ async fn test_ftps_pasv_transport_failure_poisons_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(Error::Network(_))),
         "Expected the connection dropped during PASV to surface as Network, got {:?}",
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(next_result, Err(Error::ProtocolViolation(_))),
         "Expected the poisoned client to reject the next command with ProtocolViolation, got {:?}",
@@ -1147,7 +1219,7 @@ async fn test_ftps_pasv_rejection_reply_does_not_poison_client() {
 
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(
             result,
@@ -1160,7 +1232,7 @@ async fn test_ftps_pasv_rejection_reply_does_not_poison_client() {
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         next_result.is_ok(),
         "A rejected PASV must leave the control channel usable, got {:?}",
@@ -1186,6 +1258,7 @@ async fn test_ftps_download_426_recovery_via_size() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let data = client
+        .ftps()
         .download_file("/model/job.3mf")
         .await
         .expect("Download should succeed via 426 + SIZE verification recovery");
@@ -1229,6 +1302,7 @@ async fn test_ftps_closes_tls_sessions_on_teardown() {
         connect_client_with(client_control, connector, factory, PrinterModel::P1S).await;
 
     client
+        .ftps()
         .list_directory("/model", REF_NOW)
         .await
         .expect("list_directory should succeed");
@@ -1266,6 +1340,7 @@ async fn test_ftps_download_prefix_closes_the_data_session_before_aborting() {
 
     let mut buf = [0u8; 8];
     client
+        .ftps()
         .download_prefix("/model/job.3mf", &mut buf)
         .await
         .expect("prefix read failed");
@@ -1370,14 +1445,14 @@ async fn test_ftps_data_channel_tls12_recheck_rejects_tls13_for_p2s() {
     .await
     .expect("Control channel at TLS 1.2 should be accepted for P2S");
 
-    let result = client.list_directory("/model", REF_NOW).await;
+    let result = client.ftps().list_directory("/model", REF_NOW).await;
     assert!(
         matches!(result, Err(bambino::error::Error::ProtocolViolation(_))),
         "Expected the data-channel TLS 1.3 recheck to reject with ProtocolViolation, got {:?}",
         result
     );
 
-    let next_result = client.get_available_space().await;
+    let next_result = client.ftps().get_available_space().await;
     assert!(
         matches!(
             next_result,
@@ -1523,6 +1598,7 @@ async fn test_ftps_upload_from_a_source_returning_short_reads() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     client
+        .ftps()
         .upload_from("/model/big.bin", source)
         .await
         .expect("upload_from failed");
@@ -1548,7 +1624,7 @@ async fn test_ftps_upload_from_a_source_ending_early_poisons_the_client() {
     ));
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.upload_from("/model/job.3mf", source).await;
+    let result = client.ftps().upload_from("/model/job.3mf", source).await;
     // The printer answered STOR, so the error says a file may remain.
     let err = result.expect_err("a short source fails");
     assert!(
@@ -1580,7 +1656,7 @@ async fn test_ftps_upload_from_over_the_limit_sends_nothing() {
         vec![],
     ));
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
-    let result = client.upload_from("/model/job.3mf", source).await;
+    let result = client.ftps().upload_from("/model/job.3mf", source).await;
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),
         "{result:?}"
@@ -1605,7 +1681,10 @@ async fn test_ftps_upload_refused_stor_is_returned_unwrapped() {
     ));
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
-    let result = client.upload_file("/model/job.3mf", b"TEST_DATA").await;
+    let result = client
+        .ftps()
+        .upload_file("/model/job.3mf", b"TEST_DATA")
+        .await;
     assert!(
         matches!(&result, Err(Error::FtpReply { code: 553, .. })),
         "{result:?}"
@@ -1633,6 +1712,7 @@ async fn test_ftps_upload_failure_deletes_nothing() {
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
 
     let err = client
+        .ftps()
         .upload_file("/model/job.3mf", b"TEST_DATA")
         .await
         .expect_err("a short SIZE fails the upload");
@@ -1643,7 +1723,10 @@ async fn test_ftps_upload_failure_deletes_nothing() {
     assert!(matches!(err.upload_cause(), Error::DiskWriteFailure));
     assert!(err.to_string().contains("may remain"), "{err}");
     assert!(!client.is_poisoned());
-    assert_eq!(client.get_file_size("/model/job.3mf").await.unwrap(), 4);
+    assert_eq!(
+        client.ftps().get_file_size("/model/job.3mf").await.unwrap(),
+        4
+    );
     client.disconnect().await;
     server_handle.await.expect("Mock server panicked");
 }

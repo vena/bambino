@@ -14,6 +14,8 @@ use alloc::vec;
 #[cfg(not(feature = "std"))]
 use alloc::vec::Vec;
 
+use core::marker::PhantomData;
+
 use embedded_io_async::{Error as _, Write};
 
 use crate::client::transfer_keepalive::{NoHook, TransferHook};
@@ -78,58 +80,44 @@ impl<RawIO: AsyncIo, TlsStream: AsyncIo> embedded_io_async::Write
     }
 }
 
-/// Lightweight, high-reliability implicit FTPS client running on top of abstract I/O traits.
+/// One implicit-FTPS control session: the TLS control stream plus the state that ends with it.
+///
+/// It holds no connector, factory or timer. [`Ftps`] lends those for each use, as
+/// [`FileTunnel`](crate::file_tunnel::FileTunnel) does for the tunnel, so a `PrinterClient`
+/// keeps one copy of its configuration and the session can be dropped and redialed without
+/// handing anything back. Connect with [`connect`](Self::connect), run operations through
+/// [`Ftps::new`], and end it with [`disconnect`](Self::disconnect).
 ///
 /// **Poisoning invariant:** the control channel is a single ordered stream — every command gets
 /// exactly one reply, and a `write_command`/`read_response` failure anywhere leaves no way to
-/// know whether the server's reply for that command is still coming. Reusing the client at that
+/// know whether the server's reply for that command is still coming. Reusing the session at that
 /// point risks a later, unrelated command silently reading the stale reply instead of its own.
-/// To make this safe, the client sets `poisoned = true` (originally only on the
-/// `list_directory`/`upload_file`/`download_file` data-transfer window between the server's
-/// `150`/`125` "opening data connection" reply and the matching final reply, since that's the
-/// widest such window; now on every `write_command`/`read_response` failure in every method,
-/// including the single-reply metadata/filesystem commands); every public method checks the
-/// flag first and returns [`Error::ProtocolViolation`] immediately if set.
-/// [`download_prefix`](Self::download_prefix) and
-/// [`download_file_each`](Self::download_file_each) also set it on purpose when they stop a
-/// transfer early, because the printer then closes the control connection. A poisoned client
-/// must be replaced: [`disconnect`](Self::disconnect) returns its parts for a fresh
-/// [`FtpsClient::connect`], and `PrinterClient::ftps()` does that by itself.
-///
-/// **`FtpsTimer`** bounds every read against a per-call wall-clock deadline (see
-/// `FTPS_READ_TIMEOUT_SECS`/`FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS` in `protocol.rs`) — owned
-/// independently of whatever `Timer` a `PrinterClient` that hands out this client is using,
-/// since `PrinterClient::ftps()` hands out direct `&mut FtpsClient` access rather than
-/// mediating every method call the way it does for MQTT/camera (no call site to thread
-/// `&self.timer` through). Defaults to `DummyTimer` (unbounded, matching this crate's existing
-/// `DummyTimer` convention) for direct (non-`PrinterClient`) callers that don't supply one.
-pub struct FtpsClient<RawIO, Tls, Factory, FtpsTimer = crate::client::DummyTimer>
-where
-    RawIO: AsyncIo,
-    Tls: TlsConnector<RawIO>,
-    Factory: RawStreamFactory<RawIO>,
-    FtpsTimer: TimerProvider,
-{
-    /// The secure control channel. [`disconnect()`](FtpsClient::disconnect) consumes the client,
-    /// so it closes and then drops this session (MbedTLS frees ~48 KB of record buffers in
+/// To make this safe, `poisoned` is set on every `write_command`/`read_response` failure in
+/// every [`Ftps`] method, including the single-reply metadata/filesystem commands; every
+/// operation checks the flag first and returns [`Error::ProtocolViolation`] immediately if set.
+/// [`download_prefix`](Ftps::download_prefix) and
+/// [`download_file_each`](Ftps::download_file_each) also set it on purpose when they stop a
+/// transfer early, because the printer then closes the control connection. A poisoned session
+/// must be replaced: [`disconnect`](Self::disconnect) it and [`connect`](Self::connect) a new
+/// one, which `PrinterClient::ftps()` does by itself.
+pub struct FtpsClient<S: AsyncIo> {
+    /// The secure control channel. [`disconnect()`](FtpsClient::disconnect) consumes the session,
+    /// so it closes and then drops this stream (MbedTLS frees ~48 KB of record buffers in
     /// `Drop`, not in `close()`, GitHub issue #293) and nothing can use it afterwards.
-    control_stream: Tls::Stream,
-    tls_connector: Tls,
-    data_factory: Factory,
-    model: PrinterModel,
-    ip: String,
+    pub(crate) control_stream: S,
+    pub(crate) model: PrinterModel,
+    pub(crate) ip: String,
     /// The printer's serial number — carried separately from `ip` because it, not the IP, is
     /// what the printer's TLS server expects as SNI/identity (see
     /// `.claude/rules/tls-identity-sni.md`); used for the data-channel TLS connect in
     /// `open_data_channel`.
-    serial: String,
-    timer: FtpsTimer,
+    pub(crate) serial: String,
     /// Set once a control-channel desync is possible (see struct doc comment).
-    /// Checked by every public method; once `true` the client must be discarded and reconnected.
-    poisoned: bool,
+    /// Checked by every operation; once `true` the session must be discarded and reconnected.
+    pub(crate) poisoned: bool,
     /// Re-applied to every data channel, not just the control channel — see [`TlsVersionCheck`].
-    tls_version_check: TlsVersionCheck,
-    /// `read_line_raw`'s leftover-byte carry buffer, threaded through every `read_response` call made against `control_stream` for the life of this client — not reset per method call.
+    pub(crate) tls_version_check: TlsVersionCheck,
+    /// `read_line_raw`'s leftover-byte carry buffer, threaded through every `read_response` call made against `control_stream` for the life of this session — not reset per method call.
     /// This must live at least as long as `control_stream` itself: FTP servers may write two logically
     /// separate replies to one command (e.g. `150` immediately followed by `226`) without waiting for
     /// the client to finish reading the first, so a single socket read can contain bytes belonging to a
@@ -137,7 +125,7 @@ where
     /// instead (an earlier version of this fix did) silently dropped those bytes and desynced the next
     /// read — confirmed via `tests/ftps_test.rs::test_ftps_download_file` failing with a spurious
     /// `ConnectionReset` when scoped too narrowly.
-    control_fill_buf: Vec<u8>,
+    pub(crate) control_fill_buf: Vec<u8>,
     /// The printer's clock as `PrinterClient`'s listing probe (`with_printer_clock_probe`) read it on this session.
     ///
     /// Kept here so it ends with the session: the printer's clock restarts on a reboot, and a
@@ -272,13 +260,39 @@ async fn send_and_expect<IO: AsyncIo, T: TimerProvider>(
     expect_reply(verb, reply, &[expected_code]).map(drop)
 }
 
-impl<RawIO, Tls, Factory, FtpsTimer> FtpsClient<RawIO, Tls, Factory, FtpsTimer>
-where
-    RawIO: AsyncIo,
-    Tls: TlsConnector<RawIO>,
-    Factory: RawStreamFactory<RawIO>,
-    FtpsTimer: TimerProvider,
-{
+/// Fail-closed TLS-1.2 guard, shared by the control-channel check in `connect()` and the
+/// per-data-channel re-check in `list_directory`/`upload_file`/`download_file` (defense in
+/// depth: session resumption is expected to carry the control channel's negotiated version
+/// onto each data channel, but this isn't verified by this code, so the guard is re-run per
+/// connection rather than assumed to hold transitively).
+fn require_tls_1_2_if_enforced<RawIO: AsyncIo, Tls: TlsConnector<RawIO>>(
+    tls_connector: &Tls,
+    stream: &Tls::Stream,
+    model: PrinterModel,
+    check: TlsVersionCheck,
+) -> Result<(), Error> {
+    if check == TlsVersionCheck::Bypass {
+        log::warn!(
+            "FTPS TLS 1.2 enforcement bypassed by caller configuration \
+             (TlsVersionCheck::Bypass) — see src/ftps/CLAUDE.md"
+        );
+        return Ok(());
+    }
+    if model.quirks().requires_ftps_tls_1_2()
+        && tls_connector.negotiated_version(stream) != Some(TlsVersion::Tls12)
+    {
+        return Err(Error::ProtocolViolation(
+            "This model requires TLS 1.2 for FTPS but either a different version was \
+             negotiated or the handshake had not completed — on tokio, build the \
+             TlsConnector with TlsVersions::Tls12Only; on esp-idf/embassy, which \
+             cannot cap the maximum version, use with_ftps_allow_unverified_tls_1_2(true)"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+impl<S: AsyncIo> FtpsClient<S> {
     /// Establishes the secure control channel, performs login handshakes, and configures security properties.
     ///
     /// **Implicit Security Handshake:**
@@ -287,58 +301,28 @@ where
     /// are not utilized.
     ///
     /// `raw_control` must already be dialed to the printer's [`FTPS_PORT`](crate::ftps::FTPS_PORT).
+    /// `tls_connector` and `timer` are only borrowed for the handshake; keep them to
+    /// [`disconnect`](Self::disconnect) through and to build an [`Ftps`] handle. `timer` bounds
+    /// each handshake read (a real clock is needed for that; `DummyTimer` leaves them unbounded).
     /// `tls_version_check` is normally [`TlsVersionCheck::Enforce`]; see that type before
     /// choosing `Bypass`.
-    pub async fn connect(
-        raw_control: RawIO,
-        tls_connector: Tls,
-        data_factory: Factory,
-        identity: PrinterIdentity,
-        timer: FtpsTimer,
-        tls_version_check: TlsVersionCheck,
-    ) -> Result<Self, Error> {
-        let (control_stream, fill_buf) = Self::connect_control_stream(
-            raw_control,
-            &tls_connector,
-            &identity,
-            &timer,
-            tls_version_check,
-        )
-        .await?;
-        Ok(Self::from_control_stream(
-            control_stream,
-            tls_connector,
-            data_factory,
-            &identity,
-            timer,
-            tls_version_check,
-            fill_buf,
-        ))
-    }
-
-    /// Performs the TLS-wrap + login handshake using only borrowed `tls_connector`/`timer`,
-    /// returning the resulting stream and carry-buffer state instead of a fully-assembled
-    /// `Self`.
-    ///
-    /// Split out of `connect()` so `PrinterClient::ensure_ftps()` (`src/client/connect.rs`)
-    /// can run the handshake against `self.ftps_config`'s borrowed contents without
-    /// consuming them first — a failed attempt (including a `connect_timeout_secs`
-    /// timeout on a slow LAN) then leaves the config untouched for a retry, instead of
-    /// permanently discarding it via a premature `.take()`. `connect()` above stays the
-    /// normal owned-argument entry point for direct (non-`PrinterClient`) callers and is
-    /// implemented in terms of this helper.
-    pub(crate) async fn connect_control_stream(
+    pub async fn connect<RawIO, Tls, T>(
         raw_control: RawIO,
         tls_connector: &Tls,
         identity: &PrinterIdentity,
-        timer: &FtpsTimer,
+        timer: &T,
         tls_version_check: TlsVersionCheck,
-    ) -> Result<(Tls::Stream, Vec<u8>), Error> {
+    ) -> Result<Self, Error>
+    where
+        RawIO: AsyncIo,
+        Tls: TlsConnector<RawIO, Stream = S>,
+        T: TimerProvider,
+    {
         let serial = identity.serial.as_str();
         let access_code = identity.access_code.as_str();
         let mut control_stream = tls_connector.connect(serial, raw_control).await?;
 
-        Self::require_tls_1_2_if_enforced(
+        require_tls_1_2_if_enforced::<RawIO, Tls>(
             tls_connector,
             &control_stream,
             identity.model,
@@ -389,35 +373,129 @@ where
 
         send_and_expect(&mut ctx, FTP_CMD_TYPE_BINARY, "TYPE", FTP_COMMAND_OK).await?;
 
-        Ok((control_stream, fill_buf))
-    }
-
-    /// Assembles a `Self` from an already-established control stream plus the config that
-    /// produced it — the second half of the `connect_control_stream()` split.
-    /// `PrinterClient::ensure_ftps()` calls this only after `connect_control_stream()` has
-    /// already succeeded, once it's safe to actually consume `self.ftps_config` via `.take()`.
-    pub(crate) fn from_control_stream(
-        control_stream: Tls::Stream,
-        tls_connector: Tls,
-        data_factory: Factory,
-        identity: &PrinterIdentity,
-        timer: FtpsTimer,
-        tls_version_check: TlsVersionCheck,
-        control_fill_buf: Vec<u8>,
-    ) -> Self {
-        Self {
+        Ok(Self {
             control_stream,
-            tls_connector,
-            data_factory,
             model: identity.model,
             ip: identity.ip.clone(),
             serial: identity.serial.clone(),
-            timer,
             poisoned: false,
             tls_version_check,
-            control_fill_buf,
+            control_fill_buf: fill_buf,
             printer_clock: PrinterClockProbe::NotRun,
+        })
+    }
+
+    /// Returns true once a control-channel desync is possible; every further operation on this session fails.
+    ///
+    /// `PrinterClient::ftps()` checks this and redials instead of handing a poisoned session back.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
+    /// Sends a QUIT command, terminates the FTP session, closes the TLS session and drops it.
+    ///
+    /// Best-effort: errors during QUIT are silently ignored since the connection is being torn
+    /// down regardless. Consuming, so a disconnected session can't be used by mistake.
+    /// `tls_connector` must be the one that opened the session; `timer` bounds the `QUIT`
+    /// exchange and the close.
+    ///
+    /// After `QUIT` the TLS session is shut down properly and then dropped, in that order:
+    /// [`TlsConnector::close`] sends `close_notify` so the peer
+    /// sees an orderly teardown rather than a truncated stream, and dropping the stream is what
+    /// actually returns its memory — MbedTLS frees a session's record buffers in `Drop`, not in
+    /// `close()`. On an ESP32-C6 that is ~48 KB recovered here instead of whenever the session
+    /// itself goes out of scope (GitHub issue #293).
+    ///
+    /// A poisoned session skips `QUIT` and the close — its stream may be desynced or dead — and
+    /// only drops the control stream (#320).
+    pub async fn disconnect<RawIO, Tls, T>(self, tls_connector: &Tls, timer: &T)
+    where
+        RawIO: AsyncIo,
+        Tls: TlsConnector<RawIO, Stream = S>,
+        T: TimerProvider,
+    {
+        let Self {
+            mut control_stream,
+            poisoned,
+            mut control_fill_buf,
+            ..
+        } = self;
+        if !poisoned {
+            let write_deadline_ms = ftps_deadline_ms(timer, FTPS_WRITE_TIMEOUT_SECS);
+            let _ = write_command(&mut control_stream, "QUIT", timer, write_deadline_ms).await;
+            let deadline_ms = ftps_deadline_ms(timer, FTPS_READ_TIMEOUT_SECS);
+            let mut buf = Vec::new();
+            let _ = read_response(
+                &mut control_stream,
+                &mut buf,
+                &mut control_fill_buf,
+                timer,
+                deadline_ms,
+            )
+            .await;
+            close_bounded(tls_connector, timer, &mut control_stream, "control").await;
         }
+        drop(control_stream);
+    }
+}
+
+/// The FTPS operations: a [`FtpsClient`] session paired with the connector, data-channel factory and timer it runs against.
+///
+/// Borrowed from a `PrinterClient` by [`PrinterClient::ftps`](crate::client::PrinterClient::ftps)
+/// for the length of one use, or built with [`new`](Self::new) by a consumer that drives a
+/// [`FtpsClient`] itself. The connector opens each data channel's TLS session and closes it,
+/// the factory dials the passive port, and the timer bounds every read and write against a
+/// per-call wall-clock deadline (see `FTPS_READ_TIMEOUT_SECS`/`FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS`
+/// in `protocol.rs`). Under `DummyTimer` nothing is bounded (this crate's `DummyTimer`
+/// convention). The session's poisoning rules are on [`FtpsClient`].
+pub struct Ftps<'a, RawIO, Tls, Factory, T>
+where
+    RawIO: AsyncIo,
+    Tls: TlsConnector<RawIO>,
+{
+    pub(crate) session: &'a mut FtpsClient<Tls::Stream>,
+    pub(crate) tls: &'a Tls,
+    pub(crate) factory: &'a Factory,
+    pub(crate) timer: &'a T,
+    pub(crate) _raw_io: PhantomData<RawIO>,
+}
+
+impl<'a, RawIO, Tls, Factory, T> Ftps<'a, RawIO, Tls, Factory, T>
+where
+    RawIO: AsyncIo,
+    Tls: TlsConnector<RawIO>,
+    Factory: RawStreamFactory<RawIO>,
+    T: TimerProvider,
+{
+    /// Pairs `session` with the connector, data-channel factory and timer to run its operations against.
+    ///
+    /// `tls` must be the connector `session` was connected through.
+    #[must_use]
+    pub fn new(
+        session: &'a mut FtpsClient<Tls::Stream>,
+        tls: &'a Tls,
+        factory: &'a Factory,
+        timer: &'a T,
+    ) -> Self {
+        Self {
+            session,
+            tls,
+            factory,
+            timer,
+            _raw_io: PhantomData,
+        }
+    }
+
+    /// Returns true once a control-channel desync is possible; see [`FtpsClient::is_poisoned`].
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.session.poisoned
+    }
+
+    /// The timer bounding this handle's reads.
+    pub(crate) fn timer(&self) -> &T {
+        self.timer
     }
 
     /// Returns an error if this client has been poisoned by a prior control-channel desync.
@@ -425,7 +503,7 @@ where
     /// See the struct-level doc comment for the invariant this enforces. Called first by every
     /// public method on this client.
     fn check_poisoned(&self) -> Result<(), Error> {
-        if self.poisoned {
+        if self.session.poisoned {
             return Err(Error::ProtocolViolation(
                 "FTPS client is poisoned after a control-channel desync or an early-stopped \
                  download_prefix — this instance must be discarded; reconnect with a new \
@@ -440,7 +518,7 @@ where
     /// Call this fresh immediately before each `read_response`/`read_to_eof` call rather than reusing a
     /// value computed earlier, so every call gets its own full budget.
     fn read_deadline_ms(&self, budget_secs: u64) -> Option<u64> {
-        ftps_deadline_ms(&self.timer, budget_secs)
+        ftps_deadline_ms(self.timer, budget_secs)
     }
 
     /// Writes `cmd` to the control channel, poisoning the client (see struct doc comment) and
@@ -450,10 +528,16 @@ where
         // Fresh write deadline per command, same shape as the per-call read deadline: a wedged
         // printer must not be able to block the control channel indefinitely before this
         // method gets the chance to poison the client.
-        let deadline_ms = ftps_deadline_ms(&self.timer, FTPS_WRITE_TIMEOUT_SECS);
-        if let Err(e) = write_command(&mut self.control_stream, cmd, &self.timer, deadline_ms).await
+        let deadline_ms = ftps_deadline_ms(self.timer, FTPS_WRITE_TIMEOUT_SECS);
+        if let Err(e) = write_command(
+            &mut self.session.control_stream,
+            cmd,
+            self.timer,
+            deadline_ms,
+        )
+        .await
         {
-            self.poisoned = true;
+            self.session.poisoned = true;
             return Err(e);
         }
         Ok(())
@@ -470,52 +554,20 @@ where
     ) -> Result<(u16, String), Error> {
         let mut buf = Vec::new();
         match read_response(
-            &mut self.control_stream,
+            &mut self.session.control_stream,
             &mut buf,
-            &mut self.control_fill_buf,
-            &self.timer,
+            &mut self.session.control_fill_buf,
+            self.timer,
             deadline_ms,
         )
         .await
         {
             Ok(v) => Ok(v),
             Err(e) => {
-                self.poisoned = true;
+                self.session.poisoned = true;
                 Err(e)
             }
         }
-    }
-
-    /// Fail-closed TLS-1.2 guard, shared by the control-channel check in `connect()` and the
-    /// per-data-channel re-check in `list_directory`/`upload_file`/`download_file` (defense in
-    /// depth: session resumption is expected to carry the control channel's negotiated version
-    /// onto each data channel, but this isn't verified by this code, so the guard is re-run per
-    /// connection rather than assumed to hold transitively).
-    fn require_tls_1_2_if_enforced(
-        tls_connector: &Tls,
-        stream: &Tls::Stream,
-        model: PrinterModel,
-        check: TlsVersionCheck,
-    ) -> Result<(), Error> {
-        if check == TlsVersionCheck::Bypass {
-            log::warn!(
-                "FTPS TLS 1.2 enforcement bypassed by caller configuration \
-                 (TlsVersionCheck::Bypass) — see src/ftps/CLAUDE.md"
-            );
-            return Ok(());
-        }
-        if model.quirks().requires_ftps_tls_1_2()
-            && tls_connector.negotiated_version(stream) != Some(TlsVersion::Tls12)
-        {
-            return Err(Error::ProtocolViolation(
-                "This model requires TLS 1.2 for FTPS but either a different version was \
-                 negotiated or the handshake had not completed — on tokio, build the \
-                 TlsConnector with TlsVersions::Tls12Only; on esp-idf/embassy, which \
-                 cannot cap the maximum version, use with_ftps_allow_unverified_tls_1_2(true)"
-                    .into(),
-            ));
-        }
-        Ok(())
     }
 
     /// Wraps a raw data-channel socket in TLS (or not, per `model.quirks().uses_plaintext_ftps_data_channel()`), re-checking TLS-1.2 enforcement on the resulting stream, and returns it behind the unified `DataChannel` type.
@@ -526,27 +578,32 @@ where
         &mut self,
         raw_data_socket: RawIO,
     ) -> Result<DataChannel<RawIO, Tls::Stream>, Error> {
-        if self.model.quirks().uses_plaintext_ftps_data_channel() {
+        if self
+            .session
+            .model
+            .quirks()
+            .uses_plaintext_ftps_data_channel()
+        {
             return Ok(DataChannel::Plain(raw_data_socket));
         }
         let secure = match self
-            .tls_connector
-            .connect(&self.serial, raw_data_socket)
+            .tls
+            .connect(&self.session.serial, raw_data_socket)
             .await
         {
             Ok(s) => s,
             Err(e) => {
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e.into());
             }
         };
-        if let Err(e) = Self::require_tls_1_2_if_enforced(
-            &self.tls_connector,
+        if let Err(e) = require_tls_1_2_if_enforced::<RawIO, Tls>(
+            self.tls,
             &secure,
-            self.model,
-            self.tls_version_check,
+            self.session.model,
+            self.session.tls_version_check,
         ) {
-            self.poisoned = true;
+            self.session.poisoned = true;
             return Err(e);
         }
         Ok(DataChannel::Secure(secure))
@@ -568,13 +625,7 @@ where
     /// may be the reason the transfer failed.
     async fn close_data_channel(&self, channel: DataChannel<RawIO, Tls::Stream>) {
         if let DataChannel::Secure(mut secure) = channel {
-            close_bounded(
-                &self.tls_connector,
-                &self.timer,
-                &mut secure,
-                "data-channel",
-            )
-            .await;
+            close_bounded(self.tls, self.timer, &mut secure, "data-channel").await;
         }
     }
 
@@ -585,17 +636,11 @@ where
     /// rest of the file (see [`download_prefix`](Self::download_prefix)).
     async fn abort_data_channel(&self, channel: DataChannel<RawIO, Tls::Stream>) {
         match channel {
-            DataChannel::Plain(mut raw) => self.data_factory.abort_on_drop(&mut raw),
+            DataChannel::Plain(mut raw) => self.factory.abort_on_drop(&mut raw),
             DataChannel::Secure(mut secure) => {
-                close_bounded(
-                    &self.tls_connector,
-                    &self.timer,
-                    &mut secure,
-                    "data-channel",
-                )
-                .await;
-                if let Some(raw) = self.tls_connector.raw_stream_mut(&mut secure) {
-                    self.data_factory.abort_on_drop(raw);
+                close_bounded(self.tls, self.timer, &mut secure, "data-channel").await;
+                if let Some(raw) = self.tls.raw_stream_mut(&mut secure) {
+                    self.factory.abort_on_drop(raw);
                 }
             }
         }
@@ -651,7 +696,7 @@ where
         validate_ftp_path(path)?;
 
         let port = self.negotiate_passive_port().await?;
-        let raw_data_socket = self.data_factory.dial(&self.ip, port).await?;
+        let raw_data_socket = self.factory.dial(&self.session.ip, port).await?;
         let reply = self.command(verb, Some(path)).await?;
         expect_reply(verb, reply, &[FTP_TRANSFER_OPENING, FTP_TRANSFER_STARTING])?;
         *accepted = true;
@@ -673,12 +718,12 @@ where
         if let Err(e) = read_to_eof(
             channel,
             &mut payload,
-            &self.timer,
+            self.timer,
             FTPS_READ_TIMEOUT_SECS * 1000,
         )
         .await
         {
-            self.poisoned = true;
+            self.session.poisoned = true;
             return Err(e);
         }
         Ok(payload)
@@ -801,7 +846,7 @@ where
         let mut data_channel = self.open_transfer("LIST", remote_path).await?;
         let read = read_lines_to_eof(
             &mut data_channel,
-            &self.timer,
+            self.timer,
             FTPS_READ_TIMEOUT_SECS * 1000,
             FTP_MAX_LISTING_LINE_BYTES,
             FTPS_MAX_TRANSFER_BYTES,
@@ -813,7 +858,7 @@ where
             Ok(read) => read,
             Err(e) => {
                 // The final reply is still owed.
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e);
             }
         };
@@ -992,23 +1037,23 @@ where
                 Ok(n) => n,
                 Err(e) => {
                     // The final reply is still owed.
-                    self.poisoned = true;
+                    self.session.poisoned = true;
                     return Err(e);
                 }
             };
-            let deadline_ms = ftps_deadline_ms(&self.timer, FTPS_WRITE_TIMEOUT_SECS);
+            let deadline_ms = ftps_deadline_ms(self.timer, FTPS_WRITE_TIMEOUT_SECS);
             if let Err(e) =
-                write_bounded(data_channel.write_all(&buf[..n]), &self.timer, deadline_ms).await
+                write_bounded(data_channel.write_all(&buf[..n]), self.timer, deadline_ms).await
             {
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e);
             }
             offset += n as u64;
             hook.between_chunks().await;
         }
-        let deadline_ms = ftps_deadline_ms(&self.timer, FTPS_WRITE_TIMEOUT_SECS);
-        if let Err(e) = write_bounded(data_channel.flush(), &self.timer, deadline_ms).await {
-            self.poisoned = true;
+        let deadline_ms = ftps_deadline_ms(self.timer, FTPS_WRITE_TIMEOUT_SECS);
+        if let Err(e) = write_bounded(data_channel.flush(), self.timer, deadline_ms).await {
+            self.session.poisoned = true;
             return Err(e);
         }
 
@@ -1090,7 +1135,7 @@ where
         let mut data_channel = self.open_transfer("RETR", remote_path).await?;
         let read = read_each_to_eof(
             &mut data_channel,
-            &self.timer,
+            self.timer,
             FTPS_READ_TIMEOUT_SECS * 1000,
             FTPS_MAX_TRANSFER_BYTES as u64,
             sink,
@@ -1101,12 +1146,12 @@ where
             Ok(total) => total,
             Err(EachStop::Read(e)) => {
                 // The final reply is still owed.
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e);
             }
             Err(EachStop::Stopped(e)) => {
                 self.abort_data_channel(data_channel).await;
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e);
             }
         };
@@ -1288,7 +1333,7 @@ where
         let read = read_prefix_until(
             &mut data_channel,
             buf,
-            &self.timer,
+            self.timer,
             FTPS_READ_TIMEOUT_SECS * 1000,
             done,
         )
@@ -1296,7 +1341,7 @@ where
         let (filled, eof) = match read {
             Ok(read) => read,
             Err(e) => {
-                self.poisoned = true;
+                self.session.poisoned = true;
                 return Err(e);
             }
         };
@@ -1304,7 +1349,7 @@ where
             self.finish_transfer("RETR", data_channel).await?;
         } else {
             self.abort_data_channel(data_channel).await;
-            self.poisoned = true;
+            self.session.poisoned = true;
         }
         Ok((filled, eof))
     }
@@ -1370,7 +1415,7 @@ where
             Ok(()) => Err(refused),
             // A transport failure poisoned the client: surface it, not a 550 that reads as a
             // still-usable session (`.claude/rules/ftps-poisoning.md`).
-            Err(e) if self.poisoned => Err(e),
+            Err(e) if self.session.poisoned => Err(e),
             Err(e) => {
                 log::debug!("FTPS {verb} got 550 and listing {parent:?} failed: {e:?}");
                 Err(refused)
@@ -1405,63 +1450,6 @@ where
         let reply = self.command("PASV", None).await?;
         let text = expect_reply("PASV", reply, &[FTP_PASSIVE_MODE])?;
         parse_pasv_port(&text)
-    }
-
-    /// Returns true once a control-channel desync is possible; every further call on this client fails.
-    ///
-    /// `PrinterClient::ftps()` checks this and redials instead of handing a poisoned client back.
-    #[must_use]
-    pub fn is_poisoned(&self) -> bool {
-        self.poisoned
-    }
-
-    /// The timer bounding this session's reads.
-    pub(crate) fn timer(&self) -> &FtpsTimer {
-        &self.timer
-    }
-
-    /// Sends a QUIT command, terminates the FTP session, and returns the connector, factory and timer for a reconnect.
-    ///
-    /// Best-effort: errors during QUIT are silently ignored since the connection is being torn
-    /// down regardless. Consuming, so a disconnected client can't be used by mistake; pass the
-    /// returned parts to [`connect()`](Self::connect) to start a new session.
-    ///
-    /// After `QUIT` the TLS session is shut down properly and then dropped, in that order:
-    /// [`TlsConnector::close`] sends `close_notify` so the peer
-    /// sees an orderly teardown rather than a truncated stream, and dropping the stream is what
-    /// actually returns its memory — MbedTLS frees a session's record buffers in `Drop`, not in
-    /// `close()`. On an ESP32-C6 that is ~48 KB recovered here instead of whenever the client
-    /// itself goes out of scope (GitHub issue #293).
-    ///
-    /// A poisoned client skips `QUIT` and the close — its stream may be desynced or dead — and
-    /// only drops the control session (#320).
-    pub async fn disconnect(self) -> (Tls, Factory, FtpsTimer) {
-        let Self {
-            mut control_stream,
-            tls_connector,
-            data_factory,
-            timer,
-            poisoned,
-            mut control_fill_buf,
-            ..
-        } = self;
-        if !poisoned {
-            let write_deadline_ms = ftps_deadline_ms(&timer, FTPS_WRITE_TIMEOUT_SECS);
-            let _ = write_command(&mut control_stream, "QUIT", &timer, write_deadline_ms).await;
-            let deadline_ms = ftps_deadline_ms(&timer, FTPS_READ_TIMEOUT_SECS);
-            let mut buf = Vec::new();
-            let _ = read_response(
-                &mut control_stream,
-                &mut buf,
-                &mut control_fill_buf,
-                &timer,
-                deadline_ms,
-            )
-            .await;
-            close_bounded(&tls_connector, &timer, &mut control_stream, "control").await;
-        }
-        drop(control_stream);
-        (tls_connector, data_factory, timer)
     }
 }
 

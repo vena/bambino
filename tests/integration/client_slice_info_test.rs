@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::DuplexStream;
 use tokio::task::JoinHandle;
 
-use bambino::client::{DummyTimer, FolderEntry, PrinterClient};
+use bambino::client::{FolderEntry, PrinterClient};
 use bambino::error::Error;
 use bambino::ftps::project::{ImageKind, ImageKinds, PlateSelection, ProjectReadOptions};
 use bambino::io::TokioIo;
@@ -152,11 +152,8 @@ fn list_then_stopped_retr(file: &[u8]) -> Vec<Step> {
 /// A P1S client whose MQTT dials `$mqtt` and whose FTPS dials `$ftps`'s sessions.
 macro_rules! p1s_client {
     ($mqtt:expr, $ftps:expr) => {
-        PrinterClient::new(DummyTlsConnector, $mqtt, test_identity(PrinterModel::P1S)).with_ftps(
-            DummyTlsConnector,
-            $ftps.factory(),
-            DummyTimer,
-        )
+        PrinterClient::new(DummyTlsConnector, $mqtt, test_identity(PrinterModel::P1S))
+            .with_ftps(DummyTlsConnector, $ftps.factory())
     };
 }
 

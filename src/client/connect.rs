@@ -1,7 +1,5 @@
 #[cfg(not(feature = "std"))]
 use alloc::format;
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
 use core::future::Future;
 use core::marker::PhantomData;
 use core::time::Duration;
@@ -128,29 +126,22 @@ where
 
 /// Dials and logs in the FTPS control channel over borrowed config — the one FTPS connect sequence.
 ///
-/// Borrowed so a failed attempt leaves the config in place for a retry; [`install_ftps`] takes it
-/// only once this has succeeded.
-async fn dial_ftps<RawIO, Tls, Factory, FtpsTimer>(
-    (tls, factory, timer): &(Tls, Factory, FtpsTimer),
+/// The config is only borrowed, so a failed attempt leaves it in place for a retry.
+async fn dial_ftps<RawIO, Tls, Factory, T>(
+    (tls, factory): &(Tls, Factory),
+    timer: &T,
     identity: &PrinterIdentity,
     port: u16,
     tls_version_check: crate::ftps::TlsVersionCheck,
-) -> Result<(Tls::Stream, Vec<u8>), Error>
+) -> Result<FtpsClient<Tls::Stream>, Error>
 where
     RawIO: AsyncIo,
     Tls: TlsConnector<RawIO>,
     Factory: RawStreamFactory<RawIO>,
-    FtpsTimer: TimerProvider,
+    T: TimerProvider,
 {
     let raw = factory.dial(&identity.ip, port).await?;
-    FtpsClient::<RawIO, Tls, Factory, FtpsTimer>::connect_control_stream(
-        raw,
-        tls,
-        identity,
-        timer,
-        tls_version_check,
-    )
-    .await
+    FtpsClient::connect(raw, tls, identity, timer, tls_version_check).await
 }
 
 /// Per-channel outcome of [`PrinterClient::connect_all`], one field per connection channel.
@@ -230,7 +221,6 @@ impl<
     FtpsRawIO,
     FtpsTls,
     FtpsFactory,
-    FtpsTimer,
     CameraRawIO,
     CameraTls,
     CameraFactory,
@@ -243,7 +233,6 @@ impl<
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -256,7 +245,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
@@ -338,9 +326,13 @@ where
     /// [`from_mqtt()`](PrinterClient::from_mqtt) construction paths. On a client already holding
     /// a session (`from_mqtt()`), the sequence counter is reseeded from the new timer's clock,
     /// which `from_mqtt()` itself cannot do under its `DummyTimer`.
+    ///
+    /// This timer also bounds every FTPS read and write; FTPS has no timer of its own. A kept
+    /// printer-clock reading ([`set_printer_clock_reading`](Self::set_printer_clock_reading)) is
+    /// on the old timer, so it is cleared.
     #[must_use]
     pub fn with_timer<NewTimer: TimerProvider>(
-        self,
+        mut self,
         timer: NewTimer,
     ) -> PrinterClient<
         MqttRawIO,
@@ -350,11 +342,11 @@ where
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
     > {
+        self.core.ftps_clock_reading = None;
         let mut client = PrinterClient {
             mqtt: self.mqtt,
             ftps: self.ftps,
@@ -401,13 +393,13 @@ where
 
     /// Configures FTPS for lazy connection on first storage method call.
     ///
-    /// Consuming builder — changes the `FtpsRawIO`, `FtpsTls`, `FtpsFactory`, and `FtpsTimer`
-    /// type parameters. The FTPS [`TlsConnector`] is independent from MQTT's (some models
-    /// require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`). `timer` is
-    /// constructed fresh by the caller (e.g. `TokioTimer::new()`) — `FtpsClient` owns it
-    /// independently of `PrinterClient`'s own `Timer`, since `PrinterClient::ftps()` hands
-    /// out direct `&mut FtpsClient` access rather than mediating every FTPS call itself,
-    /// so there's no call site to thread `self.timer` through the way MQTT/camera do.
+    /// Consuming builder — changes the `FtpsRawIO`, `FtpsTls` and `FtpsFactory` type
+    /// parameters. The FTPS [`TlsConnector`] is independent from MQTT's (some models
+    /// require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`).
+    ///
+    /// **FTPS reads and writes are bounded by this client's timer**, not one of their own, as
+    /// the other channels are: chain [`with_timer()`](Self::with_timer), or every FTPS read is
+    /// unbounded (`DummyTimer` never elapses).
     ///
     /// Call [`disconnect_ftps()`](Self::disconnect_ftps) first on a client with a
     /// connected FTPS session: this builder is synchronous and cannot close it, so the session is
@@ -417,11 +409,10 @@ where
     /// dial with, the first FTPS call returns [`Error::NotConfigured`]; use
     /// [`with_attached_ftps()`](Self::with_attached_ftps) there.
     #[must_use]
-    pub fn with_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>(
-        mut self,
+    pub fn with_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory>(
+        self,
         tls: NewFtpsTls,
         factory: NewFtpsFactory,
-        timer: NewFtpsTimer,
     ) -> PrinterClient<
         MqttRawIO,
         MqttTls,
@@ -430,7 +421,6 @@ where
         NewFtpsRawIO,
         NewFtpsTls,
         NewFtpsFactory,
-        NewFtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -439,14 +429,11 @@ where
         NewFtpsRawIO: AsyncIo,
         NewFtpsTls: TlsConnector<NewFtpsRawIO>,
         NewFtpsFactory: RawStreamFactory<NewFtpsRawIO>,
-        NewFtpsTimer: TimerProvider,
     {
-        // A kept reading is on the old FTPS timer.
-        self.core.ftps_clock_reading = None;
         PrinterClient {
             mqtt: self.mqtt,
             ftps: None,
-            ftps_config: Some((tls, factory, timer)),
+            ftps_config: Some((tls, factory)),
             camera: self.camera,
             camera_config: self.camera_config,
             file_tunnel: self.file_tunnel,
@@ -492,11 +479,10 @@ where
     /// Establishes the FTPS connection if not already connected.
     ///
     /// Short-circuits when `self.ftps` is already `Some`. Otherwise runs `dial_ftps` over the
-    /// borrowed `ftps_config`, raced against the connect timeout. `ftps_config` is only consumed
-    /// once that attempt has actually succeeded — a failed attempt, including a connect timeout
-    /// on a slow LAN, leaves it intact so the next call retries instead of permanently reporting
-    /// "not configured". A poisoned session is disconnected first (its parts return to
-    /// `ftps_config`) and redialed.
+    /// borrowed `ftps_config`, raced against the connect timeout. Nothing is ever moved out of
+    /// `ftps_config`, so a failed attempt, including a connect timeout on a slow LAN, leaves it
+    /// intact and the next call retries. A poisoned session is disconnected first (through
+    /// `ftps_config`'s connector) and redialed.
     pub(super) async fn ensure_ftps(&mut self) -> Result<(), Error> {
         match &self.ftps {
             Some(client) if client.is_poisoned() => self.disconnect_ftps().await,
@@ -509,38 +495,20 @@ where
             )
         })?;
         require_dialable(&self.core.config.identity, "ftps")?;
-        let (control_stream, fill_buf) = race_against_connect_timeout(
+        let session = race_against_connect_timeout(
             &self.timer,
             self.core.config.connect_timeout,
             dial_ftps(
                 config,
+                &self.timer,
                 &self.core.config.identity,
                 self.core.config.ftps_port,
                 self.core.config.ftps_tls_version_check,
             ),
         )
         .await?;
-        self.install_ftps(control_stream, fill_buf);
+        self.ftps = Some(session);
         Ok(())
-    }
-
-    /// Builds the [`FtpsClient`] from a control stream `dial_ftps` returned, consuming `ftps_config`.
-    ///
-    /// Only called after a successful dial, so `ftps_config` is still present.
-    fn install_ftps(&mut self, control_stream: FtpsTls::Stream, fill_buf: Vec<u8>) {
-        let (tls, factory, timer) = self
-            .ftps_config
-            .take()
-            .expect("dial_ftps borrowed ftps_config, so it is still configured");
-        self.ftps = Some(FtpsClient::from_control_stream(
-            control_stream,
-            tls,
-            factory,
-            &self.core.config.identity,
-            timer,
-            self.core.config.ftps_tls_version_check,
-            fill_buf,
-        ));
     }
 
     /// Eagerly establishes the FTPS connection.
@@ -591,9 +559,8 @@ where
             ),
         )
         .await?;
-        // `camera_config` is deliberately *not* cleared here. Unlike `ftps_config`, whose
-        // connector is moved into the `FtpsClient`, nothing is consumed by a camera connect —
-        // the borrow above is `as_ref()` only. Keeping it is what lets `disconnect_camera()`
+        // `camera_config` is deliberately *not* cleared here. Like `ftps_config`, nothing is
+        // consumed by a connect — the borrow above is `as_ref()` only. Keeping it is what lets `disconnect_camera()`
         // close the TLS session through the connector (GitHub issue #293), and it makes a
         // disconnect/reconnect cycle work instead of permanently reporting "not configured".
         self.camera = Some(camera_stream);
@@ -682,7 +649,7 @@ where
     pub async fn connect_all(&mut self) -> ConnectAllOutcome {
         // A poisoned session can never recover, so drop it first, as `ensure_mqtt()` and
         // `ensure_ftps()` do; otherwise it would count as connected and nothing would redial
-        // it (#739). `disconnect_ftps()` returns the connector to `ftps_config`.
+        // it (#739).
         if self
             .mqtt
             .as_ref()
@@ -713,8 +680,8 @@ where
             Some(race_against_connect_timeout(timer, timeout, dial).await)
         };
 
-        // `as_ref()` only — `ftps_config` is consumed after the join, and only on success,
-        // so a failed attempt still leaves it available for a retry.
+        // `as_ref()` only: nothing is moved out of `ftps_config`, so a failed attempt leaves it
+        // available for a retry.
         let ftps_slot = if self.ftps.is_none() {
             self.ftps_config.as_ref()
         } else {
@@ -727,7 +694,7 @@ where
             Some(
                 async {
                     require_dialable(identity, "ftps")?;
-                    let dial = dial_ftps(config, identity, ftps_port, tls_version_check);
+                    let dial = dial_ftps(config, timer, identity, ftps_port, tls_version_check);
                     race_against_connect_timeout(timer, timeout, dial).await
                 }
                 .await,
@@ -772,8 +739,8 @@ where
         let ftps = match ftps_res {
             None => None,
             Some(Err(e)) => Some(Err(e)),
-            Some(Ok((control_stream, fill_buf))) => {
-                self.install_ftps(control_stream, fill_buf);
+            Some(Ok(session)) => {
+                self.ftps = Some(session);
                 Some(Ok(()))
             }
         };
@@ -822,7 +789,6 @@ where
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         NewCameraRawIO,
         NewCameraTls,
         NewCameraFactory,
@@ -869,7 +835,6 @@ where
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         NewRawIO,
         NewTls,
         NewFactory,
@@ -911,7 +876,6 @@ where
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         NewCameraRawIO,
         NewCameraTls,
         super::PreConnected<NewCameraRawIO>,
@@ -936,21 +900,23 @@ where
         }
     }
 
-    /// Installs an FTPS client the caller connected, changing the FTPS type parameters to match it.
+    /// Installs an FTPS session the caller connected, and the connector and factory it needs, changing the FTPS type parameters to match.
     ///
     /// The FTPS counterpart of [`with_attached_camera()`](Self::with_attached_camera), for a
     /// [`from_mqtt()`](PrinterClient::from_mqtt) client whose FTPS slots are placeholders.
-    /// [`FtpsClient`] carries its own connector, so
-    /// [`disconnect_ftps()`](Self::disconnect_ftps) closes it as usual. No FTPS
-    /// configuration is kept, so after a disconnect [`ftps()`](Self::ftps) reports FTPS
-    /// as not configured until a client is attached again.
+    /// `tls` must be the connector `session` was connected through: it closes the session on
+    /// [`disconnect_ftps()`](Self::disconnect_ftps) and opens each data channel. `factory`
+    /// dials them. Both are kept, so a later [`ftps()`](Self::ftps) redials once the session
+    /// is gone, if this client has an ip and access code to dial with.
     ///
     /// Call [`disconnect_ftps()`](Self::disconnect_ftps) first on a client with a
     /// connected FTPS session, for the same reason as `.with_ftps()`.
     #[must_use]
-    pub fn with_attached_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>(
-        mut self,
-        ftps_client: FtpsClient<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>,
+    pub fn with_attached_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory>(
+        self,
+        tls: NewFtpsTls,
+        factory: NewFtpsFactory,
+        session: FtpsClient<NewFtpsTls::Stream>,
     ) -> PrinterClient<
         MqttRawIO,
         MqttTls,
@@ -959,7 +925,6 @@ where
         NewFtpsRawIO,
         NewFtpsTls,
         NewFtpsFactory,
-        NewFtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -968,14 +933,11 @@ where
         NewFtpsRawIO: AsyncIo,
         NewFtpsTls: TlsConnector<NewFtpsRawIO>,
         NewFtpsFactory: RawStreamFactory<NewFtpsRawIO>,
-        NewFtpsTimer: TimerProvider,
     {
-        // A kept reading is on the old FTPS timer.
-        self.core.ftps_clock_reading = None;
         PrinterClient {
             mqtt: self.mqtt,
-            ftps: Some(ftps_client),
-            ftps_config: None,
+            ftps: Some(session),
+            ftps_config: Some((tls, factory)),
             camera: self.camera,
             camera_config: self.camera_config,
             file_tunnel: self.file_tunnel,

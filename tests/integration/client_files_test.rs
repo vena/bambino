@@ -28,7 +28,6 @@ type FilesClient = PrinterClient<
     TokioIo<DuplexStream>,
     DummyTlsConnector,
     MockDataStreamFactory,
-    DummyTimer,
 >;
 
 /// A P1S client with FTPS configured, plus the factory's slot and its abort count.
@@ -44,7 +43,7 @@ impl Fixture {
         let container = factory.active_stream.clone();
         let aborted = factory.aborted.clone();
         let client = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S))
-            .with_ftps(DummyTlsConnector, factory, DummyTimer);
+            .with_ftps(DummyTlsConnector, factory);
         Self {
             client,
             container,
@@ -686,7 +685,7 @@ async fn test_cleared_reading_falls_back_to_the_probe() {
 }
 
 #[tokio::test]
-async fn test_new_ftps_timer_clears_the_reading() {
+async fn test_new_timer_clears_the_reading() {
     let mut fx = Fixture::new();
     fx.client = fx.client.with_printer_clock_probe(true);
     let mut steps = probe("213 20260202085730");
@@ -702,13 +701,38 @@ async fn test_new_ftps_timer_clears_the_reading() {
     fx.client.set_printer_clock_reading(Some(reading));
 
     // The reading is on the old timer, so the new one's first listing probes again.
-    let factory = MockDataStreamFactory::empty();
-    fx.container = factory.active_stream.clone();
-    fx.client = fx.client.with_ftps(DummyTlsConnector, factory, DummyTimer);
+    fx.client = fx.client.with_timer(DummyTimer);
     let mut steps = probe("213 20260402085730");
     steps.extend([list("/", RECENT)]);
     let server = fx.session(steps).await;
     assert_eq!(recent_year(&mut fx).await, 2026);
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_new_ftps_config_keeps_the_reading() {
+    // FTPS has no timer of its own, so reconfiguring it doesn't change the clock a kept reading
+    // was taken on.
+    let mut fx = Fixture::new();
+    fx.client = fx.client.with_printer_clock_probe(true);
+    let mut steps = probe("213 20260202085730");
+    steps.extend([list("/", RECENT), Step::expect("QUIT", "221 Goodbye.")]);
+    let server = fx.session(steps).await;
+    recent_year(&mut fx).await;
+    let reading = fx
+        .client
+        .printer_clock_reading()
+        .expect("probe read the clock");
+    fx.client.disconnect_ftps().await;
+    server.await.expect("FTPS mock panicked");
+    fx.client.set_printer_clock_reading(Some(reading));
+
+    let factory = MockDataStreamFactory::empty();
+    fx.container = factory.active_stream.clone();
+    fx.client = fx.client.with_ftps(DummyTlsConnector, factory);
+    // The reading still applies: no probe in the script.
+    let server = fx.session(vec![list("/", RECENT)]).await;
+    assert_eq!(recent_year(&mut fx).await, 2025);
     server.await.expect("FTPS mock panicked");
 }
 

@@ -339,7 +339,7 @@ async fn test_ensure_ftps_retries_after_failed_dial() {
         DummyFactory,
         test_identity(PrinterModel::P1S),
     )
-    .with_ftps(DummyTlsConnector, factory, DummyTimer);
+    .with_ftps(DummyTlsConnector, factory);
 
     for attempt in 1..=2 {
         let result = client.ftps().await;
@@ -355,8 +355,8 @@ async fn test_ensure_ftps_retries_after_failed_dial() {
 
 #[tokio::test]
 async fn test_disconnect_ftps_clears_ftps_for_clean_reconnect() {
-    // A poisoned FTPS session must not be handed back: `ftps()` disconnects it, its parts go
-    // back into the FTPS config, and the next call redials (#448).
+    // A poisoned FTPS session must not be handed back: `ftps()` disconnects it through the FTPS
+    // config, which stays in place, and redials (#448).
     //
     // The FTPS client is genuinely poisoned first, via a control-channel transport failure
     // (`.claude/rules/ftps-poisoning.md`) — without that this test only reproved that
@@ -376,9 +376,9 @@ async fn test_disconnect_ftps_clears_ftps_for_clean_reconnect() {
     ));
 
     let mut client = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S))
-        .with_ftps(DummyTlsConnector, factory, DummyTimer);
+        .with_ftps(DummyTlsConnector, factory);
 
-    let ftps = client
+    let mut ftps = client
         .ftps()
         .await
         .expect("first ftps() call should connect via the mock FTPS handshake");
@@ -390,8 +390,9 @@ async fn test_disconnect_ftps_clears_ftps_for_clean_reconnect() {
     assert!(!client.is_ftps_connected());
     server_handle.await.expect("Mock server panicked");
 
-    // The next `ftps()` replaces the poisoned session: `disconnect_ftps()` returns its parts to
-    // the FTPS config, and the same factory dials a fresh control stream.
+    // The next `ftps()` replaces the poisoned session: `disconnect_ftps()` closes it through the
+    // FTPS config's connector, which stays in place, and the same factory dials a fresh control
+    // stream.
     let (fresh_control, fresh_server_control) = tokio::io::duplex(8192);
     *data_container.lock().await = Some(TokioIo::new(fresh_control));
     let fresh_handle = tokio::spawn(mock_ftps::run_mock_server_disconnect(fresh_server_control));
@@ -421,8 +422,8 @@ async fn test_connect_all_redials_a_poisoned_ftps_session() {
         MockDataStreamFactory::empty(),
         test_identity(PrinterModel::P1S),
     )
-    .with_ftps(DummyTlsConnector, factory, DummyTimer);
-    let ftps = client.ftps().await.expect("first ftps() call connects");
+    .with_ftps(DummyTlsConnector, factory);
+    let mut ftps = client.ftps().await.expect("first ftps() call connects");
     assert!(matches!(
         ftps.delete_file("/model/job.3mf").await,
         Err(Error::Network(_))
@@ -494,21 +495,23 @@ async fn test_attach_ftps_installs_a_connected_session() {
     let identity = test_identity(PrinterModel::P1S);
     let fresh_ftps = FtpsClient::connect(
         TokioIo::new(fresh_control),
-        DummyTlsConnector,
-        MockDataStreamFactory::new(fresh_container),
-        identity.clone(),
-        DummyTimer,
+        &DummyTlsConnector,
+        &identity,
+        &DummyTimer,
         bambino::ftps::TlsVersionCheck::Enforce,
     )
     .await
     .expect("fresh FTPS handshake failed");
 
-    let mut client = PrinterClient::new(DummyTls, DummyFactory, identity).with_ftps(
-        DummyTlsConnector,
-        MockDataStreamFactory::empty(),
-        DummyTimer,
-    );
-    client.attach_ftps(fresh_ftps).await;
+    let mut client = PrinterClient::new(DummyTls, DummyFactory, identity)
+        .with_ftps(DummyTlsConnector, MockDataStreamFactory::empty());
+    client
+        .attach_ftps(
+            DummyTlsConnector,
+            MockDataStreamFactory::new(fresh_container),
+            fresh_ftps,
+        )
+        .await;
     assert!(client.is_ftps_connected());
     client.disconnect_ftps().await;
     fresh_handle.await.expect("Fresh mock server panicked");
@@ -621,7 +624,6 @@ async fn test_with_ftps_on_from_mqtt_client_reports_not_configured() {
     let mut client = client.with_ftps(
         crate::common::io::DummyTlsConnector,
         MockDataStreamFactory::empty(),
-        bambino::client::dummy::DummyTimer,
     );
     let result = client.connect_ftps().await;
     assert!(

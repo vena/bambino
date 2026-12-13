@@ -358,7 +358,6 @@ pub struct PrinterClient<
     FtpsRawIO = DummyRawIo,
     FtpsTls = DummyTls,
     FtpsFactory = DummyFactory,
-    FtpsTimer = DummyTimer,
     CameraRawIO = DummyRawIo,
     CameraTls = DummyTls,
     CameraFactory = DummyFactory,
@@ -370,14 +369,18 @@ pub struct PrinterClient<
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
 {
     pub(crate) mqtt: Option<MqttClient<MqttTls::Stream>>,
-    pub(crate) ftps: Option<FtpsClient<FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer>>,
-    pub(crate) ftps_config: Option<(FtpsTls, FtpsFactory, FtpsTimer)>,
+    /// The FTPS session, which holds no connector, factory or timer.
+    ///
+    /// Invariant: `ftps.is_some()` implies `ftps_config.is_some()`, since the session is
+    /// disconnected and operated through the connector in `ftps_config`.
+    pub(crate) ftps: Option<FtpsClient<FtpsTls::Stream>>,
+    /// The FTPS connector and data-channel dialer. Connecting never moves anything out of it.
+    pub(crate) ftps_config: Option<(FtpsTls, FtpsFactory)>,
     pub(crate) camera: Option<BinaryCameraStream<CameraTls::Stream>>,
     /// The port-6000 connector and dialer, shared by the camera (chamber-image models) and the
     /// file tunnel (the rest): no printer serves both, so one slot covers whichever applies.
@@ -401,7 +404,6 @@ impl<MqttRawIO, MqttTls, MqttFactory>
         DummyRawIo,
         DummyTls,
         DummyFactory,
-        DummyTimer,
         DummyRawIo,
         DummyTls,
         DummyFactory,
@@ -451,7 +453,6 @@ impl<IO>
         DummyRawIo,
         DummyTls,
         DummyFactory,
-        DummyTimer,
         DummyRawIo,
         DummyTls,
         DummyFactory,
@@ -498,7 +499,6 @@ impl<
     FtpsRawIO,
     FtpsTls,
     FtpsFactory,
-    FtpsTimer,
     CameraRawIO,
     CameraTls,
     CameraFactory,
@@ -511,7 +511,6 @@ impl<
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -524,7 +523,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,

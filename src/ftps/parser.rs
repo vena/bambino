@@ -38,7 +38,7 @@ pub struct FtpFile {
     /// wire when the listing carried one, otherwise inferred against the [`CurrentDateTime`]
     /// reference (see `year_is_inferred`). Comparable with a [`modification_time`] result.
     ///
-    /// [`modification_time`]: crate::ftps::FtpsClient::modification_time
+    /// [`modification_time`]: crate::ftps::Ftps::modification_time
     pub modified: FtpTimestamp,
     /// `true` when `modified.year` was inferred from the [`CurrentDateTime`] reference (the wire's
     /// HH:MM-recent-file format, ambiguous by design; see `parse_unix_listing`'s doc comment),
@@ -106,7 +106,7 @@ fn take<'a>(rest: &mut &'a str) -> Option<&'a str> {
 /// when the file was written, so an unsynced printer yields a confidently-wrong absolute timestamp
 /// rather than an ambiguous one; `MDTM` removes the reconstruction, not the clock skew.
 ///
-/// See [`FtpsClient::modification_time`](crate::ftps::FtpsClient::modification_time), which returns
+/// See [`Ftps::modification_time`](crate::ftps::Ftps::modification_time), which returns
 /// `None` when the printer's firmware doesn't implement the command.
 ///
 /// Ordered chronologically (fields compare year first, second last).
@@ -181,7 +181,7 @@ pub fn parse_mdtm_timestamp(body: &str) -> Option<FtpTimestamp> {
 /// comparison below then fires on an arbitrary subset of entries.
 ///
 /// Recover it by uploading a throwaway file and asking
-/// [`FtpsClient::modification_time`](crate::ftps::FtpsClient::modification_time) for its mtime:
+/// [`Ftps::modification_time`](crate::ftps::Ftps::modification_time) for its mtime:
 /// the printer stamps the file from its own clock as it writes, and `MDTM` reports that stamp with
 /// an explicit four-digit year, so the reply is the printer's current time outright. `bambino-cli`'s
 /// `files clock-check` does exactly this.
@@ -321,7 +321,7 @@ pub(crate) fn advance_timestamp(t: FtpTimestamp, secs: u64) -> FtpTimestamp {
 ///
 /// This is the intended way to obtain a `CurrentDateTime`: upload a throwaway file, read its
 /// mtime back with
-/// [`FtpsClient::modification_time`](crate::ftps::FtpsClient::modification_time), and convert.
+/// [`Ftps::modification_time`](crate::ftps::Ftps::modification_time), and convert.
 /// The printer stamps the file from its own clock as it writes, so the result is the printer's
 /// current time, which is the reference
 /// [`parse_unix_listing`]'s rollover heuristic wants.
@@ -378,7 +378,7 @@ pub fn parse_unix_listing(payload: &str, now: CurrentDateTime) -> Vec<FtpFile> {
 /// Parses one `LIST` line, without its terminator, into an entry; `None` for a blank or malformed line.
 ///
 /// The per-line half of [`parse_unix_listing`], shared with
-/// [`FtpsClient::list_directory_each`](crate::ftps::FtpsClient::list_directory_each), which parses
+/// [`Ftps::list_directory_each`](crate::ftps::Ftps::list_directory_each), which parses
 /// lines as they arrive instead of from a buffered payload.
 pub(crate) fn parse_listing_line(line: &str, now: CurrentDateTime) -> Option<FtpFile> {
     let current_year = now.year;

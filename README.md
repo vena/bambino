@@ -117,7 +117,7 @@ let mut printer = PrinterClient::from_mqtt(mqtt_client, model)
 printer.request_pushall().await?;             // from_mqtt skips the connect-time pushall
 ```
 
-A `from_mqtt()` client's FTPS and camera slots are placeholders, so attach connections you made yourself with `.with_attached_ftps(ftps_client)` and `.with_attached_camera(tls, stream)`. To replace a dead MQTT session later, use `printer.attach_mqtt(new_client).await`: it closes the old session and runs the same pushall and reseed a dialled connection gets.
+A `from_mqtt()` client's FTPS and camera slots are placeholders, so attach connections you made yourself with `.with_attached_ftps(tls, factory, ftps_session)` and `.with_attached_camera(tls, stream)`. To replace a dead MQTT session later, use `printer.attach_mqtt(new_client).await`: it closes the old session and runs the same pushall and reseed a dialled connection gets.
 
 ### Send commands
 
@@ -323,18 +323,19 @@ printer.stop_drying(0).await?;                  // ams_id only—every other fie
 
 ### File transfer
 
-Add FTPS to a `PrinterClient` with `.with_ftps()`. The FTPS TLS connector is independent from MQTT's—some models require different TLS settings (e.g. TLS 1.2 only for FTPS data channels).
+Add FTPS to a `PrinterClient` with `.with_ftps(tls, factory)`. The FTPS TLS connector is independent from MQTT's—some models require different TLS settings (e.g. TLS 1.2 only for FTPS data channels). FTPS reads and writes are bounded by the client's own timer, so chain `.with_timer()` as well, or they are unbounded.
 
 ```rust
-use bambino::io::tokio::{TokioTlsConnector, TokioRawStreamFactory, TokioTimer};
+use bambino::io::tokio::{TokioTlsConnector, TokioRawStreamFactory};
 
 // Configure FTPS TLS (respecting model-specific requirements)
 let ftps_tls = TokioTlsConnector::unverified(model.quirks().ftps_tls_versions());
 
-let mut printer = printer.with_ftps(ftps_tls, TokioRawStreamFactory, TokioTimer::new());
+// The client's timer (`.with_timer(TokioTimer::new())`) also bounds FTPS reads.
+let mut printer = printer.with_ftps(ftps_tls, TokioRawStreamFactory);
 
 // ftps() auto-connects on first call
-let ftp = printer.ftps().await?;
+let mut ftp = printer.ftps().await?;
 let files = ftp.list_directory("/", printer_now).await?; // printer_now: ftps::CurrentDateTime
 ftp.upload_file("/model/print.3mf", &file_bytes).await?;
 let data = ftp.download_file("/timelapse/video.mp4").await?;
@@ -362,7 +363,7 @@ On a printer that serves the file tunnel and has a card mount (such as the H2D a
 
 > **Reading only the start of a file:** `ftp.download_prefix(path, &mut buf)` fills `buf` from the start of the file and stops the transfer, so a few tens of KB of a large file (a `.3mf`'s plate images, say) never cost the whole download. Stopping early ends the FTPS session, and the next `ftps()` call reconnects. The printer has no other partial read: see [REF-FTPS-PARTIAL] in `reference/02_ftps.md`.
 >
-> **Direct protocol access:** For cases where `PrinterClient` isn't needed, `FtpsClient::connect()` provides standalone FTPS access; see the [`ftps`](src/ftps/) module.
+> **Direct protocol access:** For cases where `PrinterClient` isn't needed, `FtpsClient::connect(raw, &tls, &identity, &timer, TlsVersionCheck::Enforce)` opens a session that holds no connector, factory or timer. Run its operations through `Ftps::new(&mut session, &tls, &factory, &timer)`, and end it with `session.disconnect(&tls, &timer)`; see the [`ftps`](src/ftps/) module.
 >
 > **Timestamps:** file dates from a LAN-mode printer are unreliable; see [Timestamps on LAN-mode printers](#timestamps-on-lan-mode-printers) below.
 
@@ -657,7 +658,7 @@ let factory = EmbassyRawStreamFactory::new(pool);
 
 let mut printer = PrinterClient::new(mqtt_tls, factory, identity)
     .with_timer(EmbassyTimer)
-    .with_ftps(ftps_tls, factory, EmbassyTimer);
+    .with_ftps(ftps_tls, factory); // FTPS uses the client's timer
 ```
 
 - **Why a pool, and why the task.** Dropping a connection closes it cleanly, with a FIN, so the printer always learns the connection is over. embassy-net's own `TcpClient` can't do that: it loses the FIN by removing the socket before it is sent, which is why bambino doesn't use it. A closing socket is reused only once the printer has closed its side too. Until then the pool discards whatever the printer still sends, and after 10 s it ends the connection with an RST. The task does this as soon as the printer allows. Without it, a dial does it instead, but a transfer cancelled midway then holds one of the printer's connection slots until your next dial.
@@ -720,7 +721,8 @@ use bambino::io::esp_idf::{EspIdfTlsConnector, EspIdfRawStreamFactory, EspIdfTim
 // Takes every anchor you want to trust, not just one (DER, one Vec per cert).
 // Fails if `ca_certs` is empty or none of them parse, instead of turning verification off.
 let ftps_tls = EspIdfTlsConnector::with_certs(ca_certs, None)?;
-let mut printer = printer.with_ftps(ftps_tls, EspIdfRawStreamFactory, EspIdfTimer::new()?);
+// FTPS uses the client's timer, so chain `.with_timer(EspIdfTimer::new()?)` too.
+let mut printer = printer.with_ftps(ftps_tls, EspIdfRawStreamFactory);
 ```
 
 **ESP-IDF certificate verification:** ESP-IDF picks exactly one trust-anchor *source*, checking them in a fixed order with mutually exclusive branches: its bundled public root CAs first, then a caller-supplied CA, then no verification at all. `esp-idf-svc` defaults the bundle **on** wherever `CONFIG_MBEDTLS_CERTIFICATE_BUNDLE` is enabled, so this crate turns it off explicitly: a printer certificate chains to BBL's private CA, never to a public root, and leaving the default on would silently ignore the CAs you passed to `with_certs`.

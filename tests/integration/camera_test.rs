@@ -224,8 +224,8 @@ async fn test_attach_and_disconnect_camera() {
 ///
 /// The close runs through the connector still held in `camera_config` — which is why
 /// `ensure_camera()` no longer clears that field on a successful connect. Nothing was moved out
-/// of it there (unlike `ftps_config`, whose connector moves into the `FtpsClient`), so clearing
-/// it only ever cost the teardown its connector and the client its ability to redial.
+/// of it there, so clearing it only ever cost the teardown its connector and the client its
+/// ability to redial. `ftps_config` is kept the same way.
 #[tokio::test]
 async fn test_disconnect_camera_closes_the_tls_session() {
     let (stream, server_handle) =

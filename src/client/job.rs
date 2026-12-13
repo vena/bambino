@@ -182,7 +182,6 @@ impl<
     FtpsRawIO,
     FtpsTls,
     FtpsFactory,
-    FtpsTimer,
     CameraRawIO,
     CameraTls,
     CameraFactory,
@@ -195,7 +194,6 @@ impl<
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -208,7 +206,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
@@ -341,14 +338,14 @@ where
 
     /// Whether FTPS is configured or attached, so `ftps()` can be asked; `false` means it would be [`Error::NotConfigured`].
     fn ftps_is_configured(&self) -> bool {
-        self.ftps.is_some() || self.ftps_config.is_some()
+        self.ftps_config.is_some()
     }
 
     /// Confirms the card file at `path` over FTPS, with its size and modification time, or `None` when it isn't there.
     async fn card_job_file(&mut self, path: String) -> Result<Option<PrinterFile>, Error> {
         // Both requests are control-channel only and come before any front-of-file read, which
         // usually ends the session.
-        let ftps = self.ftps().await?;
+        let mut ftps = self.ftps().await?;
         let size = match ftps.get_file_size(&path).await {
             Ok(size) => size,
             Err(Error::FtpReply {

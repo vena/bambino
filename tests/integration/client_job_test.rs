@@ -9,7 +9,7 @@ use bambino::client::{
     StorageKind,
 };
 use bambino::ftps::{FtpTimestamp, FtpsClient, TlsVersionCheck};
-use bambino::io::TokioIo;
+use bambino::io::{TlsConnector, TokioIo};
 use bambino::models::PrinterModel;
 use bambino::mqtt::PrintJobConfig;
 use tokio::io::DuplexStream;
@@ -171,11 +171,10 @@ async fn test_job_plate_from_plate_idx_until_the_file_changes() {
     assert_eq!(client.job_plate(), None);
 }
 
-type MockFtps =
-    FtpsClient<TokioIo<DuplexStream>, DummyTlsConnector, MockDataStreamFactory, DummyTimer>;
+type MockFtps = FtpsClient<<DummyTlsConnector as TlsConnector<TokioIo<DuplexStream>>>::Stream>;
 
 /// A connected FTPS client whose server runs `steps` after the handshake.
-async fn ftps_session(steps: Vec<Step>) -> (MockFtps, JoinHandle<()>) {
+async fn ftps_session(steps: Vec<Step>) -> (MockFtps, MockDataStreamFactory, JoinHandle<()>) {
     let (control, server_control) = tokio::io::duplex(8192);
     let container = DataContainer::default();
     let server = tokio::spawn(mock_ftps::run_script(
@@ -185,15 +184,14 @@ async fn ftps_session(steps: Vec<Step>) -> (MockFtps, JoinHandle<()>) {
     ));
     let ftps = FtpsClient::connect(
         TokioIo::new(control),
-        DummyTlsConnector,
-        MockDataStreamFactory::new(container),
-        test_identity(PrinterModel::P1S),
-        DummyTimer,
+        &DummyTlsConnector,
+        &test_identity(PrinterModel::P1S),
+        &DummyTimer,
         TlsVersionCheck::Enforce,
     )
     .await
     .expect("FTPS handshake");
-    (ftps, server)
+    (ftps, MockDataStreamFactory::new(container), server)
 }
 
 /// Runs `job_file()` after `frames`, against an FTPS session running `steps`.
@@ -206,10 +204,11 @@ async fn job_file_on_after(
     frames: Vec<Vec<u8>>,
     steps: Vec<Step>,
 ) -> Option<PrinterFile> {
-    let (ftps, server) = ftps_session(steps).await;
-    let mut client = client_on_after(model, frames)
-        .await
-        .with_attached_ftps(ftps);
+    let (ftps, factory, server) = ftps_session(steps).await;
+    let mut client =
+        client_on_after(model, frames)
+            .await
+            .with_attached_ftps(DummyTlsConnector, factory, ftps);
     let file = client.job_file().await.expect("job_file");
     server.await.expect("FTPS mock panicked");
     file
@@ -307,13 +306,13 @@ async fn job_file_with_unused_tunnel(
     frames: Vec<Vec<u8>>,
     steps: Vec<Step>,
 ) -> (Option<PrinterFile>, Vec<(String, u16)>) {
-    let (ftps, server) = ftps_session(steps).await;
+    let (ftps, factory, server) = ftps_session(steps).await;
     let tunnel = MockDataStreamFactory::empty();
     let dialed = tunnel.dialed.clone();
     let mut client = client_on_after(model, frames)
         .await
         .with_file_tunnel(DummyTlsConnector, tunnel)
-        .with_attached_ftps(ftps);
+        .with_attached_ftps(DummyTlsConnector, factory, ftps);
     let file = client.job_file().await.expect("job_file");
     server.await.expect("FTPS mock panicked");
     let dialed = dialed.lock().await.clone();
@@ -360,11 +359,7 @@ async fn test_job_file_from_an_internal_url_is_none_without_the_tunnel() {
         // FTPS is never connected: a `job_file()` that dialed it would fail instead of returning.
         let mut client = client_after(vec![start_echo_with_url(&url), status("RUNNING", FILE)])
             .await
-            .with_ftps(
-                DummyTlsConnector,
-                MockDataStreamFactory::empty(),
-                DummyTimer,
-            );
+            .with_ftps(DummyTlsConnector, MockDataStreamFactory::empty());
         let file = client.job_file().await.expect("job_file");
         assert_eq!(file, None, "{url}");
     }
@@ -407,11 +402,7 @@ async fn test_job_file_is_none_without_a_card_file_name() {
         // Never connected: a `job_file()` that dialed FTPS would fail instead of returning.
         let mut client = client_after(vec![status("RUNNING", gcode_file)])
             .await
-            .with_ftps(
-                DummyTlsConnector,
-                MockDataStreamFactory::empty(),
-                DummyTimer,
-            );
+            .with_ftps(DummyTlsConnector, MockDataStreamFactory::empty());
         let file = client.job_file().await.expect("job_file");
         assert_eq!(file, None, "{gcode_file:?}");
     }
@@ -465,7 +456,7 @@ async fn read_listed(
     file: Vec<u8>,
     plate: Option<u32>,
 ) -> (Option<u32>, bool, [Option<Vec<u8>>; 3]) {
-    let (ftps, server) = ftps_session(vec![
+    let (ftps, factory, server) = ftps_session(vec![
         Step::List(
             "/".into(),
             b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
@@ -473,7 +464,10 @@ async fn read_listed(
         Step::RetrStopped("/other.3mf".into(), file),
     ])
     .await;
-    let mut client = client_after(frames).await.with_attached_ftps(ftps);
+    let mut client =
+        client_after(frames)
+            .await
+            .with_attached_ftps(DummyTlsConnector, factory, ftps);
     let files: Vec<_> = client
         .list_folder("/")
         .await
@@ -516,7 +510,7 @@ enum Ask {
 /// Lists `/other.3mf` holding `file`, asks `ask`, and returns the plate list it carried, with
 /// `read_plate_images`' plate and the first image's presence.
 async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option<u32>, bool) {
-    let (ftps, server) = ftps_session(vec![
+    let (ftps, factory, server) = ftps_session(vec![
         Step::List(
             "/".into(),
             b"-rw-r--r--    1 1000     1000       75230 Jun 17  2025 other.3mf\r\n".to_vec(),
@@ -524,7 +518,10 @@ async fn read_listed_lists(file: Vec<u8>, ask: Ask) -> (Option<Vec<u32>>, Option
         Step::RetrStopped("/other.3mf".into(), file),
     ])
     .await;
-    let mut client = client_after(Vec::new()).await.with_attached_ftps(ftps);
+    let mut client =
+        client_after(Vec::new())
+            .await
+            .with_attached_ftps(DummyTlsConnector, factory, ftps);
     let files: Vec<_> = client
         .list_folder("/")
         .await
@@ -631,13 +628,16 @@ async fn read_running(
     path: &str,
     file: Vec<u8>,
 ) -> (Option<JobPlate>, Option<PrinterFile>, [Option<Vec<u8>>; 3]) {
-    let (ftps, server) = ftps_session(vec![
+    let (ftps, factory, server) = ftps_session(vec![
         Step::expect(&format!("SIZE {path}"), "213 75230"),
         Step::expect(&format!("MDTM {path}"), "213 20251016093015"),
         Step::RetrStopped(path.into(), file),
     ])
     .await;
-    let mut client = client_after(frames).await.with_attached_ftps(ftps);
+    let mut client =
+        client_after(frames)
+            .await
+            .with_attached_ftps(DummyTlsConnector, factory, ftps);
     let mut buf = vec![0u8; 64 * 1024];
     let images = client
         .read_running_job_images(&mut buf)

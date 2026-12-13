@@ -38,7 +38,7 @@ use crate::ftps::project::{
     SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, SliceArena, no_slice_info, read_sliced_for,
 };
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
-use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, FtpsClient};
+use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, Ftps};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::JobFileLocation;
 use crate::types::SdcardState;
@@ -46,6 +46,7 @@ use crate::upload::UploadSource;
 
 use super::PrinterClient;
 use super::print::refuse_unaccepted_model;
+use super::storage::ftps_handle;
 use super::transfer_keepalive::{MqttService, TransferHook};
 
 /// The file tunnel's storage label for internal storage, the `emmc` in `brtc://emmc/<name>`.
@@ -695,7 +696,7 @@ fn host_clock() -> Option<CurrentDateTime> {
 /// attempted whenever the session is still usable, even after a failed upload, which may have
 /// left a partial file.
 async fn probe_printer_clock<RawIO, Tls, Factory, Timer>(
-    ftps: &mut FtpsClient<RawIO, Tls, Factory, Timer>,
+    ftps: &mut Ftps<'_, RawIO, Tls, Factory, Timer>,
 ) -> PrinterClockProbe
 where
     RawIO: AsyncIo,
@@ -739,7 +740,6 @@ impl<
     FtpsRawIO,
     FtpsTls,
     FtpsFactory,
-    FtpsTimer,
     CameraRawIO,
     CameraTls,
     CameraFactory,
@@ -752,7 +752,6 @@ impl<
         FtpsRawIO,
         FtpsTls,
         FtpsFactory,
-        FtpsTimer,
         CameraRawIO,
         CameraTls,
         CameraFactory,
@@ -765,7 +764,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO>,
@@ -955,7 +953,7 @@ where
     /// [REF-FTPS-OPS]).
     ///
     /// Works on every model, over port 990, for external storage only; internal storage isn't
-    /// served over FTPS. `path` is validated by [`FtpsClient`].
+    /// served over FTPS. `path` is validated by [`Ftps`].
     ///
     /// **Which clock rebuilds a missing year.** A listing leaves the year out for recent files.
     /// By default it is rebuilt against the host's clock (with `std`) and flagged
@@ -981,7 +979,7 @@ where
     ///
     /// # Errors
     ///
-    /// [`Error::NotConfigured`] without FTPS, otherwise whatever [`FtpsClient::list_directory`]
+    /// [`Error::NotConfigured`] without FTPS, otherwise whatever [`Ftps::list_directory`]
     /// returns, including [`Error::FtpReply`] with code `550` for a folder that isn't there.
     pub async fn list_folder(&mut self, path: &str) -> Result<FolderListing, Error> {
         let mut entries = Vec::new();
@@ -1018,7 +1016,7 @@ where
         let overlay = self.tunnel_card_times().await;
         let reference = self.listing_reference().await?;
         let has_reference = reference.is_some();
-        let ftps = self.ftps().await?;
+        let mut ftps = self.ftps().await?;
         ftps.list_directory_each(path, reference.unwrap_or(NO_REFERENCE), |entry| {
             if entry.name == "." || entry.name == ".." {
                 return;
@@ -1222,7 +1220,7 @@ where
     /// Over FTPS it is checked against the printer's `SIZE` once the transfer ends. Over the file
     /// tunnel it is checked against the reply's `total` and the final frame's MD5. Either way,
     /// treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
-    /// ends the FTPS session** (see [`FtpsClient::download_file_each`]); the next FTPS call
+    /// ends the FTPS session** (see [`Ftps::download_file_each`]); the next FTPS call
     /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
     /// is closed with the error, unless the error is [`Error::Cancelled`], which keeps it.
     ///
@@ -1244,10 +1242,7 @@ where
             FileAddress::Ftps { path } => {
                 self.ensure_ftps().await?;
                 let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
-                let ftps = self
-                    .ftps
-                    .as_mut()
-                    .expect("ensure_ftps() just verified self.ftps is Some");
+                let mut ftps = ftps_handle(&mut self.ftps, &self.ftps_config, &self.timer);
                 ftps.download_file_each_with(path, sink, &mut hook).await
             }
             FileAddress::Tunnel { file } => {
@@ -1395,7 +1390,7 @@ where
     /// [`start_print`](Self::start_print).
     ///
     /// The upload is checked against the printer's `SIZE` once it ends
-    /// ([`FtpsClient::upload_from`]). The returned `modified` is the printer's `MDTM` reading, to
+    /// ([`Ftps::upload_from`]). The returned `modified` is the printer's `MDTM` reading, to
     /// the second, or [`FileTime::Unknown`] when the firmware has no `MDTM` or the query fails
     /// after the file was stored.
     ///
@@ -1408,7 +1403,7 @@ where
     /// [`Error::InvalidArgument`] for a bad `name`, or for an external upload whose source is over
     /// [`MAX_TRANSFER_BYTES`](crate::ftps::MAX_TRANSFER_BYTES), [`Error::NotConfigured`] for
     /// external storage without FTPS and for internal storage without a file tunnel to use
-    /// (above), and whatever [`FtpsClient::upload_from`] (external) or
+    /// (above), and whatever [`Ftps::upload_from`] (external) or
     /// [`FileTunnelClient::upload`](crate::file_tunnel::FileTunnelClient::upload) (internal)
     /// returns (wrapped in [`Error::UploadIncomplete`] once the printer accepted the upload;
     /// [`Error::upload_cause`] unwraps it), and the tunnel's connect error.
@@ -1462,10 +1457,7 @@ where
         }
         let path = format!("/{name}");
         self.ensure_ftps().await?;
-        let ftps = self
-            .ftps
-            .as_mut()
-            .expect("ensure_ftps() just verified self.ftps is Some");
+        let mut ftps = ftps_handle(&mut self.ftps, &self.ftps_config, &self.timer);
         {
             let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
             ftps.upload_from_with(&path, source, &mut hook).await?;
@@ -1700,7 +1692,7 @@ where
     /// and only the wanted members are kept. The MQTT session stays alive meanwhile, as in
     /// [`download_file`](Self::download_file) (`.claude/rules/transfer-keepalive.md`). **Once the
     /// last wanted part is in, the transfer is stopped, which ends the FTPS session** (see
-    /// [`FtpsClient::download_file_each`]); the next FTPS call reconnects. A read that runs to
+    /// [`Ftps::download_file_each`]); the next FTPS call reconnects. A read that runs to
     /// the end of the file keeps the session.
     ///
     /// **Over the file tunnel** each named member is read alone with `SUB_FILE`, one request per
@@ -1917,10 +1909,7 @@ where
     ) -> Result<ProjectRead<'b>, Error> {
         self.ensure_ftps().await?;
         let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
-        let ftps = self
-            .ftps
-            .as_mut()
-            .expect("ensure_ftps() just verified self.ftps is Some");
+        let mut ftps = ftps_handle(&mut self.ftps, &self.ftps_config, &self.timer);
         let mut stream = ProjectStream::new(options, arena);
         let mut fed = 0;
         let read = ftps
@@ -2075,12 +2064,13 @@ where
     ///
     /// Takes precedence over [`with_printer_clock_probe`](Self::with_printer_clock_probe): with a
     /// reading set, no listing probes, so nothing is written to the card. Kept across FTPS
-    /// sessions until replaced, cleared, or the client is given a new FTPS timer.
+    /// sessions until replaced, cleared, or the client is given a new timer
+    /// ([`with_timer()`](Self::with_timer)).
     ///
     /// **You own the reboot rule.** The printer's clock restarts on every boot, so clear the
     /// reading when the printer may have rebooted, or listings rebuild years against a stale
     /// clock with no sign of it. See [`PrinterClockReading`], which also says which client a
-    /// reading is valid on. A reading that is later than this client's FTPS timer, so taken on
+    /// reading is valid on. A reading that is later than this client's timer, so taken on
     /// another timer, is logged, cleared and not used.
     pub fn set_printer_clock_reading(&mut self, reading: Option<PrinterClockReading>) {
         self.core.ftps_clock_reading = reading;
@@ -2093,24 +2083,25 @@ where
                 return Ok(Some(reference));
             }
             log::warn!(
-                "Supplied printer clock reading is later than this client's FTPS timer, so it was taken on another timer; clearing it"
+                "Supplied printer clock reading is later than this client's timer, so it was taken on another timer; clearing it"
             );
             self.core.ftps_clock_reading = None;
         }
         if !self.core.config.ftps_clock_probe {
             return Ok(host_clock());
         }
-        let ftps = self.ftps().await?;
-        if ftps.printer_clock == PrinterClockProbe::NotRun {
-            ftps.printer_clock = probe_printer_clock(ftps).await;
+        let mut ftps = self.ftps().await?;
+        if ftps.session.printer_clock == PrinterClockProbe::NotRun {
+            let probe = probe_printer_clock(&mut ftps).await;
+            ftps.session.printer_clock = probe;
             if ftps.is_poisoned() {
                 // The probe ended the session. List on a fresh one, without probing it again:
                 // a printer whose session the probe breaks would otherwise never list.
-                self.ftps().await?.printer_clock = PrinterClockProbe::Failed;
+                self.ftps().await?.session.printer_clock = PrinterClockProbe::Failed;
             }
         }
         let ftps = self.ftps().await?;
-        Ok(match ftps.printer_clock {
+        Ok(match ftps.session.printer_clock {
             PrinterClockProbe::Read { at, read_at_ms } => PrinterClockReading { at, read_at_ms }
                 .now(ftps.timer())
                 .or_else(host_clock),

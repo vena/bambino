@@ -13,7 +13,7 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 use tokio::task::JoinHandle;
 
 use bambino::client::{
-    DummyFactory, DummyTimer, DummyTls, FileKind, FileTime, ModelCheck, PrinterClient, StorageKind,
+    DummyFactory, DummyTls, FileKind, FileTime, ModelCheck, PrinterClient, StorageKind,
     UploadStorages,
 };
 use bambino::error::Error;
@@ -1346,7 +1346,7 @@ macro_rules! routed_client {
     ($model:expr, $tunnel:expr, $ftps:expr, $on:expr) => {
         PrinterClient::new(DummyTls, DummyFactory, test_identity($model))
             .with_file_tunnel(DummyTlsConnector, $tunnel)
-            .with_ftps(DummyTlsConnector, $ftps, DummyTimer)
+            .with_ftps(DummyTlsConnector, $ftps)
             .with_ftps_allow_unverified_tls_1_2(true)
             .with_tunnel_reads_of_card_files($on)
     };

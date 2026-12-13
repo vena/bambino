@@ -382,12 +382,9 @@ impl TlsConnector<TokioIo<::tokio::net::TcpStream>> for TokioTlsConnector {
     }
 }
 
-/// An [`FtpsClient`](crate::ftps::FtpsClient) on the tokio backend, as `PrinterClient::ftps()` hands it out with `TokioTimer`.
+/// An [`FtpsClient`](crate::ftps::FtpsClient) session on the tokio backend, as `PrinterClient` keeps it.
 pub type TokioFtpsClient = crate::ftps::FtpsClient<
-    TokioIo<::tokio::net::TcpStream>,
-    TokioTlsConnector,
-    TokioRawStreamFactory,
-    TokioTimer,
+    <TokioTlsConnector as TlsConnector<TokioIo<::tokio::net::TcpStream>>>::Stream,
 >;
 
 /// Raw (pre-TLS) connection factory for the Tokio runtime.

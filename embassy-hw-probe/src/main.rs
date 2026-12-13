@@ -287,7 +287,7 @@ macro_rules! printer {
     ($ctx:expr) => {
         PrinterClient::new($ctx.connector(), $ctx.factory, identity())
             .with_timer(EmbassyTimer)
-            .with_ftps($ctx.connector(), $ctx.factory, EmbassyTimer)
+            .with_ftps($ctx.connector(), $ctx.factory)
     };
 }
 
@@ -773,7 +773,7 @@ async fn stage_h(ctx: &mut Ctx) -> Result<String, String> {
         ctx.wdt.feed();
         let mut p = printer!(ctx);
         {
-            let ftps = call(&alloc::format!("FTPS connect {n}"), p.ftps()).await?;
+            let mut ftps = call(&alloc::format!("FTPS connect {n}"), p.ftps()).await?;
             entries = call(
                 &alloc::format!("list / {n}"),
                 ftps.list_directory("/", listing_time()),
