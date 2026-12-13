@@ -12,7 +12,7 @@ thumbnails (`Metadata/plate_N.png`, `plate_N_small.png`, `plate_no_light_N.png`,
 `pick_N.png`), stored uncompressed, then `Metadata/plate_N.json`, and only then the model,
 G-code and configs. So the plate and pick images sit in the first few tens of KB of a file
 that can be tens of MB, and [`front_members`](#front-members) reads them from a prefix of the file
-([`FtpsClient::read_front_members`](../index.md) fetches one).
+([`Ftps::read_front_members`](../index.md) fetches one).
 
 Every entry these slicers write sets general-purpose flag bit 3 (sizes in a data descriptor
 after the data, not in the local header), so the walk can't skip an entry by its header. It
@@ -32,7 +32,7 @@ caller holds, not from the front prefix. From a printer, [`ProjectReadOptions`](
 
 | Item | Kind | Description |
 |------|------|-------------|
-| [`JobPrefix`](#jobprefix) | struct | The start of a job's `.3mf` and the plates it holds G-code for, from [`FtpsClient::read_job_prefix`](../index.md). |
+| [`JobPrefix`](#jobprefix) | struct | The start of a job's `.3mf` and the plates it holds G-code for, from [`Ftps::read_job_prefix`](../index.md). |
 | [`front_members`](#front-members) | fn | Finds the members named in `names` in `prefix`, the first bytes of a `.3mf`, returning each one's bytes or `None`. |
 | [`gcode_plates`](#gcode-plates) | fn | Returns the plates whose G-code a `.3mf` holds, read from the start of the file, in archive order. |
 | [`pick_identify_id`](#pick-identify-id) | fn | Decodes one pick-image pixel, given as `[r, g, b, a]`, into the `identify_id` of the object it belongs to. |
@@ -559,7 +559,7 @@ struct JobPrefix<'a> {
 }
 ```
 
-The start of a job's `.3mf` and the plates it holds G-code for, from [`FtpsClient::read_job_prefix`](../index.md).
+The start of a job's `.3mf` and the plates it holds G-code for, from [`Ftps::read_job_prefix`](../index.md).
 
 #### Fields
 

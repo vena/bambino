@@ -78,7 +78,7 @@ async fn example() -> Result<(), bambino::Error> {
   control, motion, print jobs, files, etc. It routes each file call to FTPS or the
   tunnel by printer and storage, and applies the model's quirks itself.
 - [`mqtt`](mqtt/index.md) — Low-level MQTT v3.1.1 client and command serialization.
-- [`ftps`](ftps/index.md) — Low-level implicit FTPS client for SD card file operations.
+- [`ftps`](ftps/index.md#ftps) — Low-level implicit FTPS client for SD card file operations.
 - [`file_tunnel`](file_tunnel/index.md) — Low-level port-6000 file service on newer printers: internal storage and
   the running job's files.
 - [`upload`](upload/index.md) — [`UploadSource`](upload/index.md#uploadsource), the byte source an upload reads its file from a chunk
@@ -147,7 +147,7 @@ check).
 - [`discovery`](discovery/index.md) — # Printer Discovery (SSDP)
 - [`error`](error/index.md#error) — # Error Types
 - [`file_tunnel`](file_tunnel/index.md) — # Port-6000 File Tunnel
-- [`ftps`](ftps/index.md) — # FTPS File Transfer Client
+- [`ftps`](ftps/index.md#ftps) — # FTPS File Transfer Client
 - [`identity`](identity/index.md) — # Printer Identity
 - [`io`](io/index.md) — # Transport Abstraction Layer
 - [`models`](models/index.md) — # Printer Model Identification

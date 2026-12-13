@@ -743,10 +743,10 @@ camera error is still visible instead of being swallowed or masking the success.
 
 - <span id="connectalloutcome-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
-### `DryingCycle<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>`
+### `DryingCycle<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>`
 
 ```rust
-struct DryingCycle<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>
+struct DryingCycle<'a, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>
 where
     MqttRawIO: AsyncIo,
     MqttTls: TlsConnector<MqttRawIO>,
@@ -755,7 +755,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO> {
@@ -1617,10 +1616,10 @@ means "never observed," not "printer reports zero/none."
 
 - <span id="printprogress-partialeq-eq"></span>`fn eq(&self, other: &PrintProgress) -> bool` — [`PrintProgress`](types/index.md#printprogress)
 
-### `PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>`
+### `PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>`
 
 ```rust
-struct PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>
+struct PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>
 where
     MqttRawIO: AsyncIo,
     MqttTls: TlsConnector<MqttRawIO>,
@@ -1629,7 +1628,6 @@ where
     FtpsRawIO: AsyncIo,
     FtpsTls: TlsConnector<FtpsRawIO>,
     FtpsFactory: RawStreamFactory<FtpsRawIO>,
-    FtpsTimer: TimerProvider,
     CameraRawIO: AsyncIo,
     CameraTls: TlsConnector<CameraRawIO>,
     CameraFactory: RawStreamFactory<CameraRawIO> {
@@ -2311,7 +2309,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   recovers a `new()`-built client. Reconnecting there requires
   [`.attach_mqtt()`](#printerclient) with a fresh `MqttClient`.
 
-- <span id="superprinterclient-with-timer"></span>`fn with_timer<NewTimer: TimerProvider>(self, timer: NewTimer) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, NewTimer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>` — [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-timer"></span>`fn with_timer<NewTimer: TimerProvider>(self, timer: NewTimer) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, NewTimer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>` — [`PrinterClient`](#printerclient)
 
   Sets a [`TimerProvider`](../io/index.md#timerprovider) for wall-clock command-response timeouts.
 
@@ -2319,6 +2317,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`from_mqtt()`](#printerclient) construction paths. On a client already holding
   a session (`from_mqtt()`), the sequence counter is reseeded from the new timer's clock,
   which `from_mqtt()` itself cannot do under its `DummyTimer`.
+
+  This timer also bounds every FTPS read and write; FTPS has no timer of its own. A kept
+  printer-clock reading ([`set_printer_clock_reading`](#printerclient)) is
+  on the old timer, so it is cleared.
 
 - <span id="superprinterclient-with-mqtt-port"></span>`fn with_mqtt_port(self, port: u16) -> Self`
 
@@ -2336,17 +2338,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   handshake deadline for direct use, but it is disabled unless set, so it doesn't cap this
   one; leave it unset under `PrinterClient`.
 
-- <span id="superprinterclient-with-ftps"></span>`fn with_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>(self, tls: NewFtpsTls, factory: NewFtpsFactory, timer: NewFtpsTimer) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer, CameraRawIO, CameraTls, CameraFactory>` — [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-ftps"></span>`fn with_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory>(self, tls: NewFtpsTls, factory: NewFtpsFactory) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, CameraRawIO, CameraTls, CameraFactory>` — [`PrinterClient`](#printerclient)
 
   Configures FTPS for lazy connection on first storage method call.
 
-  Consuming builder — changes the `FtpsRawIO`, `FtpsTls`, `FtpsFactory`, and `FtpsTimer`
-  type parameters. The FTPS [`TlsConnector`](../io/index.md#tlsconnector) is independent from MQTT's (some models
-  require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`). `timer` is
-  constructed fresh by the caller (e.g. `TokioTimer::new()`) — `FtpsClient` owns it
-  independently of `PrinterClient`'s own `Timer`, since `PrinterClient::ftps()` hands
-  out direct `&mut FtpsClient` access rather than mediating every FTPS call itself,
-  so there's no call site to thread `self.timer` through the way MQTT/camera do.
+  Consuming builder — changes the `FtpsRawIO`, `FtpsTls` and `FtpsFactory` type
+  parameters. The FTPS [`TlsConnector`](../io/index.md#tlsconnector) is independent from MQTT's (some models
+  require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`).
+
+  **FTPS reads and writes are bounded by this client's timer**, not one of their own, as
+  the other channels are: chain [`with_timer()`](#printerclient), or every FTPS read is
+  unbounded (`DummyTimer` never elapses).
 
   Call [`disconnect_ftps()`](#printerclient) first on a client with a
   connected FTPS session: this builder is synchronous and cannot close it, so the session is
@@ -2461,7 +2463,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   term directly, but the printer declines to resume its own session IDs, so overlapping
   the waits is the available lever.
 
-- <span id="superprinterclient-with-camera"></span>`fn with_camera<NewCameraRawIO, NewCameraTls, NewCameraFactory>(self, tls: NewCameraTls, factory: NewCameraFactory) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, NewCameraRawIO, NewCameraTls, NewCameraFactory>` — [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-camera"></span>`fn with_camera<NewCameraRawIO, NewCameraTls, NewCameraFactory>(self, tls: NewCameraTls, factory: NewCameraFactory) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, NewCameraRawIO, NewCameraTls, NewCameraFactory>` — [`PrinterClient`](#printerclient)
 
   Configures the binary-JPEG camera for lazy connection on first camera method call.
 
@@ -2476,7 +2478,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`from_mqtt()`](#printerclient) client the first camera call returns
   [`Error::NotConfigured`](../error/index.md#error); use [`with_attached_camera()`](#printerclient) there.
 
-- <span id="superprinterclient-with-file-tunnel"></span>`fn with_file_tunnel<NewRawIO, NewTls, NewFactory>(self, tls: NewTls, factory: NewFactory) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, NewRawIO, NewTls, NewFactory>` — [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-file-tunnel"></span>`fn with_file_tunnel<NewRawIO, NewTls, NewFactory>(self, tls: NewTls, factory: NewFactory) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, NewRawIO, NewTls, NewFactory>` — [`PrinterClient`](#printerclient)
 
   Configures the port-6000 file tunnel for lazy connection on first use.
 
@@ -2487,7 +2489,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`disconnect_file_tunnel()`](#printerclient) first on a client with a
   connected tunnel, for the same reason as `.with_ftps()`.
 
-- <span id="superprinterclient-with-attached-camera"></span>`fn with_attached_camera<NewCameraRawIO, NewCameraTls>(self, tls: NewCameraTls, camera: BinaryCameraStream<<NewCameraTls as >::Stream>) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, NewCameraRawIO, NewCameraTls, super::PreConnected<NewCameraRawIO>>` — [`BinaryCameraStream`](../camera/binary/index.md#binarycamerastream), [`TlsConnector`](../io/index.md#tlsconnector), [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-attached-camera"></span>`fn with_attached_camera<NewCameraRawIO, NewCameraTls>(self, tls: NewCameraTls, camera: BinaryCameraStream<<NewCameraTls as >::Stream>) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, NewCameraRawIO, NewCameraTls, super::PreConnected<NewCameraRawIO>>` — [`BinaryCameraStream`](../camera/binary/index.md#binarycamerastream), [`TlsConnector`](../io/index.md#tlsconnector), [`PrinterClient`](#printerclient)
 
   Installs a camera stream the caller connected, changing the camera type parameters to match it.
 
@@ -2503,16 +2505,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Call [`disconnect_camera()`](#printerclient) first on a client with a connected
   camera session, for the same reason as `.with_ftps()`.
 
-- <span id="superprinterclient-with-attached-ftps"></span>`fn with_attached_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>(self, ftps_client: FtpsClient<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer>) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, NewFtpsTimer, CameraRawIO, CameraTls, CameraFactory>` — [`FtpsClient`](../ftps/client/index.md#ftpsclient), [`PrinterClient`](#printerclient)
+- <span id="superprinterclient-with-attached-ftps"></span>`fn with_attached_ftps<NewFtpsRawIO, NewFtpsTls, NewFtpsFactory>(self, tls: NewFtpsTls, factory: NewFtpsFactory, session: FtpsClient<<NewFtpsTls as >::Stream>) -> PrinterClient<MqttRawIO, MqttTls, MqttFactory, Timer, NewFtpsRawIO, NewFtpsTls, NewFtpsFactory, CameraRawIO, CameraTls, CameraFactory>` — [`FtpsClient`](../ftps/client/index.md#ftpsclient), [`TlsConnector`](../io/index.md#tlsconnector), [`PrinterClient`](#printerclient)
 
-  Installs an FTPS client the caller connected, changing the FTPS type parameters to match it.
+  Installs an FTPS session the caller connected, and the connector and factory it needs, changing the FTPS type parameters to match.
 
   The FTPS counterpart of [`with_attached_camera()`](#printerclient), for a
   [`from_mqtt()`](#printerclient) client whose FTPS slots are placeholders.
-  [`FtpsClient`](../ftps/client/index.md#ftpsclient) carries its own connector, so
-  [`disconnect_ftps()`](#printerclient) closes it as usual. No FTPS
-  configuration is kept, so after a disconnect [`ftps()`](#printerclient) reports FTPS
-  as not configured until a client is attached again.
+  `tls` must be the connector `session` was connected through: it closes the session on
+  [`disconnect_ftps()`](#printerclient) and opens each data channel. `factory`
+  dials them. Both are kept, so a later [`ftps()`](#printerclient) redials once the session
+  is gone, if this client has an ip and access code to dial with.
 
   Call [`disconnect_ftps()`](#printerclient) first on a client with a
   connected FTPS session, for the same reason as `.with_ftps()`.
@@ -2532,7 +2534,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Overrides the default maximum accepted camera frame size (see `BinaryCameraStream::with_max_frame_size`).
 
-- <span id="superprinterclient-dry"></span>`fn dry(&mut self, ams_id: u8) -> crate::client::DryingCycle<'_, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer, CameraRawIO, CameraTls, CameraFactory>` — [`DryingCycle`](drying/index.md#dryingcycle)
+- <span id="superprinterclient-dry"></span>`fn dry(&mut self, ams_id: u8) -> crate::client::DryingCycle<'_, MqttRawIO, MqttTls, MqttFactory, Timer, FtpsRawIO, FtpsTls, FtpsFactory, CameraRawIO, CameraTls, CameraFactory>` — [`DryingCycle`](drying/index.md#dryingcycle)
 
   Configures a drying cycle for the unit at `ams_id`, to be sent with
   `send()`.
@@ -2677,7 +2679,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [REF-FTPS-OPS]).
 
   Works on every model, over port 990, for external storage only; internal storage isn't
-  served over FTPS. `path` is validated by [`FtpsClient`](../ftps/client/index.md#ftpsclient).
+  served over FTPS. `path` is validated by [`Ftps`](../ftps/client/index.md#ftps).
 
   **Which clock rebuilds a missing year.** A listing leaves the year out for recent files.
   By default it is rebuilt against the host's clock (with `std`) and flagged
@@ -2703,7 +2705,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   # Errors
 
-  [`Error::NotConfigured`](../error/index.md#error) without FTPS, otherwise whatever [`FtpsClient::list_directory`](../ftps/client/index.md#ftpsclient)
+  [`Error::NotConfigured`](../error/index.md#error) without FTPS, otherwise whatever [`Ftps::list_directory`](../ftps/client/index.md#ftps)
   returns, including [`Error::FtpReply`](../error/index.md#error) with code `550` for a folder that isn't there.
 
 - <span id="superprinterclient-list-folder-each"></span>`async fn list_folder_each(&mut self, path: &str, on_entry: impl FnMut(FolderEntry)) -> Result<(), Error>` — [`FolderEntry`](#folderentry), [`Error`](../error/index.md#error)
@@ -2779,7 +2781,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Over FTPS it is checked against the printer's `SIZE` once the transfer ends. Over the file
   tunnel it is checked against the reply's `total` and the final frame's MD5. Either way,
   treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
-  ends the FTPS session** (see [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the next FTPS call
+  ends the FTPS session** (see [`Ftps::download_file_each`](../ftps/client/index.md#ftps)); the next FTPS call
   reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
   is closed with the error, unless the error is [`Error::Cancelled`](../error/index.md#error), which keeps it.
 
@@ -2897,7 +2899,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`start_print`](#printerclient).
 
   The upload is checked against the printer's `SIZE` once it ends
-  ([`FtpsClient::upload_from`](../ftps/client/index.md#ftpsclient)). The returned `modified` is the printer's `MDTM` reading, to
+  ([`Ftps::upload_from`](../ftps/client/index.md#ftps)). The returned `modified` is the printer's `MDTM` reading, to
   the second, or [`FileTime::Unknown`](files/index.md#filetime) when the firmware has no `MDTM` or the query fails
   after the file was stored.
 
@@ -2910,7 +2912,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidArgument`](../error/index.md#error) for a bad `name`, or for an external upload whose source is over
   [`MAX_TRANSFER_BYTES`](../ftps/index.md#max-transfer-bytes), [`Error::NotConfigured`](../error/index.md#error) for
   external storage without FTPS and for internal storage without a file tunnel to use
-  (above), and whatever [`FtpsClient::upload_from`](../ftps/client/index.md#ftpsclient) (external) or
+  (above), and whatever [`Ftps::upload_from`](../ftps/client/index.md#ftps) (external) or
   [`FileTunnelClient::upload`](../file_tunnel/index.md) (internal)
   returns (wrapped in [`Error::UploadIncomplete`](../error/index.md#error) once the printer accepted the upload;
   [`Error::upload_cause`](../error/index.md#error) unwraps it), and the tunnel's connect error.
@@ -3006,7 +3008,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   and only the wanted members are kept. The MQTT session stays alive meanwhile, as in
   [`download_file`](#printerclient) (`.claude/rules/transfer-keepalive.md`). **Once the
   last wanted part is in, the transfer is stopped, which ends the FTPS session** (see
-  [`FtpsClient::download_file_each`](../ftps/client/index.md#ftpsclient)); the next FTPS call reconnects. A read that runs to
+  [`Ftps::download_file_each`](../ftps/client/index.md#ftps)); the next FTPS call reconnects. A read that runs to
   the end of the file keeps the session.
 
   **Over the file tunnel** each named member is read alone with `SUB_FILE`, one request per
@@ -3165,12 +3167,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Takes precedence over [`with_printer_clock_probe`](#printerclient): with a
   reading set, no listing probes, so nothing is written to the card. Kept across FTPS
-  sessions until replaced, cleared, or the client is given a new FTPS timer.
+  sessions until replaced, cleared, or the client is given a new timer
+  ([`with_timer()`](#printerclient)).
 
   **You own the reboot rule.** The printer's clock restarts on every boot, so clear the
   reading when the printer may have rebooted, or listings rebuild years against a stale
   clock with no sign of it. See [`PrinterClockReading`](#printerclockreading), which also says which client a
-  reading is valid on. A reading that is later than this client's FTPS timer, so taken on
+  reading is valid on. A reading that is later than this client's timer, so taken on
   another timer, is logged, cleared and not used.
 
 - <span id="superprinterclient-set-fan-speed"></span>`async fn set_fan_speed(&mut self, fan: FanTarget, speed_percent: u8) -> Result<CommandHandle, Error>` — [`FanTarget`](../types/control/index.md#fantarget), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
@@ -4456,34 +4459,38 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::ModelMismatch`](../error/index.md#error) without `fun2` bits 25 and 26, [`Error::InvalidArgument`](../error/index.md#error) for an
   empty `group_tag`.
 
-- <span id="superprinterclient-attach-ftps"></span>`async fn attach_ftps(&mut self, ftps_client: FtpsClient<FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer>)` — [`FtpsClient`](../ftps/client/index.md#ftpsclient)
+- <span id="superprinterclient-attach-ftps"></span>`async fn attach_ftps(&mut self, tls: FtpsTls, factory: FtpsFactory, session: FtpsClient<<FtpsTls as >::Stream>)` — [`FtpsClient`](../ftps/client/index.md#ftpsclient), [`TlsConnector`](../io/index.md#tlsconnector)
 
-  Injects a pre-connected [`FtpsClient`](../ftps/client/index.md#ftpsclient) directly.
+  Injects a pre-connected FTPS session, with the connector and factory it runs against.
 
   Use this for test mocks or Embassy where the caller manages the FTPS
   connection. For lazy connection, use [`.with_ftps()`](#printerclient). On a
   [`from_mqtt()`](#printerclient) client, whose FTPS type parameters are placeholders,
   use [`.with_attached_ftps()`](#printerclient) instead.
 
-  A session already in the slot is disconnected first, as
+  `tls` must be the connector `session` was connected through. It and `factory` replace
+  any FTPS configuration, and are kept for the session's data channels and its
+  disconnect. A session already in the slot is disconnected first, as
   [`disconnect_ftps()`](#printerclient) does, so its TLS session is closed
   rather than dropped mid-stream.
 
-- <span id="superprinterclient-ftps"></span>`async fn ftps(&mut self) -> Result<&mut FtpsClient<FtpsRawIO, FtpsTls, FtpsFactory, FtpsTimer>, Error>` — [`FtpsClient`](../ftps/client/index.md#ftpsclient), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-ftps"></span>`async fn ftps(&mut self) -> Result<Ftps<'_, FtpsRawIO, FtpsTls, FtpsFactory, Timer>, Error>` — [`Ftps`](../ftps/client/index.md#ftps), [`Error`](../error/index.md#error)
 
-  Returns direct access to the underlying [`FtpsClient`](../ftps/client/index.md#ftpsclient), auto-connecting if needed.
+  Returns the FTPS operations, connecting first if needed.
 
   Requires prior FTPS configuration via [`.with_ftps()`](#printerclient) or
   [`.attach_ftps()`](#printerclient). A session that a transport failure poisoned is
-  disconnected and redialed here rather than handed back.
+  disconnected and redialed here rather than handed back. The handle borrows this client
+  for one use; FTPS reads and writes are bounded by its timer
+  ([`with_timer()`](#printerclient)).
 
 - <span id="superprinterclient-disconnect-ftps"></span>`async fn disconnect_ftps(&mut self)`
 
   Disconnects the FTPS session, if one exists, keeping its configuration for a reconnect.
 
-  `FtpsClient::disconnect()` hands back the TLS connector, factory and timer; they go back
-  into this client's FTPS configuration, so the next [`ftps()`](#printerclient) or
-  [`connect_ftps()`](#printerclient) dials a fresh session, as the camera channel does.
+  The session is closed through `ftps_config`'s connector, which stays in place, so the
+  next [`ftps()`](#printerclient) or [`connect_ftps()`](#printerclient) dials a fresh
+  session, as the camera channel does.
 
   Idempotent — a no-op if no FTPS session is active. Infallible: a close failure on the way
   out is logged and swallowed, since the connection is going away either way.

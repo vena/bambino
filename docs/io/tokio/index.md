@@ -38,7 +38,7 @@ and the Rustls TLS stack.
 | [`build_unsafe_client_config`](#build-unsafe-client-config) | fn | Builds a `ClientConfig` that accepts any certificate — see [`NoCertificateVerification`](cert_verify/index.md#nocertificateverification). |
 | [`build_verified_client_config`](#build-verified-client-config) | fn | Builds a `ClientConfig` that verifies the printer's certificate against provided CA certs. |
 | [`crypto_provider`](#crypto-provider) | fn | The crypto provider every config and verifier in this backend uses. |
-| [`TokioFtpsClient`](#tokioftpsclient) | type | An [`FtpsClient`](../../ftps/index.md) on the tokio backend, as `PrinterClient::ftps()` hands it out with `TokioTimer`. |
+| [`TokioFtpsClient`](#tokioftpsclient) | type | An [`FtpsClient`](../../ftps/index.md) session on the tokio backend, as `PrinterClient` keeps it. |
 
 ## Types
 
@@ -454,10 +454,10 @@ UDP socket interface wrapping a native Tokio UdpSocket.
 ### `TokioFtpsClient`
 
 ```rust
-type TokioFtpsClient = crate::ftps::FtpsClient<TokioIo<::tokio::net::TcpStream>, TokioTlsConnector, TokioRawStreamFactory, TokioTimer>;
+type TokioFtpsClient = crate::ftps::FtpsClient<<TokioTlsConnector as TlsConnector>::Stream>;
 ```
 
-An [`FtpsClient`](../../ftps/index.md) on the tokio backend, as `PrinterClient::ftps()` hands it out with `TokioTimer`.
+An [`FtpsClient`](../../ftps/index.md) session on the tokio backend, as `PrinterClient` keeps it.
 
 
 ---

@@ -46,7 +46,7 @@ year-omitted entry with the wrong year, and not even consistently wrong, because
 comparison below then fires on an arbitrary subset of entries.
 
 Recover it by uploading a throwaway file and asking
-[`FtpsClient::modification_time`](../index.md) for its mtime:
+[`Ftps::modification_time`](../index.md) for its mtime:
 the printer stamps the file from its own clock as it writes, and `MDTM` reports that stamp with
 an explicit four-digit year, so the reply is the printer's current time outright. `bambino-cli`'s
 `files clock-check` does exactly this.
@@ -202,7 +202,7 @@ off the wire, with no reference clock and no inference. It is still the printer'
 when the file was written, so an unsynced printer yields a confidently-wrong absolute timestamp
 rather than an ambiguous one; `MDTM` removes the reconstruction, not the clock skew.
 
-See [`FtpsClient::modification_time`](../index.md), which returns
+See [`Ftps::modification_time`](../index.md), which returns
 `None` when the printer's firmware doesn't implement the command.
 
 Ordered chronologically (fields compare year first, second last).
