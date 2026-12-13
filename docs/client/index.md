@@ -1290,6 +1290,92 @@ A running job's plate number and the source that gave it.
 
 - <span id="jobplate-partialeq-eq"></span>`fn eq(&self, other: &JobPlate) -> bool` — [`JobPlate`](#jobplate)
 
+### `MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>`
+
+```rust
+struct MqttView<'a, MqttRawIO, MqttTls, MqttFactory, Timer>
+where
+    MqttRawIO: AsyncIo,
+    MqttTls: TlsConnector<MqttRawIO>,
+    MqttFactory: RawStreamFactory<MqttRawIO>,
+    Timer: TimerProvider {
+    // [REDACTED: Private Fields]
+}
+```
+
+`PrinterClient`'s MQTT session, borrowed apart from its other channels.
+
+Holds the MQTT slot, the state the session writes (sequence ids, command tracking, the
+telemetry cache), the read-only settings, the MQTT connector and the timer. It borrows
+nothing else, so it can run beside another channel of the same client. `PrinterClient`'s
+MQTT methods run through it, so each is implemented once.
+
+While a view is alive the client is borrowed: its cache getters, such as
+[`print_status()`](#printerclient), are available again once the view is
+dropped.
+
+[`poll_telemetry()`](mqtt_view/index.md#mqttview) is safe to cancel, so a wait is built from it with
+the executor's own timeout or `select!`, which also keeps a stop one branch away. A command's
+send is not: a publish cancelled part-way poisons the session, and the command may not have
+gone out. Await [`stop_print()`](mqtt_view/index.md#mqttview) and the other commands in full, and put a
+timeout on waiting for the outcome ([`await_ack()`](mqtt_view/index.md#mqttview)) instead.
+
+#### Implementations
+
+- <span id="supermqttview-connect"></span>`async fn connect(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::connect_mqtt`](#printerclient).
+
+- <span id="supermqttview-stop-drying"></span>`async fn stop_drying(&mut self, ams_id: u8) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::stop_drying`](#printerclient).
+
+- <span id="supermqttview-pause-print"></span>`async fn pause_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::pause_print`](#printerclient).
+
+- <span id="supermqttview-resume-print"></span>`async fn resume_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::resume_print`](#printerclient).
+
+- <span id="supermqttview-stop-print"></span>`async fn stop_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::stop_print`](#printerclient).
+
+- <span id="supermqttview-ignore-error-and-resume"></span>`async fn ignore_error_and_resume(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::ignore_error_and_resume`](#printerclient).
+
+- <span id="supermqttview-resume-print-after-error"></span>`async fn resume_print_after_error(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::resume_print_after_error`](#printerclient).
+
+- <span id="supermqttview-stop-print-after-error"></span>`async fn stop_print_after_error(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::stop_print_after_error`](#printerclient).
+
+- <span id="supermqttview-poll-telemetry"></span>`async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error>` — [`TelemetryEvent`](types/index.md#telemetryevent), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::poll_telemetry`](#printerclient).
+
+- <span id="supermqttview-await-ack"></span>`async fn await_ack(&mut self, handle: &CommandHandle) -> Result<CommandOutcome, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`CommandOutcome`](command/index.md#commandoutcome), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::await_ack`](#printerclient).
+
+- <span id="supermqttview-poll-raw"></span>`async fn poll_raw(&mut self) -> Result<MqttMessage, Error>` — [`MqttMessage`](../mqtt/client/index.md#mqttmessage), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::poll_raw`](#printerclient).
+
+- <span id="mqttview-request-pushall"></span>`async fn request_pushall(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::request_pushall`](#printerclient).
+
+- <span id="mqttview-keepalive-tick"></span>`async fn keepalive_tick(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::keepalive_tick`](#printerclient).
+
+#### Trait Implementations
+
 ### `PrintStarted`
 
 ```rust
