@@ -554,7 +554,7 @@ raw field and re-implementing the decode:
   The AMS refill groups (`print.RefillInfo`), on firmware whose `fun2` bit 25 is set.
   
   A push carrying the key replaces the whole list. Single-source (BambuStudio); the only
-  capture is an empty array from an H3C and a P3C. Prefer [`crate::client::PrinterClient::refill_info`](../../../client/index.md#printerclient), which caches it.
+  capture is an empty array from an H3C and a P3C. Prefer `crate::client::Telemetry::refill_info`, which caches it.
 
 - **`device`**: `Option<Box<super::device::DeviceTelemetry>>`
 
@@ -737,7 +737,7 @@ raw field and re-implementing the decode:
   (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
   fields only when it is set; a Bambu RFID spool also needs
   [`support_filament_remain_edit_rfid`](#printertelemetry). Read it
-  with [`PrinterClient::filament_weight_edit_support`](../../../client/index.md#printerclient).
+  with `Telemetry::filament_weight_edit_support`.
   BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
   string, like every other boolean here. No capture in this repo carries it.
 

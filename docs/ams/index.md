@@ -343,7 +343,7 @@ enum LoadExtruderRequirement {
 What a filament load needs as its `extruder_id`, from the Filament Track Switch's state.
 
 Returned by
-[`PrinterClient::load_extruder_requirement`](../client/index.md#printerclient).
+`Telemetry::load_extruder_requirement`.
 It applies to every load address, external spools included, and never to an unload.
 
 #### Variants
@@ -846,8 +846,8 @@ fn derive_ams_mapping(filaments: &crate::ftps::project::PlateFilaments, ams: Opt
 
 Derives an `ams_mapping2` for `filaments` from the AMS telemetry in `ams` and the external spools in `external_spools`.
 
-`ams` is [`PrinterClient::ams`](../client/index.md#printerclient) and `external_spools` is
-[`vir_slot`](../client/index.md#printerclient) (empty on a single-nozzle printer, which
+`ams` is `Telemetry::ams` and `external_spools` is
+`vir_slot` (empty on a single-nozzle printer, which
 never maps to its external spool). `nozzles` is the printer's arrangement, from
 [`MappingNozzles::for_model`](auto_map/index.md#mappingnozzles). `None` for `ams`, or no loaded tray, leaves every filament
 unmatched; it is not an error.
@@ -1094,7 +1094,7 @@ their `tray_now` telemetry parameter. To resolve this back to a global index, th
 inspect the active extruder carriage and correlate it against the `ams_extruder_map` matrix.
 
 This is the *fallback* path — prefer
-[`crate::client::PrinterClient::printing_tray_global_id`](../client/index.md#printerclient), which decodes
+`crate::client::Telemetry::printing_tray_global_id`, which decodes
 `ExtruderInfo::current_ams_slot()` (`snow`) directly and needs no `ams_extruder_map` at all.
 This function remains unwired in the crate's own client code: `ams_extruder_map`'s
 construction from real wire data is itself an unresolved, unconfirmed design question

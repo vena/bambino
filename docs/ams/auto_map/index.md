@@ -327,8 +327,8 @@ fn derive_ams_mapping(filaments: &crate::ftps::project::PlateFilaments, ams: Opt
 
 Derives an `ams_mapping2` for `filaments` from the AMS telemetry in `ams` and the external spools in `external_spools`.
 
-`ams` is [`PrinterClient::ams`](../../client/index.md#printerclient) and `external_spools` is
-[`vir_slot`](../../client/index.md#printerclient) (empty on a single-nozzle printer, which
+`ams` is `Telemetry::ams` and `external_spools` is
+`vir_slot` (empty on a single-nozzle printer, which
 never maps to its external spool). `nozzles` is the printer's arrangement, from
 [`MappingNozzles::for_model`](#mappingnozzles). `None` for `ams`, or no loaded tray, leaves every filament
 unmatched; it is not an error.

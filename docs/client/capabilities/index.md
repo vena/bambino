@@ -16,7 +16,7 @@ required. The cost is that every such call needs a context built and threaded in
 obvious call (`client.quirks().foo(..)`) makes the caller assemble it.
 
 This view removes that cost: it holds the model's quirks alongside a context built from the
-client's cache, so `client.capabilities().supports_ams_remote_drying()` takes no arguments
+client's cache, so `client.telemetry().capabilities().supports_ams_remote_drying()` takes no arguments
 and cannot be given the wrong ones.
 
 **Only context-taking quirks are forwarded here.** Everything a model answers on its own —
@@ -47,7 +47,7 @@ struct Capabilities<'a> {
 
 Capability answers for one printer, with its cached telemetry already supplied.
 
-Created by [`PrinterClient::capabilities()`](../index.md#printerclient). See the
+Created by `Telemetry::capabilities()`. See the
 [module docs](self) for what is and isn't forwarded here.
 
 #### Implementations

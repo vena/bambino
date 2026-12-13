@@ -706,7 +706,7 @@ must adapt to.
   path for every model without the file tunnel, targets it. Over the tunnel, Studio's send
   dialog (`SendToPrinterDialog::update_storage_list`) shows each non-`emmc` storage label as
   "External", greyed out when the card state is `NO_SDCARD`. Whether a medium is in the slot is
-  [`PrinterClient::sdcard_status`](../client/index.md#printerclient). Nothing says
+  `Telemetry::sdcard_status`. Nothing says
   whether the slot takes a card or a USB stick.
 
 - <span id="modelquirks-supports-store-sent-files"></span>`fn supports_store_sent_files(&self) -> bool`
@@ -912,7 +912,7 @@ must adapt to.
 
   Takes a [`QuirkContext`](context/index.md#quirkcontext) so there is one answer to this question and not two that can
   disagree — the failure #240 fixed. Prefer
-  [`PrinterClient::capabilities`](../client/index.md#printerclient), which builds
+  `Telemetry::capabilities`, which builds
   the context from cached telemetry for you.
 
 - <span id="modelquirks-ams-drying-while-printing-support"></span>`fn ams_drying_while_printing_support(&self, ctx: &QuirkContext<'_>) -> Support` — [`QuirkContext`](context/index.md#quirkcontext), [`Support`](#support)

@@ -29,8 +29,8 @@ default, not treat it as a denial. The exception is the reported lights, a set t
 grows: an empty `reported_lights` is "nothing seen", and `lights_list_complete` says when
 that absence settles anything.
 
-Build one from a client with [`PrinterClient::quirk_context`](../../client/index.md#printerclient),
-or reach for [`PrinterClient::capabilities`](../../client/index.md#printerclient), which
+Build one from a client with `Telemetry::quirk_context`,
+or reach for `Telemetry::capabilities`, which
 supplies it for you.
 
 A field is added when a quirk reads it, not ahead of need.

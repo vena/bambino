@@ -155,7 +155,7 @@ struct XcamDetectorState {
 }
 ```
 
-One camera detector's last reported state, as [`PrinterClient::xcam_detector_state`](#printerclient) answers it.
+One camera detector's last reported state, as `Telemetry::xcam_detector_state` answers it.
 
 Either field is `None` when no report has carried it yet, when the module's source never
 carries it on this printer's generation, or (for `sensitivity`) when the module takes none
@@ -302,7 +302,7 @@ struct Capabilities<'a> {
 
 Capability answers for one printer, with its cached telemetry already supplied.
 
-Created by [`PrinterClient::capabilities()`](#printerclient). See the
+Created by `Telemetry::capabilities()`. See the
 [module docs](self) for what is and isn't forwarded here.
 
 #### Implementations
@@ -871,7 +871,7 @@ client
   asked for. Set them with [`material()`](drying/index.md#dryingcycle) or explicitly.
 
   [`Error::ModelMismatch`](../error/index.md#error) on a host where
-  [`supports_ams_remote_drying()`](#printerclient) is `false` —
+  `supports_ams_remote_drying()` is `false` —
   the printer's own `fun2` bit 5 where it reported one, else the model's rule: never on
   A1/A1 Mini, P1P/P1S or X1/X1C, and below the minimum firmware on
   H2D/H2D Pro/H2S/H2C/P2S/X2D. Such
@@ -1268,7 +1268,7 @@ Neither field names the medium: bambino can't tell a card from a USB stick (see
 
 - **`external`**: `Option<crate::types::SdcardState>`
 
-  External storage's state, as [`PrinterClient::sdcard_status`](#printerclient) reports it; `None` until telemetry has carried it.
+  External storage's state, as `crate::client::Telemetry::sdcard_status` reports it; `None` until telemetry has carried it.
   
   An H2S has reported `sdcard: true` for its eMMC, so where [`internal`](files/index.md#uploadstorages)
   is `true` this may describe internal storage instead.
@@ -1287,7 +1287,7 @@ Neither field names the medium: bambino can't tell a card from a USB stick (see
 
   For a consumer that read the list itself, through
   [`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview) beside other work,
-  and the external state from [`PrinterClient::sdcard_status`](#printerclient). Internal storage is present
+  and the external state from `crate::client::Telemetry::sdcard_status`. Internal storage is present
   when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
   tunnel.
 
@@ -1424,9 +1424,9 @@ telemetry cache), the read-only settings, the MQTT connector and the timer. It b
 nothing else, so it can run beside another channel of the same client. `PrinterClient`'s
 MQTT methods run through it, so each is implemented once.
 
-While a view is alive the client is borrowed: its cache getters, such as
-[`print_status()`](#printerclient), are available again once the view is
-dropped.
+While a view is alive the client is borrowed, but the telemetry cache stays readable
+through [`telemetry()`](mqtt_view/index.md#mqttview), for instance
+[`print_status()`](telemetry/index.md#telemetry).
 
 [`poll_telemetry()`](mqtt_view/index.md#mqttview) is safe to cancel, so a wait is built from it with
 the executor's own timeout or `select!`, which also keeps a stop one branch away. A command's
@@ -1443,6 +1443,13 @@ timeout on waiting for the outcome ([`await_ack()`](mqtt_view/index.md#mqttview)
 - <span id="supermqttview-stop-drying"></span>`async fn stop_drying(&mut self, ams_id: u8) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Same as [`PrinterClient::stop_drying`](#printerclient).
+
+- <span id="mqttview-telemetry"></span>`fn telemetry(&self) -> Telemetry<'_>` — [`Telemetry`](#telemetry)
+
+  Returns a read-only [`Telemetry`](#telemetry) handle over the cache this view writes.
+
+  A snapshot, as [`PrinterClient::telemetry()`](#printerclient) returns: reports carry only changed fields,
+  so merged state such as [`sdcard_status()`](telemetry/index.md#telemetry) comes from here.
 
 - <span id="supermqttview-pause-print"></span>`async fn pause_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -1570,6 +1577,501 @@ year or overlay the tunnel's times, [`PrinterClient::list_folder`](#printerclien
   is disconnected and redialed here rather than handed back.
 
 #### Trait Implementations
+
+### `Telemetry<'a>`
+
+```rust
+struct Telemetry<'a> {
+    // [REDACTED: Private Fields]
+}
+```
+
+A read-only snapshot of the telemetry cache, with the model's quirks.
+
+Obtain it from [`PrinterClient::telemetry()`](#printerclient) or, while the client is split by
+[`channels()`](#printerclient), from [`MqttView::telemetry()`](mqtt_view/index.md#mqttview). Reports carry only
+changed fields, so merged state such as [`sdcard_status()`](telemetry/index.md#telemetry) comes from
+here rather than from the last report. The handle is `Copy`, and the references its getters
+return outlive it.
+
+#### Implementations
+
+- <span id="supertelemetry-supports-ams-remote-drying"></span>`fn supports_ams_remote_drying(&self) -> bool`
+
+  Whether this printer supports remote AMS drying — the printer-side half of the gate.
+
+  Supplies this client's [`quirk_context()`](telemetry/index.md#telemetry) to
+  [`ModelQuirks::ams_remote_drying_support`](../quirks/index.md#modelquirks),
+  which resolves the printer's own reported answer against the model's rules. This is the
+  call to gate a UI on: it is the identical value a drying cycle's
+  `send()` checks, so a control offered on the strength
+  of it cannot then be refused.
+
+  Shorthand for
+  `capabilities().supports_ams_remote_drying()`;
+  see there for how the answer is resolved and what has to be polled first.
+
+- <span id="supertelemetry-load-extruder-requirement"></span>`fn load_extruder_requirement(&self) -> LoadExtruderRequirement` — [`LoadExtruderRequirement`](../ams/index.md#loadextruderrequirement)
+
+  Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
+
+  One answer covers every load address, external spools included, since BambuStudio asks
+  for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
+  [`change_filament`](#printerclient) applies this before publishing a load. It is
+  read from `print.aux` bit 29 ([`filament_switch_installed`](telemetry/index.md#telemetry))
+  and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](../types/telemetry/index.md)),
+  so poll telemetry first. Before either has been seen, the answer is
+  [`Unknown`](../ams/fila_switch/index.md#loadextruderrequirement).
+
+  **Unverified on hardware here.** The `aux` bit and the readiness rule follow
+  BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
+  was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
+
+- <span id="supertelemetry-ams-unit-model"></span>`fn ams_unit_model(&self, ams_id: u8) -> Option<AmsUnitModel>` — [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel)
+
+  Looks up the cached [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel) for the unit at `ams_id`, if one has been observed.
+
+  `None` covers three distinct cases that all mean the same thing to a caller — no AMS
+  snapshot has arrived yet, no unit answers to this address, or the unit reports a type
+  newer than this crate knows — and all three read as "don't assume a capability".
+
+  Matches on the unit's own `id`, which is already normalized on deserialize (the A2L's AMS
+  Lite reports physical `16` and is stored as `6`), so a caller-supplied physical `16` is
+  normalized the same way before comparing.
+
+- <span id="supertelemetry-filament-tab-auto-read-rfid"></span>`fn filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
+
+  `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
+  option's state, not whether a unit supports it; see
+  [`ams_supports_filament_tab_auto_read_rfid`](telemetry/index.md#telemetry).
+
+- <span id="supertelemetry-ams-supports-filament-tab-auto-read-rfid"></span>`fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool>`
+
+  Whether any reported AMS unit supports the filament-tab auto-read RFID option.
+
+  `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
+  `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
+  (`DevFilaAmsSetting.cpp`) is the same any-unit test.
+
+- <span id="supertelemetry-filament-weight-edit-support"></span>`fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
+
+  BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
+  `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
+  non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
+  flag as `false`; that case is [`Support::Assumed`](../quirks/index.md#support)`(false)`, a reported `false` is
+  [`Support::Reported`](../quirks/index.md#support). Reads cached telemetry, so poll it first. This is the check
+  [`set_filament_weight`](#printerclient) applies.
+
+- <span id="supertelemetry-job-plate"></span>`fn job_plate(&self) -> Option<JobPlate>` — [`JobPlate`](#jobplate)
+
+  Returns the running job's plate from the sources that need no file read, or `None` when none of them knows it.
+
+  Reads cached telemetry only. `None` is common on P1/A1 for a print started before this
+  client connected; [`read_running_job_images`](#printerclient) then falls
+  back to the job's file. See the module doc for the chain.
+
+- <span id="supertelemetry-is-axis-homed"></span>`fn is_axis_homed(&self, axis: Axis) -> Option<bool>` — [`Axis`](../quirks/index.md#axis)
+
+  Returns whether `axis` was homed as of the last-observed `home_flag` telemetry.
+
+  `None` means no telemetry carrying `home_flag` has been observed **on the current MQTT
+  connection** (via [`poll_telemetry()`](#printerclient)) — not "unhomed". A
+  disconnect/reconnect resets this to `None` until the printer reports again; the two
+  cases are deliberately not distinguished, since a caller must handle `None` either way.
+  Advisory only: the firmware does not reject motion on unhomed axes [REF-MOTO-HOME].
+
+- <span id="supertelemetry-is-all-axes-homed"></span>`fn is_all_axes_homed(&self) -> Option<bool>`
+
+  Returns whether X, Y, and Z were all homed as of the last-observed `home_flag` telemetry.
+
+  `None` means no telemetry carrying `home_flag` has been observed on the current MQTT
+  connection — see [`is_axis_homed()`](telemetry/index.md#telemetry).
+
+- <span id="supertelemetry-prompt-sound-enabled"></span>`fn prompt_sound_enabled(&self) -> Option<bool>`
+
+  Whether prompt sounds are on, as last reported (`print.cfg` bit 22, else `home_flag` bit 17).
+
+  `None` before any telemetry carrying the setting. See the module docs for the settle
+  window after a change.
+
+- <span id="supertelemetry-auto-recovery-enabled"></span>`fn auto_recovery_enabled(&self) -> Option<bool>`
+
+  Whether step-loss auto-recovery is on, as last reported (`print.cfg` bit 16, else `home_flag` bit 4).
+
+- <span id="supertelemetry-filament-backup-enabled"></span>`fn filament_backup_enabled(&self) -> Option<bool>`
+
+  Whether AMS Filament Backup is on, as last reported (`print.cfg` bit 18, else `home_flag` bit 10).
+
+- <span id="supertelemetry-filament-tangle-detect-enabled"></span>`fn filament_tangle_detect_enabled(&self) -> Option<bool>`
+
+  Whether filament tangle detection is on, as last reported (`print.cfg` bit 23, else `home_flag` bit 20).
+
+- <span id="supertelemetry-nozzle-blob-detect-enabled"></span>`fn nozzle_blob_detect_enabled(&self) -> Option<bool>`
+
+  Whether on/off nozzle blob detection is on, as last reported (`print.cfg` bit 24, else `home_flag` bit 24).
+
+- <span id="supertelemetry-air-print-detect-enabled"></span>`fn air_print_detect_enabled(&self) -> Option<bool>`
+
+  Whether non-visual air-printing detection is on, as last reported (`home_flag` bit 28).
+
+- <span id="supertelemetry-non-visual-air-print-detect-enabled"></span>`fn non_visual_air_print_detect_enabled(&self) -> Option<bool>`
+
+  Whether the second non-visual air-printing detection is on, as last reported (`print.cfg` bit 41).
+
+  Not [`air_print_detect_enabled()`](telemetry/index.md#telemetry). `None` before any
+  `cfg`, always on P1 and A1 (which send none).
+
+- <span id="supertelemetry-smart-nozzle-blob-detect-mode"></span>`fn smart_nozzle_blob_detect_mode(&self) -> Option<NozzleBlobDetectMode>` — [`NozzleBlobDetectMode`](../types/control/index.md#nozzleblobdetectmode)
+
+  The smart nozzle blob detection mode, as last reported (`print.cfg` bits 43-44).
+
+  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
+  code `3`.
+
+- <span id="supertelemetry-air-purification-mode"></span>`fn air_purification_mode(&self) -> Option<AirPurificationMode>` — [`AirPurificationMode`](../types/control/index.md#airpurificationmode)
+
+  The end-of-print air purification mode, as last reported (`print.cfg` bits 36-37).
+
+  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
+  code `3`.
+
+- <span id="supertelemetry-door-open-check"></span>`fn door_open_check(&self) -> Option<DoorOpenCheck>` — [`DoorOpenCheck`](../types/control/index.md#dooropencheck)
+
+  The door-open check mode, as last reported (`print.cfg` bits 20-21).
+
+  `None` before any `cfg`, and always on P1 and A1 (which send none).
+
+- <span id="supertelemetry-idle-heating-protection"></span>`fn idle_heating_protection(&self) -> Option<IdleHeatingProtection>` — [`IdleHeatingProtection`](../types/control/index.md#idleheatingprotection)
+
+  Idle heating protection, as last reported (`print.cfg` bits 32-33).
+
+  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
+  code `3`.
+
+- <span id="supertelemetry-first-layer-inspection-enabled"></span>`fn first_layer_inspection_enabled(&self) -> Option<bool>`
+
+  Whether first-layer inspection is on, as last reported (`print.cfg` bit 12, else `xcam.first_layer_inspector`).
+
+- <span id="supertelemetry-xcam-detector-state"></span>`fn xcam_detector_state(&self, module: XcamModule) -> XcamDetectorState` — [`XcamModule`](../types/control/index.md#xcammodule), [`XcamDetectorState`](../types/control/index.md#xcamdetectorstate)
+
+  One camera detector's last reported state: the read-side counterpart of [`set_xcam_detector`](#printerclient).
+
+  Routes each module to the field that reports it on this printer's generation, following
+  BambuStudio's `DevPrintOptionsParser::ParseDetectionV1_0`:
+
+  - [`PrintingMonitor`](../types/control/index.md#xcammodule) (AI monitoring) reads `print.cfg` bit
+    15 and bits 13-14 when `print.cfg` has been seen. Otherwise it reads `xcam.printing_monitor`,
+    else `xcam.spaghetti_detector` (neither when `xcam.cfg` is present), with sensitivity from
+    `xcam.halt_print_sensitivity`, else medium when the oldest generation reports
+    `print_halt: true`. bambuddy calls `halt_print_sensitivity` always stale (`bambu_mqtt.py`);
+    BambuStudio reads it anyway, and so does this.
+  - The four AI failure detectors read their `xcam.cfg` triple. AI monitoring is a separate
+    switch from [`SpaghettiDetector`](../types/control/index.md#xcammodule).
+  - [`FirstLayerInspector`](../types/control/index.md#xcammodule) is
+    [`first_layer_inspection_enabled()`](telemetry/index.md#telemetry).
+  - [`BuildplateMarkerDetector`](../types/control/index.md#xcammodule) reads
+    `xcam.buildplate_marker_detector`; the other three read their `xcam.cfg` bit.
+
+  `xcam` arrives only in full status reports. Says nothing about support; ask
+  [`Capabilities::xcam_module_support`](capabilities/index.md#capabilities) for that.
+
+- <span id="supertelemetry-store-sent-files-enabled"></span>`fn store_sent_files_enabled(&self) -> Option<bool>`
+
+  Whether sent files are kept on external storage, as last reported (`print.cfg` bit 19).
+
+- <span id="telemetry-print-status"></span>`fn print_status(&self) -> Option<PrintStatus>` — [`PrintStatus`](../types/control/index.md#printstatus)
+
+  Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `gcode_state` has been observed yet.
+
+- <span id="telemetry-subtask-name"></span>`fn subtask_name(&self) -> Option<&'a str>`
+
+  Returns the active job's name (`subtask_name`) as of the last-observed telemetry; `None` before any carried it.
+
+- <span id="telemetry-legacy-nozzle"></span>`fn legacy_nozzle(&self) -> (Option<&'a str>, Option<&'a str>)`
+
+  Returns the legacy single-nozzle `(nozzle_diameter, nozzle_type)` strings as of the last-observed telemetry.
+
+  Pre-IDEX models report the fitted nozzle this way; newer ones report per-nozzle entries
+  under [`device()`](telemetry/index.md#telemetry) instead.
+
+- <span id="telemetry-sdcard-status"></span>`fn sdcard_status(&self) -> Option<SdcardState>` — [`SdcardState`](../types/telemetry/report/index.md#sdcardstate)
+
+  Returns the SD-card state as of the last-observed telemetry that carried one — see [`PrinterTelemetry::sdcard_status`](../types/telemetry/report/index.md#printertelemetry).
+
+- <span id="telemetry-device"></span>`fn device(&self) -> Option<&'a DeviceTelemetry>` — [`DeviceTelemetry`](../types/telemetry/device/index.md#devicetelemetry)
+
+  Returns the merged `device` telemetry (nozzles, extruders, airduct, chamber controller) as of the last-observed telemetry.
+
+  `None` before any telemetry carried a `device` object, from either wire location.
+
+- <span id="telemetry-air-purifier"></span>`fn air_purifier(&self) -> Option<&'a AirPurifierTelemetry>` — [`AirPurifierTelemetry`](../types/telemetry/device/index.md#airpurifiertelemetry)
+
+  Returns the air purifier (APS) state as of the last-observed `device.aps`.
+
+  `None` until a `device` object carrying `aps` has been seen. Whether the accessory is
+  fitted is [`air_purifier_present()`](telemetry/index.md#telemetry).
+
+- <span id="telemetry-air-purifier-present"></span>`fn air_purifier_present(&self) -> Option<bool>`
+
+  Returns whether an air purifier (APS) is fitted, from the last-observed `print.aux` bit 37.
+
+  `None` until a frame carrying `aux` has been seen — distinct from `Some(false)`, a
+  reported absence. Which printers accept the accessory is not recorded.
+
+- <span id="telemetry-filament-switch-installed"></span>`fn filament_switch_installed(&self) -> Option<bool>`
+
+  Returns whether a Filament Track Switch is installed, from the last-observed `print.aux` bit 29.
+
+  `None` until a frame carrying `aux` has been seen, which is distinct from `Some(false)`,
+  a reported absence. Whether a load must name its hotend also depends on the AMS units'
+  inlet bindings; ask [`load_extruder_requirement()`](telemetry/index.md#telemetry).
+
+- <span id="telemetry-nozzle-rack-supported"></span>`fn nozzle_rack_supported(&self) -> Option<bool>`
+
+  Returns whether the printer reports a supported hotend rack, from the last-observed `print.fun` bit 60.
+
+  `None` until a frame carrying `fun` has been seen.
+
+- <span id="telemetry-is-door-open"></span>`fn is_door_open(&self) -> Option<bool>`
+
+  Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  Returns `None` on models without a door sensor (`ModelQuirks::door_sensor()` is
+  `DoorSensor::None`, e.g. A1/A2) — distinct from `Some(false)`, which means a
+  sensor-equipped model's telemetry confirms the door is closed. Also `None` before any
+  telemetry carrying the model's door field has been observed.
+
+- <span id="telemetry-is-top-cover-open"></span>`fn is_top_cover_open(&self) -> Option<bool>`
+
+  Returns whether the top cover was open as of the last-observed `stat` telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  Reads `stat` bit 24 [REF-NET-DOOR], so `None` unless the model's door sensor is
+  `DoorSensor::Stat` (H2/P2/X2 series), and before any `stat` has been observed. Distinct
+  from `Some(false)`, which means the cover is closed. Left and right door sensors (bits
+  25-26) are not exposed: no model is known to report them.
+
+- <span id="telemetry-is-220v-power"></span>`fn is_220v_power(&self) -> Option<bool>`
+
+  Returns the printer's mains region as of the last-observed `home_flag` telemetry.
+  `None` means no telemetry carrying `home_flag` has been observed yet — distinct from
+  `Some(false)`. Feed this straight into
+  [`ModelQuirks::bed_temp_max`](../quirks/index.md#modelquirks) (reachable via
+  [`PrinterClient::quirks()`](#printerclient)) to read a printer's bed
+  ceiling before issuing a command; `set_bed_temperature` uses this same accessor.
+
+- <span id="telemetry-active-fault"></span>`fn active_fault(&self) -> Option<DecodedPrintError>` — [`DecodedPrintError`](../diagnostics/hms/index.md#decodedprinterror)
+
+  Returns the decoded active print-error fault as of the last-observed `print_error` telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  `None` covers both "no telemetry carrying `print_error` observed yet" and "the
+  register reads 0 (no fault)" — both warrant the same caller action, so they are not
+  distinguished here.
+
+- <span id="telemetry-print-progress"></span>`fn print_progress(&self) -> PrintProgress` — [`PrintProgress`](types/index.md#printprogress)
+
+  Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  Each field independently tracks its own "last observed" value — see [`PrintProgress`](types/index.md#printprogress)'s doc
+  comment.
+
+- <span id="telemetry-bed-temperatures"></span>`fn bed_temperatures(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
+
+  Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying them.
+
+  Shares its cross-model decode logic with
+  `TelemetryReport::bed_temperatures()` —
+  use that method instead if you already have a fresh `TelemetryReport` in hand.
+
+- <span id="telemetry-ams"></span>`fn ams(&self) -> Option<&'a AmsStatusReport>` — [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport)
+
+  Returns the cached AMS/tray status report as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `print.ams` has been observed yet.
+
+  This is the **raw** merged cache — every field independently keeps its most recently
+  observed value ([`AmsStatusReport::merge_from`](../types/telemetry/ams/index.md#amsstatusreport)-level
+  detail), but stale per-tray material fields (`tray_type`, `tray_color`, `remain`, etc.)
+  are **not** proactively cleared when a slot empties — confirmed against BambuStudio's
+  own `DevFilaSystem.cpp`, whose structural equivalent (`DevAmsTray::reset()`) is dead
+  code with zero call sites in its own current codebase; the shipped BambuStudio/
+  OrcaSlicer UI instead gates every read of a tray's material fields on
+  `is_exists`/`is_tray_info_ready()`-equivalent checks (`AmsTray::is_loaded()` here) and
+  never scrubs the raw cache. This crate mirrors that design rather than
+  [`clean_stale_tray_data`](../ams/parser/index.md#clean-stale-tray-data)'s proactive-clearing
+  approach: wiring proactive clearing into this cache would make it *less* faithful to
+  on-wire state than BambuStudio's own model. Two opt-in ways to get sanitized output
+  without losing that raw fidelity:
+  - Check `AmsTray::is_loaded()` (or
+    `evaluate_spool_presence`) before trusting a
+    tray's material fields — the same check-before-trust contract BambuStudio itself
+    relies on.
+  - Call [`sanitized_ams()`](telemetry/index.md#telemetry) for a cloned, scrubbed copy — mirrors
+    [`hms()`](telemetry/index.md#telemetry)/[`active_hms_alerts()`](telemetry/index.md#telemetry)'s raw-cache +
+    opt-in-decoded accessor split.
+
+- <span id="telemetry-printing-tray-global-id"></span>`fn printing_tray_global_id(&self) -> Option<u8>`
+
+  Returns the global tray ID of the spool currently feeding the active extruder, as of
+  the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  Prefers `device.extruder.info[active].snow`, BambuStudio's own preferred resolution
+  method (`ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`) — no
+  `ams_extruder_map` inversion needed, since `snow` self-identifies both the AMS unit and
+  slot directly. `None` when `device.extruder` telemetry hasn't been observed yet (common
+  on single-nozzle models, which may not populate this sub-object at all) or the active
+  extruder's `snow` is the unmapped sentinel.
+
+- <span id="telemetry-sanitized-ams"></span>`fn sanitized_ams(&self) -> Option<AmsStatusReport>` — [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport)
+
+  Returns a cloned copy of the cached AMS status report with every tray's stale material
+  fields cleared via [`clean_stale_tray_data`](../ams/parser/index.md#clean-stale-tray-data)
+  (mirrors [`active_hms_alerts()`](telemetry/index.md#telemetry)'s raw-cache-decode-on-access
+  shape). `None` under the same condition as [`ams()`](telemetry/index.md#telemetry) — no telemetry carrying
+  `print.ams` observed yet. Does not mutate the underlying cache — [`ams()`](telemetry/index.md#telemetry)
+  keeps returning the raw values; see its doc comment for why the raw cache is never
+  proactively scrubbed.
+
+- <span id="telemetry-vt-tray"></span>`fn vt_tray(&self) -> Option<&'a VirtualTray>` — [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray)
+
+  Returns the cached virtual/external spool holder state (single-nozzle models) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `print.vt_tray` has been observed yet — including on IDEX
+  models, which send [`vir_slot()`](telemetry/index.md#telemetry) instead.
+
+- <span id="telemetry-vir-slot"></span>`fn vir_slot(&self) -> Option<&'a [VirtualTray]>` — [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray)
+
+  Returns the cached IDEX external spool holder array as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `print.vir_slot` has been observed yet — including on
+  single-nozzle models, which send [`vt_tray()`](telemetry/index.md#telemetry) instead.
+
+- <span id="telemetry-nozzle-temperatures"></span>`fn nozzle_temperatures(&self) -> Vec<NozzleTemps>` — [`NozzleTemps`](#nozzletemps)
+
+  Returns the nozzle temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)), one entry per nozzle; empty before any telemetry carrying them.
+
+  Single-nozzle models return one entry (`id` 0); IDEX models return one entry per physical
+  nozzle. Same decode as
+  `TelemetryReport::nozzle_temperatures()`,
+  including the undocumented IDEX flat-field routing quirk.
+
+- <span id="telemetry-chamber-temperature"></span>`fn chamber_temperature(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
+
+  Returns the chamber's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  `None` on models without a chamber temperature sensor
+  (`ModelQuirks::has_chamber_temperature_sensor()` is `false`, e.g. A1/A1 Mini/A2L/P1P/
+  P1S), and before any telemetry carrying `chamber_temper` has been observed.
+
+- <span id="telemetry-hms"></span>`fn hms(&self) -> Option<&'a [HmsEntry]>` — [`HmsEntry`](../types/telemetry/diagnostics/index.md#hmsentry)
+
+  Returns the cached active hardware-alert (HMS) entries as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `print.hms` has been observed yet.
+
+- <span id="telemetry-ipcam"></span>`fn ipcam(&self) -> Option<&'a IpcamTelemetry>` — [`IpcamTelemetry`](../types/telemetry/diagnostics/index.md#ipcamtelemetry)
+
+  Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` means no telemetry carrying `print.ipcam` has been observed yet.
+
+- <span id="telemetry-refill-info"></span>`fn refill_info(&self) -> Option<&'a RefillInfo>` — [`RefillInfo`](../types/telemetry/refill/index.md#refillinfo)
+
+  Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  `None` means no telemetry carrying `print.RefillInfo` has been observed yet: printers
+  without `fun2` bit 25 never send it, so it is not evidence of there being no groups. See
+  [`Capabilities::refill_info_support`](capabilities/index.md#capabilities). Single-source
+  (BambuStudio); the only capture is an empty array from an H3C and a P3C.
+
+- <span id="telemetry-xcam"></span>`fn xcam(&self) -> Option<&'a XcamTelemetry>` — [`XcamTelemetry`](../types/telemetry/xcam/index.md#xcamtelemetry)
+
+  Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+  `None` means no telemetry carrying `print.xcam` has been observed yet. Because `xcam`
+  appears to be pushall-only, that can persist for a long stretch of incremental frames — it
+  is not evidence the model lacks these settings. Use
+  [`XcamTelemetry::supports_ai_monitoring`](../types/telemetry/xcam/index.md#xcamtelemetry) for that question instead.
+
+- <span id="telemetry-active-hms-alerts"></span>`fn active_hms_alerts(&self) -> Vec<DecodedHmsAlert>` — [`DecodedHmsAlert`](../diagnostics/hms/index.md#decodedhmsalert)
+
+  Returns every cached HMS entry decoded and filtered to genuine faults (mirrors `active_fault()`'s raw-cache-decode-on-access shape).
+  Empty when nothing is cached or nothing currently decodes as a genuine fault — there's no caller
+  action that would differ between those two cases.
+
+- <span id="telemetry-fan-speed"></span>`fn fan_speed(&self, fan: FanTarget) -> Option<u8>` — [`FanTarget`](../types/control/index.md#fantarget)
+
+  Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying it.
+
+  [`FanTarget::Auxiliary2`](../types/control/index.md#fantarget) (X2D/P2S, port 10; right on the X2D, left on the P2S)
+  reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
+  [REF-CLIM-FANS] — which this handles.
+
+- <span id="telemetry-heatbreak-fan-speed"></span>`fn heatbreak_fan_speed(&self) -> Option<u8>`
+
+  Returns the toolhead heatbreak fan speed as a percentage (0-100).
+
+  Not independently controllable (no corresponding `FanTarget` variant/M106 port) — read-only
+  telemetry.
+
+- <span id="telemetry-print-speed"></span>`fn print_speed(&self) -> Option<PrintSpeed>` — [`PrintSpeed`](../types/control/index.md#printspeed)
+
+  Returns the printer's current print-speed level as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+  `None` before any telemetry carrying `spd_lvl` has been observed, or if the observed value is
+  out of the known 1-4 range.
+
+- <span id="telemetry-print-speed-magnitude"></span>`fn print_speed_magnitude(&self) -> Option<u16>`
+
+  Returns the printer's current print-speed magnitude (percentage of nominal feedrate) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+- <span id="telemetry-wifi-signal"></span>`fn wifi_signal(&self) -> Option<&'a str>`
+
+  Returns the raw wireless signal strength string (e.g. `"-52dBm"`) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
+
+- <span id="telemetry-is-ethernet-active-via-wifi-signal"></span>`fn is_ethernet_active_via_wifi_signal(&self) -> bool`
+
+  Returns whether the printer is on wired Ethernet, per the cached `wifi_signal` sentinel (mirrors `PrinterTelemetry::is_ethernet_active_via_wifi_signal()` but works between polls off the cached value, the same way [`is_all_axes_homed()`](telemetry/index.md#telemetry) works off cached `home_flag`).
+
+- <span id="telemetry-is-ethernet-active"></span>`fn is_ethernet_active(&self) -> bool`
+
+  Returns whether the printer is on wired Ethernet, per the cached `print.net.conf` bit 0
+  (mirrors `PrinterTelemetry::is_ethernet_active()`, the documented-preferred,
+  confirmed-authoritative source) but works between polls off the cached
+  value. `false` before any telemetry carrying `print.net.conf` has been observed; prefer
+  `is_ethernet_active_via_wifi_signal()` as a fallback for firmware that doesn't send it.
+
+- <span id="telemetry-quirk-context"></span>`fn quirk_context(&self) -> crate::quirks::QuirkContext<'a>` — [`QuirkContext`](../quirks/context/index.md#quirkcontext)
+
+  Builds a [`QuirkContext`](../quirks/index.md) from this client's cached state.
+
+  A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
+  carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
+  [`get_version()`](#printerclient)) only as observed on the current connection. Fields
+  never observed stay `None`, which quirks read as "the printer didn't say" rather than as
+  a denial.
+
+  Prefer [`capabilities()`](telemetry/index.md#telemetry) unless you need to hand the context to a
+  quirk directly — for instance to ask what a *different* model would answer given this
+  printer's report.
+
+- <span id="telemetry-capabilities"></span>`fn capabilities(&self) -> Capabilities<'a>` — [`Capabilities`](capabilities/index.md#capabilities)
+
+  Capability answers for this printer, with its cached telemetry already supplied.
+
+  The entry point for "can this printer do X" — `client.telemetry().capabilities().foo()` needs no
+  arguments and resolves against what the machine has actually reported, where
+  `client.quirks().foo(..)` would make you assemble the context yourself. See
+  [`Capabilities`](capabilities/index.md#capabilities) for which questions are answered here and which stay on
+  [`quirks()`](#printerclient).
+
+  Cheap to build and a snapshot of the cache, so call it per question rather than holding
+  one across a [`poll_telemetry()`](#printerclient); see [`PrinterClient::telemetry()`](#printerclient).
+
+#### Trait Implementations
+
+##### `impl Clone for Telemetry<'a>`
+
+- <span id="telemetry-clone"></span>`fn clone(&self) -> Telemetry<'a>` — [`Telemetry`](#telemetry)
+
+##### `impl Copy for Telemetry<'a>`
 
 ### `PreheatHandles`
 
@@ -1738,7 +2240,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or for a load with
-  `extruder_id` `None` when [`load_extruder_requirement`](#printerclient)
+  `extruder_id` `None` when [`load_extruder_requirement`](telemetry/index.md#telemetry)
   is [`Required`](../ams/fila_switch/index.md#loadextruderrequirement). [`Error::InvalidState`](../error/index.md#error) for any load
   while it is [`SwitchNotSetUp`](../ams/fila_switch/index.md#loadextruderrequirement). Nothing is
   published in either case.
@@ -1750,7 +2252,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`unload_rack_ams_slot`](#printerclient).
 
   `extruder_id` names the hotend a load feeds: `Some(0)` for right/main, `Some(1)` for
-  left/deputy. Ask [`load_extruder_requirement`](#printerclient) which a
+  left/deputy. Ask [`load_extruder_requirement`](telemetry/index.md#telemetry) which a
   load needs. Without a Filament Track Switch, pass `None`: the firmware derives the
   hotend from the AMS's own extruder binding, and the payload is byte-identical to the
   pre-switch form. With a switch (an H2C, for example) every AMS can reach either hotend,
@@ -1816,49 +2318,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidState`](../error/index.md#error) when no rack AMS slot reports filament in a hotend, including when
   no AMS snapshot, no rack unit, or (for the AMS 3P) no `device.nozzle` has been observed;
   nothing is published.
-
-- <span id="superprinterclient-supports-ams-remote-drying"></span>`fn supports_ams_remote_drying(&self) -> bool`
-
-  Whether this printer supports remote AMS drying — the printer-side half of the gate.
-
-  Supplies this client's [`quirk_context()`](#printerclient) to
-  [`ModelQuirks::ams_remote_drying_support`](../quirks/index.md#modelquirks),
-  which resolves the printer's own reported answer against the model's rules. This is the
-  call to gate a UI on: it is the identical value a drying cycle's
-  `send()` checks, so a control offered on the strength
-  of it cannot then be refused.
-
-  Shorthand for
-  `capabilities().supports_ams_remote_drying()`;
-  see there for how the answer is resolved and what has to be polled first.
-
-- <span id="superprinterclient-load-extruder-requirement"></span>`fn load_extruder_requirement(&self) -> LoadExtruderRequirement` — [`LoadExtruderRequirement`](../ams/index.md#loadextruderrequirement)
-
-  Returns what a filament load's `extruder_id` must be, from the cached Filament Track Switch and AMS state.
-
-  One answer covers every load address, external spools included, since BambuStudio asks
-  for a hotend on every load once a switch is installed. Unloads need no `extruder_id`.
-  [`change_filament`](#printerclient) applies this before publishing a load. It is
-  read from `print.aux` bit 29 ([`filament_switch_installed`](#printerclient))
-  and each unit's inlet binding ([`AmsUnit::filament_switch_inlet`](../types/telemetry/index.md)),
-  so poll telemetry first. Before either has been seen, the answer is
-  [`Unknown`](../ams/fila_switch/index.md#loadextruderrequirement).
-
-  **Unverified on hardware here.** The `aux` bit and the readiness rule follow
-  BambuStudio's `DevFilaSwitch` (`DevFilaSwitch.cpp`); bambuddy's load path agrees and
-  was tested on an H2C, though it detects the switch from `device.fila_switch` instead.
-
-- <span id="superprinterclient-ams-unit-model"></span>`fn ams_unit_model(&self, ams_id: u8) -> Option<AmsUnitModel>` — [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel)
-
-  Looks up the cached [`AmsUnitModel`](../types/telemetry/ams/index.md#amsunitmodel) for the unit at `ams_id`, if one has been observed.
-
-  `None` covers three distinct cases that all mean the same thing to a caller — no AMS
-  snapshot has arrived yet, no unit answers to this address, or the unit reports a type
-  newer than this crate knows — and all three read as "don't assume a capability".
-
-  Matches on the unit's own `id`, which is already normalized on deserialize (the A2L's AMS
-  Lite reports physical `16` and is stored as `6`), so a caller-supplied physical `16` is
-  normalized the same way before comparing.
 
 - <span id="superprinterclient-derive-ams-mapping"></span>`fn derive_ams_mapping(&self, filaments: &crate::ftps::project::PlateFilaments) -> crate::ams::AmsMappingResult` — [`PlateFilaments`](../ftps/project/index.md#platefilaments), [`AmsMappingResult`](../ams/auto_map/index.md#amsmappingresult)
 
@@ -1948,22 +2407,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidState`](../error/index.md#error) when either of the other two options has not been reported yet:
   sending a default for it would silently change the user's setting. Poll telemetry first.
 
-- <span id="superprinterclient-filament-tab-auto-read-rfid"></span>`fn filament_tab_auto_read_rfid(&self) -> Option<bool>`
-
-  The AMS "filament tab auto read RFID" option's current value, from `print.cfg` bit 54.
-
-  `None` until a `cfg` has been seen (printers without `cfg` never report it). This is the
-  option's state, not whether a unit supports it; see
-  [`ams_supports_filament_tab_auto_read_rfid`](#printerclient).
-
-- <span id="superprinterclient-ams-supports-filament-tab-auto-read-rfid"></span>`fn ams_supports_filament_tab_auto_read_rfid(&self) -> Option<bool>`
-
-  Whether any reported AMS unit supports the filament-tab auto-read RFID option.
-
-  `None` until AMS telemetry has been seen; `Some(false)` when units were seen and none has
-  `info` bit 32. BambuStudio's `DevAmsSystemSetting::SupportsFilamentTabAutoReadRfid`
-  (`DevFilaAmsSetting.cpp`) is the same any-unit test.
-
 - <span id="superprinterclient-set-filament-tab-auto-read-rfid"></span>`async fn set_filament_tab_auto_read_rfid(&mut self, enabled: bool) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Sets the AMS "filament tab auto read RFID" option, keeping the other three options as reported.
@@ -1972,7 +2415,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   sources as [`set_ams_user_option`](#printerclient)) and
   `filament_tab_auto_read_rfid`, as BambuStudio's `AMSSetting::on_filament_tab_auto_read_rfid`
   does. Single-source, no ack evidence, wire framing unverified on hardware. Read the result
-  back with [`filament_tab_auto_read_rfid`](#printerclient).
+  back with [`filament_tab_auto_read_rfid`](telemetry/index.md#telemetry).
 
   # Errors
 
@@ -2039,7 +2482,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   is not enforced here.
 
   **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
-  [`filament_weight_edit_support`](#printerclient). The printer must
+  [`filament_weight_edit_support`](telemetry/index.md#telemetry). The printer must
   report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
   `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
   printer that has not reported them is refused too: poll telemetry first. Whether the tray
@@ -2059,17 +2502,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
     reported it.
 
   Nothing is published in any of these cases.
-
-- <span id="superprinterclient-filament-weight-edit-support"></span>`fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support` — [`Support`](../quirks/index.md#support)
-
-  Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
-
-  BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
-  `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
-  non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
-  flag as `false`; that case is [`Support::Assumed`](../quirks/index.md#support)`(false)`, a reported `false` is
-  [`Support::Reported`](../quirks/index.md#support). Reads cached telemetry, so poll it first. This is the check
-  [`set_filament_weight`](#printerclient) applies.
 
 - <span id="superprinterclient-select-k-profile"></span>`async fn select_k_profile(&mut self, ams_id: u8, slot_id: u8, cali_idx: i32, filament_id: &str, nozzle_diameter: &str) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -2869,7 +3301,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   the list BambuStudio's send dialog builds its targets from, and is present when the list
   holds `emmc`. On a printer that doesn't serve the tunnel nothing is dialed and it is
   `false`. Otherwise the tunnel is connected, and the session is left open; see the module
-  doc. External storage is the cached [`sdcard_status`](#printerclient); nothing is
+  doc. External storage is the cached `sdcard_status`; nothing is
   asked for it.
 
   **Nothing is cached here**: each call asks the printer for the storage list again. A
@@ -2883,7 +3315,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   the views from [`channels()`](#printerclient), read the storage list
   ([`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview)) while the MQTT
   view waits for the first report. Once the views are dropped, combine the list with
-  [`sdcard_status()`](#printerclient) through [`UploadStorages::from_storage_list`](files/index.md#uploadstorages)
+  `sdcard_status()` through [`UploadStorages::from_storage_list`](files/index.md#uploadstorages)
   rather than calling this, which would ask the printer for the list again.
 
   # Errors
@@ -3272,7 +3704,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Sets the air purifier (APS) gear.
 
   Refused unless the printer has reported the accessory fitted (`print.aux` bit 37, see
-  [`air_purifier_present()`](#printerclient)), so poll telemetry after
+  `air_purifier_present()`), so poll telemetry after
   connecting first.
 
   # Errors
@@ -3306,14 +3738,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Modifies active alarm or attention chime parameters on the physical buzzer module [REF-MQTT-LIFECYCLE].
 
   Supported on models with a physical fire alarm buzzer (H2 series).
-
-- <span id="superprinterclient-job-plate"></span>`fn job_plate(&self) -> Option<JobPlate>` — [`JobPlate`](#jobplate)
-
-  Returns the running job's plate from the sources that need no file read, or `None` when none of them knows it.
-
-  Reads cached telemetry only. `None` is common on P1/A1 for a print started before this
-  client connected; [`read_running_job_images`](#printerclient) then falls
-  back to the job's file. See the module doc for the chain.
 
 - <span id="superprinterclient-job-file"></span>`async fn job_file(&mut self) -> Result<Option<PrinterFile>, Error>` — [`PrinterFile`](#printerfile), [`Error`](../error/index.md#error)
 
@@ -3376,13 +3800,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   (`mem:/16`, the read Bambu Studio's skip-objects dialog makes), so it needs no file path
   and reaches internal storage. It is taken when
   [`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities) allows,
-  `.with_file_tunnel()` is configured, and [`job_plate`](#printerclient) knows the plate.
+  `.with_file_tunnel()` is configured, and [`job_plate`](telemetry/index.md#telemetry) knows the plate.
   The session is disconnected afterwards, so no TLS session lingers; that includes a session
   the caller had opened with [`file_tunnel()`](#printerclient). This route never learns
   the job's file, so [`JobImages::file`](job/index.md#jobimages) is `None`.
 
   The file route ([`job_file`](#printerclient), then
-  [`read_plate_images`](#printerclient) with [`job_plate`](#printerclient)'s
+  [`read_plate_images`](#printerclient) with [`job_plate`](telemetry/index.md#telemetry)'s
   plate; `job_file` routes by the start command's `url`, and `read_plate_images` follows the
   file it returns) is used otherwise, and also when the tunnel fails to connect, fails mid-read, or has
   none of the images. A failed connect is remembered until the next MQTT connection, so a
@@ -3398,23 +3822,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Those of the file route, when it runs: [`job_file`](#printerclient)'s and
   [`read_plate_images`](#printerclient)'.
-
-- <span id="superprinterclient-is-axis-homed"></span>`fn is_axis_homed(&self, axis: Axis) -> Option<bool>` — [`Axis`](../quirks/index.md#axis)
-
-  Returns whether `axis` was homed as of the last-observed `home_flag` telemetry.
-
-  `None` means no telemetry carrying `home_flag` has been observed **on the current MQTT
-  connection** (via [`poll_telemetry()`](#printerclient)) — not "unhomed". A
-  disconnect/reconnect resets this to `None` until the printer reports again; the two
-  cases are deliberately not distinguished, since a caller must handle `None` either way.
-  Advisory only: the firmware does not reject motion on unhomed axes [REF-MOTO-HOME].
-
-- <span id="superprinterclient-is-all-axes-homed"></span>`fn is_all_axes_homed(&self) -> Option<bool>`
-
-  Returns whether X, Y, and Z were all homed as of the last-observed `home_flag` telemetry.
-
-  `None` means no telemetry carrying `home_flag` has been observed on the current MQTT
-  connection — see [`is_axis_homed()`](#printerclient).
 
 - <span id="superprinterclient-send-gcode"></span>`async fn send_gcode(&mut self, gcode_line: &str) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -3634,7 +4041,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   build plate is re-detected and pauses the print again a second later (bambuddy #1869).
   `error_code` is the `print_error` register value: pass the
   `DecodedPrintError` from
-  [`active_fault()`](#printerclient), or its raw `code`. The cached `job_id` is echoed
+  `active_fault()`, or its raw `code`. The cached `job_id` is echoed
   back, or an empty string before any telemetry carried one. [REF-MQTT-LIFECYCLE]
 
 - <span id="superprinterclient-resume-print-after-error"></span>`async fn resume_print_after_error(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
@@ -3724,7 +4131,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   The returned [`CommandHandle`](command/index.md#commandhandle) tracks the published command, not a completion signal, but
   the run is observable while it happens (verified on a P1S, firmware `01.10.00.00`):
 
-  - [`print_progress()`](#printerclient) tracks it.
+  - `print_progress()` tracks it.
     `percent` ramps 0 to 100 and `remaining_secs` counts down. This is one aggregate bar
     across the whole sweep — a single-routine run spans the same full range as a
     multi-routine one, so per-routine progress cannot be derived from it.
@@ -3974,7 +4381,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Turns prompt notification sounds on or off.
 
-  Confirm with [`prompt_sound_enabled()`](#printerclient) after the settle
+  Confirm with [`prompt_sound_enabled()`](telemetry/index.md#telemetry) after the settle
   window described in the module docs.
 
   # Errors
@@ -3987,7 +4394,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Turns step-loss auto-recovery on or off.
 
-  Confirm with [`auto_recovery_enabled()`](#printerclient) after the settle
+  Confirm with [`auto_recovery_enabled()`](telemetry/index.md#telemetry) after the settle
   window described in the module docs.
 
   # Errors
@@ -4000,7 +4407,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Turns AMS Filament Backup (auto-refill from a matching spool) on or off.
 
-  Confirm with [`filament_backup_enabled()`](#printerclient) after the
+  Confirm with [`filament_backup_enabled()`](telemetry/index.md#telemetry) after the
   settle window described in the module docs.
 
   # Errors
@@ -4015,7 +4422,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Refused until the printer has reported support, so poll telemetry after connecting
   first. Confirm with
-  [`filament_tangle_detect_enabled()`](#printerclient) after the
+  [`filament_tangle_detect_enabled()`](telemetry/index.md#telemetry) after the
   settle window described in the module docs.
 
   # Errors
@@ -4029,7 +4436,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Turns nozzle blob detection (the original, on/off form) on or off.
 
   Refused until the printer has reported support, so poll telemetry after connecting
-  first. Confirm with [`nozzle_blob_detect_enabled()`](#printerclient)
+  first. Confirm with [`nozzle_blob_detect_enabled()`](telemetry/index.md#telemetry)
   after the settle window described in the module docs.
 
   # Errors
@@ -4044,7 +4451,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Refused until the printer has reported support, so poll telemetry after connecting
   first. Confirm with
-  [`smart_nozzle_blob_detect_mode()`](#printerclient) after the
+  [`smart_nozzle_blob_detect_mode()`](telemetry/index.md#telemetry) after the
   settle window described in the module docs.
 
   # Errors
@@ -4060,7 +4467,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   The detector BambuStudio shows in AMS settings on A1/A1 Mini and in print options
   elsewhere; not the camera's AI air-printing detector. Refused until the printer has
   reported support, so poll telemetry after connecting first. Confirm with
-  [`air_print_detect_enabled()`](#printerclient) after the settle window
+  [`air_print_detect_enabled()`](telemetry/index.md#telemetry) after the settle window
   described in the module docs.
 
   # Errors
@@ -4078,7 +4485,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`set_air_print_detect()`](#printerclient). Single source (BambuStudio); no
   capture shows `fun2` bit 32 set. Refused until the printer has reported support, so poll
   telemetry after connecting first. Confirm with
-  [`non_visual_air_print_detect_enabled()`](#printerclient) after
+  [`non_visual_air_print_detect_enabled()`](telemetry/index.md#telemetry) after
   the settle window described in the module docs.
 
   # Errors
@@ -4095,7 +4502,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`disable_air_purification()`](#printerclient), which answers an error
   dialog by stopping purification once, now. Refused until the printer has reported
   support, so poll telemetry after connecting first. Confirm with
-  [`air_purification_mode()`](#printerclient) after the settle window
+  [`air_purification_mode()`](telemetry/index.md#telemetry) after the settle window
   described in the module docs.
 
   # Errors
@@ -4108,7 +4515,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Sets what the printer does when its door opens mid-print.
 
-  Confirm with [`door_open_check()`](#printerclient) after the settle window
+  Confirm with [`door_open_check()`](telemetry/index.md#telemetry) after the settle window
   described in the module docs.
 
   [`DoorOpenCheck::SlowDown`](../types/control/index.md#dooropencheck) is stricter: BambuStudio never sends it to a firmware not
@@ -4127,7 +4534,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Turns idle heating protection on or off.
 
-  Probably has no effect while [`idle_heating_protection()`](#printerclient)
+  Probably has no effect while [`idle_heating_protection()`](telemetry/index.md#telemetry)
   reads [`IdleHeatingProtection::Unavailable`](../types/control/index.md#idleheatingprotection). Refused until the printer has reported
   support, so poll telemetry after connecting first.
 
@@ -4141,7 +4548,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Sets whether files sent from Bambu Studio, Bambu Handy and MakerWorld are kept on external storage.
 
-  Confirm with [`store_sent_files_enabled()`](#printerclient) after the
+  Confirm with [`store_sent_files_enabled()`](telemetry/index.md#telemetry) after the
   settle window described in the module docs.
 
   # Errors
@@ -4154,7 +4561,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Turns one camera detector on or off, optionally setting how eagerly it halts the print.
 
-  Read the result back through [`xcam_detector_state()`](#printerclient), after
+  Read the result back through [`xcam_detector_state()`](telemetry/index.md#telemetry), after
   the settle window described in the module docs. `xcam` arrives only in full status reports.
   bambuddy notes the firmware links spaghetti and pile-up sensitivity, so setting one may
   change both; that is unconfirmed.
@@ -4166,98 +4573,6 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - [`Error::ModelMismatch`](../error/index.md#error) when
     [`Capabilities::xcam_module_support`](capabilities/index.md#capabilities) is
     `false`.
-
-- <span id="superprinterclient-prompt-sound-enabled"></span>`fn prompt_sound_enabled(&self) -> Option<bool>`
-
-  Whether prompt sounds are on, as last reported (`print.cfg` bit 22, else `home_flag` bit 17).
-
-  `None` before any telemetry carrying the setting. See the module docs for the settle
-  window after a change.
-
-- <span id="superprinterclient-auto-recovery-enabled"></span>`fn auto_recovery_enabled(&self) -> Option<bool>`
-
-  Whether step-loss auto-recovery is on, as last reported (`print.cfg` bit 16, else `home_flag` bit 4).
-
-- <span id="superprinterclient-filament-backup-enabled"></span>`fn filament_backup_enabled(&self) -> Option<bool>`
-
-  Whether AMS Filament Backup is on, as last reported (`print.cfg` bit 18, else `home_flag` bit 10).
-
-- <span id="superprinterclient-filament-tangle-detect-enabled"></span>`fn filament_tangle_detect_enabled(&self) -> Option<bool>`
-
-  Whether filament tangle detection is on, as last reported (`print.cfg` bit 23, else `home_flag` bit 20).
-
-- <span id="superprinterclient-nozzle-blob-detect-enabled"></span>`fn nozzle_blob_detect_enabled(&self) -> Option<bool>`
-
-  Whether on/off nozzle blob detection is on, as last reported (`print.cfg` bit 24, else `home_flag` bit 24).
-
-- <span id="superprinterclient-air-print-detect-enabled"></span>`fn air_print_detect_enabled(&self) -> Option<bool>`
-
-  Whether non-visual air-printing detection is on, as last reported (`home_flag` bit 28).
-
-- <span id="superprinterclient-non-visual-air-print-detect-enabled"></span>`fn non_visual_air_print_detect_enabled(&self) -> Option<bool>`
-
-  Whether the second non-visual air-printing detection is on, as last reported (`print.cfg` bit 41).
-
-  Not [`air_print_detect_enabled()`](#printerclient). `None` before any
-  `cfg`, always on P1 and A1 (which send none).
-
-- <span id="superprinterclient-smart-nozzle-blob-detect-mode"></span>`fn smart_nozzle_blob_detect_mode(&self) -> Option<NozzleBlobDetectMode>` — [`NozzleBlobDetectMode`](../types/control/index.md#nozzleblobdetectmode)
-
-  The smart nozzle blob detection mode, as last reported (`print.cfg` bits 43-44).
-
-  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
-  code `3`.
-
-- <span id="superprinterclient-air-purification-mode"></span>`fn air_purification_mode(&self) -> Option<AirPurificationMode>` — [`AirPurificationMode`](../types/control/index.md#airpurificationmode)
-
-  The end-of-print air purification mode, as last reported (`print.cfg` bits 36-37).
-
-  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
-  code `3`.
-
-- <span id="superprinterclient-door-open-check"></span>`fn door_open_check(&self) -> Option<DoorOpenCheck>` — [`DoorOpenCheck`](../types/control/index.md#dooropencheck)
-
-  The door-open check mode, as last reported (`print.cfg` bits 20-21).
-
-  `None` before any `cfg`, and always on P1 and A1 (which send none).
-
-- <span id="superprinterclient-idle-heating-protection"></span>`fn idle_heating_protection(&self) -> Option<IdleHeatingProtection>` — [`IdleHeatingProtection`](../types/control/index.md#idleheatingprotection)
-
-  Idle heating protection, as last reported (`print.cfg` bits 32-33).
-
-  `None` before any `cfg`, always on P1 and A1 (which send none), and for the unassigned
-  code `3`.
-
-- <span id="superprinterclient-first-layer-inspection-enabled"></span>`fn first_layer_inspection_enabled(&self) -> Option<bool>`
-
-  Whether first-layer inspection is on, as last reported (`print.cfg` bit 12, else `xcam.first_layer_inspector`).
-
-- <span id="superprinterclient-xcam-detector-state"></span>`fn xcam_detector_state(&self, module: XcamModule) -> XcamDetectorState` — [`XcamModule`](../types/control/index.md#xcammodule), [`XcamDetectorState`](../types/control/index.md#xcamdetectorstate)
-
-  One camera detector's last reported state: the read-side counterpart of [`set_xcam_detector`](#printerclient).
-
-  Routes each module to the field that reports it on this printer's generation, following
-  BambuStudio's `DevPrintOptionsParser::ParseDetectionV1_0`:
-
-  - [`PrintingMonitor`](../types/control/index.md#xcammodule) (AI monitoring) reads `print.cfg` bit
-    15 and bits 13-14 when `print.cfg` has been seen. Otherwise it reads `xcam.printing_monitor`,
-    else `xcam.spaghetti_detector` (neither when `xcam.cfg` is present), with sensitivity from
-    `xcam.halt_print_sensitivity`, else medium when the oldest generation reports
-    `print_halt: true`. bambuddy calls `halt_print_sensitivity` always stale (`bambu_mqtt.py`);
-    BambuStudio reads it anyway, and so does this.
-  - The four AI failure detectors read their `xcam.cfg` triple. AI monitoring is a separate
-    switch from [`SpaghettiDetector`](../types/control/index.md#xcammodule).
-  - [`FirstLayerInspector`](../types/control/index.md#xcammodule) is
-    [`first_layer_inspection_enabled()`](#printerclient).
-  - [`BuildplateMarkerDetector`](../types/control/index.md#xcammodule) reads
-    `xcam.buildplate_marker_detector`; the other three read their `xcam.cfg` bit.
-
-  `xcam` arrives only in full status reports. Says nothing about support; ask
-  [`Capabilities::xcam_module_support`](capabilities/index.md#capabilities) for that.
-
-- <span id="superprinterclient-store-sent-files-enabled"></span>`fn store_sent_files_enabled(&self) -> Option<bool>`
-
-  Whether sent files are kept on external storage, as last reported (`print.cfg` bit 19).
 
 - <span id="superprinterclient-exchange-hotend"></span>`async fn exchange_hotend(&mut self, from: RackPosition, to: RackPosition) -> Result<CommandHandle, Error>` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4500,7 +4815,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Resets the group whose `RefillInfo` `tag` is `group_tag`.
 
   BambuStudio's comment says a reset drops the manually added members only. Find the tag in
-  [`refill_info()`](#printerclient) via
+  `refill_info()` via
   `RefillGroup::tag`.
 
   # Errors
@@ -4636,264 +4951,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `Ok(CommandOutcome::ConnectionLost)`, which is then not delivered again by
   `poll_telemetry()`.
 
-- <span id="superprinterclient-print-status"></span>`fn print_status(&self) -> Option<PrintStatus>` — [`PrintStatus`](../types/control/index.md#printstatus)
+- <span id="superprinterclient-poll-telemetry-until"></span>`async fn poll_telemetry_until(&mut self, timeout: core::time::Duration, done: impl FnMut(Telemetry<'_>) -> bool) -> Result<bool, Error>` — [`Telemetry`](#telemetry), [`Error`](../error/index.md#error)
 
-  Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `gcode_state` has been observed yet.
-
-- <span id="superprinterclient-subtask-name"></span>`fn subtask_name(&self) -> Option<&str>`
-
-  Returns the active job's name (`subtask_name`) as of the last-observed telemetry; `None` before any carried it.
-
-- <span id="superprinterclient-legacy-nozzle"></span>`fn legacy_nozzle(&self) -> (Option<&str>, Option<&str>)`
-
-  Returns the legacy single-nozzle `(nozzle_diameter, nozzle_type)` strings as of the last-observed telemetry.
-
-  Pre-IDEX models report the fitted nozzle this way; newer ones report per-nozzle entries
-  under [`device()`](#printerclient) instead.
-
-- <span id="superprinterclient-sdcard-status"></span>`fn sdcard_status(&self) -> Option<SdcardState>` — [`SdcardState`](../types/telemetry/report/index.md#sdcardstate)
-
-  Returns the SD-card state as of the last-observed telemetry that carried one — see [`PrinterTelemetry::sdcard_status`](../types/telemetry/report/index.md#printertelemetry).
-
-- <span id="superprinterclient-device"></span>`fn device(&self) -> Option<&DeviceTelemetry>` — [`DeviceTelemetry`](../types/telemetry/device/index.md#devicetelemetry)
-
-  Returns the merged `device` telemetry (nozzles, extruders, airduct, chamber controller) as of the last-observed telemetry.
-
-  `None` before any telemetry carried a `device` object, from either wire location.
-
-- <span id="superprinterclient-air-purifier"></span>`fn air_purifier(&self) -> Option<&AirPurifierTelemetry>` — [`AirPurifierTelemetry`](../types/telemetry/device/index.md#airpurifiertelemetry)
-
-  Returns the air purifier (APS) state as of the last-observed `device.aps`.
-
-  `None` until a `device` object carrying `aps` has been seen. Whether the accessory is
-  fitted is [`air_purifier_present()`](#printerclient).
-
-- <span id="superprinterclient-air-purifier-present"></span>`fn air_purifier_present(&self) -> Option<bool>`
-
-  Returns whether an air purifier (APS) is fitted, from the last-observed `print.aux` bit 37.
-
-  `None` until a frame carrying `aux` has been seen — distinct from `Some(false)`, a
-  reported absence. Which printers accept the accessory is not recorded.
-
-- <span id="superprinterclient-filament-switch-installed"></span>`fn filament_switch_installed(&self) -> Option<bool>`
-
-  Returns whether a Filament Track Switch is installed, from the last-observed `print.aux` bit 29.
-
-  `None` until a frame carrying `aux` has been seen, which is distinct from `Some(false)`,
-  a reported absence. Whether a load must name its hotend also depends on the AMS units'
-  inlet bindings; ask [`load_extruder_requirement()`](#printerclient).
-
-- <span id="superprinterclient-nozzle-rack-supported"></span>`fn nozzle_rack_supported(&self) -> Option<bool>`
-
-  Returns whether the printer reports a supported hotend rack, from the last-observed `print.fun` bit 60.
-
-  `None` until a frame carrying `fun` has been seen.
-
-- <span id="superprinterclient-is-door-open"></span>`fn is_door_open(&self) -> Option<bool>`
-
-  Returns whether the door was open as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  Returns `None` on models without a door sensor (`ModelQuirks::door_sensor()` is
-  `DoorSensor::None`, e.g. A1/A2) — distinct from `Some(false)`, which means a
-  sensor-equipped model's telemetry confirms the door is closed. Also `None` before any
-  telemetry carrying the model's door field has been observed.
-
-- <span id="superprinterclient-is-top-cover-open"></span>`fn is_top_cover_open(&self) -> Option<bool>`
-
-  Returns whether the top cover was open as of the last-observed `stat` telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  Reads `stat` bit 24 [REF-NET-DOOR], so `None` unless the model's door sensor is
-  `DoorSensor::Stat` (H2/P2/X2 series), and before any `stat` has been observed. Distinct
-  from `Some(false)`, which means the cover is closed. Left and right door sensors (bits
-  25-26) are not exposed: no model is known to report them.
-
-- <span id="superprinterclient-is-220v-power"></span>`fn is_220v_power(&self) -> Option<bool>`
-
-  Returns the printer's mains region as of the last-observed `home_flag` telemetry.
-  `None` means no telemetry carrying `home_flag` has been observed yet — distinct from
-  `Some(false)`. Feed this straight into
-  [`ModelQuirks::bed_temp_max`](../quirks/index.md#modelquirks) (reachable via
-  [`PrinterClient::quirks()`](#printerclient)) to read a printer's bed
-  ceiling before issuing a command; `set_bed_temperature` uses this same accessor.
-
-- <span id="superprinterclient-active-fault"></span>`fn active_fault(&self) -> Option<DecodedPrintError>` — [`DecodedPrintError`](../diagnostics/hms/index.md#decodedprinterror)
-
-  Returns the decoded active print-error fault as of the last-observed `print_error` telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  `None` covers both "no telemetry carrying `print_error` observed yet" and "the
-  register reads 0 (no fault)" — both warrant the same caller action, so they are not
-  distinguished here.
-
-- <span id="superprinterclient-print-progress"></span>`fn print_progress(&self) -> PrintProgress` — [`PrintProgress`](types/index.md#printprogress)
-
-  Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  Each field independently tracks its own "last observed" value — see [`PrintProgress`](types/index.md#printprogress)'s doc
-  comment.
-
-- <span id="superprinterclient-bed-temperatures"></span>`fn bed_temperatures(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
-
-  Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying them.
-
-  Shares its cross-model decode logic with
-  `TelemetryReport::bed_temperatures()` —
-  use that method instead if you already have a fresh `TelemetryReport` in hand.
-
-- <span id="superprinterclient-ams"></span>`fn ams(&self) -> Option<&AmsStatusReport>` — [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport)
-
-  Returns the cached AMS/tray status report as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `print.ams` has been observed yet.
-
-  This is the **raw** merged cache — every field independently keeps its most recently
-  observed value ([`AmsStatusReport::merge_from`](../types/telemetry/ams/index.md#amsstatusreport)-level
-  detail), but stale per-tray material fields (`tray_type`, `tray_color`, `remain`, etc.)
-  are **not** proactively cleared when a slot empties — confirmed against BambuStudio's
-  own `DevFilaSystem.cpp`, whose structural equivalent (`DevAmsTray::reset()`) is dead
-  code with zero call sites in its own current codebase; the shipped BambuStudio/
-  OrcaSlicer UI instead gates every read of a tray's material fields on
-  `is_exists`/`is_tray_info_ready()`-equivalent checks (`AmsTray::is_loaded()` here) and
-  never scrubs the raw cache. This crate mirrors that design rather than
-  [`clean_stale_tray_data`](../ams/parser/index.md#clean-stale-tray-data)'s proactive-clearing
-  approach: wiring proactive clearing into this cache would make it *less* faithful to
-  on-wire state than BambuStudio's own model. Two opt-in ways to get sanitized output
-  without losing that raw fidelity:
-  - Check `AmsTray::is_loaded()` (or
-    `evaluate_spool_presence`) before trusting a
-    tray's material fields — the same check-before-trust contract BambuStudio itself
-    relies on.
-  - Call [`sanitized_ams()`](#printerclient) for a cloned, scrubbed copy — mirrors
-    [`hms()`](#printerclient)/[`active_hms_alerts()`](#printerclient)'s raw-cache +
-    opt-in-decoded accessor split.
-
-- <span id="superprinterclient-printing-tray-global-id"></span>`fn printing_tray_global_id(&self) -> Option<u8>`
-
-  Returns the global tray ID of the spool currently feeding the active extruder, as of
-  the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  Prefers `device.extruder.info[active].snow`, BambuStudio's own preferred resolution
-  method (`ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`) — no
-  `ams_extruder_map` inversion needed, since `snow` self-identifies both the AMS unit and
-  slot directly. `None` when `device.extruder` telemetry hasn't been observed yet (common
-  on single-nozzle models, which may not populate this sub-object at all) or the active
-  extruder's `snow` is the unmapped sentinel.
-
-- <span id="superprinterclient-sanitized-ams"></span>`fn sanitized_ams(&self) -> Option<AmsStatusReport>` — [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport)
-
-  Returns a cloned copy of the cached AMS status report with every tray's stale material
-  fields cleared via [`clean_stale_tray_data`](../ams/parser/index.md#clean-stale-tray-data)
-  (mirrors [`active_hms_alerts()`](#printerclient)'s raw-cache-decode-on-access
-  shape). `None` under the same condition as [`ams()`](#printerclient) — no telemetry carrying
-  `print.ams` observed yet. Does not mutate the underlying cache — [`ams()`](#printerclient)
-  keeps returning the raw values; see its doc comment for why the raw cache is never
-  proactively scrubbed.
-
-- <span id="superprinterclient-vt-tray"></span>`fn vt_tray(&self) -> Option<&VirtualTray>` — [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray)
-
-  Returns the cached virtual/external spool holder state (single-nozzle models) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `print.vt_tray` has been observed yet — including on IDEX
-  models, which send [`vir_slot()`](#printerclient) instead.
-
-- <span id="superprinterclient-vir-slot"></span>`fn vir_slot(&self) -> Option<&[VirtualTray]>` — [`VirtualTray`](../types/telemetry/ams/index.md#virtualtray)
-
-  Returns the cached IDEX external spool holder array as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `print.vir_slot` has been observed yet — including on
-  single-nozzle models, which send [`vt_tray()`](#printerclient) instead.
-
-- <span id="superprinterclient-nozzle-temperatures"></span>`fn nozzle_temperatures(&self) -> Vec<NozzleTemps>` — [`NozzleTemps`](#nozzletemps)
-
-  Returns the nozzle temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)), one entry per nozzle; empty before any telemetry carrying them.
-
-  Single-nozzle models return one entry (`id` 0); IDEX models return one entry per physical
-  nozzle. Same decode as
-  `TelemetryReport::nozzle_temperatures()`,
-  including the undocumented IDEX flat-field routing quirk.
-
-- <span id="superprinterclient-chamber-temperature"></span>`fn chamber_temperature(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
-
-  Returns the chamber's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  `None` on models without a chamber temperature sensor
-  (`ModelQuirks::has_chamber_temperature_sensor()` is `false`, e.g. A1/A1 Mini/A2L/P1P/
-  P1S), and before any telemetry carrying `chamber_temper` has been observed.
-
-- <span id="superprinterclient-hms"></span>`fn hms(&self) -> Option<&[HmsEntry]>` — [`HmsEntry`](../types/telemetry/diagnostics/index.md#hmsentry)
-
-  Returns the cached active hardware-alert (HMS) entries as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `print.hms` has been observed yet.
-
-- <span id="superprinterclient-ipcam"></span>`fn ipcam(&self) -> Option<&IpcamTelemetry>` — [`IpcamTelemetry`](../types/telemetry/diagnostics/index.md#ipcamtelemetry)
-
-  Returns the cached camera/recording state as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` means no telemetry carrying `print.ipcam` has been observed yet.
-
-- <span id="superprinterclient-refill-info"></span>`fn refill_info(&self) -> Option<&RefillInfo>` — [`RefillInfo`](../types/telemetry/refill/index.md#refillinfo)
-
-  Returns the cached AMS refill groups as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  `None` means no telemetry carrying `print.RefillInfo` has been observed yet: printers
-  without `fun2` bit 25 never send it, so it is not evidence of there being no groups. See
-  [`Capabilities::refill_info_support`](capabilities/index.md#capabilities). Single-source
-  (BambuStudio); the only capture is an empty array from an H3C and a P3C.
-
-- <span id="superprinterclient-xcam"></span>`fn xcam(&self) -> Option<&XcamTelemetry>` — [`XcamTelemetry`](../types/telemetry/xcam/index.md#xcamtelemetry)
-
-  Returns the cached AI-detection and print-option settings as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-  `None` means no telemetry carrying `print.xcam` has been observed yet. Because `xcam`
-  appears to be pushall-only, that can persist for a long stretch of incremental frames — it
-  is not evidence the model lacks these settings. Use
-  [`XcamTelemetry::supports_ai_monitoring`](../types/telemetry/xcam/index.md#xcamtelemetry) for that question instead.
-
-- <span id="superprinterclient-active-hms-alerts"></span>`fn active_hms_alerts(&self) -> Vec<DecodedHmsAlert>` — [`DecodedHmsAlert`](../diagnostics/hms/index.md#decodedhmsalert)
-
-  Returns every cached HMS entry decoded and filtered to genuine faults (mirrors `active_fault()`'s raw-cache-decode-on-access shape).
-  Empty when nothing is cached or nothing currently decodes as a genuine fault — there's no caller
-  action that would differ between those two cases.
-
-- <span id="superprinterclient-fan-speed"></span>`fn fan_speed(&self, fan: FanTarget) -> Option<u8>` — [`FanTarget`](../types/control/index.md#fantarget)
-
-  Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying it.
-
-  [`FanTarget::Auxiliary2`](../types/control/index.md#fantarget) (X2D/P2S, port 10; right on the X2D, left on the P2S)
-  reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
-  [REF-CLIM-FANS] — which this handles.
-
-- <span id="superprinterclient-heatbreak-fan-speed"></span>`fn heatbreak_fan_speed(&self) -> Option<u8>`
-
-  Returns the toolhead heatbreak fan speed as a percentage (0-100).
-
-  Not independently controllable (no corresponding `FanTarget` variant/M106 port) — read-only
-  telemetry.
-
-- <span id="superprinterclient-print-speed"></span>`fn print_speed(&self) -> Option<PrintSpeed>` — [`PrintSpeed`](../types/control/index.md#printspeed)
-
-  Returns the printer's current print-speed level as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-  `None` before any telemetry carrying `spd_lvl` has been observed, or if the observed value is
-  out of the known 1-4 range.
-
-- <span id="superprinterclient-print-speed-magnitude"></span>`fn print_speed_magnitude(&self) -> Option<u16>`
-
-  Returns the printer's current print-speed magnitude (percentage of nominal feedrate) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-- <span id="superprinterclient-wifi-signal"></span>`fn wifi_signal(&self) -> Option<&str>`
-
-  Returns the raw wireless signal strength string (e.g. `"-52dBm"`) as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)).
-
-- <span id="superprinterclient-is-ethernet-active-via-wifi-signal"></span>`fn is_ethernet_active_via_wifi_signal(&self) -> bool`
-
-  Returns whether the printer is on wired Ethernet, per the cached `wifi_signal` sentinel (mirrors `PrinterTelemetry::is_ethernet_active_via_wifi_signal()` but works between polls off the cached value, the same way [`is_all_axes_homed()`](#printerclient) works off cached `home_flag`).
-
-- <span id="superprinterclient-is-ethernet-active"></span>`fn is_ethernet_active(&self) -> bool`
-
-  Returns whether the printer is on wired Ethernet, per the cached `print.net.conf` bit 0
-  (mirrors `PrinterTelemetry::is_ethernet_active()`, the documented-preferred,
-  confirmed-authoritative source) but works between polls off the cached
-  value. `false` before any telemetry carrying `print.net.conf` has been observed; prefer
-  `is_ethernet_active_via_wifi_signal()` as a fallback for firmware that doesn't send it.
-
-- <span id="superprinterclient-poll-telemetry-until"></span>`async fn poll_telemetry_until(&mut self, timeout: core::time::Duration, done: impl FnMut(&Self) -> bool) -> Result<bool, Error>` — [`Error`](../error/index.md#error)
-
-  Polls telemetry until `done` holds for this client's cache, or `timeout` passes; returns whether `done` was reached.
+  Polls telemetry until `done` holds for this client's cache (read through a [`Telemetry`](#telemetry) handle), or `timeout` passes; returns whether `done` was reached.
 
   `done` is checked before each poll, so an already-satisfied condition returns at once
   without touching the wire. Events read along the way update the cache as
@@ -5104,39 +5164,20 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   the single entry point for every model-level limit (`nozzle_temp_max()`, axis travel
   bounds, fan/AMS predicates, etc.). `bed_temp_max()` additionally needs the printer's
   mains region, which lives on the client, not the model — see
-  [`is_220v_power()`](#printerclient).
+  [`is_220v_power()`](telemetry/index.md#telemetry).
 
   This is the model's static row: it knows the model and nothing about what this printer
   has reported. Quirks whose answer depends on the machine's own report take a
   [`QuirkContext`](../quirks/index.md) and cannot be called from here without one
-  — use [`capabilities()`](#printerclient) for those, which supplies it from the cache.
+  — use [`Telemetry::capabilities()`](telemetry/index.md#telemetry) for those, which supplies it from the cache.
 
-- <span id="printerclient-quirk-context"></span>`fn quirk_context(&self) -> crate::quirks::QuirkContext<'_>` — [`QuirkContext`](../quirks/context/index.md#quirkcontext)
+- <span id="printerclient-telemetry"></span>`fn telemetry(&self) -> Telemetry<'_>` — [`Telemetry`](#telemetry)
 
-  Builds a [`QuirkContext`](../quirks/index.md) from this client's cached state.
+  Returns a read-only [`Telemetry`](#telemetry) handle over this client's telemetry cache.
 
-  A snapshot of whatever has been observed so far: `fun` and `fun2` from the last telemetry
-  carrying them, `home_flag` (see `settings_home_flag_this_connection`) and firmware (from
-  [`get_version()`](#printerclient)) only as observed on the current connection. Fields
-  never observed stay `None`, which quirks read as "the printer didn't say" rather than as
-  a denial.
-
-  Prefer [`capabilities()`](#printerclient) unless you need to hand the context to a
-  quirk directly — for instance to ask what a *different* model would answer given this
-  printer's report.
-
-- <span id="printerclient-capabilities"></span>`fn capabilities(&self) -> Capabilities<'_>` — [`Capabilities`](capabilities/index.md#capabilities)
-
-  Capability answers for this printer, with its cached telemetry already supplied.
-
-  The entry point for "can this printer do X" — `client.capabilities().foo()` needs no
-  arguments and resolves against what the machine has actually reported, where
-  `client.quirks().foo(..)` would make you assemble the context yourself. See
-  [`Capabilities`](capabilities/index.md#capabilities) for which questions are answered here and which stay on
-  [`quirks()`](#printerclient).
-
-  Cheap to build and a snapshot of the cache, so call it per question rather than holding
-  one across a [`poll_telemetry()`](#printerclient).
+  Cheap to build and a snapshot: call it per question rather than holding one across a
+  [`poll_telemetry()`](#printerclient). The borrow checker enforces that, since
+  polling needs `&mut self`.
 
 - <span id="printerclient-mqtt"></span>`async fn mqtt(&mut self) -> Result<&mut MqttClient<<MqttTls as >::Stream>, Error>` — [`MqttClient`](../mqtt/client/index.md#mqttclient), [`TlsConnector`](../io/index.md#tlsconnector), [`Error`](../error/index.md#error)
 
@@ -6699,7 +6740,7 @@ with its provenance.
   ([`FileTunnel::media_ability`](../file_tunnel/index.md)) holds
   `emmc`. BambuStudio builds its send dialog's targets from that list and shows every
   other label as "External".
-- External storage's state is [`PrinterClient::sdcard_status`](#printerclient). An H2S has reported
+- External storage's state is `crate::client::Telemetry::sdcard_status`. An H2S has reported
   `sdcard: true` for its eMMC, so on a printer whose list holds `emmc` the flag may not be
   about a removable medium.
 

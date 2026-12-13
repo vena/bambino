@@ -104,7 +104,7 @@ and model-dependent, so round-tripping a report must not silently drop what it c
   
   AI monitoring is its own switch, not `cfg`'s spaghetti detector, and newer firmware
   reports it in the top-level `print.cfg` (bit 15) instead. Read it through
-  [`PrinterClient::xcam_detector_state`](../../../client/index.md#printerclient),
+  `Telemetry::xcam_detector_state`,
   which sees both containers.
 
 - **`spaghetti_detector`**: `Option<bool>`
@@ -121,7 +121,7 @@ and model-dependent, so round-tripping a report must not silently drop what it c
   
   bambuddy reports it as reliably stale (`bambu_mqtt.py`, "it's always stale"). No `cfg`
   detector stands in for it; the top-level `print.cfg` bits 13-14 do, and
-  [`PrinterClient::xcam_detector_state`](../../../client/index.md#printerclient)
+  `Telemetry::xcam_detector_state`
   prefers them.
 
 - **`first_layer_inspector`**: `Option<bool>`

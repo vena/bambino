@@ -33,7 +33,7 @@ the client. `crate::client` re-exports every one of them.
 | Item | Kind | Description |
 |------|------|-------------|
 | [`CalibrationOption`](#calibrationoption) | struct | Bitmask flags for selecting hardware calibration routines [REF-MQTT-LIFECYCLE]. |
-| [`XcamDetectorState`](#xcamdetectorstate) | struct | One camera detector's last reported state, as [`PrinterClient::xcam_detector_state`](../../client/index.md#printerclient) answers it. |
+| [`XcamDetectorState`](#xcamdetectorstate) | struct | One camera detector's last reported state, as `Telemetry::xcam_detector_state` answers it. |
 | [`AirPurificationMode`](#airpurificationmode) | enum | Where the chamber air is purified at the end of a print, `print_option`'s `air_purification` and `print.cfg` bits 36-37 [REF-MQTT-TELEMETRY]. |
 | [`BuzzerMode`](#buzzermode) | enum | Buzzer alarm/attention chime mode [REF-MQTT-LIFECYCLE]; supported on models with a physical fire alarm buzzer (H2 series). |
 | [`DoorOpenCheck`](#dooropencheck) | enum | What the printer does when its door opens mid-print, `set_door_stat`'s `config` and `print.cfg` bits 20-21 [REF-MQTT-TELEMETRY]. |
@@ -138,7 +138,7 @@ struct XcamDetectorState {
 }
 ```
 
-One camera detector's last reported state, as [`PrinterClient::xcam_detector_state`](../../client/index.md#printerclient) answers it.
+One camera detector's last reported state, as `Telemetry::xcam_detector_state` answers it.
 
 Either field is `None` when no report has carried it yet, when the module's source never
 carries it on this printer's generation, or (for `sensitivity`) when the module takes none
