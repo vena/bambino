@@ -2137,3 +2137,35 @@ async fn test_telemetry_handle_references_outlive_the_temporary() {
 
     broker_task.await.expect("Broker task panicked");
 }
+
+/// A silent link must not hold `poll_telemetry_until` past its timeout: the read is raced
+/// against the time left, not checked only between messages (#796).
+#[tokio::test]
+async fn test_poll_telemetry_until_ends_at_its_timeout_on_a_silent_link() {
+    let (client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+    // Kept alive so the link stays open and silent rather than closing.
+    let _server = broker_task.await.expect("broker task panicked");
+    let mut client = client.with_timer(bambino::io::tokio::TokioTimer::new());
+
+    let started = std::time::Instant::now();
+    let reached = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.poll_telemetry_until(std::time::Duration::from_millis(200), |t| {
+            t.print_status().is_some()
+        }),
+    )
+    .await
+    .expect("the wait overran its timeout by more than 10s")
+    .expect("poll_telemetry_until failed");
+
+    assert!(
+        !reached,
+        "nothing was reported, so the condition can't hold"
+    );
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed >= std::time::Duration::from_millis(200)
+            && elapsed < std::time::Duration::from_secs(2),
+        "the wait should end at its 200ms timeout, took {elapsed:?}"
+    );
+}

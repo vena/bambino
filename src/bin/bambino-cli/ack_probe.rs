@@ -701,12 +701,9 @@ async fn run_one(
 /// cache empty and the gate refuses a perfectly idle machine. `monitor` and `probe` both open
 /// the same way.
 async fn refuse_if_busy(client: &mut Printer) -> Result<(), CliError> {
-    // The outer bound makes the wait wall-clock: refresh_state checks its own timeout only
-    // between messages.
-    let timeout = Duration::from_secs(RESPONSE_TIMEOUT_SECS);
-    if let Ok(refreshed) = tokio::time::timeout(timeout, client.refresh_state(timeout)).await {
-        refreshed?;
-    }
+    client
+        .refresh_state(Duration::from_secs(RESPONSE_TIMEOUT_SECS))
+        .await?;
 
     match client.telemetry().print_status() {
         Some(status) if status.is_busy() => Err(CliError::Other(format!(

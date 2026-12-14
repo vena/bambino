@@ -134,8 +134,9 @@ pub type Printer = PrinterClient<
 /// Feeds every telemetry event to `on_event` until it returns `Break`, `window` elapses, or a poll fails; returns whether `on_event` broke.
 ///
 /// Goes through `poll_telemetry()`, so the cache warms as events arrive and `on_event` sees it
-/// already updated. `window` is a hard wall-clock bound, unlike
-/// `PrinterClient::poll_telemetry_until`, whose timeout is checked between messages.
+/// already updated. `window` is a hard wall-clock bound. Unlike
+/// `PrinterClient::poll_telemetry_until`, which drops the events it reads, this hands each one
+/// to `on_event`, which the probes need to record them.
 pub(crate) async fn poll_events_for(
     client: &mut Printer,
     window: Duration,

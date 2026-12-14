@@ -10,7 +10,7 @@ use crate::diagnostics::{
     DecodedHmsAlert, DecodedPrintError, decode_hms_alert, decode_print_error,
 };
 use crate::error::Error;
-use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
+use crate::io::{AsyncIo, Raced, RawStreamFactory, TimerProvider, TlsConnector, race};
 use crate::mqtt::MqttMessage;
 use crate::quirks::DoorSensor;
 use crate::quirks::context::light_bit;
@@ -311,23 +311,55 @@ where
     /// [`poll_telemetry()`](Self::poll_telemetry) always does, and are otherwise dropped — use
     /// `poll_telemetry()` directly to see them.
     ///
-    /// `timeout` is measured on this client's timer and checked between messages, so on a link
-    /// that goes silent the wait can overrun it by up to one read deadline (30s). Without a real
-    /// clock ([`with_timer()`](Self::with_timer)) the elapsed time can't be measured and the
-    /// wait ends after the same 200-message backstop `get_version()` uses.
+    /// `timeout` is measured on this client's timer, and each read is raced against the time
+    /// left, so the wait ends at `timeout` even on a link that has gone silent. A read cut off
+    /// mid-frame resumes on the next poll, as for any cancelled
+    /// [`poll_telemetry()`](Self::poll_telemetry). Without a real clock
+    /// ([`with_timer()`](Self::with_timer)) the elapsed time can't be measured and the wait ends
+    /// after the same 200-message backstop `get_version()` uses.
+    ///
+    /// # Errors
+    ///
+    /// Transport errors from reading the wire, and [`Error::TimerFailure`] if the timer can't
+    /// schedule the deadline.
     pub async fn poll_telemetry_until(
         &mut self,
         timeout: core::time::Duration,
         mut done: impl FnMut(Telemetry<'_>) -> bool,
     ) -> Result<bool, Error> {
-        let mut wait = super::WaitBudget::start(&self.timer, Some(timeout));
+        if !self.timer.has_real_clock() {
+            // `DummyTimer::sleep` returns at once, so a race against it would end every wait
+            // at once; count messages instead.
+            let mut wait = super::WaitBudget::start(&self.timer, Some(timeout));
+            loop {
+                if done(self.telemetry()) {
+                    return Ok(true);
+                }
+                self.poll_telemetry().await?;
+                if let Err(Error::Timeout) = wait.after_message(&self.timer) {
+                    return Ok(done(self.telemetry()));
+                }
+            }
+        }
+        let start = self.timer.now_millis();
+        let limit = super::duration_millis(timeout);
         loop {
             if done(self.telemetry()) {
                 return Ok(true);
             }
-            self.poll_telemetry().await?;
-            if let Err(Error::Timeout) = wait.after_message(&self.timer) {
-                return Ok(done(self.telemetry()));
+            let elapsed = self.timer.now_millis().wrapping_sub(start);
+            let Some(remaining) = limit.checked_sub(elapsed).filter(|&ms| ms > 0) else {
+                return Ok(false);
+            };
+            let mut view = self.mqtt_view();
+            let timer = view.timer;
+            let deadline = timer.sleep(core::time::Duration::from_millis(remaining));
+            match race(view.poll_telemetry(), deadline).await {
+                Raced::Left(event) => {
+                    event?;
+                }
+                Raced::Right(Ok(())) => return Ok(done(self.telemetry())),
+                Raced::Right(Err(e)) => return Err(Error::TimerFailure(e)),
             }
         }
     }
