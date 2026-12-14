@@ -4960,10 +4960,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`poll_telemetry()`](#printerclient) always does, and are otherwise dropped — use
   `poll_telemetry()` directly to see them.
 
-  `timeout` is measured on this client's timer and checked between messages, so on a link
-  that goes silent the wait can overrun it by up to one read deadline (30s). Without a real
-  clock ([`with_timer()`](#printerclient)) the elapsed time can't be measured and the
-  wait ends after the same 200-message backstop `get_version()` uses.
+  `timeout` is measured on this client's timer, and each read is raced against the time
+  left, so the wait ends at `timeout` even on a link that has gone silent. A read cut off
+  mid-frame resumes on the next poll, as for any cancelled
+  [`poll_telemetry()`](#printerclient). Without a real clock
+  ([`with_timer()`](#printerclient)) the elapsed time can't be measured and the wait ends
+  after the same 200-message backstop `get_version()` uses.
+
+  # Errors
+
+  Transport errors from reading the wire, and [`Error::TimerFailure`](../error/index.md#error) if the timer can't
+  schedule the deadline.
 
 - <span id="superprinterclient-refresh-state"></span>`async fn refresh_state(&mut self, timeout: core::time::Duration) -> Result<bool, Error>` — [`Error`](../error/index.md#error)
 
