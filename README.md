@@ -107,6 +107,29 @@ It dials only the channels you configured, and skips the camera on RTSPS models.
 
 It costs about 4x the stack of connecting individually (~20 KB against ~5 KB), because all three handshakes are live at once. Check that against your task stack on Embassy.
 
+**Working on more than one channel at once.** Every `PrinterClient` method takes `&mut self`, so one channel's work waits for another's. `printer.channels()` splits the client into one view per channel, `mqtt`, `file_tunnel` and `ftps`, which borrow different parts of it, so you can drive them together on one task with `join` or `select!`. Making the views opens nothing: each connects when you first call one of its methods. Once they are dropped, `printer` is usable again, with every session they opened.
+
+```rust
+use bambino::client::Channels;
+
+let Channels { mut mqtt, mut ftps, .. } = printer.channels();
+let download = async { ftps.ftps().await?.download_file_each("/model.3mf", |chunk| sink.write(chunk)).await };
+let watch = async {
+    loop {
+        select! {
+            event = mqtt.poll_telemetry() => handle(event?),
+            _ = stop_button.wait() => {
+                let handle = mqtt.stop_print().await?;  // await the send in full
+                return with_timeout(ANSWER_WAIT, mqtt.await_ack(&handle)).await;  // time out the answer instead
+            }
+        }
+    }
+};
+join(download, watch).await;
+```
+
+Polling `mqtt` beside a transfer also keeps the MQTT session alive. Send a stop through the same `mqtt` view you read from, not a second client: its answer then arrives as `TelemetryEvent::Command` in the telemetry you are already reading. The cache stays readable through `mqtt.telemetry()`. `mqtt` carries only connecting, reading and print control; other commands stay on `PrinterClient`.
+
 If you already have a connected `MqttClient` (tests, Embassy), wrap it directly:
 
 ```rust
