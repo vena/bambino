@@ -945,9 +945,10 @@ then, because the view never reads the telemetry cache. A printer that reports `
 clear while the view is alive is still dialed by it; before the first report the client
 dials anyway, as [`file_tunnel`](../file_tunnel/index.md) documents.
 
-Each operation connects first if needed and closes the session after an error that may have
-left it unusable, as `PrinterClient`'s tunnel methods do: a refusal the printer sent in full
-([`Error::TunnelReply`](../error/index.md#error)) and [`Error::Cancelled`](../error/index.md#error) keep it.
+[`file_tunnel()`](file_tunnel/index.md#filetunnelview) hands out the [`FileTunnel`](../file_tunnel/client/index.md#filetunnel) operations, as
+[`file_tunnel`](../file_tunnel/index.md) does, rather than the view repeating each one: the session
+poisons itself after a failure that may have left it unusable, and the next `file_tunnel()`
+redials it.
 
 #### Implementations
 
@@ -963,21 +964,12 @@ left it unusable, as `PrinterClient`'s tunnel methods do: a refusal the printer 
 
   Same as [`PrinterClient::disconnect_file_tunnel`](#printerclient).
 
-- <span id="filetunnelview-media-ability"></span>`async fn media_ability(&mut self) -> Result<Vec<String>, Error>` — [`Error`](../error/index.md#error)
+- <span id="filetunnelview-file-tunnel"></span>`async fn file_tunnel(&mut self) -> Result<FileTunnel<'_, <CameraTls as >::Stream, Timer>, Error>` — [`FileTunnel`](../file_tunnel/client/index.md#filetunnel), [`TlsConnector`](../io/index.md#tlsconnector), [`Error`](../error/index.md#error)
 
-  Reads the printer's storage list; see [`FileTunnelClient::media_ability`](../file_tunnel/client/index.md#filetunnelclient).
+  Same as [`file_tunnel`](../file_tunnel/index.md): the file tunnel's operations, connecting first if needed.
 
-- <span id="filetunnelview-list-files"></span>`async fn list_files(&mut self, kind: FileKind, storage: Option<&str>) -> Result<Vec<TunnelFile>, Error>` — [`FileKind`](../file_tunnel/index.md#filekind), [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
-
-  Lists one kind of file in one storage; see [`FileTunnelClient::list_files`](../file_tunnel/client/index.md#filetunnelclient).
-
-- <span id="filetunnelview-download"></span>`async fn download(&mut self, file: &TunnelFile, sink: impl FnMut(&[u8]) -> Result<(), Error>) -> Result<u64, Error>` — [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
-
-  Downloads a listed file, passing each read to `sink`; see [`FileTunnelClient::download`](../file_tunnel/client/index.md#filetunnelclient).
-
-- <span id="filetunnelview-delete-file"></span>`async fn delete_file(&mut self, file: &TunnelFile) -> Result<(), Error>` — [`TunnelFile`](../file_tunnel/index.md#tunnelfile), [`Error`](../error/index.md#error)
-
-  Deletes a listed file; see [`FileTunnelClient::delete_file`](../file_tunnel/client/index.md#filetunnelclient).
+  The handle borrows this view for one use. A session that a failure poisoned is
+  disconnected and redialed here rather than handed back.
 
 #### Trait Implementations
 
@@ -1286,7 +1278,8 @@ Neither field names the medium: bambino can't tell a card from a USB stick (see
   Combines external storage's state with the file tunnel's storage list, as [`PrinterClient::upload_storages`](#printerclient) does.
 
   For a consumer that read the list itself, through
-  [`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview) beside other work,
+  [`FileTunnelView::file_tunnel`](file_tunnel/index.md#filetunnelview) and
+  [`FileTunnel::media_ability`](../file_tunnel/index.md) beside other work,
   and the external state from `crate::client::Telemetry::sdcard_status`. Internal storage is present
   when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
   tunnel.
@@ -2736,9 +2729,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   ```rust,ignore
   let Channels { mut mqtt, mut file_tunnel, .. } = printer.channels();
-  let (connected, storages) = join(mqtt.connect(), file_tunnel.media_ability()).await;
+  let storages = async { file_tunnel.file_tunnel().await?.media_ability().await };
+  let (connected, storages) = join(mqtt.connect(), storages).await;
 
-  let download = file_tunnel.download(&file, |chunk| sink.write(chunk));
+  let download = async {
+      file_tunnel.file_tunnel().await?.download(&file, |chunk| sink.write(chunk)).await
+  };
   let watch = async {
       loop {
           select! {
@@ -3274,8 +3270,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   tunnel it is checked against the reply's `total` and the final frame's MD5. Either way,
   treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
   ends the FTPS session** (see [`Ftps::download_file_each`](../ftps/client/index.md#ftps)); the next FTPS call
-  reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
-  is closed with the error, unless the error is [`Error::Cancelled`](../error/index.md#error), which keeps it.
+  reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL`, which keeps the
+  session; it is closed only if the cancel can't be sent.
 
   **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
   keep-alive when one is due and reads the frames already waiting into the buffer
@@ -3313,7 +3309,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   A brief visit that connects and wants both halves can overlap the two handshakes: with
   the views from [`channels()`](#printerclient), read the storage list
-  ([`FileTunnelView::media_ability`](file_tunnel/index.md#filetunnelview)) while the MQTT
+  ([`FileTunnelView::file_tunnel`](file_tunnel/index.md#filetunnelview), then
+  [`media_ability`](../file_tunnel/index.md)) while the MQTT
   view waits for the first report. Once the views are dropped, combine the list with
   `sdcard_status()` through [`UploadStorages::from_storage_list`](files/index.md#uploadstorages)
   rather than calling this, which would ask the printer for the list again.
@@ -3509,7 +3506,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   downloaded from the start into the same parser an FTPS read uses, and the rest is
   cancelled (`TASK_CANCEL`, which leaves the session working) once they are settled, on
   the rules above. The MQTT session is serviced between fragments. The file must carry the
-  `path` its listing gave. The session is settled as for other tunnel calls. **The tunnel
+  `path` its listing gave. An error leaves the session open unless it poisoned it, as for
+  other tunnel calls; the next tunnel call redials a poisoned one. **The tunnel
   routes are unverified on hardware (#637).**
 
   # Errors
