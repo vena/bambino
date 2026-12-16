@@ -2169,3 +2169,41 @@ async fn test_poll_telemetry_until_ends_at_its_timeout_on_a_silent_link() {
         "the wait should end at its 200ms timeout, took {elapsed:?}"
     );
 }
+
+/// The deadline races only the read, never the connect: a cold client whose handshake takes
+/// longer than the timeout still ends up connected, instead of dropping a half-open session.
+#[tokio::test]
+async fn test_poll_telemetry_until_finishes_a_connect_longer_than_its_timeout() {
+    let (stream, broker_task) = spawn_broker(|mut server| async move {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        handle_mqtt_handshake(&mut server).await;
+        let pushall = read_publish_payload(&mut server).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        // Kept alive so the link stays open and silent rather than closing.
+        server
+    });
+    let (factory, _) = MockDataStreamFactory::with_stream(stream);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S))
+            .with_timer(bambino::io::tokio::TokioTimer::new());
+
+    let reached = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.poll_telemetry_until(std::time::Duration::from_millis(50), |t| {
+            t.print_status().is_some()
+        }),
+    )
+    .await
+    .expect("the wait hung")
+    .expect("poll_telemetry_until failed");
+
+    assert!(
+        !reached,
+        "nothing was reported, so the condition can't hold"
+    );
+    assert!(
+        client.is_mqtt_connected(),
+        "the connect must run to completion, not be cut off at the 50ms timeout"
+    );
+    let _server = broker_task.await.expect("broker task panicked");
+}

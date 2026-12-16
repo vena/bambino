@@ -314,14 +314,17 @@ where
     /// `timeout` is measured on this client's timer, and each read is raced against the time
     /// left, so the wait ends at `timeout` even on a link that has gone silent. A read cut off
     /// mid-frame resumes on the next poll, as for any cancelled
-    /// [`poll_telemetry()`](Self::poll_telemetry). Without a real clock
-    /// ([`with_timer()`](Self::with_timer)) the elapsed time can't be measured and the wait ends
-    /// after the same 200-message backstop `get_version()` uses.
+    /// [`poll_telemetry()`](Self::poll_telemetry). A connect this needs (a client not yet
+    /// connected, or a poisoned session) is not raced: it runs to completion under the connect
+    /// timeout ([`with_connect_timeout()`](Self::with_connect_timeout)), so a short `timeout`
+    /// still leaves the client connected, and the wait can end up to that long after `timeout`.
+    /// Without a real clock ([`with_timer()`](Self::with_timer)) the elapsed time can't be
+    /// measured and the wait ends after the same 200-message backstop `get_version()` uses.
     ///
     /// # Errors
     ///
-    /// Transport errors from reading the wire, and [`Error::TimerFailure`] if the timer can't
-    /// schedule the deadline.
+    /// Connect and transport errors, and [`Error::TimerFailure`] if the timer can't schedule
+    /// the deadline.
     pub async fn poll_telemetry_until(
         &mut self,
         timeout: core::time::Duration,
@@ -343,18 +346,30 @@ where
         }
         let start = self.timer.now_millis();
         let limit = super::duration_millis(timeout);
+        let time_left = |timer: &Timer| {
+            limit
+                .checked_sub(timer.now_millis().wrapping_sub(start))
+                .filter(|&ms| ms > 0)
+        };
         loop {
             if done(self.telemetry()) {
                 return Ok(true);
             }
-            let elapsed = self.timer.now_millis().wrapping_sub(start);
-            let Some(remaining) = limit.checked_sub(elapsed).filter(|&ms| ms > 0) else {
+            if time_left(&self.timer).is_none() {
                 return Ok(false);
-            };
+            }
             let mut view = self.mqtt_view();
+            // Buffered events and the connect run outside the race; only the read is raced.
+            if view.event_before_read().await?.is_some() {
+                continue;
+            }
+            // Measured again: the connect may have used up the time.
+            let Some(remaining) = time_left(view.timer) else {
+                return Ok(done(self.telemetry()));
+            };
             let timer = view.timer;
             let deadline = timer.sleep(core::time::Duration::from_millis(remaining));
-            match race(view.poll_telemetry(), deadline).await {
+            match race(view.read_event(), deadline).await {
                 Raced::Left(event) => {
                     event?;
                 }
@@ -756,26 +771,42 @@ where
 {
     /// Same as [`PrinterClient::poll_telemetry`](super::PrinterClient::poll_telemetry).
     pub async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error> {
+        if let Some(event) = self.event_before_read().await? {
+            return Ok(event);
+        }
+        self.read_event().await
+    }
+
+    /// Runs everything `poll_telemetry` does before reading the wire: returns an event that needs no read, or connects.
+    ///
+    /// `None` means the session is connected and the next event has to come off the wire
+    /// ([`read_event`](Self::read_event)). Split out so `poll_telemetry_until` can race only
+    /// the read against its deadline: the connect is bounded by the connect timeout, and
+    /// cancelling it part-way would drop a half-open TLS session and leave the client
+    /// unconnected.
+    pub(crate) async fn event_before_read(&mut self) -> Result<Option<TelemetryEvent>, Error> {
         // Messages a command-response wait already read come first: one may be the echo of a
         // command whose deadline has since passed, and expiring that command before its buffered
         // echo is seen would report a command the printer answered in time as TimedOut (#350).
         if let Some(msg) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
-            return Ok(self.classify_message(msg));
+            return Ok(Some(self.classify_message(msg)));
         }
         if let Some(event) = self.next_unanswered_outcome() {
-            return Ok(event);
+            return Ok(Some(event));
         }
         self.ensure_mqtt().await?;
         // A lazy reconnect inside `ensure_mqtt()` just resolved every pending command.
-        if let Some(event) = self.next_unanswered_outcome() {
-            return Ok(event);
-        }
-        let msg = self
-            .client
-            .as_mut()
-            .unwrap()
-            .poll_telemetry(self.timer)
-            .await?;
+        Ok(self.next_unanswered_outcome())
+    }
+
+    /// Reads the next event off the wire; call only after [`event_before_read`](Self::event_before_read) returned `None`.
+    ///
+    /// Safe to cancel: a frame cut off part-way resumes on the next read (`FrameReadState`).
+    pub(crate) async fn read_event(&mut self) -> Result<TelemetryEvent, Error> {
+        let Some(mqtt) = self.client.as_mut() else {
+            return Err(Error::Network(crate::io::SocketError::NotConnected));
+        };
+        let msg = mqtt.poll_telemetry(self.timer).await?;
         Ok(self.classify_message(msg))
     }
 
