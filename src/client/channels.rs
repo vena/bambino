@@ -112,9 +112,12 @@ where
     ///
     /// ```rust,ignore
     /// let Channels { mut mqtt, mut file_tunnel, .. } = printer.channels();
-    /// let (connected, storages) = join(mqtt.connect(), file_tunnel.media_ability()).await;
+    /// let storages = async { file_tunnel.file_tunnel().await?.media_ability().await };
+    /// let (connected, storages) = join(mqtt.connect(), storages).await;
     ///
-    /// let download = file_tunnel.download(&file, |chunk| sink.write(chunk));
+    /// let download = async {
+    ///     file_tunnel.file_tunnel().await?.download(&file, |chunk| sink.write(chunk)).await
+    /// };
     /// let watch = async {
     ///     loop {
     ///         select! {

@@ -382,6 +382,55 @@ async fn test_tunnel_download_and_delete_address_the_listed_path() {
     );
 }
 
+/// A sink error cancels the download with `TASK_CANCEL` and keeps the session: the client's
+/// own poisoning is the only policy (#797), and the next call skips the late frames.
+#[tokio::test]
+async fn test_tunnel_download_stopped_by_its_sink_cancels_and_keeps_the_session() {
+    let data = b"tunnel file contents".to_vec();
+    let (factory, server) = serve(vec![
+        Step::listing(&format!(
+            "[{}]",
+            entry(
+                "a.3mf",
+                "/media/usb0/a.3mf",
+                1_700_000_000,
+                data.len() as u64
+            )
+        )),
+        Step::unavailable(),
+        Step::download(&data, 8),
+        Step::silent(),
+        Step::json(r#"{"cmdtype":3,"result":0,"sequence":@SEQ@}"#),
+    ]);
+    // One scripted session: a redial after the sink error would find no stream and fail.
+    let mut printer = p2s!(factory);
+    let files = list_card_then_unavailable_internal!(printer, FileKind::Model);
+    let [file] = files.as_slice() else {
+        panic!("expected one file, got {files:?}");
+    };
+
+    let result = printer
+        .download_file(file, |_| Err(Error::InvalidArgument("sink full".into())))
+        .await;
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "the sink's error is returned: {result:?}"
+    );
+    assert!(
+        printer.is_file_tunnel_connected(),
+        "the cancel keeps the session"
+    );
+    printer
+        .delete_file(file)
+        .await
+        .expect("delete on the same session, past the cancelled download's frames");
+
+    let seen = requests(server).await;
+    assert_eq!(seen[2]["cmdtype"], 4);
+    assert_eq!(seen[3]["cmdtype"], TASK_CANCEL, "the rest is cancelled");
+    assert_eq!(seen[4]["cmdtype"], 3);
+}
+
 #[tokio::test]
 async fn test_tunnel_thumbnail_reads_the_thumbnail_member() {
     let video = entry("v.avi", "/media/usb0/timelapse/v.avi", 5, 1000);

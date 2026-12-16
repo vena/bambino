@@ -196,7 +196,8 @@ impl UploadStorages {
     /// Combines external storage's state with the file tunnel's storage list, as [`PrinterClient::upload_storages`] does.
     ///
     /// For a consumer that read the list itself, through
-    /// [`FileTunnelView::media_ability`](super::FileTunnelView::media_ability) beside other work,
+    /// [`FileTunnelView::file_tunnel`](super::FileTunnelView::file_tunnel) and
+    /// [`FileTunnel::media_ability`](crate::file_tunnel::FileTunnel::media_ability) beside other work,
     /// and the external state from [`crate::client::Telemetry::sdcard_status`]. Internal storage is present
     /// when `storage_list` holds `emmc`. Pass an empty list for a printer that doesn't serve the
     /// tunnel.
@@ -883,7 +884,6 @@ where
             }
             Err(e) => Err(e),
         };
-        self.settle_file_tunnel(&read).await;
         match read {
             Ok(Some(bytes)) => {
                 log::debug!("thumbnail of {path} read over the tunnel");
@@ -906,8 +906,8 @@ where
 
     /// Whether `built` is a file on the printer, by reading its `[Content_Types].xml` over the tunnel; any failure is `false`.
     ///
-    /// Reads into its own buffer, never the caller's arena. A session an error left unusable is
-    /// closed (`settle_file_tunnel`); the caller then reads over FTPS.
+    /// Reads into its own buffer, never the caller's arena. An error that left the session
+    /// unusable poisoned it, and the next tunnel call redials; the caller then reads over FTPS.
     async fn card_file_exists_on_tunnel(&mut self, built: &TunnelFile) -> bool {
         let probe = match self.file_tunnel().await {
             Ok(mut tunnel) => {
@@ -917,7 +917,6 @@ where
             }
             Err(e) => Err(e),
         };
-        self.settle_file_tunnel(&probe).await;
         match probe {
             Ok(Some(_)) => {
                 log::debug!("tunnel read of card file: {:?} is there", built.path);
@@ -1173,16 +1172,11 @@ where
         mut on_file: impl FnMut(PrinterFile),
     ) -> Result<(), Error> {
         let label = tunnel_storage_label(kind, storage);
-        let result = match self.file_tunnel().await {
-            Ok(mut tunnel) => tunnel.list_files(kind, label).await.map(|files| {
-                for file in files {
-                    on_file(PrinterFile::from_tunnel(file, storage));
-                }
-            }),
-            Err(e) => Err(e),
-        };
-        self.settle_file_tunnel(&result).await;
-        result
+        let files = self.file_tunnel().await?.list_files(kind, label).await?;
+        for file in files {
+            on_file(PrinterFile::from_tunnel(file, storage));
+        }
+        Ok(())
     }
 
     /// Whether this call goes through the file tunnel, connecting it first; `false` sends it to FTPS.
@@ -1210,19 +1204,14 @@ where
         }
     }
 
-    /// Runs `FileTunnelView::settle`.
-    pub(super) async fn settle_file_tunnel<R>(&mut self, result: &Result<R, Error>) {
-        self.file_tunnel_view().settle(result).await;
-    }
-
     /// Downloads a listed file, passing each read to `sink` in order, and returns its size.
     ///
     /// Over FTPS it is checked against the printer's `SIZE` once the transfer ends. Over the file
     /// tunnel it is checked against the reply's `total` and the final frame's MD5. Either way,
     /// treat what `sink` received as provisional until this returns `Ok`. **An error from `sink`
     /// ends the FTPS session** (see [`Ftps::download_file_each`]); the next FTPS call
-    /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL` and the session
-    /// is closed with the error, unless the error is [`Error::Cancelled`], which keeps it.
+    /// reconnects. Over the tunnel the transfer is cancelled with `TASK_CANCEL`, which keeps the
+    /// session; it is closed only if the cancel can't be sent.
     ///
     /// **The MQTT session stays alive during the transfer.** Between reads this sends the MQTT
     /// keep-alive when one is due and reads the frames already waiting into the buffer
@@ -1248,15 +1237,11 @@ where
             FileAddress::Tunnel { file } => {
                 self.ensure_file_tunnel().await?;
                 let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
-                let tunnel = self
-                    .file_tunnel
+                self.file_tunnel
                     .as_mut()
-                    .expect("ensure_file_tunnel() just connected the file tunnel");
-                let result = tunnel
+                    .expect("ensure_file_tunnel() just connected the file tunnel")
                     .download_with(&self.timer, file, sink, &mut hook)
-                    .await;
-                self.settle_file_tunnel(&result).await;
-                result
+                    .await
             }
         }
     }
@@ -1268,9 +1253,7 @@ where
         match &file.address {
             FileAddress::Ftps { path } => self.ftps().await?.delete_file(path).await,
             FileAddress::Tunnel { file } => {
-                let result = self.file_tunnel().await?.delete_file(file).await;
-                self.settle_file_tunnel(&result).await;
-                match result {
+                match self.file_tunnel().await?.delete_file(file).await {
                     Err(Error::TunnelReply {
                         result: TUNNEL_FILE_NO_EXIST,
                         ..
@@ -1299,7 +1282,8 @@ where
     ///
     /// A brief visit that connects and wants both halves can overlap the two handshakes: with
     /// the views from [`channels()`](Self::channels), read the storage list
-    /// ([`FileTunnelView::media_ability`](super::FileTunnelView::media_ability)) while the MQTT
+    /// ([`FileTunnelView::file_tunnel`](super::FileTunnelView::file_tunnel), then
+    /// [`media_ability`](crate::file_tunnel::FileTunnel::media_ability)) while the MQTT
     /// view waits for the first report. Once the views are dropped, combine the list with
     /// [`sdcard_status()`](crate::client::Telemetry::sdcard_status) through [`UploadStorages::from_storage_list`]
     /// rather than calling this, which would ask the printer for the list again.
@@ -1322,12 +1306,8 @@ where
                 internal: false,
             });
         }
-        let labels = match self.file_tunnel().await {
-            Ok(mut tunnel) => tunnel.media_ability().await,
-            Err(e) => Err(e),
-        };
-        self.settle_file_tunnel(&labels).await;
-        Ok(UploadStorages::from_storage_list(external, &labels?))
+        let labels = self.file_tunnel().await?.media_ability().await?;
+        Ok(UploadStorages::from_storage_list(external, &labels))
     }
 
     /// Uploads a `.3mf` to the printer's storage and returns the file, ready for [`start_print`](Self::start_print).
@@ -1507,21 +1487,13 @@ where
                     .into(),
             ));
         }
-        let uploaded = match self.ensure_file_tunnel().await {
-            Ok(()) => {
-                let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
-                let tunnel = self
-                    .file_tunnel
-                    .as_mut()
-                    .expect("ensure_file_tunnel() just connected the file tunnel");
-                tunnel
-                    .upload_with(&self.timer, INTERNAL_STORAGE_LABEL, name, source, &mut hook)
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-        self.settle_file_tunnel(&uploaded).await;
-        uploaded?;
+        self.ensure_file_tunnel().await?;
+        let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+        self.file_tunnel
+            .as_mut()
+            .expect("ensure_file_tunnel() just connected the file tunnel")
+            .upload_with(&self.timer, INTERNAL_STORAGE_LABEL, name, source, &mut hook)
+            .await?;
         let listing = match self.file_tunnel().await {
             Ok(mut tunnel) => {
                 tunnel
@@ -1530,7 +1502,6 @@ where
             }
             Err(e) => Err(e),
         };
-        self.settle_file_tunnel(&listing).await;
         let found = match listing {
             Ok(files) => {
                 let mut named = files.into_iter().filter(|f| f.name == name);
@@ -1599,20 +1570,16 @@ where
         }
         match &file.address {
             FileAddress::Tunnel { file: tunnel_file } => {
-                let read = match self.file_tunnel().await {
-                    Ok(mut tunnel) => {
-                        tunnel
-                            .read_file_member(
-                                tunnel_file,
-                                TUNNEL_THUMBNAIL_MEMBER,
-                                TUNNEL_SUB_FILE_MAX_BYTES,
-                            )
-                            .await
-                    }
-                    Err(e) => Err(e),
-                };
-                self.settle_file_tunnel(&read).await;
-                match read? {
+                let read = self
+                    .file_tunnel()
+                    .await?
+                    .read_file_member(
+                        tunnel_file,
+                        TUNNEL_THUMBNAIL_MEMBER,
+                        TUNNEL_SUB_FILE_MAX_BYTES,
+                    )
+                    .await?;
+                match read {
                     None => Ok(None),
                     Some(bytes) => {
                         sink(&bytes)?;
@@ -1711,7 +1678,8 @@ where
     /// downloaded from the start into the same parser an FTPS read uses, and the rest is
     /// cancelled (`TASK_CANCEL`, which leaves the session working) once they are settled, on
     /// the rules above. The MQTT session is serviced between fragments. The file must carry the
-    /// `path` its listing gave. The session is settled as for other tunnel calls. **The tunnel
+    /// `path` its listing gave. An error leaves the session open unless it poisoned it, as for
+    /// other tunnel calls; the next tunnel call redials a poisoned one. **The tunnel
     /// routes are unverified on hardware (#637).**
     ///
     /// # Errors
@@ -1939,7 +1907,7 @@ where
         ProjectRead::from_parts(options, parts, arena)
     }
 
-    /// Reads the parts `options` asks for of a tunnel `.3mf` into `arena`, closing the session on a failure.
+    /// Reads the parts `options` asks for of a tunnel `.3mf` into `arena`.
     ///
     /// The MQTT session is serviced between the fragments of the front download, as
     /// [`download_file`](Self::download_file) does.
@@ -1950,22 +1918,16 @@ where
         arena: A,
         progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     ) -> Result<ProjectRead<'b>, Error> {
-        let read = match self.ensure_file_tunnel().await {
-            Ok(()) => {
-                let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
-                let mut tunnel = FileTunnel {
-                    client: self
-                        .file_tunnel
-                        .as_mut()
-                        .expect("ensure_file_tunnel() just connected the file tunnel"),
-                    timer: &self.timer,
-                };
-                project_over_tunnel(&mut tunnel, file, options, &mut hook, progress, arena).await
-            }
-            Err(e) => Err(e),
+        self.ensure_file_tunnel().await?;
+        let mut hook = MqttService::new(self.mqtt.as_mut(), &self.timer);
+        let mut tunnel = FileTunnel {
+            client: self
+                .file_tunnel
+                .as_mut()
+                .expect("ensure_file_tunnel() just connected the file tunnel"),
+            timer: &self.timer,
         };
-        self.settle_file_tunnel(&read).await;
-        read
+        project_over_tunnel(&mut tunnel, file, options, &mut hook, progress, arena).await
     }
 
     /// Reads one plate's image, thumbnail and pick image from the front of a print file's `.3mf` into `buf`.

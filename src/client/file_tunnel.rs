@@ -2,13 +2,8 @@
 
 use core::marker::PhantomData;
 
-#[cfg(not(feature = "std"))]
-use alloc::string::String;
-#[cfg(not(feature = "std"))]
-use alloc::vec::Vec;
-
 use crate::error::Error;
-use crate::file_tunnel::{FileKind, FileTunnel, FileTunnelClient, TunnelFile};
+use crate::file_tunnel::{FileTunnel, FileTunnelClient};
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::quirks::Support;
 
@@ -27,9 +22,10 @@ use super::{ClientConfig, PrinterClient, TunnelState};
 /// clear while the view is alive is still dialed by it; before the first report the client
 /// dials anyway, as [`PrinterClient::file_tunnel`] documents.
 ///
-/// Each operation connects first if needed and closes the session after an error that may have
-/// left it unusable, as `PrinterClient`'s tunnel methods do: a refusal the printer sent in full
-/// ([`Error::TunnelReply`]) and [`Error::Cancelled`] keep it.
+/// [`file_tunnel()`](Self::file_tunnel) hands out the [`FileTunnel`] operations, as
+/// [`PrinterClient::file_tunnel`] does, rather than the view repeating each one: the session
+/// poisons itself after a failure that may have left it unusable, and the next `file_tunnel()`
+/// redials it.
 pub struct FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>
 where
     CameraRawIO: AsyncIo,
@@ -78,56 +74,11 @@ where
         }
     }
 
-    /// Reads the printer's storage list; see [`FileTunnelClient::media_ability`].
-    pub async fn media_ability(&mut self) -> Result<Vec<String>, Error> {
-        let result = match self.tunnel().await {
-            Ok(mut tunnel) => tunnel.media_ability().await,
-            Err(e) => Err(e),
-        };
-        self.settle(&result).await;
-        result
-    }
-
-    /// Lists one kind of file in one storage; see [`FileTunnelClient::list_files`].
-    pub async fn list_files(
-        &mut self,
-        kind: FileKind,
-        storage: Option<&str>,
-    ) -> Result<Vec<TunnelFile>, Error> {
-        let result = match self.tunnel().await {
-            Ok(mut tunnel) => tunnel.list_files(kind, storage).await,
-            Err(e) => Err(e),
-        };
-        self.settle(&result).await;
-        result
-    }
-
-    /// Downloads a listed file, passing each read to `sink`; see [`FileTunnelClient::download`].
-    pub async fn download(
-        &mut self,
-        file: &TunnelFile,
-        sink: impl FnMut(&[u8]) -> Result<(), Error>,
-    ) -> Result<u64, Error> {
-        let result = match self.tunnel().await {
-            Ok(mut tunnel) => tunnel.download(file, sink).await,
-            Err(e) => Err(e),
-        };
-        self.settle(&result).await;
-        result
-    }
-
-    /// Deletes a listed file; see [`FileTunnelClient::delete_file`].
-    pub async fn delete_file(&mut self, file: &TunnelFile) -> Result<(), Error> {
-        let result = match self.tunnel().await {
-            Ok(mut tunnel) => tunnel.delete_file(file).await,
-            Err(e) => Err(e),
-        };
-        self.settle(&result).await;
-        result
-    }
-
-    /// Connects if needed and returns the session paired with the timer.
-    async fn tunnel(&mut self) -> Result<FileTunnel<'_, CameraTls::Stream, Timer>, Error> {
+    /// Same as [`PrinterClient::file_tunnel`]: the file tunnel's operations, connecting first if needed.
+    ///
+    /// The handle borrows this view for one use. A session that a failure poisoned is
+    /// disconnected and redialed here rather than handed back.
+    pub async fn file_tunnel(&mut self) -> Result<FileTunnel<'_, CameraTls::Stream, Timer>, Error> {
         self.ensure_file_tunnel().await?;
         Ok(FileTunnel {
             client: self
@@ -136,24 +87,6 @@ where
                 .expect("ensure_file_tunnel() just connected the file tunnel"),
             timer: self.timer,
         })
-    }
-
-    /// Closes the file tunnel session when `result` is an error that may have left it unusable.
-    ///
-    /// A [`Error::TunnelReply`] is a refusal the printer sent in full and leaves the session
-    /// working, also as an [`Error::UploadIncomplete`]'s cause. An [`Error::Cancelled`] is the
-    /// caller's stop, which the tunnel client turned into a `TASK_CANCEL` and poisoned itself
-    /// only if that couldn't be sent (`ensure_file_tunnel` redials a poisoned one). Any other
-    /// error is taken as poisoned, and the next tunnel call redials.
-    pub(crate) async fn settle<R>(&mut self, result: &Result<R, Error>) {
-        if let Err(e) = result
-            && !matches!(
-                e.upload_cause(),
-                Error::TunnelReply { .. } | Error::Cancelled
-            )
-        {
-            self.disconnect().await;
-        }
     }
 }
 

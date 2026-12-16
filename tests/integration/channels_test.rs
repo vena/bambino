@@ -91,7 +91,8 @@ async fn mqtt_and_file_tunnel_connect_at_once_on_one_client() {
         mut file_tunnel,
         ..
     } = printer.channels();
-    let visit = async { tokio::join!(mqtt.poll_telemetry(), file_tunnel.media_ability()) };
+    let storages = async { file_tunnel.file_tunnel().await?.media_ability().await };
+    let visit = async { tokio::join!(mqtt.poll_telemetry(), storages) };
     let (event, storages) = tokio::time::timeout(OVERLAP_DEADLINE, visit)
         .await
         .expect("the two connects must overlap: each mock waits for the other channel");
@@ -141,7 +142,12 @@ async fn channels_opens_nothing() {
 async fn file_tunnel_view_refuses_a_chamber_image_model_without_dialing() {
     let mut printer = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P1S))
         .with_file_tunnel(DummyTlsConnector, MockDataStreamFactory::empty());
-    let result = printer.channels().file_tunnel.media_ability().await;
+    let result = printer
+        .channels()
+        .file_tunnel
+        .file_tunnel()
+        .await
+        .map(|_| ());
     assert!(
         matches!(result, Err(Error::ModelMismatch(_))),
         "expected ModelMismatch, got {result:?}"
