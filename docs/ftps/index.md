@@ -269,7 +269,7 @@ convention). The session's poisoning rules are on [`FtpsClient`](client/index.md
 
   - [`Error::InvalidArgument`](../error/index.md#error) for an empty `buf` (before anything is sent), or a `buf` too
     small to reach the requested members.
-  - [`Error::ProtocolViolation`](../error/index.md#error) when the file isn't the slicers' layout, or ends inside
+  - [`Error::InvalidProjectFile`](../error/index.md#error) when the file isn't the slicers' layout, or ends inside
     its front section.
   - Anything [`download_prefix`](client/index.md#ftps) returns.
 
@@ -288,7 +288,7 @@ convention). The session's poisoning rules are on [`FtpsClient`](client/index.md
 
   As [`read_front_members`](client/index.md#ftps): [`Error::InvalidArgument`](../error/index.md#error) for an
   empty `buf` or one too small to reach the end of the list, and
-  [`Error::ProtocolViolation`](../error/index.md#error) for a file the walk can't follow or one that ends inside it.
+  [`Error::InvalidProjectFile`](../error/index.md#error) for a file the walk can't follow or one that ends inside it.
 
 - <span id="ftps-create-directory"></span>`async fn create_directory(&mut self, path: &str) -> Result<(), Error>` — [`Error`](../error/index.md#error)
 

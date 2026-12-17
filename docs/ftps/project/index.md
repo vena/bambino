@@ -173,7 +173,7 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   [`Error::InvalidArgument`](../../error/index.md#error) when neither source is in this read (nothing asked for the
   filaments, or `plate` isn't the single plate the front answered for), or the file lists
   plates but not `plate`; [`Error::NotSliced`](../../error/index.md#error) when it lists no plate;
-  [`Error::ProtocolViolation`](../../error/index.md#error) for markup [`parse_slice_info`](#parse-slice-info) can't read.
+  [`Error::InvalidProjectFile`](../../error/index.md#error) for markup [`parse_slice_info`](#parse-slice-info) can't read.
 
 - <span id="projectread-sliced-for"></span>`fn sliced_for(&self) -> Result<Option<String>, Error>` — [`Error`](../../error/index.md#error)
 
@@ -186,7 +186,7 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   [`Error::InvalidArgument`](../../error/index.md#error) when neither [`sliced_for`](read/index.md#projectreadoptions)
   nor [`slice_info`](read/index.md#projectreadoptions) was asked for;
   [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate;
-  [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids.
+  [`Error::InvalidProjectFile`](../../error/index.md#error) when two plates name different ids.
 
 - <span id="projectread-filament-sequence"></span>`fn filament_sequence(&self, plate: u32) -> Result<Vec<u32>, Error>` — [`Error`](../../error/index.md#error)
 
@@ -203,7 +203,7 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   # Errors
 
   [`Error::InvalidArgument`](../../error/index.md#error) when [`filament_sequence`](read/index.md#projectreadoptions)
-  wasn't asked for; [`Error::ProtocolViolation`](../../error/index.md#error) when the member isn't JSON this reader
+  wasn't asked for; [`Error::InvalidProjectFile`](../../error/index.md#error) when the member isn't JSON this reader
   follows.
 
 - <span id="projectread-bed-type"></span>`fn bed_type(&self, plate: u32) -> Option<BedType>` — [`BedType`](../../mqtt/commands/print_job/index.md#bedtype)
@@ -736,9 +736,8 @@ Reads the parts `options` asks for of the `.3mf` in `source`, keeping them in `b
 
 This is [`PrinterClient::read_project`](../../client/index.md#printerclient) for a file
 the caller holds itself (a card, a desktop file, a buffer), with the same
-[`ProjectReadOptions`](#projectreadoptions), the same [`ProjectRead`](#projectread) and the error kinds of its file tunnel route:
-a member over its read cap is [`Error::ProtocolViolation`](../../error/index.md#error), where an FTPS read reports
-[`Error::InvalidArgument`](../../error/index.md#error). Size `buf` as that method documents. Options that ask for nothing return an empty result without a read.
+[`ProjectReadOptions`](#projectreadoptions), the same [`ProjectRead`](#projectread) and the same errors. Size `buf` as that
+method documents. Options that ask for nothing return an empty result without a read.
 
 **What it costs.** A read that wants the G-code plates, or the images of every plate
 ([`PlateSelection::All`](read/index.md#plateselection)), first streams the front of the file, which stops at the first plate
@@ -751,11 +750,11 @@ file's last 4 KiB (64 KiB only for an archive with a long comment), the central 
 
 # Errors
 
-- [`Error::InvalidArgument`](../../error/index.md#error) for a member over its cap or what is left of `buf` (the message
+- [`Error::InvalidArgument`](../../error/index.md#error) for a member that doesn't fit what is left of `buf` (the message
   names it and its size), a plate's filaments the file doesn't list, and a `source` that ends
   before its own length.
 - [`Error::NotSliced`](../../error/index.md#error) for an archive with no `slice_info.config` when it was asked for.
-- [`Error::ProtocolViolation`](../../error/index.md#error) for bytes that aren't a `.3mf` this reader follows (no end of
+- [`Error::InvalidProjectFile`](../../error/index.md#error) for bytes that aren't a `.3mf` this reader follows (no end of
   central directory, a Zip64 or multi-disk archive, an encrypted member, a method other than
   stored or deflate, a failed inflate or CRC-32), a member over its read cap, or a
   `slice_info.config` or `filament_sequence.json` that isn't UTF-8.
@@ -800,7 +799,7 @@ neither key, gives an empty list.
 
 # Errors
 
-[`Error::ProtocolViolation`](../../error/index.md#error) when the text isn't JSON, or a sequence holds anything but an
+[`Error::InvalidProjectFile`](../../error/index.md#error) when the text isn't JSON, or a sequence holds anything but an
 unsigned integer.
 
 ### `parse_slice_info`
@@ -823,7 +822,7 @@ filament the plate uses. `<mixed_filament>` elements are not filaments here. The
 
 - [`Error::NotSliced`](../../error/index.md#error) when the file lists no plate at all: an unsliced project.
 - [`Error::InvalidArgument`](../../error/index.md#error) when it lists plates but none has index `plate`.
-- [`Error::ProtocolViolation`](../../error/index.md#error) for markup it can't scan, a `<filament>` with no valid positive
+- [`Error::InvalidProjectFile`](../../error/index.md#error) for markup it can't scan, a `<filament>` with no valid positive
   `id`, or a `filament_maps` with a value that isn't a number.
 
 ### `parse_sliced_for`
@@ -842,7 +841,7 @@ plates carry no id or an empty one.
 # Errors
 
 - [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate: an unsliced project.
-- [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids (or one has none), or for
+- [`Error::InvalidProjectFile`](../../error/index.md#error) when two plates name different ids (or one has none), or for
   markup [`parse_slice_info`](#parse-slice-info) can't scan.
 
 ### `front_members`
@@ -868,7 +867,7 @@ of the last of them.
 
 - [`Error::InvalidArgument`](../../error/index.md#error) when `prefix` ends before the walk could settle every name:
   read a longer prefix.
-- [`Error::ProtocolViolation`](../../error/index.md#error) when the bytes aren't the layout described in the module
+- [`Error::InvalidProjectFile`](../../error/index.md#error) when the bytes aren't the layout described in the module
   doc: not a ZIP, an encrypted entry, an entry whose end can't be found without inflating
   it, a descriptor that disagrees with the data, or a requested member that is compressed.
 
@@ -900,7 +899,7 @@ plates taken from every checksum and G-code name.
 # Errors
 
 As [`front_members`](#front-members): [`Error::InvalidArgument`](../../error/index.md#error) when `prefix` ends before the list does,
-[`Error::ProtocolViolation`](../../error/index.md#error) for a file the walk can't follow, such as one that stores its
+[`Error::InvalidProjectFile`](../../error/index.md#error) for a file the walk can't follow, such as one that stores its
 meshes uncompressed before the list.
 
 ### `pick_identify_id`

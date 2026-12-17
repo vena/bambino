@@ -3475,7 +3475,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   A member that doesn't fit what is left of `buf` is [`Error::InvalidArgument`](../error/index.md#error) naming it,
   whether it is stored or inflated, its size when known, and the room left out of the
   whole buffer. Each member also has its own cap: 2 MiB for `slice_info.config`, 1 MiB for
-  each of the others. [`ProjectRead::into_owned`](../ftps/project/read/index.md#projectread) copies the result out of `buf` for a
+  each of the others (256 KiB for an image over the file tunnel); a member over it is
+  [`Error::InvalidProjectFile`](../error/index.md#error), on every route. [`ProjectRead::into_owned`](../ftps/project/read/index.md#projectread) copies the result out of `buf` for a
   caller that keeps it.
 
   **Over FTPS the file is read once, from the front, and the transfer stops as soon as the
@@ -3513,11 +3514,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   - [`Error::InvalidArgument`](../error/index.md#error) for a file that isn't a [`FileKind::Model`](../file_tunnel/index.md#filekind), or a member
-    over its cap or what is left of `buf` (the message names it and its size when the
+    that doesn't fit what is left of `buf` (the message names it and its size when the
     header gives one).
   - [`Error::NotSliced`](../error/index.md#error) for an archive with no `slice_info.config` when it was asked for.
-  - [`Error::ProtocolViolation`](../error/index.md#error) for bytes that aren't a `.3mf` this reader follows, a
-    member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
+  - [`Error::InvalidProjectFile`](../error/index.md#error) for bytes that aren't a `.3mf` this reader follows, a
+    member over its own cap or that fails its size or CRC-32, or a `slice_info.config`
+    that isn't UTF-8.
   - Whatever connecting FTPS returns, and the transfer's own errors.
 
 - <span id="superprinterclient-read-project-with-progress"></span>`async fn read_project_with_progress<'b>(&mut self, file: &PrinterFile, options: &ProjectReadOptions, buf: &'b mut [u8], progress: impl FnMut(u64) -> ControlFlow<()>) -> Result<ProjectRead<'b>, Error>` — [`PrinterFile`](#printerfile), [`ProjectReadOptions`](../ftps/project/index.md#projectreadoptions), [`ProjectRead`](../ftps/project/index.md#projectread), [`Error`](../error/index.md#error)
@@ -3605,8 +3607,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   As [`read_project`](#printerclient): a file that isn't a `.3mf`, or a
-  `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`](../error/index.md#error); a file with no
-  `slice_info.config` is [`Error::NotSliced`](../error/index.md#error).
+  `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`](../error/index.md#error); one over its
+  2 MiB cap is [`Error::InvalidProjectFile`](../error/index.md#error); a file with no `slice_info.config` is
+  [`Error::NotSliced`](../error/index.md#error).
 
 - <span id="superprinterclient-read-plate-images"></span>`async fn read_plate_images<'b>(&mut self, file: &PrinterFile, plate: Option<u32>, buf: &'b mut [u8]) -> Result<PlateImages<'b>, Error>` — [`PrinterFile`](#printerfile), [`PlateImages`](#plateimages), [`Error`](../error/index.md#error)
 

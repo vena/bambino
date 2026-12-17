@@ -156,7 +156,7 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   This is the read BambuStudio's skip-objects dialog makes for `Metadata/pick_<plate>.png`,
   `Metadata/model_settings.config` and `Metadata/slice_info.config`
   (`PartSkipDialog::DownloadPartsFile`). A member larger than `max_bytes` is refused before
-  any of it is buffered. A member the printer doesn't have is refused with
+  any of it is buffered, as [`Error::InvalidProjectFile`](../../error/index.md#error). A member the printer doesn't have is refused with
   [`Error::TunnelReply`](../../error/index.md#error); Studio treats every refusal here as "no such file". The client
   cancels whatever the printer would still send, without waiting for the reply, and poisons the
   session only if the cancel can't be sent.
@@ -165,7 +165,8 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
 
   Like [`read_running_job_member`](#filetunnelclient), but fills `out` instead of allocating, and returns the member's length.
 
-  A member longer than `out` is refused before any of it is written.
+  A member longer than `out` is refused before any of it is written, as
+  [`Error::InvalidArgument`]: pass a larger `out`.
 
 - <span id="filetunnelclient-read-file-member"></span>`async fn read_file_member<T: TimerProvider>(&mut self, timer: &T, file: &TunnelFile, member: &str, max_bytes: usize) -> Result<Option<Vec<u8>>, Error>` — [`TunnelFile`](../index.md#tunnelfile), [`Error`](../../error/index.md#error)
 
@@ -174,7 +175,8 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   `member` is a path inside the archive, such as `Metadata/plate_1.png`; for a video, the
   member `thumbnail` is its thumbnail. `file` must carry the `path` its listing gave:
   `SUB_FILE` addresses members as `<path>#<member>` (Studio's
-  `PrinterFileSystem::UpdateFocusThumbnail2`). A member larger than `max_bytes` is refused,
+  `PrinterFileSystem::UpdateFocusThumbnail2`). A member larger than `max_bytes` is refused
+  ([`Error::InvalidProjectFile`](../../error/index.md#error)),
   and the rest of the stream cancelled.
 
   A missing member is `None` whether the printer answers `result` 0 or, as an X2D does
