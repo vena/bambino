@@ -20,7 +20,7 @@
 //!
 //! One pass serves every part of a read: the plates that hold G-code (from the names of the
 //! `Metadata/plate_<N>.gcode.md5` entries as they pass), `slice_info.config`, the two bed-type
-//! members, and plate images. The stream is [`Flow::Done`] once every wanted part is
+//! members, `filament_sequence.json`, and plate images. The stream is [`Flow::Done`] once every wanted part is
 //! **settled**: captured, or known absent. The slicers write the front of the file in a fixed
 //! order (`[Content_Types].xml`, the images, `plate_<N>.json`, then the model or G-code), so
 //! the parts in the front are known absent early:
@@ -37,7 +37,8 @@
 //!   other plates' G-code at the end) settles the list at the central directory, and its front
 //!   answers nothing.
 //!
-//! Every other part is known absent only at the central directory.
+//! Every other part, `filament_sequence.json` included, is known absent only at the central
+//! directory: no early end is claimed for it.
 //!
 //! Peak memory is the caller's chunk, the parser's fixed state (a header, a bounded entry name,
 //! 64 bytes of extra field, a 28-byte scan window and a descriptor), the inflater, and the
@@ -67,9 +68,10 @@ use miniz_oxide::inflate::core::{DecompressorOxide, decompress, inflate_flags};
 use super::super::arena::INFLATE_WINDOW;
 use super::super::read::group_digits;
 use super::{
-    MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
-    PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER,
-    ZIP_EOCD_SIG, member_violation, no_slice_info,
+    FILAMENT_SEQUENCE_MAX_BYTES, FILAMENT_SEQUENCE_MEMBER, MODEL_SETTINGS_MAX_BYTES,
+    MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES, PROJECT_SETTINGS_MAX_BYTES,
+    PROJECT_SETTINGS_MEMBER, SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, ZIP_EOCD_SIG,
+    member_violation, no_slice_info,
 };
 use crate::error::Error;
 use crate::ftps::project::{
@@ -105,6 +107,7 @@ pub(crate) struct MemberCaps {
     pub(crate) model_settings: usize,
     pub(crate) project_settings: usize,
     pub(crate) image: usize,
+    pub(crate) filament_sequence: usize,
 }
 
 impl Default for MemberCaps {
@@ -114,6 +117,7 @@ impl Default for MemberCaps {
             model_settings: MODEL_SETTINGS_MAX_BYTES,
             project_settings: PROJECT_SETTINGS_MAX_BYTES,
             image: PROJECT_IMAGE_MAX_BYTES,
+            filament_sequence: FILAMENT_SEQUENCE_MAX_BYTES,
         }
     }
 }
@@ -133,6 +137,8 @@ enum Slot {
     SliceInfo,
     ModelSettings,
     ProjectSettings,
+    /// `Metadata/filament_sequence.json`, kept whole.
+    FilamentSequence,
     /// `Metadata/plate_<N>.json`, scanned like `project_settings.config`.
     PlateJson(u32),
     Image(ImageKind, u32),
@@ -342,6 +348,8 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         (!options.gcode_plates || self.gcode_listed)
             && slice_info_settled
             && (!options.bed_types || self.beds_settled())
+            // Not in the front: known absent only at the central directory.
+            && (!options.filament_sequence || parts.filament_sequence.is_some())
             && options.images.as_ref().is_none_or(|(plates, kinds)| {
                 self.images_settled
                     || match plates {
@@ -570,6 +578,12 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         if options.bed_types && parts.model_settings.is_none() && is(MODEL_SETTINGS_MEMBER) {
             return Some(Slot::ModelSettings);
         }
+        if options.filament_sequence
+            && parts.filament_sequence.is_none()
+            && is(FILAMENT_SEQUENCE_MEMBER)
+        {
+            return Some(Slot::FilamentSequence);
+        }
         let fronts = options.bed_types || options.sliced_for || options.plate_filaments;
         if fronts && parts.project.is_none() && is(PROJECT_SETTINGS_MEMBER) {
             return Some(Slot::ProjectSettings);
@@ -594,6 +608,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
             Slot::ModelSettings => self.caps.model_settings,
             Slot::ProjectSettings | Slot::PlateJson(_) => self.caps.project_settings,
             Slot::Image(..) => self.caps.image,
+            Slot::FilamentSequence => self.caps.filament_sequence,
         }
     }
 
@@ -820,6 +835,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
         match self.entry.slot.take() {
             Some(Slot::SliceInfo) => self.parts.slice_info = Some(span),
             Some(Slot::ModelSettings) => self.parts.model_settings = Some(span),
+            Some(Slot::FilamentSequence) => self.parts.filament_sequence = Some(span),
             Some(Slot::ProjectSettings) => {
                 self.parts.project = Some(ProjectSettings::from_scan(&self.key_scan));
                 self.arena.return_window(self.parts.used);

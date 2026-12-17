@@ -130,8 +130,8 @@ fn sliced_for_of_read(read: Result<ProjectRead, Error>) -> Result<Option<String>
 
 /// What a refusal of an unchecked file tells the caller to do.
 const WAYS_FORWARD: &str = "Supply the id with PrintJobConfig::sliced_for (from \
-                            PrinterFile::sliced_for after upload_file, or read_sliced_for on a \
-                            local copy), or call PrintJobConfig::model_unchecked()";
+                            PrinterFile::sliced_for after upload_file, or ftps::project::read_project with \
+                            ProjectReadOptions::sliced_for on a local copy), or call PrintJobConfig::model_unchecked()";
 
 /// Turns the outcome of reading a file's model id into the id, or the [`Error::ModelMismatch`] that refuses the start; `via` says how it was read.
 fn lookup_outcome(
@@ -521,7 +521,8 @@ where
     /// **Supply the id when you have it**: take it from
     /// [`PrinterFile::sliced_for`](crate::client::PrinterFile::sliced_for) after
     /// [`upload_file`](Self::upload_file), or from
-    /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) on a local copy, and pass it to
+    /// [`ProjectRead::sliced_for`](crate::ftps::project::ProjectRead::sliced_for) from
+    /// [`read_project`](crate::ftps::project::read_project) on a local copy, and pass it to
     /// [`PrintJobConfig::sliced_for`].
     ///
     /// Without one, `start_print` looks it up on the printer. On a printer that serves the
@@ -775,8 +776,8 @@ where
     /// Which request goes out follows `plate`: version 1 (the plate's nozzle groups) when
     /// [`dynamic_nozzle_map`](PlateFilaments::dynamic_nozzle_map) is set, else version 0 (the
     /// filament sequence, the AMS mapping and the hotends). `filament_sequence` is
-    /// [`read_filament_sequence`](crate::ftps::project::read_filament_sequence)'s result for the
-    /// plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`] and
+    /// [`ProjectRead::filament_sequence`](crate::ftps::project::ProjectRead::filament_sequence)'s
+    /// result for the plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`] and
     /// [`AutoNozzleMappingRequest::v1`] for what each sends.
     ///
     /// `Ok(None)` means the printer wasn't asked, or didn't answer with a mapping, and the job

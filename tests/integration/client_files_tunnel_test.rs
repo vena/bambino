@@ -791,6 +791,37 @@ async fn test_tunnel_read_project_without_slice_info_is_not_a_sliced_file() {
     drop(server);
 }
 
+#[tokio::test]
+async fn test_tunnel_filament_sequence_is_one_sub_file_and_absent_is_empty() {
+    let json = br#"{"plate_1": {"filament_sequence": [2, 1]}}"#;
+    for (member, plate, want) in [
+        (&json[..], 1, vec![2, 1]),
+        (&json[..], 7, vec![]),
+        // The printer's "no such member" is an empty sequence, not an error.
+        (&b""[..], 1, vec![]),
+    ] {
+        listed_job!(printer, file, server, [Step::member(member)]);
+        let mut buf = vec![0u8; 4096];
+        let read = printer
+            .read_project(
+                &file,
+                &bambino::ftps::project::ProjectReadOptions::default().filament_sequence(),
+                &mut buf,
+            )
+            .await
+            .expect("read");
+        assert_eq!(read.filament_sequence(plate).unwrap(), want);
+        let seen = requests(server).await;
+        // No front download: the one request after the connect is the member.
+        assert_eq!(seen[2]["cmdtype"], 2);
+        assert_eq!(
+            seen[2]["req"]["paths"][0],
+            "/media/usb0/job.3mf#Metadata/filament_sequence.json"
+        );
+        assert_eq!(seen.len(), 3);
+    }
+}
+
 /// A broker that reports `job.gcode.3mf` running with no plate, as a P1/A1-style push does.
 async fn run_broker_reporting_job(mut server: DuplexStream) -> DuplexStream {
     handle_mqtt_handshake(&mut server).await;

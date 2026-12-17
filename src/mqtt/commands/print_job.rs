@@ -416,7 +416,8 @@ pub enum JobFileLocation {
 /// `SelectMachine.cpp`), for a fresh slice and for a file already on the printer, whose plate
 /// `printer_model_id` it fetches through the file tunnel; bambino refuses where Studio blocks.
 ///
-/// Read the id with [`read_sliced_for`](crate::ftps::project::read_sliced_for), or take
+/// Read the id with [`ProjectRead::sliced_for`](crate::ftps::project::ProjectRead::sliced_for)
+/// from [`read_project`](crate::ftps::project::read_project), or take
 /// [`PrinterFile::sliced_for`](crate::client::PrinterFile::sliced_for) from
 /// [`PrinterClient::upload_file`](crate::client::PrinterClient::upload_file), and pass it to
 /// [`PrintJobConfig::sliced_for`].
@@ -560,7 +561,7 @@ pub struct PrintJobConfig {
     /// `start_print` reads the file's `slice_info.config` through the port-6000 file tunnel where
     /// the printer serves it, over FTPS (a read of the whole file) where it doesn't, and refuses
     /// when the read fails. A caller can instead read a local copy with
-    /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) or override. The tunnel lookup
+    /// [`read_project`](crate::ftps::project::read_project) or override. The tunnel lookup
     /// is not verified on hardware (#637), nor is the FTPS read's timing (#717).
     pub sliced_for: SlicedFor,
     /// Whether [`for_file`](Self::for_file) built the config, which sends only the file's base name as `file`.
@@ -593,7 +594,7 @@ impl PrintJobConfig {
     /// [`with_ams_mapping2`](Self::with_ams_mapping2) or [`with_ams`](Self::with_ams), or choose
     /// the external spool explicitly with [`external_spool`](Self::external_spool). Read the
     /// plate's filaments for a derived mapping with
-    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments). See
+    /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments). See
     /// `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
     pub fn new(job_filename: &str, plate_gcode_path: &str) -> Self {
         Self {
@@ -714,8 +715,9 @@ impl PrintJobConfig {
     /// Makes [`start_print`](crate::client::PrinterClient::start_print) refuse a mapping that feeds one of `filaments` from a tray that can't print it.
     ///
     /// `filaments` is the plate this job prints, from
-    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) or
-    /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments); its
+    /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments), from
+    /// [`read_project`](crate::ftps::project::read_project) or
+    /// [`PrinterClient::read_project`](crate::client::PrinterClient::read_project); its
     /// [`plate`](PlateFilaments::plate) must be the one `plate_gcode_path` names, or `start_print`
     /// refuses with [`Error::InvalidArgument`]. After its other mapping checks `start_print` runs
     /// [`check_ams_mapping`](crate::client::PrinterClient::check_ams_mapping)'s comparison and
@@ -735,7 +737,7 @@ impl PrintJobConfig {
     /// Supplies the printer type id the file was sliced for, so [`start_print`](crate::client::PrinterClient::start_print) can refuse a file for another model.
     ///
     /// `Some(id)` is the file's `printer_model_id`, from
-    /// [`read_sliced_for`](crate::ftps::project::read_sliced_for) or
+    /// [`ProjectRead::sliced_for`](crate::ftps::project::ProjectRead::sliced_for) or
     /// [`PrinterFile::sliced_for`](crate::client::PrinterFile::sliced_for). `None` says the file
     /// was read and records no id, which is refused like a mismatch. See [`SlicedFor`].
     #[must_use]
@@ -748,7 +750,7 @@ impl PrintJobConfig {
     ///
     /// Also what to call when the file's id can't be had: a `.3mf` already on a printer without
     /// the file tunnel (P1 and A1 series), when no local copy is at hand for
-    /// [`read_sliced_for`](crate::ftps::project::read_sliced_for).
+    /// [`read_project`](crate::ftps::project::read_project).
     ///
     /// **Don't add this casually.** A file's start G-code is written for the model it was sliced
     /// for. An A1 file started on a P1S turned the soft endstops off and commanded X -48.2, 66 mm
@@ -1452,7 +1454,7 @@ pub struct AutoNozzleMappingV0Input<'a> {
     /// The plate's filaments and `<nozzle>` elements.
     pub plate: &'a PlateFilaments,
     /// The plate's filament change order, 1-based, from
-    /// [`read_filament_sequence`](crate::ftps::project::read_filament_sequence).
+    /// [`ProjectRead::filament_sequence`](crate::ftps::project::ProjectRead::filament_sequence).
     pub filament_sequence: &'a [u32],
     /// The AMS mapping [`derive_ams_mapping`](crate::client::PrinterClient::derive_ams_mapping) found.
     pub ams: &'a AmsMappingResult,

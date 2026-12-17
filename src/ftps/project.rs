@@ -14,31 +14,37 @@
 //! descriptor that follows it (its compressed size equals the distance walked, and a ZIP header
 //! follows). The front walk never inflates. See `reference/02_ftps.md` [REF-FTPS-3MF-FRONT].
 //!
-//! What does inflate is [`read_plate_filaments`], which reads a plate's filament list from
-//! `Metadata/slice_info.config`: that member sits near the end of the file, deflated, so it is
-//! found through the ZIP's central directory (see the `slice_info` module) from a file the
-//! caller holds, not from the front prefix. From a printer, [`ProjectReadOptions`] and
-//! [`ProjectRead`] describe one pass over the whole file that returns the G-code plates,
-//! `slice_info.config`, the bed types and plate images together
-//! ([`PrinterClient::read_project`](crate::client::PrinterClient::read_project)).
+//! What does inflate is the read of members near the end of the file, such as
+//! `Metadata/slice_info.config`: deflated, so it is found through the ZIP's central directory (see
+//! the `slice_info` module) from a file the caller holds, not from the front prefix.
+//! [`ProjectReadOptions`] and [`ProjectRead`] describe one read of a `.3mf` that returns the
+//! G-code plates, `slice_info.config`, the bed types, the filament sequence and plate images
+//! together: from a file on a printer
+//! ([`PrinterClient::read_project`](crate::client::PrinterClient::read_project)), and from a
+//! `.3mf` the caller holds ([`read_project`], over any
+//! [`UploadSource`](crate::upload::UploadSource)).
 
 mod arena;
+mod members;
 mod read;
 mod scan;
 mod slice_info;
 
 pub(crate) use arena::{Arena, OutputFull, SliceArena, VecArena};
+pub(crate) use members::{
+    MemberSource, front_options, no_progress, project_sink, read_members, read_project_into,
+    unfronted_parts,
+};
+pub use members::{read_project, read_project_with_progress};
 pub use read::{ImageKind, ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions};
 pub(crate) use read::{PLATE_JSON_KEYS, PROJECT_KEYS, PlateFront, ProjectParts, ProjectSettings};
 pub(crate) use scan::KeyScan;
 pub(crate) use slice_info::{
-    MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER, PROJECT_IMAGE_MAX_BYTES,
-    PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER, ProjectStream, SLICE_INFO_MAX_BYTES,
-    SLICE_INFO_MEMBER, no_slice_info,
+    PROJECT_IMAGE_MAX_BYTES, ProjectStream, SLICE_INFO_MAX_BYTES, no_slice_info,
 };
 pub use slice_info::{
     PlateFilament, PlateFilaments, SlicedNozzle, parse_filament_sequence, parse_slice_info,
-    parse_sliced_for, read_filament_sequence, read_plate_filaments, read_sliced_for,
+    parse_sliced_for,
 };
 
 #[cfg(not(feature = "std"))]

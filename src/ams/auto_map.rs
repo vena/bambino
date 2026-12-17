@@ -7,7 +7,7 @@
 //! Asked".
 //!
 //! [`derive_ams_mapping`] takes the plate's filaments (from
-//! [`read_plate_filaments`](crate::ftps::project::read_plate_filaments), or built by the caller)
+//! [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments), or built by the caller)
 //! and the cached AMS telemetry, and does no I/O. Its [`AmsMappingResult`] holds the
 //! `ams_mapping2` array [`PrintJobConfig::with_ams_mapping2`](crate::mqtt::PrintJobConfig::with_ams_mapping2)
 //! takes and, per filament, which tray it matched, so a consumer can say "filament 3 has no

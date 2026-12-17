@@ -19,7 +19,7 @@ use bambino::client::{
 };
 use bambino::ftps::project::{
     ImageKinds, PlateFilament, PlateSelection, ProjectReadOptions, front_members,
-    pick_image_member, plate_image_member, read_plate_filaments, read_sliced_for,
+    pick_image_member, plate_image_member, read_project,
 };
 use bambino::ftps::{CurrentDateTime, Ftps};
 use bambino::io::TlsVersions;
@@ -39,6 +39,8 @@ const BYTES_PER_MIB: u64 = 1024 * BYTES_PER_KIB;
 const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
 /// The buffer `catalog model dialog` reads into: room for every member of a file with many plates.
 const DIALOG_BUFFER_BYTES: usize = 8 * 1024 * 1024;
+/// The buffer `files map` reads a local `.3mf` into: room for `slice_info.config` at its read cap (2 MiB), the only member kept.
+const MAP_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Subcommand, Debug)]
 pub enum FilesAction {
@@ -1392,8 +1394,15 @@ async fn run_map(
 ) -> Result<(), CliError> {
     let path = Path::new(local_3mf);
 
-    let plate_filaments = read_plate_filaments(FileSource::open(path)?, plate).await?;
-    let sliced_for = read_sliced_for(FileSource::open(path)?).await?;
+    let mut buf = vec![0u8; MAP_BUFFER_BYTES];
+    let read = read_project(
+        FileSource::open(path)?,
+        &ProjectReadOptions::default().plate_filaments().sliced_for(),
+        &mut buf,
+    )
+    .await?;
+    let plate_filaments = read.plate_filaments(plate)?;
+    let sliced_for = read.sliced_for()?;
     let printer_model = printer.model();
     println!(
         "Plate {plate} of '{local_3mf}' uses {} filament(s).",

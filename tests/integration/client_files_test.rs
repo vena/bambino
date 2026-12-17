@@ -777,7 +777,7 @@ async fn test_upload_file_refuses_internal_storage_and_bad_names_without_sending
     assert!(!fx.client.is_ftps_connected());
 }
 
-/// A stored-member ZIP holding `Metadata/slice_info.config`, enough for `read_sliced_for`.
+/// A stored-member ZIP holding `Metadata/slice_info.config`, enough for `read_project` with `sliced_for`.
 fn sliced_3mf(printer_model_id: Option<&str>) -> Vec<u8> {
     let id = printer_model_id
         .map(|id| format!("<metadata key=\"printer_model_id\" value=\"{id}\"/>"))

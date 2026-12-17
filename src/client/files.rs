@@ -31,11 +31,12 @@ use crate::error::Error;
 use crate::file_tunnel::{FileKind, FileTunnel, TunnelFile};
 use crate::ftps::client::PrinterClockProbe;
 use crate::ftps::parser::{FTP_MAX_LISTING_ENTRIES, advance_timestamp};
+pub(super) use crate::ftps::project::no_progress;
 use crate::ftps::project::{
-    Arena, ImageKind, ImageKinds, KeyScan, MODEL_SETTINGS_MAX_BYTES, MODEL_SETTINGS_MEMBER,
-    PROJECT_IMAGE_MAX_BYTES, PROJECT_KEYS, PROJECT_SETTINGS_MAX_BYTES, PROJECT_SETTINGS_MEMBER,
-    PlateSelection, ProjectParts, ProjectRead, ProjectReadOptions, ProjectSettings, ProjectStream,
-    SLICE_INFO_MAX_BYTES, SLICE_INFO_MEMBER, SliceArena, no_slice_info, read_sliced_for,
+    Arena, ImageKind, ImageKinds, MemberSource, PROJECT_IMAGE_MAX_BYTES, PlateSelection,
+    ProjectRead, ProjectReadOptions, ProjectStream, SLICE_INFO_MAX_BYTES, SliceArena, VecArena,
+    front_options, no_slice_info, project_sink, read_members,
+    read_project_into as read_local_project_into, unfronted_parts,
 };
 use crate::ftps::protocol::FTP_FILE_NOT_FOUND;
 use crate::ftps::{CurrentDateTime, FtpFile, FtpTimestamp, Ftps};
@@ -521,26 +522,35 @@ fn tunnel_storage_label(kind: FileKind, storage: StorageKind) -> Option<&'static
     }
 }
 
-/// The `progress` of a project read its caller can't stop.
-pub(super) fn no_progress(_read: u64) -> ControlFlow<()> {
-    ControlFlow::Continue(())
+/// The printer type id the `.3mf` in `source` was sliced for, through the local project read.
+///
+/// What `upload_file`'s model check reads; the errors are those of
+/// [`read_project`](crate::ftps::project::read_project) and [`ProjectRead::sliced_for`].
+async fn read_source_sliced_for(source: &mut impl UploadSource) -> Result<Option<String>, Error> {
+    read_local_project_into(
+        source,
+        &ProjectReadOptions::default().sliced_for(),
+        VecArena::new(SLICE_INFO_MAX_BYTES),
+        &mut no_progress,
+    )
+    .await?
+    .sliced_for()
 }
 
-/// A project read's sink: feeds `chunk` to `stream`, then reports the file's bytes read so far, `read`, to `progress`.
-///
-/// The stream's own stop, once every wanted part is settled, comes first. A stop from
-/// `progress` is [`Error::Cancelled`], which ends the transfer the way any sink error does.
-fn project_sink<'b, A: Arena<'b>>(
-    stream: &mut ProjectStream<A>,
-    read: &mut u64,
-    progress: &mut impl FnMut(u64) -> ControlFlow<()>,
-    chunk: &[u8],
-) -> Result<(), Error> {
-    stream.sink(chunk)?;
-    *read += chunk.len() as u64;
-    match progress(*read) {
-        ControlFlow::Continue(()) => Ok(()),
-        ControlFlow::Break(()) => Err(Error::Cancelled),
+/// The members of a tunnel `.3mf`, each read alone with `SUB_FILE`.
+struct TunnelMembers<'t, 'a, S: AsyncIo, T: TimerProvider> {
+    tunnel: &'t mut FileTunnel<'a, S, T>,
+    file: &'t TunnelFile,
+}
+
+impl<S: AsyncIo, T: TimerProvider> MemberSource for TunnelMembers<'_, '_, S, T> {
+    async fn read_member(&mut self, name: &str, max: usize) -> Result<Option<Vec<u8>>, Error> {
+        self.tunnel.read_file_member(self.file, name, max).await
+    }
+
+    /// One `SUB_FILE` reply carries at most [`TUNNEL_SUB_FILE_MAX_BYTES`].
+    fn image_max(&self) -> usize {
+        PROJECT_IMAGE_MAX_BYTES.min(TUNNEL_SUB_FILE_MAX_BYTES)
     }
 }
 
@@ -550,9 +560,10 @@ fn project_sink<'b, A: Arena<'b>>(
 /// from the file's front: the download is fed chunk by chunk into the [`ProjectStream`] an FTPS
 /// read uses, and cancelled (`TASK_CANCEL`) as soon as the stream settles them, with no fixed
 /// buffer. `hook` runs between the download's fragments (`.claude/rules/transfer-keepalive.md`),
-/// and `progress` after each fragment the stream took (see [`project_sink`]). Named images and each config member are one `SUB_FILE` request each, copied into `arena`:
-/// never one multi-entry request, because a failing entry ends it. A member the file lacks is
-/// absent, except `slice_info.config` when it was asked for.
+/// and `progress` after each fragment the stream took (see [`project_sink`]). Named images and
+/// each config member, the filament sequence included, are one `SUB_FILE` request each, copied
+/// into `arena` by [`read_members`]: never one multi-entry request, because a failing entry ends
+/// it. A member the file lacks is absent, except `slice_info.config` when it was asked for.
 pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Arena<'b>>(
     tunnel: &mut FileTunnel<'_, S, T>,
     file: &TunnelFile,
@@ -561,14 +572,7 @@ pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Are
     progress: &mut impl FnMut(u64) -> ControlFlow<()>,
     arena: A,
 ) -> Result<ProjectRead<'b>, Error> {
-    let all_images =
-        matches!(&options.images, Some((PlateSelection::All, kinds)) if *kinds != ImageKinds::NONE);
-    let (mut parts, mut arena) = if options.gcode_plates || all_images {
-        let front = ProjectReadOptions {
-            gcode_plates: options.gcode_plates,
-            images: options.images.clone().filter(|_| all_images),
-            ..ProjectReadOptions::default()
-        };
+    let (parts, arena) = if let Some(front) = front_options(options) {
         let mut stream = ProjectStream::new(&front, arena);
         let mut fed = 0;
         let read = tunnel
@@ -589,53 +593,11 @@ pub(super) async fn project_over_tunnel<'b, S: AsyncIo, T: TimerProvider, A: Are
         }
         stream.finish()?
     } else {
-        let mut parts = ProjectParts::new(options);
-        // No stream ran, so no G-code list was read: an empty one would claim the file holds none.
-        parts.gcode_plates = None;
-        (parts, arena)
+        (unfronted_parts(options), arena)
     };
-    if let Some((PlateSelection::Only(plates), kinds)) = &options.images {
-        let max = PROJECT_IMAGE_MAX_BYTES.min(TUNNEL_SUB_FILE_MAX_BYTES);
-        for &plate in plates {
-            for kind in kinds.iter() {
-                if parts.image(plate, kind).is_some() {
-                    continue;
-                }
-                let member = kind.member(plate);
-                if let Some(bytes) = tunnel.read_file_member(file, &member, max).await? {
-                    let span = parts.keep(&mut arena, &member, &bytes)?;
-                    parts.images.push((plate, kind, span));
-                }
-            }
-        }
-    }
     // One SUB_FILE request is cheap, so the tunnel reads slice_info.config for anything it holds
     // rather than the front's stand-ins.
-    if options.slice_info || options.sliced_for || options.plate_filaments {
-        let bytes = tunnel
-            .read_file_member(file, SLICE_INFO_MEMBER, SLICE_INFO_MAX_BYTES)
-            .await?
-            .ok_or_else(no_slice_info)?;
-        parts.slice_info = Some(parts.keep(&mut arena, SLICE_INFO_MEMBER, &bytes)?);
-    }
-    if options.bed_types {
-        if let Some(bytes) = tunnel
-            .read_file_member(file, MODEL_SETTINGS_MEMBER, MODEL_SETTINGS_MAX_BYTES)
-            .await?
-        {
-            parts.model_settings = Some(parts.keep(&mut arena, MODEL_SETTINGS_MEMBER, &bytes)?);
-        }
-        if let Some(bytes) = tunnel
-            .read_file_member(file, PROJECT_SETTINGS_MEMBER, PROJECT_SETTINGS_MAX_BYTES)
-            .await?
-        {
-            // Scanned, not kept: like an FTPS read, the member never takes room in the arena.
-            let mut scan = KeyScan::new(PROJECT_KEYS);
-            scan.feed(&bytes);
-            parts.project = Some(ProjectSettings::from_scan(&scan));
-        }
-    }
-    ProjectRead::from_parts(options, parts, arena)
+    read_members(&mut TunnelMembers { tunnel, file }, options, parts, arena).await
 }
 
 /// The FTPS path of a timelapse's cover: `<dir>/thumbnail/<name without extension>.jpg`.
@@ -1399,7 +1361,7 @@ where
     /// it records none. Nothing is sent. An A1 file started on a P1S drove the carriage into the
     /// frame (#657). [`Error::NotSliced`] under [`ModelCheck::Enforce`] for an unsliced project,
     /// with nothing sent. Other errors from reading the file's `slice_info.config`
-    /// ([`read_sliced_for`]) also refuse the upload: a file that can't be read can't be checked.
+    /// ([`read_project`](crate::ftps::project::read_project)) also refuse the upload: a file that can't be read can't be checked.
     /// [`ModelCheck::Skip`] sends the file anyway.
     ///
     /// The file's id comes back as [`PrinterFile::sliced_for`]; pass it to
@@ -1418,7 +1380,7 @@ where
         }
         let sliced_for = match model_check {
             ModelCheck::Enforce => {
-                let id = read_sliced_for(&mut source).await?;
+                let id = read_source_sliced_for(&mut source).await?;
                 refuse_unaccepted_model(
                     self.core.config.identity.model,
                     id.as_deref(),
@@ -1426,7 +1388,7 @@ where
                 )?;
                 id
             }
-            ModelCheck::Skip => match read_sliced_for(&mut source).await {
+            ModelCheck::Skip => match read_source_sliced_for(&mut source).await {
                 Ok(id) => id,
                 Err(e) => {
                     log::debug!("upload_file: {name} sent unchecked and its model is unread: {e}");

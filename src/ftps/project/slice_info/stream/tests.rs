@@ -163,6 +163,7 @@ fn caps(cap: usize) -> MemberCaps {
         model_settings: cap,
         project_settings: cap,
         image: cap,
+        filament_sequence: cap,
     }
 }
 
@@ -463,6 +464,60 @@ fn test_vec_arena_grows_to_the_members_real_size() {
         big.as_bytes(),
     )]);
     let mut stream = ProjectStream::with_caps(&slice_options(), caps(1000), VecArena::unbounded());
+    let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
+    assert!(
+        matches!(result, Err(Error::InvalidArgument(_))),
+        "{result:?}"
+    );
+}
+
+#[test]
+fn test_stream_keeps_the_filament_sequence_and_settles_its_absence_at_the_central_directory() {
+    let options = ProjectReadOptions::default().filament_sequence();
+    let json = br#"{"plate_1": {"filament_sequence": [1, 2]}}"#;
+    let bytes = archive(&[
+        M::new("Metadata/plate_1.gcode", ZIP_METHOD_DEFLATE, &noise(100)),
+        M::new(FILAMENT_SEQUENCE_MEMBER, ZIP_METHOD_DEFLATE, json),
+        M::new("Metadata/other.bin", ZIP_METHOD_STORED, b"x"),
+    ]);
+    for chunk in CHUNKS {
+        let (_, stream) = run(&options, &bytes, chunk.min(bytes.len()));
+        // Captured: nothing after the member is needed.
+        assert!(stream.is_complete(), "chunk {chunk}");
+        let kept = finish(stream).unwrap();
+        assert_eq!(kept.of(&kept.parts.filament_sequence), Some(&json[..]));
+    }
+
+    // Absent: the stream is not done at the last entry, only at the central directory.
+    let bytes = archive(&[M::new(
+        "Metadata/plate_1.gcode",
+        ZIP_METHOD_DEFLATE,
+        &noise(100),
+    )]);
+    let tail = 4 + 42 + 4 + 18;
+    let mut stream = ProjectStream::new(&options, VecArena::unbounded());
+    assert_eq!(
+        stream.feed(&bytes[..bytes.len() - tail]).unwrap(),
+        Flow::More
+    );
+    assert!(matches!(
+        ProjectStream::<VecArena>::finish(stream),
+        Err(Error::ProtocolViolation(_))
+    ));
+    let mut stream = ProjectStream::new(&options, VecArena::unbounded());
+    assert_eq!(stream.feed(&bytes).unwrap(), Flow::More);
+    assert!(!stream.is_complete());
+    let kept = finish(stream).unwrap();
+    assert_eq!(kept.parts.filament_sequence, None);
+
+    // Its own cap.
+    let big = "y".repeat(3000);
+    let bytes = archive(&[M::new(
+        FILAMENT_SEQUENCE_MEMBER,
+        ZIP_METHOD_DEFLATE,
+        big.as_bytes(),
+    )]);
+    let mut stream = ProjectStream::with_caps(&options, caps(1000), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
         matches!(result, Err(Error::InvalidArgument(_))),

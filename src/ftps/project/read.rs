@@ -1,9 +1,11 @@
 //! # What one read of a `.3mf` asks for, and what it returns
 //!
 //! [`ProjectReadOptions`] names the parts of a sliced `.3mf` a caller wants (the plates that hold
-//! G-code, `slice_info.config`, the bed types, plate images), and
-//! [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) reads the file once
-//! and returns them as a [`ProjectRead`]. The transfer stops as soon as the last wanted part is
+//! G-code, `slice_info.config`, the bed types, each plate's filament change order, plate images),
+//! and [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) reads the file
+//! once and returns them as a [`ProjectRead`]. [`read_project`](super::read_project) takes the
+//! same options for a `.3mf` the caller holds itself, as any [`UploadSource`](crate::upload::UploadSource),
+//! and returns the same result and the same errors. Over FTPS the transfer stops as soon as the last wanted part is
 //! settled, so a read that wants only plates and images ends in the file's front section, and
 //! anything from `slice_info.config` costs about a whole download (the slicers write it after
 //! the G-code: `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]).
@@ -43,7 +45,10 @@ use std::borrow::Cow;
 use super::arena::Arena;
 use super::scan::KeyScan;
 use super::slice_info::parse_plate_bed_overrides;
-use super::{PlateFilament, PlateFilaments, parse_slice_info, parse_sliced_for, violation};
+use super::{
+    PlateFilament, PlateFilaments, parse_filament_sequence, parse_slice_info, parse_sliced_for,
+    violation,
+};
 use crate::error::Error;
 use crate::mqtt::BedType;
 use crate::quirks::printer_model_id_for_slicer_name;
@@ -199,7 +204,7 @@ impl PlateSelection {
     }
 }
 
-/// What [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) reads of a `.3mf`; the default asks for nothing.
+/// What [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) and [`read_project`](super::read_project) read of a `.3mf`; the default asks for nothing.
 ///
 /// Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
 /// [`print_dialog`](Self::print_dialog) is what a print dialog needs.
@@ -210,6 +215,7 @@ pub struct ProjectReadOptions {
     pub(crate) sliced_for: bool,
     pub(crate) plate_filaments: bool,
     pub(crate) bed_types: bool,
+    pub(crate) filament_sequence: bool,
     pub(crate) images: Option<(PlateSelection, ImageKinds)>,
     /// Whether the printer has more than one nozzle, so plate filaments must come from `slice_info.config`.
     ///
@@ -278,6 +284,25 @@ impl ProjectReadOptions {
         self
     }
 
+    /// Wants each plate's filament change order ([`ProjectRead::filament_sequence`]), from `Metadata/filament_sequence.json`.
+    ///
+    /// The ids are the order the slice changes to filaments, **1-based as the file writes them**,
+    /// which is what
+    /// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+    /// takes. BambuStudio reads a plate's list from the key `filament_sequence` and falls back to
+    /// `sequence`. A file with no such member is not an error: the plate's sequence is empty,
+    /// which is what BambuStudio then sends the printer.
+    ///
+    /// The member sits after the G-code, so over FTPS this alone reads about a whole download, and
+    /// it is known absent only at the central directory. Over the file tunnel it is one `SUB_FILE`
+    /// request, and from a local file one central directory lookup. A kept member is held whole in
+    /// the buffer (a few KB).
+    #[must_use]
+    pub fn filament_sequence(mut self) -> Self {
+        self.filament_sequence = true;
+        self
+    }
+
     /// Wants the front-section images of `kinds` for the selected plates, replacing an earlier call.
     #[must_use]
     pub fn images(mut self, plates: PlateSelection, kinds: ImageKinds) -> Self {
@@ -320,6 +345,7 @@ impl ProjectReadOptions {
             && !self.sliced_for
             && !self.plate_filaments
             && !self.bed_types
+            && !self.filament_sequence
             && self.images.as_ref().is_none_or(|(plates, kinds)| {
                 *kinds == ImageKinds::NONE || *plates == PlateSelection::Only(Vec::new())
             })
@@ -338,6 +364,8 @@ pub(crate) struct ProjectParts {
     pub(crate) slice_info: Option<Span>,
     /// `Metadata/model_settings.config`, inflated.
     pub(crate) model_settings: Option<Span>,
+    /// `Metadata/filament_sequence.json`, inflated; `None` when it wasn't read or the file has none.
+    pub(crate) filament_sequence: Option<Span>,
     /// What `Metadata/project_settings.config` says: `Some` once the member has passed.
     ///
     /// The member itself is never kept (see [`KeyScan`]).
@@ -644,6 +672,8 @@ pub struct ProjectRead<'b> {
     pub gcode_plates: Option<Vec<u32>>,
     data: Cow<'b, [u8]>,
     slice_info: Option<Span>,
+    /// `Some` when the filament sequence was asked for; its inner `None` is a file with no such member.
+    filament_sequence: Option<Option<Span>>,
     beds: Option<BedTypes>,
     images: Vec<(u32, ImageKind, Span)>,
     /// The id the front names, when [`sliced_for`](ProjectReadOptions::sliced_for) was asked for.
@@ -668,6 +698,10 @@ impl<'b> ProjectRead<'b> {
             core::str::from_utf8(&data[span.clone()])
                 .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
         }
+        if let Some(span) = &parts.filament_sequence {
+            core::str::from_utf8(&data[span.clone()])
+                .map_err(|_| violation("filament_sequence.json is not valid UTF-8"))?;
+        }
         let project_bed = parts.project.as_ref().and_then(|p| p.bed);
         let beds = options
             .bed_types
@@ -689,6 +723,7 @@ impl<'b> ProjectRead<'b> {
         Ok(Self {
             gcode_plates: parts.gcode_plates,
             slice_info: parts.slice_info,
+            filament_sequence: options.filament_sequence.then_some(parts.filament_sequence),
             beds,
             images: parts.images,
             data,
@@ -711,6 +746,7 @@ impl<'b> ProjectRead<'b> {
             gcode_plates: self.gcode_plates,
             data: Cow::Owned(self.data.into_owned()),
             slice_info: self.slice_info,
+            filament_sequence: self.filament_sequence,
             beds: self.beds,
             images: self.images,
             front_sliced_for: self.front_sliced_for,
@@ -775,6 +811,37 @@ impl<'b> ProjectRead<'b> {
         self.front_sliced_for
             .map(|id| Some(String::from(id)))
             .ok_or_else(|| not_in_read("the sliced-for model", "ProjectReadOptions::sliced_for"))
+    }
+
+    /// Plate `plate`'s filament change order: the filament ids in the order the slice changes to them, **1-based as the file writes them**.
+    ///
+    /// This is what
+    /// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
+    /// takes. The member is `Metadata/filament_sequence.json`, `{"plate_N": {"filament_sequence":
+    /// [1, 2, ...]}}`, and BambuStudio falls back to the key `"sequence"` when a plate has no
+    /// `"filament_sequence"` (`_BBS_3MF_Importer`, `bbs_3mf.cpp`; [`parse_filament_sequence`]).
+    /// A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
+    /// sends the printer an empty filament sequence.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] when [`filament_sequence`](ProjectReadOptions::filament_sequence)
+    /// wasn't asked for; [`Error::ProtocolViolation`] when the member isn't JSON this reader
+    /// follows.
+    pub fn filament_sequence(&self, plate: u32) -> Result<Vec<u32>, Error> {
+        let Some(member) = &self.filament_sequence else {
+            return Err(not_in_read(
+                "the filament sequence",
+                "ProjectReadOptions::filament_sequence",
+            ));
+        };
+        let Some(span) = member else {
+            return Ok(Vec::new());
+        };
+        // Checked as UTF-8 when the result was built.
+        let text = core::str::from_utf8(&self.data[span.clone()])
+            .map_err(|_| violation("filament_sequence.json is not valid UTF-8"))?;
+        parse_filament_sequence(text, plate)
     }
 
     /// The bed type the file records for `plate`, or `None`.

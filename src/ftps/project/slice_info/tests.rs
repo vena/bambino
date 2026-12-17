@@ -2,6 +2,12 @@
 use alloc::vec::Vec;
 
 use super::*;
+use crate::ftps::project::{
+    ImageKinds, PlateSelection, ProjectRead, ProjectReadOptions, VecArena, read_project,
+    read_project_with_progress,
+};
+use crate::mqtt::BedType;
+use core::ops::ControlFlow;
 
 const XML: &str = r##"<?xml version="1.0" encoding="UTF-8"?>
 <config>
@@ -233,6 +239,48 @@ impl UploadSource for Chunked<'_> {
         buf[..n].copy_from_slice(&self.bytes[start..start + n]);
         Ok(n)
     }
+}
+
+/// The room the tests' reads get for what they keep.
+const TEST_BUFFER: usize = 64 * 1024;
+
+/// Plate `plate`'s filaments from the `.3mf` in `source`, through the public local `read_project`.
+async fn read_plate_filaments(
+    source: impl UploadSource,
+    plate: u32,
+) -> Result<PlateFilaments, Error> {
+    let mut buf = vec![0u8; TEST_BUFFER];
+    read_project(
+        source,
+        &ProjectReadOptions::default().plate_filaments(),
+        &mut buf,
+    )
+    .await?
+    .plate_filaments(plate)
+}
+
+/// The printer type id the `.3mf` in `source` was sliced for, through the public local `read_project`.
+async fn read_sliced_for(source: impl UploadSource) -> Result<Option<String>, Error> {
+    let mut buf = vec![0u8; TEST_BUFFER];
+    read_project(
+        source,
+        &ProjectReadOptions::default().sliced_for(),
+        &mut buf,
+    )
+    .await?
+    .sliced_for()
+}
+
+/// Plate `plate`'s filament sequence from the `.3mf` in `source`, through the public local `read_project`.
+async fn read_filament_sequence(source: impl UploadSource, plate: u32) -> Result<Vec<u32>, Error> {
+    let mut buf = vec![0u8; TEST_BUFFER];
+    read_project(
+        source,
+        &ProjectReadOptions::default().filament_sequence(),
+        &mut buf,
+    )
+    .await?
+    .filament_sequence(plate)
 }
 
 /// A `.3mf`-shaped archive: an image, the config member, then the model after it.
@@ -686,4 +734,283 @@ async fn test_read_filament_sequence_from_the_archive() {
         read_filament_sequence(&broken[..], 1).await,
         Err(Error::ProtocolViolation(_))
     ));
+}
+
+#[tokio::test]
+async fn test_read_filament_sequence_member_over_its_own_cap_is_refused() {
+    // The cap is per member: 1 MiB for the sequence, where `slice_info.config` has 2 MiB.
+    let mut big = zip(
+        &[("Metadata/filament_sequence.json", ZIP_METHOD_STORED, b"{}")],
+        b"",
+    );
+    let name = b"Metadata/filament_sequence.json";
+    let entry = big[..]
+        .windows(46 + name.len())
+        .position(|w| w.starts_with(b"PK\x01\x02") && &w[46..] == name)
+        .unwrap();
+    big[entry + 24..entry + 28]
+        .copy_from_slice(&(FILAMENT_SEQUENCE_MAX_BYTES as u32 + 1).to_le_bytes());
+    let result = read_filament_sequence(&big[..], 1).await;
+    match result {
+        Err(Error::ProtocolViolation(msg)) => assert!(msg.contains("cap"), "{msg}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn test_read_project_asks_only_for_what_it_reads() {
+    let file = three_mf(ZIP_METHOD_DEFLATE, b"");
+    // Nothing asked: an empty result, even from bytes that are no archive.
+    let read = read_project(&[0u8; 4][..], &ProjectReadOptions::default(), &mut [])
+        .await
+        .expect("empty");
+    assert_eq!(read, ProjectRead::default());
+    // A part that wasn't asked for is an argument error naming its option.
+    let mut buf = vec![0u8; TEST_BUFFER];
+    let read = read_project(
+        &file[..],
+        &ProjectReadOptions::default().sliced_for(),
+        &mut buf,
+    )
+    .await
+    .expect("read");
+    let result = read.filament_sequence(1);
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("filament_sequence")),
+        "{result:?}"
+    );
+}
+
+/// `printer_model` of a P1S, which `slice_info.config`'s `printer_model_id` below is derived from.
+const PARITY_PROJECT: &str = r#"{"curr_bed_type": "Cool Plate", "printer_model": "Bambu Lab P1S"}"#;
+
+/// A two-plate, dual-nozzle `slice_info.config` with `filament_maps`, `<nozzle>` groups and the dynamic map.
+const PARITY_SLICE_INFO: &str = r##"<config>
+  <plate>
+    <metadata key="index" value="1"/>
+    <metadata key="printer_model_id" value="C12"/>
+    <metadata key="filament_maps" value="1 2"/>
+    <metadata key="enable_filament_dynamic_map" value="true"/>
+    <nozzle id="0" extruder_id="1" nozzle_diameter="0.4" volume_type="Standard"/>
+    <nozzle id="1" extruder_id="2" nozzle_diameter="0.6" volume_type="High Flow"/>
+    <filament id="1" tray_info_idx="GFA00" type="PLA" color="#FFFFFF" group_id="0"/>
+    <filament id="2" tray_info_idx="GFB00" type="PETG" color="#FF0000" group_id="0,1"/>
+  </plate>
+  <plate>
+    <metadata key="index" value="2"/>
+    <metadata key="printer_model_id" value="C12"/>
+    <metadata key="filament_maps" value="2 2"/>
+    <nozzle id="0" extruder_id="2" nozzle_diameter="0.6" volume_type="High Flow"/>
+    <filament id="2" tray_info_idx="GFB00" type="PETG" color="#00FF00" group_id="0"/>
+  </plate>
+</config>
+"##;
+
+/// Plate 2 overrides the project's bed type; plate 1 follows it.
+const PARITY_MODEL_SETTINGS: &str = "<config>\n  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n  </plate>\n  \
+    <plate>\n    <metadata key=\"plater_id\" value=\"2\"/>\n    \
+    <metadata key=\"bed_type\" value=\"Textured PEI Plate\"/>\n  </plate>\n</config>\n";
+
+const PARITY_SEQUENCE: &str =
+    r#"{"plate_1": {"filament_sequence": [1, 2, 1]}, "plate_2": {"sequence": [2]}}"#;
+
+/// A two-plate file in the slicers' member order, with a real central directory.
+fn parity_archive() -> Vec<u8> {
+    let png = |seed: u8| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        bytes.extend((0..5000u32).map(|i| (i as u8).wrapping_mul(seed)));
+        bytes
+    };
+    let (p1, p1s, p2, p2s) = (png(3), png(5), png(7), png(11));
+    let gcode = vec![7u8; 6000];
+    zip(
+        &[
+            ("[Content_Types].xml", ZIP_METHOD_DEFLATE, b"<Types/>"),
+            ("Metadata/plate_1.png", ZIP_METHOD_STORED, &p1[..]),
+            ("Metadata/plate_1_small.png", ZIP_METHOD_STORED, &p1s[..]),
+            ("Metadata/plate_2.png", ZIP_METHOD_STORED, &p2[..]),
+            ("Metadata/plate_2_small.png", ZIP_METHOD_STORED, &p2s[..]),
+            ("Metadata/plate_1.json", ZIP_METHOD_DEFLATE, b"{}"),
+            ("Metadata/plate_2.json", ZIP_METHOD_DEFLATE, b"{}"),
+            ("3D/3dmodel.model", ZIP_METHOD_DEFLATE, b"<model/>"),
+            (
+                "Metadata/project_settings.config",
+                ZIP_METHOD_DEFLATE,
+                PARITY_PROJECT.as_bytes(),
+            ),
+            (
+                "Metadata/plate_1.gcode.md5",
+                ZIP_METHOD_STORED,
+                b"0123456789abcdef",
+            ),
+            (
+                "Metadata/plate_2.gcode.md5",
+                ZIP_METHOD_STORED,
+                b"fedcba9876543210",
+            ),
+            ("Metadata/plate_1.gcode", ZIP_METHOD_DEFLATE, &gcode[..]),
+            ("Metadata/plate_2.gcode", ZIP_METHOD_DEFLATE, &gcode[..]),
+            (
+                "Metadata/model_settings.config",
+                ZIP_METHOD_DEFLATE,
+                PARITY_MODEL_SETTINGS.as_bytes(),
+            ),
+            (
+                "Metadata/slice_info.config",
+                ZIP_METHOD_DEFLATE,
+                PARITY_SLICE_INFO.as_bytes(),
+            ),
+            (
+                "Metadata/filament_sequence.json",
+                ZIP_METHOD_DEFLATE,
+                PARITY_SEQUENCE.as_bytes(),
+            ),
+        ],
+        b"",
+    )
+}
+
+/// What the FTPS route returns for `bytes`: one `ProjectStream` fed the whole file, as a download does, on a printer with two nozzles.
+fn ftps_read(options: &ProjectReadOptions, bytes: &[u8]) -> ProjectRead<'static> {
+    let options = ProjectReadOptions {
+        multi_nozzle: true,
+        ..options.clone()
+    };
+    let mut stream = ProjectStream::new(&options, VecArena::unbounded());
+    stream.feed(bytes).expect("stream");
+    let (parts, arena) = stream.finish().expect("finish");
+    ProjectRead::from_parts(&options, parts, arena).expect("from_parts")
+}
+
+/// Asserts the two reads answer every accessor alike; spans and `front_*` fields legitimately differ.
+fn assert_parity(options: &ProjectReadOptions, local: &ProjectRead, ftps: &ProjectRead) {
+    if options.gcode_plates {
+        assert_eq!(local.gcode_plates, ftps.gcode_plates);
+    }
+    assert_eq!(local.sliced_for().unwrap(), ftps.sliced_for().unwrap());
+    for plate in 1..=3 {
+        assert_eq!(local.bed_type(plate), ftps.bed_type(plate), "bed {plate}");
+        assert_eq!(
+            local.filament_sequence(plate).unwrap(),
+            ftps.filament_sequence(plate).unwrap(),
+            "sequence {plate}"
+        );
+        match (local.plate_filaments(plate), ftps.plate_filaments(plate)) {
+            (Ok(a), Ok(b)) => assert_eq!(a, b, "filaments {plate}"),
+            (Err(a), Err(b)) => assert_eq!(
+                core::mem::discriminant(&a),
+                core::mem::discriminant(&b),
+                "filaments {plate}: {a:?} {b:?}"
+            ),
+            (a, b) => panic!("filaments {plate}: {a:?} {b:?}"),
+        }
+    }
+    let images = |read: &ProjectRead| {
+        let mut all: Vec<_> = read
+            .images()
+            .map(|(plate, kind, bytes)| (plate, kind.member(plate), bytes.to_vec()))
+            .collect();
+        all.sort();
+        all
+    };
+    assert_eq!(images(local), images(ftps));
+}
+
+#[tokio::test]
+async fn test_local_read_matches_the_ftps_stream_on_a_dual_nozzle_file() {
+    let bytes = parity_archive();
+    let dialog = ProjectReadOptions::print_dialog()
+        .filament_sequence()
+        .images(PlateSelection::All, ImageKinds::PLATE | ImageKinds::SMALL);
+    let named = ProjectReadOptions::default()
+        .sliced_for()
+        .plate_filaments()
+        .bed_types()
+        .filament_sequence()
+        .images(PlateSelection::Only(vec![2]), ImageKinds::SMALL);
+    for (label, options) in [("dialog", dialog), ("named members", named)] {
+        let mut buf = vec![0u8; 256 * 1024];
+        let local = read_project(&bytes[..], &options, &mut buf)
+            .await
+            .expect(label);
+        let ftps = ftps_read(&options, &bytes);
+        assert_parity(&options, &local, &ftps);
+
+        // The same answers from a source that returns a few bytes per read.
+        let chunked = Chunked {
+            bytes: &bytes,
+            chunk: 100,
+        };
+        let mut buf = vec![0u8; 256 * 1024];
+        let short = read_project(chunked, &options, &mut buf)
+            .await
+            .expect(label);
+        assert_parity(&options, &short, &ftps);
+
+        // And what the fixture holds, so equality isn't two empty reads.
+        let one = local.plate_filaments(1).unwrap();
+        assert_eq!(one.filament_maps.as_deref(), Some(&[1, 2][..]), "{label}");
+        assert!(one.dynamic_nozzle_map, "{label}");
+        assert_eq!(one.nozzles.len(), 2, "{label}");
+        assert_eq!(one.filaments[1].nozzle_groups, Vec::from([0, 1]), "{label}");
+        assert_eq!(local.sliced_for().unwrap().as_deref(), Some("C12"));
+        assert_eq!(local.bed_type(1), Some(BedType::CoolPlate), "{label}");
+        assert_eq!(
+            local.bed_type(2),
+            Some(BedType::TexturedPeiPlate),
+            "{label}"
+        );
+        assert_eq!(
+            local.filament_sequence(1).unwrap(),
+            Vec::from([1, 2, 1]),
+            "{label}"
+        );
+        assert_eq!(local.filament_sequence(2).unwrap(), Vec::from([2]));
+        assert!(local.filament_sequence(9).unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
+async fn test_read_project_with_progress_reports_the_front_and_stops_on_break() {
+    let bytes = parity_archive();
+    let options = ProjectReadOptions::default().gcode_plates();
+    let mut seen = Vec::new();
+    let read = read_project_with_progress(&bytes[..], &options, &mut [], |read| {
+        seen.push(read);
+        ControlFlow::Continue(())
+    })
+    .await
+    .expect("read");
+    assert_eq!(read.gcode_plates, Some(Vec::from([1, 2])));
+    assert!(seen.len() >= 2, "{seen:?}");
+    assert!(seen.windows(2).all(|w| w[0] < w[1]), "{seen:?}");
+    assert!(seen.last().is_some_and(|&n| n <= bytes.len() as u64));
+
+    let mut calls = 0;
+    let result = read_project_with_progress(&bytes[..], &options, &mut [], |_| {
+        calls += 1;
+        if calls == 2 {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    })
+    .await;
+    assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    assert_eq!(calls, 2);
+
+    // A read with no front phase never reports.
+    let mut calls = 0;
+    read_project_with_progress(
+        &bytes[..],
+        &ProjectReadOptions::default().sliced_for(),
+        &mut vec![0u8; TEST_BUFFER],
+        |_| {
+            calls += 1;
+            ControlFlow::Break(())
+        },
+    )
+    .await
+    .expect("read");
+    assert_eq!(calls, 0);
 }

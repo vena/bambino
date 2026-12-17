@@ -1,20 +1,20 @@
-//! # Reading a plate's filament list from a `.3mf`'s `Metadata/slice_info.config`
+//! # Reading members near the end of a `.3mf`, and parsing `slice_info.config`
 //!
 //! The filaments a plate uses, with their type, colour and preset id, are in the archive's
 //! `Metadata/slice_info.config`, which both slicers write near the **end** of the file
 //! (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]), so the front-section reads in the parent module
-//! can't reach it. [`read_plate_filaments`] finds it through the ZIP's end of central directory
-//! instead: the file's tail, then that member's central directory entry, then its local header,
-//! then the member's data, which is deflated (`_BBS_3MF_Exporter` writes it with
-//! `mz_zip_writer_add_mem(..., MZ_DEFAULT_COMPRESSION)`, `bbs_3mf.cpp`). It reads from an
-//! [`UploadSource`], so a file the caller holds on an SD card is read in a few small pieces
-//! rather than loaded.
+//! can't reach it. For a file the caller holds, `read_member_opt` finds a member through the
+//! ZIP's end of central directory instead: the file's tail, then that member's central directory
+//! entry, then its local header, then the member's data, which is deflated (`_BBS_3MF_Exporter`
+//! writes `slice_info.config` with `mz_zip_writer_add_mem(..., MZ_DEFAULT_COMPRESSION)`,
+//! `bbs_3mf.cpp`). It reads from an [`UploadSource`], so a file the caller holds on an SD card is
+//! read in a few small pieces rather than loaded. [`read_project`](super::read_project) is the
+//! public read built on it.
 //!
-//! Only the file the caller holds locally is read this way. From the printer, the file tunnel
-//! can read the member alone (`FileTunnel::read_file_member`), and over FTPS (which has no
-//! `REST`) the `stream` module reads the member while the file downloads, keeping only the
-//! members a read asked for; `PrinterClient::read_project` returns them, and
-//! [`ProjectRead::plate_filaments`](super::ProjectRead::plate_filaments) applies
+//! From the printer, the file tunnel can read a member alone (`FileTunnel::read_file_member`),
+//! and over FTPS (which has no `REST`) the `stream` module reads the members while the file
+//! downloads, keeping only the ones a read asked for; `PrinterClient::read_project` returns
+//! them, and [`ProjectRead::plate_filaments`](super::ProjectRead::plate_filaments) applies
 //! [`parse_slice_info`].
 //!
 //! Zip64 is refused, not parsed: a `.3mf` under 4 GiB never needs it, and the printer's own
@@ -75,6 +75,12 @@ pub(crate) const PROJECT_SETTINGS_MAX_BYTES: usize = 1024 * 1024;
 /// (`reference/02_ftps.md` [REF-FTPS-3MF-FRONT]), and a dual-nozzle printer's larger plate
 /// renders stay well under 1 MiB, which bounds what a file can make the reader allocate per image.
 pub(crate) const PROJECT_IMAGE_MAX_BYTES: usize = 1024 * 1024;
+
+/// Largest `filament_sequence.json` read, compressed or inflated, in bytes.
+///
+/// It lists a few ids per plate, so a project with 100 plates stays in the tens of KB; 1 MiB
+/// bounds the allocation an embedded consumer makes for a hostile file.
+pub(crate) const FILAMENT_SEQUENCE_MAX_BYTES: usize = 1024 * 1024;
 
 /// What an [`Error::NotSliced`] tells the caller to do.
 const EXPORT_SLICED: &str = "export it sliced (Bambu Studio's \"Export plate sliced file\")";
@@ -224,81 +230,6 @@ impl PlateFilaments {
     pub fn is_deputy(&self, id: u32) -> bool {
         self.extruder_of(id) == Some(FILAMENT_MAP_DEPUTY)
     }
-}
-
-/// Reads plate `plate`'s filaments from the `.3mf` in `source`, found through the ZIP's central directory.
-///
-/// `plate` is 1-based. Reads the file's last 4 KiB (64 KiB only for an archive with a long
-/// comment), the central directory in 4 KiB pieces, and then the one member, inflating it with
-/// a cap of 2 MiB.
-///
-/// # Errors
-///
-/// - [`Error::NotSliced`] when there is no `Metadata/slice_info.config`, or it lists no plate:
-///   an unsliced project.
-/// - [`Error::InvalidArgument`] when `slice_info.config` lists plates but not `plate`, or
-///   `source` fails its own length.
-/// - [`Error::ProtocolViolation`] when the bytes aren't a ZIP this reader follows: no end of
-///   central directory, a Zip64 or multi-disk archive, an encrypted or oversized member, a
-///   method other than stored or deflate, a failed inflate or CRC-32, or XML it can't read.
-///
-/// Whatever `source`'s own read fails with.
-pub async fn read_plate_filaments(
-    mut source: impl UploadSource,
-    plate: u32,
-) -> Result<PlateFilaments, Error> {
-    let bytes = read_slice_info_member(&mut source).await?;
-    let text = core::str::from_utf8(&bytes)
-        .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
-    parse_slice_info(text, plate)
-}
-
-/// Reads the printer type id the `.3mf` in `source` was sliced for, found as [`read_plate_filaments`] finds the file.
-///
-/// Returns the first plate's `printer_model_id` (BambuStudio writes the same one on every plate
-/// of a file), or `None` when the file records none. Check it against a printer with
-/// [`ModelQuirks::accepts_sliced_for`](crate::quirks::ModelQuirks::accepts_sliced_for), and
-/// pass it to [`PrintJobConfig::sliced_for`](crate::mqtt::PrintJobConfig::sliced_for).
-///
-/// # Errors
-///
-/// - [`Error::NotSliced`] when there is no `slice_info.config`, or it lists no plate: an
-///   unsliced project.
-/// - [`Error::ProtocolViolation`] when two plates name different ids, or for the unreadable
-///   archives [`read_plate_filaments`] refuses.
-///
-/// Whatever `source`'s own read fails with.
-pub async fn read_sliced_for(mut source: impl UploadSource) -> Result<Option<String>, Error> {
-    let bytes = read_slice_info_member(&mut source).await?;
-    let text = core::str::from_utf8(&bytes)
-        .map_err(|_| violation("slice_info.config is not valid UTF-8"))?;
-    parse_sliced_for(text)
-}
-
-/// Reads plate `plate`'s filament change order from the `.3mf` in `source`, found as [`read_plate_filaments`] finds `slice_info.config`.
-///
-/// The member is `Metadata/filament_sequence.json`. Returns the filament ids in the order the
-/// slice changes to them, **1-based as the file writes them**, which is what
-/// [`PrinterClient::get_auto_nozzle_mapping`](crate::client::PrinterClient::get_auto_nozzle_mapping)
-/// takes. A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
-/// sends the printer an empty filament sequence.
-///
-/// # Errors
-///
-/// - [`Error::ProtocolViolation`] when the member isn't JSON this reader follows, or for the
-///   unreadable archives [`read_plate_filaments`] refuses.
-///
-/// Whatever `source`'s own read fails with.
-pub async fn read_filament_sequence(
-    mut source: impl UploadSource,
-    plate: u32,
-) -> Result<Vec<u32>, Error> {
-    let Some(bytes) = read_member_opt(&mut source, FILAMENT_SEQUENCE_MEMBER).await? else {
-        return Ok(Vec::new());
-    };
-    let text = core::str::from_utf8(&bytes)
-        .map_err(|_| violation("filament_sequence.json is not valid UTF-8"))?;
-    parse_filament_sequence(text, plate)
 }
 
 /// Parses plate `plate`'s filament change order out of an already inflated `filament_sequence.json`.
@@ -870,17 +801,14 @@ struct MemberLocation {
     local_header_offset: u32,
 }
 
-/// Returns `slice_info.config`'s bytes as [`read_member_opt`] does, or [`Error::NotSliced`] when the archive has no such member.
-async fn read_slice_info_member<S: UploadSource>(source: &mut S) -> Result<Vec<u8>, Error> {
-    read_member_opt(source, SLICE_INFO_MEMBER)
-        .await?
-        .ok_or_else(no_slice_info)
-}
-
 /// Returns the bytes of the archive member `name`, inflated if it is deflated and checked against its CRC-32, or `None` when the archive has no such member.
-async fn read_member_opt<S: UploadSource>(
+///
+/// A member whose compressed or inflated size is over `max` is [`Error::ProtocolViolation`],
+/// refused before anything is allocated for it.
+pub(super) async fn read_member_opt<S: UploadSource>(
     source: &mut S,
     name: &str,
+    max: usize,
 ) -> Result<Option<Vec<u8>>, Error> {
     let len = source.len();
     let mut window = Window::new();
@@ -953,9 +881,7 @@ async fn read_member_opt<S: UploadSource>(
     {
         return Err(violation("a Zip64 .3mf archive is not supported"));
     }
-    if location.compressed_size as usize > SLICE_INFO_MAX_BYTES
-        || location.uncompressed_size as usize > SLICE_INFO_MAX_BYTES
-    {
+    if location.compressed_size as usize > max || location.uncompressed_size as usize > max {
         return Err(member_violation(name, "is larger than the read cap"));
     }
 
@@ -991,10 +917,8 @@ async fn read_member_opt<S: UploadSource>(
             }
             data
         }
-        ZIP_METHOD_DEFLATE => {
-            miniz_oxide::inflate::decompress_to_vec_with_limit(&data, SLICE_INFO_MAX_BYTES)
-                .map_err(|_| member_violation(name, "fails to inflate"))?
-        }
+        ZIP_METHOD_DEFLATE => miniz_oxide::inflate::decompress_to_vec_with_limit(&data, max)
+            .map_err(|_| member_violation(name, "fails to inflate"))?,
         _ => {
             return Err(member_violation(
                 name,

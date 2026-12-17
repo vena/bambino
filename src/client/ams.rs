@@ -368,8 +368,8 @@ where
     /// Derives an `ams_mapping2` for `filaments` from the cached AMS telemetry, as BambuStudio does before every send; does no I/O.
     ///
     /// `filaments` is the plate's filament list, from
-    /// [`read_plate_filaments`](crate::ftps::project::read_plate_filaments) on a file the caller
-    /// holds, or built by the caller. The whole result goes to
+    /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments) from
+    /// [`read_project`](crate::ftps::project::read_project) on a file the caller holds, or built by the caller. The whole result goes to
     /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
     /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
     /// model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
