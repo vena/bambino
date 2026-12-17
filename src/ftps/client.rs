@@ -1234,7 +1234,7 @@ where
     ///
     /// - [`Error::InvalidArgument`] for an empty `buf` (before anything is sent), or a `buf` too
     ///   small to reach the requested members.
-    /// - [`Error::ProtocolViolation`] when the file isn't the slicers' layout, or ends inside
+    /// - [`Error::InvalidProjectFile`] when the file isn't the slicers' layout, or ends inside
     ///   its front section.
     /// - Anything [`download_prefix`](Self::download_prefix) returns.
     pub async fn read_front_members<'b, const N: usize>(
@@ -1257,7 +1257,7 @@ where
         let buf: &'b [u8] = buf;
         match walk_front(&buf[..filled], &names)? {
             Walk::Done(found) => Ok(found),
-            Walk::NeedMore if eof => Err(Error::ProtocolViolation(
+            Walk::NeedMore if eof => Err(Error::InvalidProjectFile(
                 "the .3mf ends inside its front section".into(),
             )),
             Walk::NeedMore => Err(Error::InvalidArgument(
@@ -1282,7 +1282,7 @@ where
     ///
     /// As [`read_front_members`](Self::read_front_members): [`Error::InvalidArgument`] for an
     /// empty `buf` or one too small to reach the end of the list, and
-    /// [`Error::ProtocolViolation`] for a file the walk can't follow or one that ends inside it.
+    /// [`Error::InvalidProjectFile`] for a file the walk can't follow or one that ends inside it.
     pub async fn read_job_prefix<'b>(
         &mut self,
         remote_path: &str,
@@ -1306,7 +1306,7 @@ where
                 bytes,
                 gcode_plates,
             }),
-            GcodeWalk::NeedMore if eof => Err(Error::ProtocolViolation(
+            GcodeWalk::NeedMore if eof => Err(Error::InvalidProjectFile(
                 "the .3mf ends before its list of plate G-code does".into(),
             )),
             GcodeWalk::NeedMore => Err(Error::InvalidArgument(

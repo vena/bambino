@@ -120,8 +120,20 @@ pub enum Error {
     /// A project saved with the slicer's Save holds no G-code, so there is nothing to print and no
     /// `printer_model_id` to check. Export it sliced instead (Bambu Studio's "Export plate sliced
     /// file"). Distinct from [`Error::InvalidArgument`] (a bad name or buffer) and from
-    /// [`Error::ProtocolViolation`] (a `slice_info.config` that can't be read).
+    /// [`Error::InvalidProjectFile`] (a `slice_info.config` that can't be read).
     NotSliced(Cow<'static, str>),
+
+    /// The `.3mf`'s own bytes are faulty or unsupported, whichever route read them.
+    ///
+    /// Not a ZIP archive this crate follows (Zip64, multi-disk, an encrypted member, a method
+    /// other than stored or deflate), a member that fails to inflate or fails its size or CRC-32,
+    /// a file that ends inside its structure, a member over its own read cap (bambino's memory
+    /// bound, not a format limit), or markup or JSON the parsers can't read. Retrying the same
+    /// file, or giving it a larger buffer, gives the same error. Distinct from
+    /// [`Error::InvalidArgument`] (a buffer too small for what was asked: retry with more room),
+    /// [`Error::NotSliced`] (a readable project with nothing sliced) and
+    /// [`Error::ProtocolViolation`] (the printer misbehaved).
+    InvalidProjectFile(Cow<'static, str>),
 
     /// A job's AMS mapping feeds a filament from a tray that can't print it, and the job asked for the check.
     ///
@@ -253,6 +265,7 @@ impl core::fmt::Display for Error {
             }
             Error::InvalidArgument(s) => write!(f, "Invalid argument: {s}"),
             Error::NotSliced(s) => write!(f, "Not a sliced file: {s}"),
+            Error::InvalidProjectFile(s) => write!(f, "Invalid .3mf file: {s}"),
             Error::MappingMismatch(findings) => {
                 f.write_str("AMS mapping refused: ")?;
                 for (i, finding) in findings.iter().enumerate() {

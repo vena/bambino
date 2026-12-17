@@ -319,7 +319,7 @@ fn test_stream_refuses_a_member_larger_than_the_buffer() {
     for chunk in [1, 4096] {
         let result = read(&bytes, chunk, 1000);
         assert!(
-            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("inflates past its 1 000-byte limit")),
+            matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("inflates past its 1 000-byte limit")),
             "{result:?}"
         );
     }
@@ -327,7 +327,7 @@ fn test_stream_refuses_a_member_larger_than_the_buffer() {
     target.bit3 = false;
     let result = read(&archive(&[target]), 4096, 1000);
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("(inflated, 5 017 bytes)") && m.contains("1 000-byte limit")),
+        matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("(inflated, 5 017 bytes)") && m.contains("1 000-byte limit")),
         "{result:?}"
     );
 }
@@ -354,7 +354,10 @@ fn test_stream_fits_a_member_exactly_the_size_of_the_buffer() {
             assert_eq!(got, XML.as_bytes());
         }
         let short = read(&bytes, 4096, XML.len() - 1);
-        assert!(matches!(short, Err(Error::InvalidArgument(_))), "{short:?}");
+        assert!(
+            matches!(short, Err(Error::InvalidProjectFile(_))),
+            "{short:?}"
+        );
     }
 }
 
@@ -365,24 +368,24 @@ fn test_stream_refuses_a_failed_crc_size_or_inflate() {
     for chunk in [1, 4096] {
         assert!(matches!(
             read(&archive(&[target_clone(&bad)]), chunk, 4096),
-            Err(Error::ProtocolViolation(_))
+            Err(Error::InvalidProjectFile(_))
         ));
     }
     let mut bad_stored = M::target(ZIP_METHOD_STORED);
     bad_stored.bad_crc = true;
     assert!(matches!(
         read(&archive(&[target_clone(&bad_stored)]), 4096, 4096),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     bad_stored.bit3 = false;
     assert!(matches!(
         read(&archive(&[bad_stored]), 4096, 4096),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     bad.bit3 = false;
     assert!(matches!(
         read(&archive(&[bad]), 4096, 4096),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     // Corrupt deflate data.
     let mut bytes = archive(&[M::target(ZIP_METHOD_DEFLATE)]);
@@ -391,7 +394,7 @@ fn test_stream_refuses_a_failed_crc_size_or_inflate() {
     bytes[at + 1] = 0xFF;
     assert!(matches!(
         read(&bytes, 4096, 4096),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
 }
 
@@ -400,14 +403,14 @@ fn test_stream_refuses_what_it_cannot_follow() {
     // Not a ZIP.
     assert!(matches!(
         read(b"this is not an archive at all", 4, 64),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     // An unknown method on the target.
     let mut odd = M::target(ZIP_METHOD_STORED);
     odd.method = 14;
     assert!(matches!(
         read(&archive(&[odd]), 4096, 4096),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     // The transfer ends inside the archive.
     let bytes = archive(&[
@@ -417,7 +420,7 @@ fn test_stream_refuses_what_it_cannot_follow() {
     for cut in [10, 100, 300, 460] {
         let result = read(&bytes[..cut], 16, 4096);
         assert!(
-            matches!(&result, Err(Error::ProtocolViolation(_))),
+            matches!(&result, Err(Error::InvalidProjectFile(_))),
             "cut {cut}: {result:?}"
         );
     }
@@ -466,7 +469,7 @@ fn test_vec_arena_grows_to_the_members_real_size() {
     let mut stream = ProjectStream::with_caps(&slice_options(), caps(1000), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
-        matches!(result, Err(Error::InvalidArgument(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -502,7 +505,7 @@ fn test_stream_keeps_the_filament_sequence_and_settles_its_absence_at_the_centra
     );
     assert!(matches!(
         ProjectStream::<VecArena>::finish(stream),
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     let mut stream = ProjectStream::new(&options, VecArena::unbounded());
     assert_eq!(stream.feed(&bytes).unwrap(), Flow::More);
@@ -520,7 +523,7 @@ fn test_stream_keeps_the_filament_sequence_and_settles_its_absence_at_the_centra
     let mut stream = ProjectStream::with_caps(&options, caps(1000), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
-        matches!(result, Err(Error::InvalidArgument(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -797,7 +800,7 @@ fn test_stream_refuses_an_image_over_its_cap() {
     let mut stream = ProjectStream::with_caps(&options, caps(500), VecArena::unbounded());
     let result = bytes.chunks(64).try_for_each(|c| stream.feed(c).map(drop));
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/plate_1.png") && m.contains("500")),
+        matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("Metadata/plate_1.png") && m.contains("500")),
         "{result:?}"
     );
 }
@@ -988,7 +991,7 @@ fn test_project_settings_integrity_is_still_checked() {
             let mut buf = buffer_for_window(0);
             let result = read_into(&bed_options(), &mut buf, &bytes, chunk);
             assert!(
-                matches!(&result, Err(Error::ProtocolViolation(_))),
+                matches!(&result, Err(Error::InvalidProjectFile(_))),
                 "bit3 {bit3}, chunk {chunk}: {result:?}"
             );
         }
@@ -1005,7 +1008,7 @@ fn test_project_settings_integrity_is_still_checked() {
         let mut buf = vec![0; 16];
         let result = read_into(&bed_options(), &mut buf, &archive(&[bad]), 5);
         assert!(
-            matches!(&result, Err(Error::ProtocolViolation(_))),
+            matches!(&result, Err(Error::InvalidProjectFile(_))),
             "stored, bit3 {bit3}: {result:?}"
         );
     }
@@ -1049,7 +1052,7 @@ fn test_project_settings_over_its_cap_is_refused() {
         .chunks(4096)
         .try_for_each(|c| stream.feed(c).map(drop));
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("50 000-byte limit")),
+        matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("50 000-byte limit")),
         "{result:?}"
     );
 }

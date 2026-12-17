@@ -87,12 +87,12 @@ fn test_parse_missing_plate_is_an_argument_error() {
     let open = "<config><plate><metadata key=\"index\" value=\"1\"/>";
     let result = parse_slice_info(open, 1);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
     let result = parse_sliced_for(open);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -155,7 +155,7 @@ fn test_parse_refuses_malformed_markup() {
     ] {
         let result = parse_slice_info(bad, 1);
         assert!(
-            matches!(result, Err(Error::ProtocolViolation(_))),
+            matches!(result, Err(Error::InvalidProjectFile(_))),
             "{bad}: {result:?}"
         );
     }
@@ -365,7 +365,7 @@ async fn test_read_plate_filaments_refuses_bad_archives() {
     for cut in [0, 10, file.len() - 1, file.len() / 2] {
         let result = read_plate_filaments(&file[..cut], 1).await;
         assert!(
-            matches!(result, Err(Error::ProtocolViolation(_))),
+            matches!(result, Err(Error::InvalidProjectFile(_))),
             "cut {cut}: {result:?}"
         );
     }
@@ -373,7 +373,7 @@ async fn test_read_plate_filaments_refuses_bad_archives() {
     let junk = [0x5Au8; 300];
     let result = read_plate_filaments(&junk[..], 1).await;
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 
@@ -387,7 +387,7 @@ async fn test_read_plate_filaments_refuses_bad_archives() {
     bad[at + 3] ^= 0xFF;
     let result = read_plate_filaments(&bad[..], 1).await;
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
     let stored = three_mf(ZIP_METHOD_STORED, b"");
@@ -396,7 +396,7 @@ async fn test_read_plate_filaments_refuses_bad_archives() {
     bad[at + 2] ^= 1;
     let result = read_plate_filaments(&bad[..], 1).await;
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -409,7 +409,7 @@ async fn test_read_plate_filaments_refuses_zip64_and_oversized_members() {
     file[eocd + 16..eocd + 20].copy_from_slice(&[0xFF; 4]);
     let result = read_plate_filaments(&file[..], 1).await;
     match result {
-        Err(Error::ProtocolViolation(msg)) => assert!(msg.contains("Zip64"), "{msg}"),
+        Err(Error::InvalidProjectFile(msg)) => assert!(msg.contains("Zip64"), "{msg}"),
         other => panic!("{other:?}"),
     }
 
@@ -423,7 +423,7 @@ async fn test_read_plate_filaments_refuses_zip64_and_oversized_members() {
     big[entry + 24..entry + 28].copy_from_slice(&(SLICE_INFO_MAX_BYTES as u32 + 1).to_le_bytes());
     let result = read_plate_filaments(&big[..], 1).await;
     match result {
-        Err(Error::ProtocolViolation(msg)) => assert!(msg.contains("cap"), "{msg}"),
+        Err(Error::InvalidProjectFile(msg)) => assert!(msg.contains("cap"), "{msg}"),
         other => panic!("{other:?}"),
     }
 }
@@ -468,12 +468,12 @@ fn test_parse_sliced_for() {
     assert_eq!(parse_sliced_for(XML).unwrap(), None);
     let disagree = parse_sliced_for(&model_xml(&["C12", "N2S"]));
     assert!(
-        matches!(disagree, Err(Error::ProtocolViolation(_))),
+        matches!(disagree, Err(Error::InvalidProjectFile(_))),
         "{disagree:?}"
     );
     let mixed = parse_sliced_for(&model_xml(&["C12", ""]));
     assert!(
-        matches!(mixed, Err(Error::ProtocolViolation(_))),
+        matches!(mixed, Err(Error::InvalidProjectFile(_))),
         "{mixed:?}"
     );
     let unsliced = parse_sliced_for("<config><header/></config>");
@@ -509,7 +509,7 @@ async fn test_read_sliced_for_from_a_zip() {
     );
     assert!(matches!(
         read_sliced_for(&file[..]).await,
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
     // An archive with no slice_info.config at all is an unsliced project too.
     let file = zip(&[("3D/3dmodel.model", ZIP_METHOD_STORED, b"x")], b"");
@@ -688,7 +688,7 @@ fn test_parse_filament_sequence_refuses_bad_json() {
     ] {
         let result = parse_filament_sequence(bad, 1);
         assert!(
-            matches!(result, Err(Error::ProtocolViolation(_))),
+            matches!(result, Err(Error::InvalidProjectFile(_))),
             "{bad:?}: {result:?}"
         );
     }
@@ -732,7 +732,7 @@ async fn test_read_filament_sequence_from_the_archive() {
     let broken = zip(&[("Metadata/filament_sequence.json", 0, b"{")], b"");
     assert!(matches!(
         read_filament_sequence(&broken[..], 1).await,
-        Err(Error::ProtocolViolation(_))
+        Err(Error::InvalidProjectFile(_))
     ));
 }
 
@@ -752,7 +752,7 @@ async fn test_read_filament_sequence_member_over_its_own_cap_is_refused() {
         .copy_from_slice(&(FILAMENT_SEQUENCE_MAX_BYTES as u32 + 1).to_le_bytes());
     let result = read_filament_sequence(&big[..], 1).await;
     match result {
-        Err(Error::ProtocolViolation(msg)) => assert!(msg.contains("cap"), "{msg}"),
+        Err(Error::InvalidProjectFile(msg)) => assert!(msg.contains("cap"), "{msg}"),
         other => panic!("{other:?}"),
     }
 }

@@ -239,7 +239,7 @@ async fn test_read_slice_info_refuses_a_member_over_its_cap() {
     let mut buf = vec![0u8; 3 * 1024 * 1024];
     let result = client.read_slice_info(&listed, &mut buf).await;
     assert!(
-        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("Metadata/slice_info.config") && m.contains("2 097 152")),
+        matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("Metadata/slice_info.config") && m.contains("2 097 152")),
         "{result:?}"
     );
     read.await.expect("read session");

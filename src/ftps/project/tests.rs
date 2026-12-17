@@ -135,7 +135,7 @@ fn test_front_members_refuses_a_compressed_member() {
     let (file, _, _, _) = archive(Desc::Signed);
     let result = front_members(&file, ["Metadata/plate_1.json"]);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -161,7 +161,7 @@ fn test_front_members_checks_the_descriptor_crc() {
     );
     let result = front_members(&file, [PLATE]);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }
@@ -181,13 +181,13 @@ fn test_front_members_refuses_other_layouts() {
     file.extend_from_slice(b"PK\x01\x02");
     let result = front_members(&file, [PLATE]);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 
     let result = front_members(b"not a zip at all", [PLATE]);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 
@@ -203,7 +203,7 @@ fn test_front_members_refuses_other_layouts() {
     );
     let result = front_members(&file, [PLATE]);
     assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
+        matches!(result, Err(Error::InvalidProjectFile(_))),
         "{result:?}"
     );
 }

@@ -241,7 +241,7 @@ impl PlateFilaments {
 ///
 /// # Errors
 ///
-/// [`Error::ProtocolViolation`] when the text isn't JSON, or a sequence holds anything but an
+/// [`Error::InvalidProjectFile`] when the text isn't JSON, or a sequence holds anything but an
 /// unsigned integer.
 pub fn parse_filament_sequence(text: &str, plate: u32) -> Result<Vec<u32>, Error> {
     let root: serde_json::Value = serde_json::from_slice(text.as_bytes())
@@ -278,7 +278,7 @@ pub fn parse_filament_sequence(text: &str, plate: u32) -> Result<Vec<u32>, Error
 ///
 /// - [`Error::NotSliced`] when the file lists no plate at all: an unsliced project.
 /// - [`Error::InvalidArgument`] when it lists plates but none has index `plate`.
-/// - [`Error::ProtocolViolation`] for markup it can't scan, a `<filament>` with no valid positive
+/// - [`Error::InvalidProjectFile`] for markup it can't scan, a `<filament>` with no valid positive
 ///   `id`, or a `filament_maps` with a value that isn't a number.
 pub fn parse_slice_info(text: &str, plate: u32) -> Result<PlateFilaments, Error> {
     let mut found = None;
@@ -305,7 +305,7 @@ pub fn parse_slice_info(text: &str, plate: u32) -> Result<PlateFilaments, Error>
 /// # Errors
 ///
 /// - [`Error::NotSliced`] when the file lists no sliced plate: an unsliced project.
-/// - [`Error::ProtocolViolation`] when two plates name different ids (or one has none), or for
+/// - [`Error::InvalidProjectFile`] when two plates name different ids (or one has none), or for
 ///   markup [`parse_slice_info`] can't scan.
 pub fn parse_sliced_for(text: &str) -> Result<Option<String>, Error> {
     let mut first: Option<PlateFilaments> = None;
@@ -343,7 +343,7 @@ pub fn parse_sliced_for(text: &str) -> Result<Option<String>, Error> {
 ///
 /// # Errors
 ///
-/// [`Error::ProtocolViolation`] for markup it can't scan.
+/// [`Error::InvalidProjectFile`] for markup it can't scan.
 pub(super) fn parse_plate_bed_overrides(text: &str) -> Result<Vec<(u32, Option<String>)>, Error> {
     let mut plates = Vec::new();
     let mut open: Option<(Option<u32>, Option<String>)> = None;
@@ -803,7 +803,7 @@ struct MemberLocation {
 
 /// Returns the bytes of the archive member `name`, inflated if it is deflated and checked against its CRC-32, or `None` when the archive has no such member.
 ///
-/// A member whose compressed or inflated size is over `max` is [`Error::ProtocolViolation`],
+/// A member whose compressed or inflated size is over `max` is [`Error::InvalidProjectFile`],
 /// refused before anything is allocated for it.
 pub(super) async fn read_member_opt<S: UploadSource>(
     source: &mut S,
@@ -932,9 +932,9 @@ pub(super) async fn read_member_opt<S: UploadSource>(
     Ok(Some(bytes))
 }
 
-/// A [`Error::ProtocolViolation`] about archive member `name`, so the message names the member actually read.
+/// A [`Error::InvalidProjectFile`] about archive member `name`, so the message names the member actually read.
 fn member_violation(name: &str, what: &str) -> Error {
-    Error::ProtocolViolation(format!("{name} {what}").into())
+    Error::InvalidProjectFile(format!("{name} {what}").into())
 }
 
 /// Walks the central directory for an entry named `name`, ignoring ASCII case as BambuStudio does.

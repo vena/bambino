@@ -1609,7 +1609,8 @@ where
     /// A member that doesn't fit what is left of `buf` is [`Error::InvalidArgument`] naming it,
     /// whether it is stored or inflated, its size when known, and the room left out of the
     /// whole buffer. Each member also has its own cap: 2 MiB for `slice_info.config`, 1 MiB for
-    /// each of the others. [`ProjectRead::into_owned`] copies the result out of `buf` for a
+    /// each of the others (256 KiB for an image over the file tunnel); a member over it is
+    /// [`Error::InvalidProjectFile`], on every route. [`ProjectRead::into_owned`] copies the result out of `buf` for a
     /// caller that keeps it.
     ///
     /// **Over FTPS the file is read once, from the front, and the transfer stops as soon as the
@@ -1647,11 +1648,12 @@ where
     /// # Errors
     ///
     /// - [`Error::InvalidArgument`] for a file that isn't a [`FileKind::Model`], or a member
-    ///   over its cap or what is left of `buf` (the message names it and its size when the
+    ///   that doesn't fit what is left of `buf` (the message names it and its size when the
     ///   header gives one).
     /// - [`Error::NotSliced`] for an archive with no `slice_info.config` when it was asked for.
-    /// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows, a
-    ///   member that fails its size or CRC-32, or a `slice_info.config` that isn't UTF-8.
+    /// - [`Error::InvalidProjectFile`] for bytes that aren't a `.3mf` this reader follows, a
+    ///   member over its own cap or that fails its size or CRC-32, or a `slice_info.config`
+    ///   that isn't UTF-8.
     /// - Whatever connecting FTPS returns, and the transfer's own errors.
     pub async fn read_project<'b>(
         &mut self,
@@ -1816,8 +1818,9 @@ where
     /// # Errors
     ///
     /// As [`read_project`](Self::read_project): a file that isn't a `.3mf`, or a
-    /// `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`]; a file with no
-    /// `slice_info.config` is [`Error::NotSliced`].
+    /// `slice_info.config` that doesn't fit `buf`, is [`Error::InvalidArgument`]; one over its
+    /// 2 MiB cap is [`Error::InvalidProjectFile`]; a file with no `slice_info.config` is
+    /// [`Error::NotSliced`].
     pub async fn read_slice_info<'b>(
         &mut self,
         file: &PrinterFile,

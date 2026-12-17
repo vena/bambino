@@ -582,7 +582,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// This is the read BambuStudio's skip-objects dialog makes for `Metadata/pick_<plate>.png`,
     /// `Metadata/model_settings.config` and `Metadata/slice_info.config`
     /// (`PartSkipDialog::DownloadPartsFile`). A member larger than `max_bytes` is refused before
-    /// any of it is buffered. A member the printer doesn't have is refused with
+    /// any of it is buffered, as [`Error::InvalidProjectFile`]. A member the printer doesn't have is refused with
     /// [`Error::TunnelReply`]; Studio treats every refusal here as "no such file". The client
     /// cancels whatever the printer would still send, without waiting for the reply, and poisons the
     /// session only if the cancel can't be sent.
@@ -598,7 +598,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             timer,
             MEM_DOWNLOAD_COMMAND,
             sequence,
-            Some(max_bytes as u64),
+            Some(DownloadLimit::Cap(max_bytes as u64)),
             &mut |chunk: &[u8]| {
                 out.extend_from_slice(chunk);
                 Ok(())
@@ -611,7 +611,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
 
     /// Like [`read_running_job_member`](Self::read_running_job_member), but fills `out` instead of allocating, and returns the member's length.
     ///
-    /// A member longer than `out` is refused before any of it is written.
+    /// A member longer than `out` is refused before any of it is written, as
+    /// [`Error::InvalidArgument`]: pass a larger `out`.
     pub async fn read_running_job_member_into<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -624,7 +625,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             timer,
             MEM_DOWNLOAD_COMMAND,
             sequence,
-            Some(out.len() as u64),
+            Some(DownloadLimit::Buffer(out.len() as u64)),
             &mut |chunk: &[u8]| {
                 // `receive_download` keeps the running total within `out.len()`.
                 let dest = out
@@ -677,7 +678,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// `member` is a path inside the archive, such as `Metadata/plate_1.png`; for a video, the
     /// member `thumbnail` is its thumbnail. `file` must carry the `path` its listing gave:
     /// `SUB_FILE` addresses members as `<path>#<member>` (Studio's
-    /// `PrinterFileSystem::UpdateFocusThumbnail2`). A member larger than `max_bytes` is refused,
+    /// `PrinterFileSystem::UpdateFocusThumbnail2`). A member larger than `max_bytes` is refused
+    /// ([`Error::InvalidProjectFile`]),
     /// and the rest of the stream cancelled.
     ///
     /// A missing member is `None` whether the printer answers `result` 0 or, as an X2D does
@@ -772,7 +774,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 if more {
                     self.abandon(timer, sequence).await;
                 }
-                return Err(Error::ProtocolViolation(
+                // The member's size is the file's, not a fault in the session.
+                return Err(Error::InvalidProjectFile(
                     format!("file tunnel SUB_FILE member exceeds the {max_bytes} byte limit")
                         .into(),
                 ));
@@ -1041,12 +1044,16 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     }
 
     /// Receives a streamed `FILE_DOWNLOAD` reply, checking offsets, `total` and `file_md5`.
+    ///
+    /// A `total` over `max_total` is refused before any of it reaches `sink`:
+    /// [`Error::InvalidProjectFile`] over a cap, [`Error::InvalidArgument`] over the caller's
+    /// buffer.
     async fn receive_download<T: TimerProvider>(
         &mut self,
         timer: &T,
         command: &'static str,
         sequence: u32,
-        max_total: Option<u64>,
+        max_total: Option<DownloadLimit>,
         sink: &mut impl FnMut(&[u8]) -> Result<(), Error>,
         hook: &mut impl TransferHook,
     ) -> Result<u64, Error> {
@@ -1103,16 +1110,20 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 ));
             }
 
-            if let Some(max) = max_total
-                && body.total > max
+            if let Some(limit) = max_total
+                && body.total > limit.bytes()
             {
-                let err = Error::ProtocolViolation(
-                    format!(
-                        "file tunnel {command}: {} bytes exceeds the {max} byte limit",
-                        body.total
-                    )
-                    .into(),
-                );
+                let message = format!(
+                    "file tunnel {command}: {} bytes exceeds the {} byte limit",
+                    body.total,
+                    limit.bytes()
+                )
+                .into();
+                // The member's size is the file's, not a fault in the session.
+                let err = match limit {
+                    DownloadLimit::Cap(_) => Error::InvalidProjectFile(message),
+                    DownloadLimit::Buffer(_) => Error::InvalidArgument(message),
+                };
                 if more {
                     self.abandon(timer, sequence).await;
                 }
@@ -1308,6 +1319,25 @@ impl<S: AsyncIo, T: TimerProvider> FileTunnel<'_, S, T> {
         self.client.is_poisoned()
     }
 }
+
+/// What bounds a streamed member read, and so which error a member over it is.
+#[derive(Debug, Clone, Copy)]
+enum DownloadLimit {
+    /// The member's own read cap: a member over it is a fault in the file.
+    Cap(u64),
+    /// The caller's buffer: a member over it needs a larger one.
+    Buffer(u64),
+}
+
+impl DownloadLimit {
+    /// The most bytes the read takes.
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Cap(n) | Self::Buffer(n) => n,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1848,6 +1878,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn file_member_over_its_cap_is_an_invalid_project_file() {
+        let mut client = connected(&[reply_with(
+            r#"{"cmdtype":2,"result":0,"sequence":1,"reply":{"path":"/m/a.3mf#Metadata/plate_1.png","size":5}}"#,
+            b"abcde",
+        )])
+        .await;
+        let result = client
+            .read_file_member(
+                &DummyTimer,
+                &listed(Some("/m/a.3mf"), None),
+                "Metadata/plate_1.png",
+                4,
+            )
+            .await;
+        assert!(
+            matches!(&result, Err(Error::InvalidProjectFile(m)) if m.contains("4 byte limit")),
+            "{result:?}"
+        );
+        assert!(!client.is_poisoned());
+    }
+
+    #[tokio::test]
     async fn missing_file_member_is_none() {
         for (label, body) in [
             // The X2D's shape: a final 14 with a size-0 reply (open-bamboo-networking capture).
@@ -2197,7 +2249,29 @@ mod tests {
             client
                 .read_running_job_member(&DummyTimer, "Metadata/pick_1.png", 100)
                 .await,
-            Err(Error::ProtocolViolation(_))
+            Err(Error::InvalidProjectFile(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn running_job_member_over_the_buffer_is_an_invalid_argument() {
+        let mut client = connected(&[
+            reply_with(
+                r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"mem_dl_param_size":12}}"#,
+                br#"{"result":0}"#,
+            ),
+            reply_with(
+                r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":0,"total":5000,"size":4}}"#,
+                b"abcd",
+            ),
+        ])
+        .await;
+        let mut out = [0u8; 100];
+        assert!(matches!(
+            client
+                .read_running_job_member_into(&DummyTimer, "Metadata/pick_1.png", &mut out)
+                .await,
+            Err(Error::InvalidArgument(_))
         ));
     }
 }

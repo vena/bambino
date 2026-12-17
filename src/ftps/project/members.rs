@@ -45,7 +45,7 @@ pub(crate) trait MemberSource {
     ///
     /// # Errors
     ///
-    /// Whatever the route's own read fails with, and [`Error::ProtocolViolation`] for a member
+    /// Whatever the route's own read fails with, and [`Error::InvalidProjectFile`] for a member
     /// over `max`.
     async fn read_member(&mut self, name: &str, max: usize) -> Result<Option<Vec<u8>>, Error>;
 
@@ -111,7 +111,7 @@ pub(crate) fn unfronted_parts(options: &ProjectReadOptions) -> ProjectParts {
 /// # Errors
 ///
 /// Whatever `members` fails with; [`Error::NotSliced`] as above; [`Error::InvalidArgument`] for a
-/// member that doesn't fit `arena`; [`Error::ProtocolViolation`] for a member that isn't UTF-8
+/// member that doesn't fit `arena`; [`Error::InvalidProjectFile`] for a member that isn't UTF-8
 /// where it must be.
 pub(crate) async fn read_members<'b, A: Arena<'b>>(
     members: &mut impl MemberSource,
@@ -184,9 +184,8 @@ impl<S: UploadSource> MemberSource for ArchiveMembers<S> {
 ///
 /// This is [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) for a file
 /// the caller holds itself (a card, a desktop file, a buffer), with the same
-/// [`ProjectReadOptions`], the same [`ProjectRead`] and the error kinds of its file tunnel route:
-/// a member over its read cap is [`Error::ProtocolViolation`], where an FTPS read reports
-/// [`Error::InvalidArgument`]. Size `buf` as that method documents. Options that ask for nothing return an empty result without a read.
+/// [`ProjectReadOptions`], the same [`ProjectRead`] and the same errors. Size `buf` as that
+/// method documents. Options that ask for nothing return an empty result without a read.
 ///
 /// **What it costs.** A read that wants the G-code plates, or the images of every plate
 /// ([`PlateSelection::All`]), first streams the front of the file, which stops at the first plate
@@ -199,11 +198,11 @@ impl<S: UploadSource> MemberSource for ArchiveMembers<S> {
 ///
 /// # Errors
 ///
-/// - [`Error::InvalidArgument`] for a member over its cap or what is left of `buf` (the message
+/// - [`Error::InvalidArgument`] for a member that doesn't fit what is left of `buf` (the message
 ///   names it and its size), a plate's filaments the file doesn't list, and a `source` that ends
 ///   before its own length.
 /// - [`Error::NotSliced`] for an archive with no `slice_info.config` when it was asked for.
-/// - [`Error::ProtocolViolation`] for bytes that aren't a `.3mf` this reader follows (no end of
+/// - [`Error::InvalidProjectFile`] for bytes that aren't a `.3mf` this reader follows (no end of
 ///   central directory, a Zip64 or multi-disk archive, an encrypted member, a method other than
 ///   stored or deflate, a failed inflate or CRC-32), a member over its read cap, or a
 ///   `slice_info.config` or `filament_sequence.json` that isn't UTF-8.

@@ -148,7 +148,7 @@ pub const fn pick_identify_id(rgba: [u8; 4]) -> Option<u32> {
 ///
 /// - [`Error::InvalidArgument`] when `prefix` ends before the walk could settle every name:
 ///   read a longer prefix.
-/// - [`Error::ProtocolViolation`] when the bytes aren't the layout described in the module
+/// - [`Error::InvalidProjectFile`] when the bytes aren't the layout described in the module
 ///   doc: not a ZIP, an encrypted entry, an entry whose end can't be found without inflating
 ///   it, a descriptor that disagrees with the data, or a requested member that is compressed.
 pub fn front_members<'a, const N: usize>(
@@ -306,7 +306,7 @@ pub(crate) fn push_plate(plates: &mut Vec<u32>, plate: u32) {
 /// # Errors
 ///
 /// As [`front_members`]: [`Error::InvalidArgument`] when `prefix` ends before the list does,
-/// [`Error::ProtocolViolation`] for a file the walk can't follow, such as one that stores its
+/// [`Error::InvalidProjectFile`] for a file the walk can't follow, such as one that stores its
 /// meshes uncompressed before the list.
 pub fn gcode_plates(prefix: &[u8]) -> Result<Vec<u32>, Error> {
     match walk_gcode_plates(prefix)? {
@@ -588,7 +588,7 @@ fn find_extra(mut extra: &[u8], id: u16) -> Option<&[u8]> {
 }
 
 fn violation(msg: &'static str) -> Error {
-    Error::ProtocolViolation(msg.into())
+    Error::InvalidProjectFile(msg.into())
 }
 
 fn le_u16(buf: &[u8], at: usize) -> u16 {

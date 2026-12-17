@@ -5,7 +5,7 @@
 //! and [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) reads the file
 //! once and returns them as a [`ProjectRead`]. [`read_project`](super::read_project) takes the
 //! same options for a `.3mf` the caller holds itself, as any [`UploadSource`](crate::upload::UploadSource),
-//! and returns the same result, with the error kinds of the file tunnel route. Over FTPS the
+//! and returns the same result and the same errors. Over FTPS the
 //! transfer stops as soon as the last wanted part is settled, so a read that wants only plates
 //! and images ends in the file's front section, and
 //! anything from `slice_info.config` costs about a whole download (the slicers write it after
@@ -688,7 +688,7 @@ impl<'b> ProjectRead<'b> {
     ///
     /// # Errors
     ///
-    /// [`Error::ProtocolViolation`] for a `slice_info.config` that isn't UTF-8.
+    /// [`Error::InvalidProjectFile`] for a `slice_info.config` that isn't UTF-8.
     pub(crate) fn from_parts<A: Arena<'b>>(
         options: &ProjectReadOptions,
         parts: ProjectParts,
@@ -781,7 +781,7 @@ impl<'b> ProjectRead<'b> {
     /// [`Error::InvalidArgument`] when neither source is in this read (nothing asked for the
     /// filaments, or `plate` isn't the single plate the front answered for), or the file lists
     /// plates but not `plate`; [`Error::NotSliced`] when it lists no plate;
-    /// [`Error::ProtocolViolation`] for markup [`parse_slice_info`] can't read.
+    /// [`Error::InvalidProjectFile`] for markup [`parse_slice_info`] can't read.
     pub fn plate_filaments(&self, plate: u32) -> Result<PlateFilaments, Error> {
         if let Some(text) = self.slice_info_text() {
             return parse_slice_info(text, plate);
@@ -804,7 +804,7 @@ impl<'b> ProjectRead<'b> {
     /// [`Error::InvalidArgument`] when neither [`sliced_for`](ProjectReadOptions::sliced_for)
     /// nor [`slice_info`](ProjectReadOptions::slice_info) was asked for;
     /// [`Error::NotSliced`] when the file lists no sliced plate;
-    /// [`Error::ProtocolViolation`] when two plates name different ids.
+    /// [`Error::InvalidProjectFile`] when two plates name different ids.
     pub fn sliced_for(&self) -> Result<Option<String>, Error> {
         if let Some(text) = self.slice_info_text() {
             return parse_sliced_for(text);
@@ -827,7 +827,7 @@ impl<'b> ProjectRead<'b> {
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] when [`filament_sequence`](ProjectReadOptions::filament_sequence)
-    /// wasn't asked for; [`Error::ProtocolViolation`] when the member isn't JSON this reader
+    /// wasn't asked for; [`Error::InvalidProjectFile`] when the member isn't JSON this reader
     /// follows.
     pub fn filament_sequence(&self, plate: u32) -> Result<Vec<u32>, Error> {
         let Some(member) = &self.filament_sequence else {

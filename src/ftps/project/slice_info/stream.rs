@@ -289,7 +289,7 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     ///
     /// - [`Error::InvalidArgument`] when the archive reached its central directory without a
     ///   `slice_info.config` the read asked for.
-    /// - [`Error::ProtocolViolation`] when the bytes stopped inside an entry, or before the
+    /// - [`Error::InvalidProjectFile`] when the bytes stopped inside an entry, or before the
     ///   central directory.
     pub(crate) fn finish(self) -> Result<(ProjectParts, A), Error> {
         match self.state {
@@ -365,9 +365,9 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     ///
     /// # Errors
     ///
-    /// [`Error::ProtocolViolation`] for an archive this reader can't follow or a kept member
-    /// that fails its size or CRC-32, and [`Error::InvalidArgument`] when a kept member inflates
-    /// to more than its cap.
+    /// [`Error::InvalidProjectFile`] for an archive this reader can't follow or a kept member
+    /// that fails its size or CRC-32 or is over its own cap, and [`Error::InvalidArgument`] when a
+    /// kept member doesn't fit what is left of the arena.
     pub(crate) fn feed(&mut self, mut data: &[u8]) -> Result<Flow, Error> {
         loop {
             self.settle()?;
@@ -1147,8 +1147,8 @@ struct Room {
 /// The error for a member that doesn't fit its cap or what is left of the arena.
 ///
 /// Names the member, whether it is `stored` or inflated, its size when the header gave one, and
-/// the room left out of the whole buffer. When the member's own cap is what stops it and the
-/// buffer has room, it says so instead.
+/// the room left out of the whole buffer: [`Error::InvalidArgument`]. When the member's own cap is
+/// what stops it and the buffer has room, it says so instead: [`Error::InvalidProjectFile`].
 fn too_large(member: &str, stored: bool, size: Option<u64>, room: Room) -> Error {
     let how = if stored { "stored" } else { "inflated" };
     let g = |n: usize| group_digits(n as u64);
@@ -1184,7 +1184,13 @@ fn too_large(member: &str, stored: bool, size: Option<u64>, room: Room) -> Error
             ),
         }
     };
-    Error::InvalidArgument(message.into())
+    // A member over its own cap is the file's fault; one the caller's buffer can't hold is the
+    // caller's sizing.
+    if room.cap < room.left {
+        Error::InvalidProjectFile(message.into())
+    } else {
+        Error::InvalidArgument(message.into())
+    }
 }
 
 #[cfg(test)]
