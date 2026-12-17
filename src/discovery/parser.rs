@@ -346,45 +346,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_parse_location_uri() {
-        assert_eq!(
-            parse_location("http://192.168.1.150:80/"),
-            Some((ip("192.168.1.150"), 80))
-        );
-        assert_eq!(
-            parse_location("https://10.0.0.42:8080/path"),
-            Some((ip("10.0.0.42"), 8080))
-        );
-
-        // Regression (#328): the scheme is case-insensitive like the rest of this parser.
-        assert_eq!(
-            parse_location("HTTP://192.168.1.150:80/"),
-            Some((ip("192.168.1.150"), 80))
-        );
-        assert_eq!(
-            parse_location("Https://10.0.0.42:8080/"),
-            Some((ip("10.0.0.42"), 8080))
-        );
-        assert_eq!(
-            parse_location("http://[fe80::1]:80/"),
-            Some((ip("fe80::1"), 80))
-        );
-    }
-
-    #[test]
-    fn test_parse_location_bare_ip() {
-        assert_eq!(
-            parse_location("192.168.1.158"),
-            Some((ip("192.168.1.158"), 80))
-        );
-        assert_eq!(parse_location("[fe80::1]"), Some((ip("fe80::1"), 80)));
-    }
-
-    #[test]
-    fn test_parse_location_rejects_non_ip_hosts() {
-        assert_eq!(parse_location("http://printer.local:80/"), None);
-        assert_eq!(parse_location("1.2.3.4@attacker.example.com"), None);
-        assert_eq!(parse_location(""), None);
+    fn test_parse_location() {
+        for (location, expected) in [
+            // URIs.
+            ("http://192.168.1.150:80/", Some(("192.168.1.150", 80))),
+            ("https://10.0.0.42:8080/path", Some(("10.0.0.42", 8080))),
+            // Regression (#328): the scheme is case-insensitive like the rest of this parser.
+            ("HTTP://192.168.1.150:80/", Some(("192.168.1.150", 80))),
+            ("Https://10.0.0.42:8080/", Some(("10.0.0.42", 8080))),
+            ("http://[fe80::1]:80/", Some(("fe80::1", 80))),
+            // Bare IPs; an absent port defaults to 80.
+            ("192.168.1.158", Some(("192.168.1.158", 80))),
+            ("[fe80::1]", Some(("fe80::1", 80))),
+            // Non-IP hosts are rejected.
+            ("http://printer.local:80/", None),
+            ("1.2.3.4@attacker.example.com", None),
+            ("", None),
+            // A present-but-unparseable port string must reject the packet, not
+            // silently coerce to 80 — that's indistinguishable from "no port specified."
+            ("192.168.1.158:notaport", None),
+        ] {
+            assert_eq!(
+                parse_location(location),
+                expected.map(|(host, port)| (ip(host), port)),
+                "{location:?}"
+            );
+        }
     }
 
     fn ip(s: &str) -> IpAddr {
@@ -433,47 +420,41 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ssdp_lowercase_usn_serial_is_uppercased() {
-        // Firmware-dependent USN casing must not leak into SsdpDevice::serial — the
-        // doc comment promises "uppercase," and downstream MQTT subscription/TLS SNI routing
-        // is exact-casing-sensitive (reference/01_network_discovery.md §1.6).
-        let payload = b"HTTP/1.1 200 OK\r\n\
-                        LOCATION: http://10.0.0.5:80/\r\n\
-                        USN: 01p06a521703222\r\n\
-                        DevModel.bambu.com: C12\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.serial, "01P06A521703222");
-        assert_eq!(device.model, PrinterModel::P1S);
-    }
-
-    #[test]
-    fn test_parse_ssdp_compound_usn_yields_a_clean_serial() {
-        // Regression (issue #104): a UPnP-compliant USN is `uuid:<id>::<urn>`. Keeping the URN
-        // suffix produced a serial that still passed resolve_model's 3-char prefix match, so
-        // the device was accepted with a corrupt serial that then drove MQTT topic routing and
-        // TLS identity.
-        let payload = b"HTTP/1.1 200 OK\r\n\
-                        LOCATION: http://10.0.0.5:80/\r\n\
-                        USN: uuid:01P06A521703222::urn:bambulab-com:device:3dprinter:1\r\n\
-                        DevModel.bambu.com: C12\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.serial, "01P06A521703222");
-        assert_eq!(device.model, PrinterModel::P1S);
-    }
-
-    #[test]
-    fn test_parse_ssdp_usn_uuid_prefix_is_case_insensitive() {
-        for prefix in ["UUID:", "Uuid:"] {
+    fn test_parse_ssdp_usn_yields_a_clean_uppercase_serial() {
+        for (usn, expected_model) in [
+            // Firmware-dependent USN casing must not leak into SsdpDevice::serial — the
+            // doc comment promises "uppercase," and downstream MQTT subscription/TLS SNI routing
+            // is exact-casing-sensitive (reference/01_network_discovery.md §1.6).
+            ("01p06a521703222", Some(PrinterModel::P1S)),
+            // Regression (issue #104): a UPnP-compliant USN is `uuid:<id>::<urn>`. Keeping the URN
+            // suffix produced a serial that still passed resolve_model's 3-char prefix match, so
+            // the device was accepted with a corrupt serial that then drove MQTT topic routing and
+            // TLS identity.
+            (
+                "uuid:01P06A521703222::urn:bambulab-com:device:3dprinter:1",
+                Some(PrinterModel::P1S),
+            ),
+            // The `uuid:` prefix is case-insensitive.
+            (
+                "UUID:01P06A521703222::urn:bambulab-com:device:3dprinter:1",
+                None,
+            ),
+            (
+                "Uuid:01P06A521703222::urn:bambulab-com:device:3dprinter:1",
+                None,
+            ),
+        ] {
             let payload = format!(
                 "HTTP/1.1 200 OK\r\n\
                  LOCATION: http://10.0.0.5:80/\r\n\
-                 USN: {prefix}01P06A521703222::urn:bambulab-com:device:3dprinter:1\r\n\
+                 USN: {usn}\r\n\
                  DevModel.bambu.com: C12\r\n\r\n"
             );
             let device = parse_ssdp_payload(payload.as_bytes()).unwrap();
-            assert_eq!(device.serial, "01P06A521703222", "prefix {prefix}");
+            assert_eq!(device.serial, "01P06A521703222", "USN {usn}");
+            if let Some(model) = expected_model {
+                assert_eq!(device.model, model, "USN {usn}");
+            }
         }
     }
 
@@ -495,119 +476,100 @@ mod tests {
     }
 
     #[test]
-    fn test_nt_st_fallback_model_resolution() {
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.42:80/\r\n\
-                        USN: 01P06A521703222\r\n\
-                        NT: urn:bambulab-com:device:C12:1\r\n\r\n";
+    fn test_nt_st_model_resolution() {
+        for (label, usn, dev_model, nt, expected_model, expected_raw) in [
+            (
+                "NT/ST fallback",
+                "01P06A521703222",
+                None,
+                "urn:bambulab-com:device:C12:1",
+                PrinterModel::P1S,
+                "C12",
+            ),
+            // A present-but-empty DevModel header (`Some("")`) previously short-circuited
+            // the NT/ST fallback via `.or_else()`, which only triggers on `None`. Uses an
+            // unrecognized serial prefix ("999") so resolve_model() must fall through to
+            // effective_dev_model rather than resolving via the serial-prefix table directly.
+            (
+                "empty DevModel",
+                "999123456789012",
+                Some(""),
+                "urn:bambulab-com:device:C12:1",
+                PrinterModel::P1S,
+                "C12",
+            ),
+            // Protocol Violation #7's fallback covers a *malformed* DevModel, not just a missing
+            // one: the header used to win unconditionally whenever it was non-empty, so an
+            // unrecognized token plus a resolvable NT/ST resolved to Unknown and bound a live P1S
+            // to the conservative fallback quirks profile. Unrecognized serial prefix ("999") so
+            // the model can only come from the header or NT/ST.
+            (
+                "malformed DevModel",
+                "999123456789012",
+                Some("NOT-A-REAL-MODEL"),
+                "urn:bambulab-com:device:C12:1",
+                PrinterModel::P1S,
+                "C12",
+            ),
+            // When NT/ST can't do better either, the junk DevModel token stays in raw_model_str
+            // rather than being replaced by an equally unresolvable NT/ST token — the retry is
+            // only adopted when it resolves.
+            (
+                "unresolvable DevModel",
+                "999123456789012",
+                Some("NOT-A-REAL-MODEL"),
+                "urn:bambulab-com:device:3dprinter:1",
+                PrinterModel::Unknown,
+                "NOT-A-REAL-MODEL",
+            ),
+            // The generic `3dprinter` NT is not used as a model.
+            (
+                "generic 3dprinter NT",
+                "01P06A521703222",
+                None,
+                "urn:bambulab-com:device:3dprinter:1",
+                PrinterModel::P1S,
+                "",
+            ),
+        ] {
+            let dev_model_line = match dev_model {
+                Some(value) => format!("DevModel.bambu.com: {value}\r\n"),
+                None => String::new(),
+            };
+            let payload = format!(
+                "NOTIFY * HTTP/1.1\r\n\
+                 HOST: 239.255.255.250:2021\r\n\
+                 LOCATION: http://192.168.1.42:80/\r\n\
+                 USN: {usn}\r\n\
+                 {dev_model_line}\
+                 NT: {nt}\r\n\r\n"
+            );
 
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.model, PrinterModel::P1S);
-        assert_eq!(device.raw_model_str, "C12");
-    }
-
-    #[test]
-    fn test_empty_dev_model_header_does_not_block_nt_st_fallback() {
-        // A present-but-empty DevModel header (`Some("")`) previously short-circuited
-        // the NT/ST fallback via `.or_else()`, which only triggers on `None`. Uses an
-        // unrecognized serial prefix ("999") so resolve_model() must fall through to
-        // effective_dev_model rather than resolving via the serial-prefix table directly.
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.42:80/\r\n\
-                        USN: 999123456789012\r\n\
-                        DevModel.bambu.com: \r\n\
-                        NT: urn:bambulab-com:device:C12:1\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.model, PrinterModel::P1S);
-        assert_eq!(device.raw_model_str, "C12");
-    }
-
-    #[test]
-    fn test_malformed_dev_model_falls_back_to_nt_st() {
-        // Protocol Violation #7's fallback covers a *malformed* DevModel, not just a missing
-        // one: the header used to win unconditionally whenever it was non-empty, so an
-        // unrecognized token plus a resolvable NT/ST resolved to Unknown and bound a live P1S
-        // to the conservative fallback quirks profile. Unrecognized serial prefix ("999") so
-        // the model can only come from the header or NT/ST.
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.42:80/\r\n\
-                        USN: 999123456789012\r\n\
-                        DevModel.bambu.com: NOT-A-REAL-MODEL\r\n\
-                        NT: urn:bambulab-com:device:C12:1\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.model, PrinterModel::P1S);
-        assert_eq!(device.raw_model_str, "C12");
-    }
-
-    #[test]
-    fn test_unresolvable_dev_model_is_still_reported_verbatim() {
-        // When NT/ST can't do better either, the junk DevModel token stays in raw_model_str
-        // rather than being replaced by an equally unresolvable NT/ST token — the retry is
-        // only adopted when it resolves.
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.42:80/\r\n\
-                        USN: 999123456789012\r\n\
-                        DevModel.bambu.com: NOT-A-REAL-MODEL\r\n\
-                        NT: urn:bambulab-com:device:3dprinter:1\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.model, PrinterModel::Unknown);
-        assert_eq!(device.raw_model_str, "NOT-A-REAL-MODEL");
-    }
-
-    #[test]
-    fn test_nt_generic_3dprinter_not_used_as_model() {
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.42:80/\r\n\
-                        USN: 01P06A521703222\r\n\
-                        NT: urn:bambulab-com:device:3dprinter:1\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.model, PrinterModel::P1S);
-        assert_eq!(device.raw_model_str, "");
+            let device = parse_ssdp_payload(payload.as_bytes()).unwrap();
+            assert_eq!(device.model, expected_model, "{label}");
+            assert_eq!(device.raw_model_str, expected_raw, "{label}");
+        }
     }
 
     #[test]
     fn test_extract_model_from_nt_st() {
-        assert_eq!(
-            extract_model_from_nt_st("urn:bambulab-com:device:P1S:1"),
-            Some("P1S")
-        );
-        assert_eq!(
-            extract_model_from_nt_st("urn:bambulab-com:device:3dprinter:1"),
-            None
-        );
-        assert_eq!(extract_model_from_nt_st("ssdp:alive"), None);
-    }
-
-    #[test]
-    fn test_extract_model_from_nt_st_is_case_insensitive_like_is_bambu_device() {
-        // `is_bambu_device` lowercases before matching the same URN, so a differently-cased
-        // URN was accepted as a Bambu device while this fallback extracted nothing — the
-        // printer came back `Unknown` with an empty `raw_model_str`.
-        assert_eq!(
-            extract_model_from_nt_st("URN:BambuLab-COM:device:P1S:1"),
-            Some("P1S")
-        );
-        // Only the prefix comparison is normalized; the model keeps the wire's own casing.
-        assert_eq!(
-            extract_model_from_nt_st("URN:BAMBULAB-COM:DEVICE:p1s:1"),
-            Some("p1s")
-        );
-        // The generic-model rejection was already case-insensitive and must stay that way.
-        assert_eq!(
-            extract_model_from_nt_st("URN:BambuLab-COM:device:3DPrinter:1"),
-            None
-        );
-        // A URN shorter than the prefix must not panic on the split.
-        assert_eq!(extract_model_from_nt_st("urn:bambu"), None);
+        for (urn, expected) in [
+            ("urn:bambulab-com:device:P1S:1", Some("P1S")),
+            ("urn:bambulab-com:device:3dprinter:1", None),
+            ("ssdp:alive", None),
+            // `is_bambu_device` lowercases before matching the same URN, so a differently-cased
+            // URN was accepted as a Bambu device while this fallback extracted nothing — the
+            // printer came back `Unknown` with an empty `raw_model_str`.
+            ("URN:BambuLab-COM:device:P1S:1", Some("P1S")),
+            // Only the prefix comparison is normalized; the model keeps the wire's own casing.
+            ("URN:BAMBULAB-COM:DEVICE:p1s:1", Some("p1s")),
+            // The generic-model rejection was already case-insensitive and must stay that way.
+            ("URN:BambuLab-COM:device:3DPrinter:1", None),
+            // A URN shorter than the prefix must not panic on the split.
+            ("urn:bambu", None),
+        ] {
+            assert_eq!(extract_model_from_nt_st(urn), expected, "{urn}");
+        }
     }
 
     #[test]
@@ -666,17 +628,5 @@ mod tests {
                         DevModel.bambu.com: C12\r\n";
 
         assert!(parse_ssdp_payload(payload).is_none());
-    }
-
-    #[test]
-    fn test_unparseable_port_rejected() {
-        // A present-but-unparseable port string must reject the packet, not
-        // silently coerce to 80 — that's indistinguishable from "no port specified."
-        assert_eq!(parse_location("192.168.1.158:notaport"), None);
-        // Absent port still defaults to 80.
-        assert_eq!(
-            parse_location("192.168.1.158"),
-            Some((ip("192.168.1.158"), 80))
-        );
     }
 }

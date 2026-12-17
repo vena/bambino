@@ -671,49 +671,39 @@ mod tests {
     }
 
     #[test]
-    fn test_from_filament_type_accepts_wire_spellings() {
-        // Bare names, case-insensitively.
-        assert_eq!(
-            DryingMaterial::from_filament_type("PLA"),
-            Some(DryingMaterial::Pla)
-        );
-        assert_eq!(
-            DryingMaterial::from_filament_type("abs"),
-            Some(DryingMaterial::Abs)
-        );
-
-        // Composite grades inherit the base material's profile.
-        for spelling in ["PA-CF", "PAHT-CF", "PA6-GF", "PA"] {
+    fn test_from_filament_type_wire_spellings() {
+        for (wire, expected) in [
+            // Bare names, case-insensitively.
+            ("PLA", Some(DryingMaterial::Pla)),
+            ("abs", Some(DryingMaterial::Abs)),
+            // Trailing qualifiers after the leading letters are ignored.
+            ("PLA+", Some(DryingMaterial::Pla)),
+            ("PLA Silk", Some(DryingMaterial::Pla)),
+            ("PETG HF", Some(DryingMaterial::Petg)),
+            // Composite grades inherit the base material's profile.
+            ("PA-CF", Some(DryingMaterial::Pa)),
+            ("PAHT-CF", Some(DryingMaterial::Pa)),
+            ("PA6-GF", Some(DryingMaterial::Pa)),
+            ("PA", Some(DryingMaterial::Pa)),
+            ("PA12", Some(DryingMaterial::Pa)),
+            // PPA starts with "PP" and must not be swallowed by either the PA prefix rule or PP.
+            ("PPA-CF", Some(DryingMaterial::Ppa)),
+            ("PP", Some(DryingMaterial::Pp)),
+            // The profile is named `pet`; the wire and the UI both say PETG.
+            ("PETG", Some(DryingMaterial::Petg)),
+            ("PET", Some(DryingMaterial::Petg)),
+            // Unrecognized input stays None — that is what the free-form `.filament(..)` escape
+            // hatch is for, rather than guessing a material and its temperature.
+            ("Unobtainium", None),
+            ("PAPER", None),
+            ("", None),
+        ] {
             assert_eq!(
-                DryingMaterial::from_filament_type(spelling),
-                Some(DryingMaterial::Pa),
-                "{spelling}"
+                DryingMaterial::from_filament_type(wire),
+                expected,
+                "{wire:?}"
             );
         }
-
-        // PPA starts with "PP" and must not be swallowed by either the PA prefix rule or PP.
-        assert_eq!(
-            DryingMaterial::from_filament_type("PPA-CF"),
-            Some(DryingMaterial::Ppa)
-        );
-        assert_eq!(
-            DryingMaterial::from_filament_type("PP"),
-            Some(DryingMaterial::Pp)
-        );
-
-        // The profile is named `pet`; the wire and the UI both say PETG.
-        for spelling in ["PETG", "PET"] {
-            assert_eq!(
-                DryingMaterial::from_filament_type(spelling),
-                Some(DryingMaterial::Petg),
-                "{spelling}"
-            );
-        }
-
-        // Unrecognized input stays None — that is what the free-form `.filament(..)` escape hatch is
-        // for, rather than guessing a material and its temperature.
-        assert_eq!(DryingMaterial::from_filament_type("Unobtainium"), None);
-        assert_eq!(DryingMaterial::from_filament_type(""), None);
     }
 
     /// A round trip through the canonical name must land back on the same material, or
@@ -847,28 +837,6 @@ mod tests {
                 unit.drying_column().is_some(),
                 unit.dry_temp_range().is_some(),
                 "{unit:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn test_from_filament_type_reads_the_leading_letters() {
-        let cases = [
-            ("PLA+", Some(DryingMaterial::Pla)),
-            ("PLA Silk", Some(DryingMaterial::Pla)),
-            ("PETG HF", Some(DryingMaterial::Petg)),
-            ("PAHT-CF", Some(DryingMaterial::Pa)),
-            ("PA6-GF", Some(DryingMaterial::Pa)),
-            ("PA12", Some(DryingMaterial::Pa)),
-            ("PPA-CF", Some(DryingMaterial::Ppa)),
-            ("PAPER", None),
-            ("", None),
-        ];
-        for (wire, expected) in cases {
-            assert_eq!(
-                DryingMaterial::from_filament_type(wire),
-                expected,
-                "{wire:?}"
             );
         }
     }

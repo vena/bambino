@@ -1467,17 +1467,62 @@ mod mbedtls_error_tests {
         }
     }
 
+    /// A short trust store never reports `UntrustedAnchor`, a full one keeps it, and verdicts
+    /// that do not depend on anchors pass through.
     #[test]
-    fn short_trust_store_never_reports_untrusted_anchor() {
-        // GitHub issue #384: 4 of 5 anchors loaded, and the missing one may be the match.
-        assert_eq!(
-            account_for_trust_store(CertificateFailure::UntrustedAnchor, 4, 5),
-            CertificateFailure::IncompleteTrustStore
-        );
-        assert_eq!(
-            account_for_trust_store(CertificateFailure::UntrustedAnchor, 0, 5),
-            CertificateFailure::IncompleteTrustStore
-        );
+    fn trust_store_accounting() {
+        for (failure, loaded, total, expected) in [
+            // GitHub issue #384: 4 of 5 anchors loaded, and the missing one may be the match.
+            (
+                CertificateFailure::UntrustedAnchor,
+                4,
+                5,
+                CertificateFailure::IncompleteTrustStore,
+            ),
+            (
+                CertificateFailure::UntrustedAnchor,
+                0,
+                5,
+                CertificateFailure::IncompleteTrustStore,
+            ),
+            // Full trust store keeps the verdict.
+            (
+                CertificateFailure::UntrustedAnchor,
+                5,
+                5,
+                CertificateFailure::UntrustedAnchor,
+            ),
+            (
+                CertificateFailure::NameMismatch,
+                1,
+                5,
+                CertificateFailure::NameMismatch,
+            ),
+            (
+                CertificateFailure::Expired,
+                1,
+                5,
+                CertificateFailure::Expired,
+            ),
+            (
+                CertificateFailure::InvalidPurpose,
+                1,
+                5,
+                CertificateFailure::InvalidPurpose,
+            ),
+            (
+                CertificateFailure::Missing,
+                1,
+                5,
+                CertificateFailure::Missing,
+            ),
+        ] {
+            assert_eq!(
+                account_for_trust_store(failure, loaded, total),
+                expected,
+                "{failure:?} with {loaded} of {total} anchors"
+            );
+        }
     }
 
     #[test]
@@ -1501,26 +1546,6 @@ mod mbedtls_error_tests {
             check_pinned_leaf::<&[u8]>(None, pin),
             Err(SocketError::Other(_))
         ));
-    }
-
-    #[test]
-    fn full_trust_store_keeps_untrusted_anchor() {
-        assert_eq!(
-            account_for_trust_store(CertificateFailure::UntrustedAnchor, 5, 5),
-            CertificateFailure::UntrustedAnchor
-        );
-    }
-
-    #[test]
-    fn verdicts_that_do_not_depend_on_anchors_pass_through() {
-        for failure in [
-            CertificateFailure::NameMismatch,
-            CertificateFailure::Expired,
-            CertificateFailure::InvalidPurpose,
-            CertificateFailure::Missing,
-        ] {
-            assert_eq!(account_for_trust_store(failure, 1, 5), failure);
-        }
     }
 }
 
@@ -1561,36 +1586,29 @@ mod redacted_host_tests {
     #[cfg(not(feature = "std"))]
     use alloc::string::ToString as _;
 
+    /// `RedactedHost` keeps the model prefix and last four, masks each char between, wholly
+    /// masks short names, and shows an empty name as distinguishable from a hidden one.
     #[test]
-    fn keeps_the_model_prefix_and_last_four_and_masks_each_char_between() {
-        // Shaped like a serial, not a real one.
-        assert_eq!(RedactedHost("03WABCDEFGHIJ").to_string(), "03W******GHIJ");
-    }
-
-    #[test]
-    fn names_of_seven_chars_or_fewer_are_wholly_masked() {
-        // Keeping 3 + 4 of a 7-character name would print it whole.
-        assert_eq!(RedactedHost("03WABCD").to_string(), "*******");
-        assert_eq!(RedactedHost("0").to_string(), "*");
-    }
-
-    #[test]
-    fn eight_char_name_masks_one_char() {
-        assert_eq!(RedactedHost("03WABCDE").to_string(), "03W*BCDE");
-    }
-
-    #[test]
-    fn empty_name_is_distinguishable_from_a_hidden_one() {
-        assert_eq!(RedactedHost("").to_string(), "<empty>");
-    }
-
-    #[test]
-    fn multibyte_name_splits_on_a_char_boundary_without_panicking() {
-        // Each 'e' here is 2 bytes, so a byte-indexed split at 3 or at len - 4 would panic.
-        assert_eq!(
-            RedactedHost("\u{e9}\u{e9}\u{e9}a\u{e9}\u{e9}\u{e9}\u{e9}").to_string(),
-            "\u{e9}\u{e9}\u{e9}*\u{e9}\u{e9}\u{e9}\u{e9}"
-        );
+    fn redacts_each_name_shape() {
+        for (name, expected) in [
+            // Keeps the model prefix and last four. Shaped like a serial, not a real one.
+            ("03WABCDEFGHIJ", "03W******GHIJ"),
+            // Seven chars or fewer are wholly masked: keeping 3 + 4 of a 7-character name
+            // would print it whole.
+            ("03WABCD", "*******"),
+            ("0", "*"),
+            // An eight-char name masks one char.
+            ("03WABCDE", "03W*BCDE"),
+            // Empty is distinguishable from a hidden name.
+            ("", "<empty>"),
+            // Each 'e' here is 2 bytes, so a byte-indexed split at 3 or at len - 4 would panic.
+            (
+                "\u{e9}\u{e9}\u{e9}a\u{e9}\u{e9}\u{e9}\u{e9}",
+                "\u{e9}\u{e9}\u{e9}*\u{e9}\u{e9}\u{e9}\u{e9}",
+            ),
+        ] {
+            assert_eq!(RedactedHost(name).to_string(), expected, "{name:?}");
+        }
     }
 }
 
@@ -1599,20 +1617,21 @@ mod verify_flag_tests {
     use super::mbedtls_badcert as f;
     use super::*;
 
+    /// Masks that carry no verdict map to `None`: none may be reported as a certificate
+    /// failure, or the caller would be told a cause that wasn't measured.
     #[test]
     fn test_no_verdict_masks_return_none() {
-        // 0 = verification passed (so the handshake failed for some other reason);
-        // u32::MAX = mbedTLS never performed verification. Neither may be reported as a
-        // certificate failure, or the caller would be told a cause that wasn't measured.
-        assert_eq!(map_mbedtls_verify_flags(0), None);
-        assert_eq!(map_mbedtls_verify_flags(u32::MAX), None);
-    }
-
-    #[test]
-    fn test_skip_verify_alone_is_not_a_rejection() {
-        // mbedTLS sets SKIP_VERIFY when it deliberately did not check. Reporting that as a
-        // certificate rejection asserts a verdict about a check that never ran.
-        assert_eq!(map_mbedtls_verify_flags(f::SKIP_VERIFY), None);
+        for (label, mask) in [
+            // Verification passed (so the handshake failed for some other reason).
+            ("0", 0),
+            // mbedTLS never performed verification.
+            ("u32::MAX", u32::MAX),
+            // mbedTLS sets SKIP_VERIFY when it deliberately did not check. Reporting that as a
+            // certificate rejection asserts a verdict about a check that never ran.
+            ("SKIP_VERIFY", f::SKIP_VERIFY),
+        ] {
+            assert_eq!(map_mbedtls_verify_flags(mask), None, "{label}");
+        }
     }
 
     #[test]
@@ -1654,17 +1673,58 @@ mod verify_flag_tests {
         }
     }
 
+    /// Each single verdict-bearing mask maps to its own verdict, and an unrecognized one is
+    /// `Unspecified`, never `None`: the certificate was still rejected.
     #[test]
-    fn test_trust_and_name_never_collapse() {
-        // The distinction GitHub issue #157 exists for.
-        assert_eq!(
-            map_mbedtls_verify_flags(f::NOT_TRUSTED),
-            Some(CertificateFailure::UntrustedAnchor)
-        );
-        assert_eq!(
-            map_mbedtls_verify_flags(f::CN_MISMATCH),
-            Some(CertificateFailure::NameMismatch)
-        );
+    fn test_single_flag_verdicts() {
+        // The BADCRL_* family means "revocation status could not be established", which is not
+        // the same claim as BADCERT_REVOKED. This crate does no CRL lookup, so these are
+        // unreachable today — the assertion is that if one ever does arrive it degrades to
+        // `Unspecified` rather than asserting a certificate was positively revoked.
+        const BADCRL_NOT_TRUSTED: u32 = 0x10;
+        const BADCRL_EXPIRED: u32 = 0x20;
+        for (label, mask, expected) in [
+            // The distinction GitHub issue #157 exists for: trust and name never collapse.
+            (
+                "NOT_TRUSTED",
+                f::NOT_TRUSTED,
+                CertificateFailure::UntrustedAnchor,
+            ),
+            (
+                "CN_MISMATCH",
+                f::CN_MISMATCH,
+                CertificateFailure::NameMismatch,
+            ),
+            ("EXPIRED", f::EXPIRED, CertificateFailure::Expired),
+            ("FUTURE", f::FUTURE, CertificateFailure::NotYetValid),
+            ("REVOKED", f::REVOKED, CertificateFailure::Revoked),
+            (
+                "BAD_MD",
+                f::BAD_MD,
+                CertificateFailure::UnsupportedAlgorithm,
+            ),
+            (
+                "BAD_PK",
+                f::BAD_PK,
+                CertificateFailure::UnsupportedAlgorithm,
+            ),
+            (
+                "BAD_KEY",
+                f::BAD_KEY,
+                CertificateFailure::UnsupportedAlgorithm,
+            ),
+            // MBEDTLS_X509_BADCERT_OTHER (0x100) has no portable counterpart, but the
+            // certificate was still rejected — degrading it to `None` would let a caller read
+            // the failure as something other than a certificate problem.
+            ("BADCERT_OTHER", 0x100, CertificateFailure::Unspecified),
+            (
+                "BADCRL_NOT_TRUSTED | BADCRL_EXPIRED",
+                BADCRL_NOT_TRUSTED | BADCRL_EXPIRED,
+                CertificateFailure::Unspecified,
+            ),
+        ] {
+            assert_eq!(map_mbedtls_verify_flags(mask), Some(expected), "{label}");
+        }
     }
 
     #[test]
@@ -1685,53 +1745,6 @@ mod verify_flag_tests {
         assert_eq!(
             map_mbedtls_verify_flags(f::BAD_KEY | f::EXPIRED | f::NOT_TRUSTED),
             Some(CertificateFailure::UnsupportedAlgorithm)
-        );
-    }
-
-    #[test]
-    fn test_remaining_single_flags() {
-        assert_eq!(
-            map_mbedtls_verify_flags(f::EXPIRED),
-            Some(CertificateFailure::Expired)
-        );
-        assert_eq!(
-            map_mbedtls_verify_flags(f::FUTURE),
-            Some(CertificateFailure::NotYetValid)
-        );
-        assert_eq!(
-            map_mbedtls_verify_flags(f::REVOKED),
-            Some(CertificateFailure::Revoked)
-        );
-        for algo_flag in [f::BAD_MD, f::BAD_PK, f::BAD_KEY] {
-            assert_eq!(
-                map_mbedtls_verify_flags(algo_flag),
-                Some(CertificateFailure::UnsupportedAlgorithm)
-            );
-        }
-    }
-
-    #[test]
-    fn test_unmapped_flag_is_unspecified_not_none() {
-        // MBEDTLS_X509_BADCERT_OTHER (0x100) has no portable counterpart, but the certificate
-        // was still rejected — degrading it to `None` would let a caller read the failure as
-        // something other than a certificate problem.
-        assert_eq!(
-            map_mbedtls_verify_flags(0x100),
-            Some(CertificateFailure::Unspecified)
-        );
-    }
-
-    #[test]
-    fn test_crl_flags_do_not_masquerade_as_revoked() {
-        // The BADCRL_* family means "revocation status could not be established", which is not
-        // the same claim as BADCERT_REVOKED. This crate does no CRL lookup, so these are
-        // unreachable today — the assertion is that if one ever does arrive it degrades to
-        // `Unspecified` rather than asserting a certificate was positively revoked.
-        const BADCRL_NOT_TRUSTED: u32 = 0x10;
-        const BADCRL_EXPIRED: u32 = 0x20;
-        assert_eq!(
-            map_mbedtls_verify_flags(BADCRL_NOT_TRUSTED | BADCRL_EXPIRED),
-            Some(CertificateFailure::Unspecified)
         );
     }
 }
@@ -1888,12 +1901,17 @@ mod error_kind_mapping_tests {
     }
 
     #[test]
-    fn broken_pipe_is_connection_shaped() {
-        // The peer closed its end — the same "reconnect/retry" outcome `ConnectionReset` names.
-        assert_eq!(
-            map_embedded_io_error_kind(ErrorKind::BrokenPipe),
-            SocketError::ConnectionReset
-        );
+    fn connection_kinds_map_to_their_named_variants() {
+        for (kind, expected) in [
+            // The peer closed its end — the same "reconnect/retry" outcome `ConnectionReset`
+            // names.
+            (ErrorKind::BrokenPipe, SocketError::ConnectionReset),
+            (ErrorKind::ConnectionRefused, SocketError::ConnectionRefused),
+            (ErrorKind::TimedOut, SocketError::TimedOut),
+            (ErrorKind::InvalidInput, SocketError::InvalidInput),
+        ] {
+            assert_eq!(map_embedded_io_error_kind(kind), expected, "{kind:?}");
+        }
     }
 
     /// Regression (#298): the std backends collapsed BrokenPipe/UnexpectedEof to `Other` before
@@ -1918,22 +1936,6 @@ mod error_kind_mapping_tests {
         }
         assert_eq!(
             map_embedded_io_error_kind(super::map_io_error_kind(std::io::ErrorKind::InvalidInput)),
-            SocketError::InvalidInput
-        );
-    }
-
-    #[test]
-    fn connection_kinds_still_map_to_their_named_variants() {
-        assert_eq!(
-            map_embedded_io_error_kind(ErrorKind::ConnectionRefused),
-            SocketError::ConnectionRefused
-        );
-        assert_eq!(
-            map_embedded_io_error_kind(ErrorKind::TimedOut),
-            SocketError::TimedOut
-        );
-        assert_eq!(
-            map_embedded_io_error_kind(ErrorKind::InvalidInput),
             SocketError::InvalidInput
         );
     }

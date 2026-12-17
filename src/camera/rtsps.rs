@@ -158,11 +158,21 @@ mod tests {
 
     #[test]
     fn test_build_rtsps_url() {
-        let url = build_rtsps_url(ip("192.168.1.150"), "12345678").unwrap();
-        assert_eq!(
-            url,
-            "rtsps://bblp:12345678@192.168.1.150:322/streaming/live/1"
-        );
+        for (printer_ip, expected) in [
+            (
+                "192.168.1.150",
+                "rtsps://bblp:12345678@192.168.1.150:322/streaming/live/1",
+            ),
+            // An unbracketed IPv6 literal is malformed per RFC 3986 §3.2.2 — its colons
+            // are indistinguishable from the port separator to a conforming URI parser.
+            (
+                "fe80::1",
+                "rtsps://bblp:12345678@[fe80::1]:322/streaming/live/1",
+            ),
+        ] {
+            let url = build_rtsps_url(ip(printer_ip), "12345678").unwrap();
+            assert_eq!(url, expected, "{printer_ip}");
+        }
     }
 
     #[test]
@@ -171,50 +181,50 @@ mod tests {
     }
 
     #[test]
-    fn test_build_rtsps_url_accepts_ipv6() {
-        // An unbracketed IPv6 literal is malformed per RFC 3986 §3.2.2 — its colons
-        // are indistinguishable from the port separator to a conforming URI parser.
-        let url = build_rtsps_url(ip("fe80::1"), "12345678").unwrap();
-        assert_eq!(url, "rtsps://bblp:12345678@[fe80::1]:322/streaming/live/1");
-    }
-
-    #[test]
-    fn test_rtsp_proxy_uri_rewrite() {
-        let incoming_uri = "rtsp://127.0.0.1:8554/streaming/live/1";
-        let rewritten = rewrite_rtsp_request_uri(incoming_uri, ip("192.168.1.150"));
-        assert_eq!(rewritten, "rtsps://192.168.1.150:322/streaming/live/1");
-    }
-
-    #[test]
-    fn test_rewrite_uri_with_query_string() {
-        let uri = "rtsp://127.0.0.1:8554/streaming/live/1?token=abc&quality=high";
-        let rewritten = rewrite_rtsp_request_uri(uri, ip("10.0.0.5"));
-        assert_eq!(
-            rewritten,
-            "rtsps://10.0.0.5:322/streaming/live/1?token=abc&quality=high"
-        );
-    }
-
-    #[test]
-    fn test_rewrite_uri_already_rtsps_returns_unchanged() {
-        let uri = "rtsps://192.168.1.150:322/streaming/live/1";
-        let rewritten = rewrite_rtsp_request_uri(uri, ip("10.0.0.5"));
-        assert_eq!(rewritten, uri);
-    }
-
-    #[test]
-    fn test_rewrite_uri_no_path() {
-        let uri = "rtsp://127.0.0.1:8554";
-        let rewritten = rewrite_rtsp_request_uri(uri, ip("192.168.1.150"));
-        assert_eq!(rewritten, "rtsps://192.168.1.150:322/");
-    }
-
-    #[test]
-    fn test_rewrite_uri_brackets_ipv6_printer_ip() {
-        // Same RFC 3986 §3.2.2 bracketing requirement as build_rtsps_url.
-        let uri = "rtsp://127.0.0.1:8554/streaming/live/1";
-        let rewritten = rewrite_rtsp_request_uri(uri, ip("fe80::1"));
-        assert_eq!(rewritten, "rtsps://[fe80::1]:322/streaming/live/1");
+    fn test_rewrite_rtsp_request_uri() {
+        for (uri, printer_ip, expected) in [
+            (
+                "rtsp://127.0.0.1:8554/streaming/live/1",
+                "192.168.1.150",
+                "rtsps://192.168.1.150:322/streaming/live/1",
+            ),
+            // Query string is kept.
+            (
+                "rtsp://127.0.0.1:8554/streaming/live/1?token=abc&quality=high",
+                "10.0.0.5",
+                "rtsps://10.0.0.5:322/streaming/live/1?token=abc&quality=high",
+            ),
+            // Already rtsps: returned unchanged.
+            (
+                "rtsps://192.168.1.150:322/streaming/live/1",
+                "10.0.0.5",
+                "rtsps://192.168.1.150:322/streaming/live/1",
+            ),
+            // No path.
+            (
+                "rtsp://127.0.0.1:8554",
+                "192.168.1.150",
+                "rtsps://192.168.1.150:322/",
+            ),
+            // Same RFC 3986 §3.2.2 bracketing requirement as build_rtsps_url.
+            (
+                "rtsp://127.0.0.1:8554/streaming/live/1",
+                "fe80::1",
+                "rtsps://[fe80::1]:322/streaming/live/1",
+            ),
+            // Regression: a `find`-based prefix check would match "rtsp://"
+            // wherever it appears in the string, not just at the start. `strip_prefix` only
+            // matches at position 0, so a redirect-style URL that merely contains the
+            // substring later on must be returned unchanged.
+            (
+                "https://example.com/redirect?to=rtsp://192.168.1.150/streaming/live/1",
+                "192.168.1.150",
+                "https://example.com/redirect?to=rtsp://192.168.1.150/streaming/live/1",
+            ),
+        ] {
+            let rewritten = rewrite_rtsp_request_uri(uri, ip(printer_ip));
+            assert_eq!(rewritten, expected, "{uri} via {printer_ip}");
+        }
     }
 
     #[test]
@@ -242,16 +252,5 @@ mod tests {
         let ts = corrector.correct(Duration::from_secs(50000));
         assert_eq!(ts, 205_032_704u32);
         assert_ne!(ts, u32::MAX, "must wrap, not saturate");
-    }
-
-    #[test]
-    fn test_rewrite_uri_does_not_match_embedded_rtsp_substring() {
-        // Regression: a `find`-based prefix check would match "rtsp://"
-        // wherever it appears in the string, not just at the start. `strip_prefix` only
-        // matches at position 0, so a redirect-style URL that merely contains the
-        // substring later on must be returned unchanged.
-        let uri = "https://example.com/redirect?to=rtsp://192.168.1.150/streaming/live/1";
-        let rewritten = rewrite_rtsp_request_uri(uri, ip("192.168.1.150"));
-        assert_eq!(rewritten, uri);
     }
 }

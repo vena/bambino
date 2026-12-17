@@ -351,30 +351,35 @@ mod tests {
     }
 
     #[test]
-    fn test_nozzle_offset_cali_quirks_default_idex() {
-        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
-        assert!(config.nozzle_offset_cali.is_none());
+    fn test_nozzle_offset_cali_quirks_default_and_override() {
+        let default_config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
+        assert!(default_config.nozzle_offset_cali.is_none());
 
-        let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::X2D);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""nozzle_offset_cali":1"#));
-    }
-
-    #[test]
-    fn test_nozzle_offset_cali_quirks_default_single_nozzle() {
-        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
-        let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""nozzle_offset_cali":0"#));
-    }
-
-    #[test]
-    fn test_nozzle_offset_cali_explicit_override() {
-        let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
-            .nozzle_offset_calibration(false);
-        let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::X2D);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""nozzle_offset_cali":0"#));
+        for (label, config, model, expected) in [
+            (
+                "quirks default, IDEX",
+                PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode"),
+                PrinterModel::X2D,
+                r#""nozzle_offset_cali":1"#,
+            ),
+            (
+                "quirks default, single nozzle",
+                PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode"),
+                PrinterModel::P1S,
+                r#""nozzle_offset_cali":0"#,
+            ),
+            (
+                "explicit override",
+                PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+                    .nozzle_offset_calibration(false),
+                PrinterModel::X2D,
+                r#""nozzle_offset_cali":0"#,
+            ),
+        ] {
+            let req = ProjectFileRequest::from_config(&config, 5000, model);
+            let json = serde_json::to_string(&req).unwrap();
+            assert!(json.contains(expected), "{label}: {json}");
+        }
     }
 
     #[test]
@@ -572,13 +577,31 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_print_error_json() {
-        let req = CleanPrintErrorRequest::new(20010);
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(
-            json,
-            r#"{"print":{"command":"clean_print_error","sequence_id":"20010"}}"#
-        );
+    fn test_command_only_requests_json() {
+        for (label, json, expected) in [
+            (
+                "clean_print_error",
+                serde_json::to_string(&CleanPrintErrorRequest::new(20010)).unwrap(),
+                r#"{"print":{"command":"clean_print_error","sequence_id":"20010"}}"#,
+            ),
+            (
+                "pushall",
+                serde_json::to_string(&PushAllRequest::new(10001)).unwrap(),
+                r#"{"pushing":{"command":"pushall","sequence_id":"10001"}}"#,
+            ),
+            (
+                "get_version",
+                serde_json::to_string(&GetVersionRequest::new(10002)).unwrap(),
+                r#"{"info":{"command":"get_version","sequence_id":"10002"}}"#,
+            ),
+            (
+                "get_access_code",
+                serde_json::to_string(&GetAccessCodeRequest::new(10002)).unwrap(),
+                r#"{"system":{"command":"get_access_code","sequence_id":"10002"}}"#,
+            ),
+        ] {
+            assert_eq!(json, expected, "{label}");
+        }
     }
 
     #[test]
@@ -619,26 +642,6 @@ mod tests {
         assert_eq!(
             serde_json::to_string(&req).unwrap(),
             r#"{"system":{"command":"uiop","sequence_id":"9","name":"print_error","action":"close","source":1,"type":"dialog","err":"0500C010"}}"#
-        );
-    }
-
-    #[test]
-    fn test_pushall_request_json() {
-        let req = PushAllRequest::new(10001);
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(
-            json,
-            r#"{"pushing":{"command":"pushall","sequence_id":"10001"}}"#
-        );
-    }
-
-    #[test]
-    fn test_get_version_request_json() {
-        let req = GetVersionRequest::new(10002);
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(
-            json,
-            r#"{"info":{"command":"get_version","sequence_id":"10002"}}"#
         );
     }
 
@@ -854,43 +857,34 @@ mod tests {
     }
 
     #[test]
-    fn test_vibration_cali_defaults_off_on_every_model() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
-        for model in [
-            PrinterModel::P1S,
-            PrinterModel::X1C,
-            PrinterModel::P2S,
-            PrinterModel::H2D,
-        ] {
-            let req = ProjectFileRequest::from_config(&config, 1, model);
-            assert!(
-                !req.print.vibration_cali,
-                "{model:?} should default to false"
-            );
-        }
-    }
-
-    #[test]
-    fn test_vibration_cali_explicit_opt_in_honored_on_every_model() {
-        let config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
+    fn test_vibration_cali_defaults_off_and_opt_in_honored_on_every_model() {
+        let default_config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode");
+        let opt_in_config = PrintJobConfig::new("j.3mf", "Metadata/plate_1.gcode")
             .vibration_compensation(CalibrationMode::On);
-        for model in [PrinterModel::P1S, PrinterModel::P2S] {
-            let req = ProjectFileRequest::from_config(&config, 1, model);
-            assert!(
-                req.print.vibration_cali,
-                "{model:?} should honor the opt-in"
-            );
+        for (label, config, models, expected) in [
+            (
+                "should default to false",
+                &default_config,
+                &[
+                    PrinterModel::P1S,
+                    PrinterModel::X1C,
+                    PrinterModel::P2S,
+                    PrinterModel::H2D,
+                ][..],
+                false,
+            ),
+            (
+                "should honor the opt-in",
+                &opt_in_config,
+                &[PrinterModel::P1S, PrinterModel::P2S][..],
+                true,
+            ),
+        ] {
+            for &model in models {
+                let req = ProjectFileRequest::from_config(config, 1, model);
+                assert_eq!(req.print.vibration_cali, expected, "{model:?} {label}");
+            }
         }
-    }
-
-    #[test]
-    fn test_get_access_code_request_json() {
-        let req = GetAccessCodeRequest::new(10002);
-        let json = serde_json::to_string(&req).unwrap();
-        assert_eq!(
-            json,
-            r#"{"system":{"command":"get_access_code","sequence_id":"10002"}}"#
-        );
     }
 
     #[test]
@@ -907,7 +901,7 @@ mod tests {
     }
 
     #[test]
-    fn test_led_ctrl_request_json() {
+    fn test_led_ctrl_request_on_off_and_flashing_json() {
         let req_on = LedCtrlRequest::new(LedNode::Chamber, true, 10005);
         let json = serde_json::to_string(&req_on).unwrap();
         assert!(json.contains(r#""command":"ledctrl"#));
@@ -917,10 +911,7 @@ mod tests {
         let req_off = LedCtrlRequest::new(LedNode::Chamber, false, 10006);
         let json_off = serde_json::to_string(&req_off).unwrap();
         assert!(json_off.contains(r#""led_mode":"off""#));
-    }
 
-    #[test]
-    fn test_led_ctrl_request_new_flashing_json() {
         let req = LedCtrlRequest::new_flashing(
             LedNode::Chamber,
             FlashTiming {
@@ -959,14 +950,6 @@ mod tests {
         let req_full = AirductRequest::new(AirductMode::FullCooling, 10010);
         let json_full = serde_json::to_string(&req_full).unwrap();
         assert!(json_full.contains(r#""modeId":3"#));
-    }
-
-    #[test]
-    fn test_prompt_sound_request_json() {
-        let req = PromptSoundRequest::new(true, 10009);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""command":"print_option"#));
-        assert!(json.contains(r#""sound_enable":true"#));
     }
 
     /// Every `print_option` setter, as BambuStudio builds it: one setting field each.
@@ -1014,6 +997,11 @@ mod tests {
             (
                 serde_json::to_value(NonVisualAirPrintDetectRequest::new(true, 1)).unwrap(),
                 serde_json::json!({"air_printing_detection": true}),
+            ),
+            (
+                // The only row with a sequence id other than 1, so it overrides the default.
+                serde_json::to_value(PromptSoundRequest::new(true, 10009)).unwrap(),
+                serde_json::json!({"sound_enable": true, "sequence_id": "10009"}),
             ),
         ];
         for (value, setting) in cases {
@@ -1167,16 +1155,13 @@ mod tests {
     }
 
     #[test]
-    fn test_ams_control_request_json() {
+    fn test_ams_control_request_and_resume_dont_remind_json() {
         let req = AmsControlRequest::new(AmsControlOp::Resume, 10013);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""command":"ams_control"#));
         assert!(json.contains(r#""param":"resume""#));
         assert!(!json.contains("mc_remind_disable"));
-    }
 
-    #[test]
-    fn test_ams_control_resume_dont_remind_json() {
         let req = AmsControlRequest::resume_dont_remind(10016);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""command":"ams_control""#));
@@ -1444,80 +1429,77 @@ mod tests {
     }
 
     #[test]
-    fn test_ams_filament_setting_external_spool_derives_tray_id() {
-        // BambuStudio's call sites pass slot_id 0 for a virtual tray (`DeviceManager.cpp`,
-        // `:4877` — `command_ams_filament_settings(vt_id, 0, ...)`) and the command derives
-        // tag_tray_id = VIRTUAL_TRAY_DEPUTY_ID for either external address, never 0. bambuddy
-        // sends the same trio for a single external slot: ams 255, slot 0, tray 254.
-        for ams_id in [254, 255] {
-            let req = AmsFilamentSettingRequest::new(ams_id, 0, PLA_SPEC, 10024);
+    fn test_ams_filament_setting_slot_and_tray_id() {
+        // (ams_id, slot_id, sequence_id) -> (wire slot_id, wire tray_id)
+        for (ams_id, slot_id, seq, wire_slot, wire_tray) in [
+            // BambuStudio's call sites pass slot_id 0 for a virtual tray (`DeviceManager.cpp`,
+            // `:4877` — `command_ams_filament_settings(vt_id, 0, ...)`) and the command derives
+            // tag_tray_id = VIRTUAL_TRAY_DEPUTY_ID for either external address, never 0.
+            // bambuddy sends the same trio for a single external slot: ams 255, slot 0, tray 254.
+            // slot_id must stay 0; tray_id must derive to 254, never 0.
+            (254, 0, 10024, r#""slot_id":0"#, r#""tray_id":254"#),
+            (255, 0, 10024, r#""slot_id":0"#, r#""tray_id":254"#),
+            // On a standard AMS the two fields carry the same value, which is why omitting
+            // slot_id went unnoticed — it is only the virtual-tray and AMS-HT cases that diverge.
+            (1, 3, 10025, r#""slot_id":3"#, r#""tray_id":3"#),
+        ] {
+            let req = AmsFilamentSettingRequest::new(ams_id, slot_id, PLA_SPEC, seq);
             let json = serde_json::to_string(&req).unwrap();
-            assert!(json.contains(&format!(r#""ams_id":{ams_id}"#)));
             assert!(
-                json.contains(r#""slot_id":0"#),
-                "slot_id must stay 0: {json}"
+                json.contains(&format!(r#""ams_id":{ams_id}"#)),
+                "ams {ams_id}: {json}"
             );
-            assert!(
-                json.contains(r#""tray_id":254"#),
-                "tray_id must derive to 254, never 0: {json}"
-            );
+            assert!(json.contains(wire_slot), "ams {ams_id}: {json}");
+            assert!(json.contains(wire_tray), "ams {ams_id}: {json}");
         }
     }
 
     #[test]
-    fn test_ams_filament_setting_standard_slot_and_tray_coincide() {
-        // On a standard AMS the two fields carry the same value, which is why omitting slot_id
-        // went unnoticed — it is only the virtual-tray and AMS-HT cases that diverge.
-        let req = AmsFilamentSettingRequest::new(1, 3, PLA_SPEC, 10025);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""ams_id":1"#));
-        assert!(json.contains(r#""slot_id":3"#));
-        assert!(json.contains(r#""tray_id":3"#));
-    }
-
-    #[test]
-    fn test_ams_filament_setting_uppercases_tray_color() {
-        // The firmware parses a lowercase hex letter in tray_color as 0 and stores the
-        // corrupted value while acking success (P1S firmware 01.10.00.00). Normalizing inside
-        // `with_color` is the single fix point.
-        let req = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 10019)
-            .with_color("09ff00ff")
-            .unwrap();
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""tray_color":"09FF00FF""#));
-    }
-
-    #[test]
-    fn test_ams_filament_setting_strips_color_hash_and_keeps_case_elsewhere() {
-        let req = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 10020)
-            .with_sub_brands("Bambu PLA Basic")
-            .with_color("#ff5100ff")
-            .unwrap();
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""tray_color":"FF5100FF""#));
-        // Case is meaningful in these two and must survive untouched.
-        assert!(json.contains(r#""tray_type":"PLA""#));
-        assert!(json.contains(r#""tray_sub_brands":"Bambu PLA Basic""#));
-    }
-
-    #[test]
-    fn test_ams_filament_setting_color_widths() {
-        // A 6-digit color gets an opaque alpha; anything but 6 or 8 hex digits is refused rather
-        // than sent for the printer to misread.
-        let req = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 10021)
-            .with_color("#ff0000")
-            .unwrap();
-        assert!(
-            serde_json::to_string(&req)
-                .unwrap()
-                .contains(r#""tray_color":"FF0000FF""#)
-        );
-        for bad in ["", "FFF", "FF0000F", "GG0000FF", "FF0000FF00"] {
-            let result = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 1).with_color(bad);
-            assert!(
-                matches!(result, Err(crate::error::Error::InvalidArgument(_))),
-                "{bad:?}"
-            );
+    fn test_ams_filament_setting_with_color_normalizes_or_refuses() {
+        // (sequence_id, sub_brands, with_color input, wire tray_color or None = refused)
+        for (seq, sub_brands, input, expected) in [
+            // The firmware parses a lowercase hex letter in tray_color as 0 and stores the
+            // corrupted value while acking success (P1S firmware 01.10.00.00). Normalizing
+            // inside `with_color` is the single fix point.
+            (10019, None, "09ff00ff", Some(r#""tray_color":"09FF00FF""#)),
+            // Strips the hash; case elsewhere is kept (checked below).
+            (
+                10020,
+                Some("Bambu PLA Basic"),
+                "#ff5100ff",
+                Some(r#""tray_color":"FF5100FF""#),
+            ),
+            // A 6-digit color gets an opaque alpha; anything but 6 or 8 hex digits is refused
+            // rather than sent for the printer to misread.
+            (10021, None, "#ff0000", Some(r#""tray_color":"FF0000FF""#)),
+            (1, None, "", None),
+            (1, None, "FFF", None),
+            (1, None, "FF0000F", None),
+            (1, None, "GG0000FF", None),
+            (1, None, "FF0000FF00", None),
+        ] {
+            let mut req = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, seq);
+            if let Some(sub_brands) = sub_brands {
+                req = req.with_sub_brands(sub_brands);
+            }
+            let result = req.with_color(input);
+            let Some(wire) = expected else {
+                assert!(
+                    matches!(result, Err(crate::error::Error::InvalidArgument(_))),
+                    "{input:?}"
+                );
+                continue;
+            };
+            let json = serde_json::to_string(&result.unwrap()).unwrap();
+            assert!(json.contains(wire), "{input:?}: {json}");
+            if sub_brands.is_some() {
+                // Case is meaningful in these two and must survive untouched.
+                assert!(json.contains(r#""tray_type":"PLA""#), "{input:?}: {json}");
+                assert!(
+                    json.contains(r#""tray_sub_brands":"Bambu PLA Basic""#),
+                    "{input:?}: {json}"
+                );
+            }
         }
     }
 
@@ -1533,21 +1515,18 @@ mod tests {
     }
 
     #[test]
-    fn test_ams_change_filament_omits_extruder_id_when_none() {
+    fn test_ams_change_filament_extruder_id_omitted_when_none_emitted_when_set() {
         // Without a Filament Track Switch the payload must be byte-identical to the pre-FTS
         // form: the key is absent, not null.
         let req = AmsChangeFilamentRequest::load(0, 1, ChangeTemps::FIRMWARE, None, 40009);
         let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("extruder_id"));
-    }
+        assert!(!json.contains("extruder_id"), "None: {json}");
 
-    #[test]
-    fn test_ams_change_filament_emits_extruder_id_when_set() {
         // On an FTS machine every AMS reports 0xE and a command naming no extruder is
         // discarded in silence, so the key must reach the wire when the caller supplies it.
         let req = AmsChangeFilamentRequest::load(0, 1, ChangeTemps::FIRMWARE, Some(1), 40010);
         let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains(r#""extruder_id":1"#));
+        assert!(json.contains(r#""extruder_id":1"#), "Some(1): {json}");
     }
 
     #[test]

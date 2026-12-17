@@ -608,37 +608,58 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_ams_3h_mapping_entries_and_flat_channels() {
-        // Flat `ams_mapping` carries 28 + k, `ams_mapping2` carries {32, k}.
-        let allocations: Vec<(usize, MaterialSource)> = (0..9u8)
-            .map(|k| (usize::from(k) + 1, MaterialSource::Ams3H { slot_id: k }))
-            .collect();
-        assert_eq!(
-            build_ams_mapping(&allocations),
-            (28..=36).collect::<Vec<i32>>()
-        );
-        let mapping2 = build_ams_mapping2(&allocations);
-        for (k, entry) in (0u8..).zip(&mapping2) {
+    fn test_ams_3h_3p_mapping_entries_and_flat_channels() {
+        // (label, source for slot k, slot count, ams_mapping2 ams_id, flat channels, kind)
+        for (label, source, slots, ams_id, flat, kind) in [
+            // Flat `ams_mapping` carries 28 + k, `ams_mapping2` carries {32, k}.
+            (
+                "3H",
+                (|k| MaterialSource::Ams3H { slot_id: k }) as fn(u8) -> MaterialSource,
+                9u8,
+                32u8,
+                28..=36,
+                AmsEntryKind::Ams3H,
+            ),
+            // Flat `ams_mapping` carries 37 + k, `ams_mapping2` carries {33, k}.
+            (
+                "3P",
+                (|k| MaterialSource::Ams3P { slot_id: k }) as fn(u8) -> MaterialSource,
+                7,
+                33,
+                37..=43,
+                AmsEntryKind::Ams3P,
+            ),
+        ] {
+            let allocations: Vec<(usize, MaterialSource)> = (0..slots)
+                .map(|k| (usize::from(k) + 1, source(k)))
+                .collect();
             assert_eq!(
-                *entry,
-                AmsMapping2Entry {
-                    ams_id: 32,
-                    slot_id: k
-                }
+                build_ams_mapping(&allocations),
+                flat.collect::<Vec<i32>>(),
+                "{label}"
             );
-            assert_eq!(classify_mapping2_entry(entry), AmsEntryKind::Ams3H);
+            let mapping2 = build_ams_mapping2(&allocations);
+            for (k, entry) in (0u8..).zip(&mapping2) {
+                assert_eq!(*entry, AmsMapping2Entry { ams_id, slot_id: k }, "{label}");
+                assert_eq!(classify_mapping2_entry(entry), kind, "{label}");
+            }
+            // Out-of-range slots fall back to unmapped, as for every other unit.
+            let bad = source(slots);
+            assert_eq!(
+                bad.to_mapping2_entry(),
+                AmsMapping2Entry::UNMAPPED,
+                "{label}"
+            );
+            assert_eq!(bad.flat_channel_id(), -1, "{label}");
+            assert_eq!(
+                classify_mapping2_entry(&AmsMapping2Entry {
+                    ams_id,
+                    slot_id: slots
+                }),
+                AmsEntryKind::Invalid,
+                "{label}"
+            );
         }
-        // Out-of-range slots fall back to unmapped, as for every other unit.
-        let bad = MaterialSource::Ams3H { slot_id: 9 };
-        assert_eq!(bad.to_mapping2_entry(), AmsMapping2Entry::UNMAPPED);
-        assert_eq!(bad.flat_channel_id(), -1);
-        assert_eq!(
-            classify_mapping2_entry(&AmsMapping2Entry {
-                ams_id: 32,
-                slot_id: 9
-            }),
-            AmsEntryKind::Invalid
-        );
     }
 
     #[test]
@@ -673,85 +694,52 @@ mod tests {
     }
 
     #[test]
-    fn test_ams_3h_is_physical_and_outside_the_pool_caps() {
-        let ams_3h = [MaterialSource::Ams3H { slot_id: 4 }.to_mapping2_entry()];
-        // Counts as a physical feed for the single-nozzle `use_ams` interlock.
-        assert!(is_external_spool_safety_valid(true, &ams_3h));
-        // The H3C's quirks row is `Independent { max_standard: 0, max_ht: 0 }`; the built-in unit
-        // is in neither pool.
-        let h3c_pool = AmsPoolComposition::Independent {
+    fn test_ams_3h_3p_are_physical_and_outside_the_pool_caps() {
+        // The H3C's and P3C's quirks rows are `Independent { max_standard: 0, max_ht: 0 }`; the
+        // built-in unit is in neither pool.
+        let pool = AmsPoolComposition::Independent {
             max_standard: 0,
             max_ht: 0,
         };
-        assert!(is_ams_pool_composition_valid(&ams_3h, h3c_pool));
+        // (label, source, its flat channels, a flat mapping using it)
+        for (label, source, flat, flat_mapping) in [
+            (
+                "3H",
+                MaterialSource::Ams3H { slot_id: 4 },
+                28..=36,
+                [-1, 28],
+            ),
+            (
+                "3P",
+                MaterialSource::Ams3P { slot_id: 4 },
+                37..=43,
+                [-1, 37],
+            ),
+        ] {
+            let entry = [source.to_mapping2_entry()];
+            // Counts as a physical feed for the single-nozzle `use_ams` interlock.
+            assert!(is_external_spool_safety_valid(true, &entry), "{label}");
+            assert!(is_ams_pool_composition_valid(&entry, pool), "{label}");
+            for v in flat {
+                assert!(is_physical_flat_channel(v), "{label} {v}");
+            }
+            assert!(
+                is_external_spool_safety_valid_flat(true, &flat_mapping),
+                "{label}"
+            );
+        }
+        for v in [16, 24, 27, 44, 127] {
+            assert!(!is_physical_flat_channel(v), "{v}");
+        }
         // But an external standard unit still counts against the cap.
         let with_standard = [
-            ams_3h[0].clone(),
+            MaterialSource::Ams3H { slot_id: 4 }.to_mapping2_entry(),
             AmsMapping2Entry {
                 ams_id: 0,
                 slot_id: 0,
             },
         ];
-        assert!(!is_ams_pool_composition_valid(&with_standard, h3c_pool));
-    }
-
-    #[test]
-    fn test_is_physical_flat_channel_ams_3h_range() {
-        for v in 28..=36 {
-            assert!(is_physical_flat_channel(v), "{v}");
-        }
-        for v in [16, 24, 27, 44, 127] {
-            assert!(!is_physical_flat_channel(v), "{v}");
-        }
-        assert!(is_external_spool_safety_valid_flat(true, &[-1, 28]));
-    }
-
-    #[test]
-    fn test_ams_3p_mapping_entries_and_flat_channels() {
-        // Flat `ams_mapping` carries 37 + k, `ams_mapping2` carries {33, k}.
-        let allocations: Vec<(usize, MaterialSource)> = (0..7u8)
-            .map(|k| (usize::from(k) + 1, MaterialSource::Ams3P { slot_id: k }))
-            .collect();
-        assert_eq!(
-            build_ams_mapping(&allocations),
-            (37..=43).collect::<Vec<i32>>()
-        );
-        let mapping2 = build_ams_mapping2(&allocations);
-        for (k, entry) in (0u8..).zip(&mapping2) {
-            assert_eq!(
-                *entry,
-                AmsMapping2Entry {
-                    ams_id: 33,
-                    slot_id: k
-                }
-            );
-            assert_eq!(classify_mapping2_entry(entry), AmsEntryKind::Ams3P);
-        }
-        let bad = MaterialSource::Ams3P { slot_id: 7 };
-        assert_eq!(bad.to_mapping2_entry(), AmsMapping2Entry::UNMAPPED);
-        assert_eq!(bad.flat_channel_id(), -1);
-        assert_eq!(
-            classify_mapping2_entry(&AmsMapping2Entry {
-                ams_id: 33,
-                slot_id: 7
-            }),
-            AmsEntryKind::Invalid
-        );
-    }
-
-    #[test]
-    fn test_ams_3p_is_physical_and_outside_the_pool_caps() {
-        let ams_3p = [MaterialSource::Ams3P { slot_id: 4 }.to_mapping2_entry()];
-        assert!(is_external_spool_safety_valid(true, &ams_3p));
-        let p3c_pool = AmsPoolComposition::Independent {
-            max_standard: 0,
-            max_ht: 0,
-        };
-        assert!(is_ams_pool_composition_valid(&ams_3p, p3c_pool));
-        for v in 37..=43 {
-            assert!(is_physical_flat_channel(v), "{v}");
-        }
-        assert!(is_external_spool_safety_valid_flat(true, &[-1, 37]));
+        assert!(!is_ams_pool_composition_valid(&with_standard, pool));
     }
 
     #[test]
@@ -822,180 +810,135 @@ mod tests {
         ); // Direct unmapped
     }
 
-    #[test]
-    fn test_validate_external_spool_safety_single_nozzle() {
-        // Case 1: All elements are external/unmapped -> use_ams must override to false
-        let mapping_all_external = vec![
-            AmsMapping2Entry {
-                ams_id: 255,
-                slot_id: 0,
-            }, // External
-            AmsMapping2Entry {
-                ams_id: 255,
-                slot_id: 255,
-            }, // Unmapped
-        ];
-        let use_ams_override = is_external_spool_safety_valid(true, &mapping_all_external);
-        assert!(!use_ams_override);
-
-        // Case 2: At least one standard physical AMS unit is mapped -> use_ams stays true
-        let mapping_with_ams = vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 1,
-            }, // Physical
-            AmsMapping2Entry {
-                ams_id: 255,
-                slot_id: 0,
-            }, // External
-        ];
-        let use_ams_ok = is_external_spool_safety_valid(true, &mapping_with_ams);
-        assert!(use_ams_ok);
+    fn entry(ams_id: u8, slot_id: u8) -> AmsMapping2Entry {
+        AmsMapping2Entry { ams_id, slot_id }
     }
 
     #[test]
-    fn test_validate_external_spool_safety_single_nozzle_ams_id_254() {
-        // ams_id 254 (AMS_EXTERNAL_SPOOL_DEPUTY_ID) is normally only produced by
-        // MaterialSource::ExternalSpoolLeft on IDEX builds, but AmsMapping2Entry's fields are
-        // public — a caller can hand-build one with 254 on a single-nozzle printer too. Must be
-        // treated as external the same as 255, or use_ams would stay true for a non-physical
-        // channel and reproduce the 07FF_8012 firmware lockup this function exists to prevent.
-        let mapping_all_external = vec![AmsMapping2Entry {
-            ams_id: 254,
-            slot_id: 0,
-        }];
-        assert!(!is_external_spool_safety_valid(true, &mapping_all_external));
+    fn test_validate_external_spool_safety() {
+        // (label, is_single_nozzle, mapping, use_ams stays true)
+        for (label, single_nozzle, mapping, valid) in [
+            // All elements are external/unmapped -> use_ams must override to false
+            (
+                "single nozzle, external + unmapped",
+                true,
+                vec![entry(255, 0), entry(255, 255)],
+                false,
+            ),
+            // At least one standard physical AMS unit is mapped -> use_ams stays true
+            (
+                "single nozzle, physical + external",
+                true,
+                vec![entry(0, 1), entry(255, 0)],
+                true,
+            ),
+            // ams_id 254 (AMS_EXTERNAL_SPOOL_DEPUTY_ID) is normally only produced by
+            // MaterialSource::ExternalSpoolLeft on IDEX builds, but AmsMapping2Entry's fields are
+            // public — a caller can hand-build one with 254 on a single-nozzle printer too. Must be
+            // treated as external the same as 255, or use_ams would stay true for a non-physical
+            // channel and reproduce the 07FF_8012 firmware lockup this function exists to prevent.
+            (
+                "single nozzle, ams_id 254",
+                true,
+                vec![entry(254, 0)],
+                false,
+            ),
+            // AMS-HT (ams_id 128) counts as physical — use_ams stays true
+            ("single nozzle, AMS-HT", true, vec![entry(128, 0)], true),
+            // Dual-nozzle always returns true regardless of mapping contents
+            ("dual nozzle, external", false, vec![entry(255, 0)], true),
+        ] {
+            assert_eq!(
+                is_external_spool_safety_valid(single_nozzle, &mapping),
+                valid,
+                "{label}"
+            );
+        }
     }
 
     #[test]
-    fn test_validate_external_spool_safety_with_ams_ht() {
-        // AMS-HT (ams_id 128) counts as physical — use_ams stays true
-        let mapping = vec![AmsMapping2Entry {
-            ams_id: 128,
-            slot_id: 0,
-        }];
-        assert!(is_external_spool_safety_valid(true, &mapping));
+    fn test_validate_external_spool_safety_flat() {
+        // (label, is_single_nozzle, flat mapping, use_ams stays true)
+        for (label, single_nozzle, mapping, valid) in [
+            // All slots unmapped/external (`-1` sentinel) -> use_ams must override to false
+            ("single nozzle, all -1", true, &[-1, -1][..], false),
+            // At least one real physical AMS channel -> use_ams stays true
+            ("single nozzle, physical", true, &[0, -1, 1][..], true),
+            // Dual-nozzle always returns true regardless of mapping contents
+            ("dual nozzle, all -1", false, &[-1, -1][..], true),
+        ] {
+            assert_eq!(
+                is_external_spool_safety_valid_flat(single_nozzle, mapping),
+                valid,
+                "{label}"
+            );
+        }
     }
 
     #[test]
-    fn test_validate_ams_pool_composition_shared_within_limit() {
-        // X1C/P1S/A1-style: 4 standard + HT share one pool. 2 standard + 1 HT = 3, within 4.
-        let mapping = vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 1,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 128,
-                slot_id: 0,
-            },
-        ];
-        assert!(is_ams_pool_composition_valid(
-            &mapping,
-            AmsPoolComposition::Shared {
-                max_units: 4,
-                ams_lite: AmsLiteSlot::NotSupported,
-            }
-        ));
-    }
-
-    #[test]
-    fn test_validate_ams_pool_composition_shared_over_limit() {
-        // 4 standard + 1 HT = 5, exceeds a shared pool of 4.
-        let mapping = vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 1,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 2,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 3,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 128,
-                slot_id: 0,
-            },
-        ];
-        assert!(!is_ams_pool_composition_valid(
-            &mapping,
-            AmsPoolComposition::Shared {
-                max_units: 4,
-                ams_lite: AmsLiteSlot::NotSupported,
-            }
-        ));
-    }
-
-    #[test]
-    fn test_validate_ams_pool_composition_independent_pools() {
-        // P2S-style: independent pools of 4 standard + 4 HT. 4 standard + 4 HT is valid;
-        // an unbuildable config (4 standard + 8 HT, this bug's motivating example) is not.
-        let valid = vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 128,
-                slot_id: 0,
-            },
-        ];
-        assert!(is_ams_pool_composition_valid(
-            &valid,
-            AmsPoolComposition::Independent {
-                max_standard: 4,
-                max_ht: 4,
-            }
-        ));
-
-        let too_many_ht: Vec<AmsMapping2Entry> = (128..=135)
-            .map(|ams_id| AmsMapping2Entry { ams_id, slot_id: 0 })
-            .collect();
-        assert!(!is_ams_pool_composition_valid(
-            &too_many_ht,
-            AmsPoolComposition::Independent {
-                max_standard: 4,
-                max_ht: 4,
-            }
-        ));
-    }
-
-    #[test]
-    fn test_validate_ams_pool_composition_ignores_external_and_repeated_units() {
-        // External spool entries and duplicate ams_ids (multiple slots on the same unit)
-        // don't count against the pool.
-        let mapping = vec![
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 0,
-            },
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 1,
-            },
-            AmsMapping2Entry {
-                ams_id: 255,
-                slot_id: 255,
-            },
-        ];
-        assert!(is_ams_pool_composition_valid(
-            &mapping,
-            AmsPoolComposition::Shared {
-                max_units: 1,
-                ams_lite: AmsLiteSlot::NotSupported,
-            }
-        ));
+    fn test_validate_ams_pool_composition() {
+        let shared = |max_units| AmsPoolComposition::Shared {
+            max_units,
+            ams_lite: AmsLiteSlot::NotSupported,
+        };
+        let independent = AmsPoolComposition::Independent {
+            max_standard: 4,
+            max_ht: 4,
+        };
+        // (label, mapping, composition, valid)
+        for (label, mapping, composition, valid) in [
+            // X1C/P1S/A1-style: 4 standard + HT share one pool. 2 standard + 1 HT = 3, within 4.
+            (
+                "shared within limit",
+                vec![entry(0, 0), entry(1, 0), entry(128, 0)],
+                shared(4),
+                true,
+            ),
+            // 4 standard + 1 HT = 5, exceeds a shared pool of 4.
+            (
+                "shared over limit",
+                vec![
+                    entry(0, 0),
+                    entry(1, 0),
+                    entry(2, 0),
+                    entry(3, 0),
+                    entry(128, 0),
+                ],
+                shared(4),
+                false,
+            ),
+            // P2S-style: independent pools of 4 standard + 4 HT. 4 standard + 4 HT is valid;
+            // an unbuildable config (4 standard + 8 HT, this bug's motivating example) is not.
+            (
+                "independent within limits",
+                vec![entry(0, 0), entry(128, 0)],
+                independent,
+                true,
+            ),
+            (
+                "independent, 8 HT",
+                (128..=135).map(|ams_id| entry(ams_id, 0)).collect(),
+                independent,
+                false,
+            ),
+            // External spool entries and duplicate ams_ids (multiple slots on the same unit)
+            // don't count against the pool.
+            (
+                "external and repeated units",
+                vec![entry(0, 0), entry(0, 1), entry(255, 255)],
+                shared(1),
+                true,
+            ),
+            // A standard ams_id paired with an out-of-range slot_id is malformed, and is rejected
+            // the same way an out-of-range ams_id is — the classifier applies one rule to both.
+            ("malformed slot_id", vec![entry(0, 9)], shared(4), false),
+        ] {
+            assert_eq!(
+                is_ams_pool_composition_valid(&mapping, composition),
+                valid,
+                "{label}"
+            );
+        }
     }
 
     #[test]
@@ -1106,48 +1049,6 @@ mod tests {
             .max_units(),
             12
         );
-    }
-
-    #[test]
-    fn test_validate_ams_pool_composition_rejects_malformed_slot_id() {
-        // A standard ams_id paired with an out-of-range slot_id is malformed, and is rejected
-        // the same way an out-of-range ams_id is — the classifier applies one rule to both.
-        let mapping = vec![AmsMapping2Entry {
-            ams_id: 0,
-            slot_id: 9,
-        }];
-        assert!(!is_ams_pool_composition_valid(
-            &mapping,
-            AmsPoolComposition::Shared {
-                max_units: 4,
-                ams_lite: AmsLiteSlot::NotSupported,
-            }
-        ));
-    }
-
-    #[test]
-    fn test_validate_external_spool_safety_dual_nozzle_bypasses() {
-        // Dual-nozzle always returns true regardless of mapping contents
-        let mapping_all_external = vec![AmsMapping2Entry {
-            ams_id: 255,
-            slot_id: 0,
-        }];
-        assert!(is_external_spool_safety_valid(false, &mapping_all_external));
-    }
-
-    #[test]
-    fn test_validate_external_spool_safety_flat_single_nozzle() {
-        // All slots unmapped/external (`-1` sentinel) -> use_ams must override to false
-        assert!(!is_external_spool_safety_valid_flat(true, &[-1, -1]));
-
-        // At least one real physical AMS channel -> use_ams stays true
-        assert!(is_external_spool_safety_valid_flat(true, &[0, -1, 1]));
-    }
-
-    #[test]
-    fn test_validate_external_spool_safety_flat_dual_nozzle_bypasses() {
-        // Dual-nozzle always returns true regardless of mapping contents
-        assert!(is_external_spool_safety_valid_flat(false, &[-1, -1]));
     }
 
     #[test]

@@ -1849,30 +1849,25 @@ mod tests {
 
     #[tokio::test]
     async fn missing_file_member_is_none() {
-        // The X2D's shape: a final 14 with a size-0 reply (open-bamboo-networking capture).
-        let mut client = connected(&[reply(
-            r##"{"cmdtype":2,"result":14,"sequence":1,"reply":{"path":"/m/a.3mf#x","size":0,"thumbnail":"/m/a.3mf#x"}}"##,
-        )])
-        .await;
-        let data = client
-            .read_file_member(&DummyTimer, &listed(Some("/m/a.3mf"), None), "x", 64)
-            .await
-            .unwrap();
-        assert_eq!(data, None);
-    }
-
-    #[tokio::test]
-    async fn size_zero_with_result_zero_is_also_none() {
-        // Studio keys "missing" on size 0.
-        let mut client = connected(&[reply(
-            r#"{"cmdtype":2,"result":0,"sequence":1,"reply":{"path":"/m/a.3mf#x","size":0}}"#,
-        )])
-        .await;
-        let data = client
-            .read_file_member(&DummyTimer, &listed(Some("/m/a.3mf"), None), "x", 64)
-            .await
-            .unwrap();
-        assert_eq!(data, None);
+        for (label, body) in [
+            // The X2D's shape: a final 14 with a size-0 reply (open-bamboo-networking capture).
+            (
+                "result 14, size 0",
+                r##"{"cmdtype":2,"result":14,"sequence":1,"reply":{"path":"/m/a.3mf#x","size":0,"thumbnail":"/m/a.3mf#x"}}"##,
+            ),
+            // Studio keys "missing" on size 0.
+            (
+                "result 0, size 0",
+                r#"{"cmdtype":2,"result":0,"sequence":1,"reply":{"path":"/m/a.3mf#x","size":0}}"#,
+            ),
+        ] {
+            let mut client = connected(&[reply(body)]).await;
+            let data = client
+                .read_file_member(&DummyTimer, &listed(Some("/m/a.3mf"), None), "x", 64)
+                .await
+                .unwrap();
+            assert_eq!(data, None, "{label}");
+        }
     }
 
     #[tokio::test]

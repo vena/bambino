@@ -1202,26 +1202,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_packet_id_skips_zero_on_wraparound() {
-        assert_eq!(
-            advance_packet_id(u16::MAX),
-            1,
-            "Packet ID must skip 0 after wraparound"
-        );
-    }
-
-    #[test]
-    fn test_packet_id_normal_increment() {
-        assert_eq!(advance_packet_id(100), 101);
-    }
-
-    #[test]
-    fn test_packet_id_one_before_max() {
-        assert_eq!(
-            advance_packet_id(u16::MAX - 1),
-            u16::MAX,
-            "ID before MAX should increment normally"
-        );
+    fn test_packet_id_advance() {
+        for (label, current, expected) in [
+            ("Packet ID must skip 0 after wraparound", u16::MAX, 1),
+            ("normal increment", 100, 101),
+            (
+                "ID before MAX should increment normally",
+                u16::MAX - 1,
+                u16::MAX,
+            ),
+        ] {
+            assert_eq!(advance_packet_id(current), expected, "{label}");
+        }
     }
 
     #[cfg(feature = "tokio")]

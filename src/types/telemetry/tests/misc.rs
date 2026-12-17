@@ -1,28 +1,29 @@
 use super::*;
 
 #[test]
-fn test_temperature_unpacking_composite() {
-    let HeaterTemps { actual, target } = unpack_temperature(6553700.0);
-    assert_eq!(actual, 100);
-    assert_eq!(target, 100);
-
-    let HeaterTemps {
-        actual: actual_idle,
-        target: target_idle,
-    } = unpack_temperature(35.0);
-    assert_eq!(actual_idle, 35);
-    assert_eq!(target_idle, 0);
-
-    // Fractional temps from P1S/A1 models — rounded to the nearest degree
-    let HeaterTemps {
-        actual: actual_frac,
-        target: target_frac,
-    } = unpack_temperature(27.625);
-    assert_eq!(actual_frac, 28);
-    assert_eq!(target_frac, 0);
-
-    // Rounds down below .5 too, so a ceil implementation fails.
-    assert_eq!(unpack_temperature(27.4).actual, 27);
+fn test_unpack_temperature() {
+    for (label, raw, expected_actual, expected_target) in [
+        ("composite 100/100", 6553700.0, 100, 100),
+        ("direct idle", 35.0, 35, 0),
+        // Fractional temps from P1S/A1 models — rounded to the nearest degree
+        ("fractional rounds up", 27.625, 28, 0),
+        // Rounds down below .5 too, so a ceil implementation fails.
+        ("fractional rounds down", 27.4, 27, 0),
+        ("boundary 500", 500.0, 500, 0),
+        // 501 = 0x000001F5 → actual=501, target=0 (but > threshold so unpacked)
+        ("boundary 501", 501.0, 501, 0),
+        // Real composite: target=60, actual=48 → (60 << 16) | 48 = 3932208
+        ("real composite 60/48", 3932208.0, 48, 60),
+        // Just above the threshold with non-zero upper bits — the direct/composite branches
+        // only diverge once bits above u16 range are actually set, so a boundary case at 500/501
+        // with a zero upper half can't detect an off-by-one in the threshold comparison itself.
+        // (1 << 16) | 501 = 66037 → target=1, actual=501.
+        ("upper bits set above threshold", 66037.0, 501, 1),
+    ] {
+        let HeaterTemps { actual, target } = unpack_temperature(raw);
+        assert_eq!(actual, expected_actual, "{label}: actual");
+        assert_eq!(target, expected_target, "{label}: target");
+    }
 }
 
 #[test]
@@ -408,31 +409,6 @@ fn test_temperature_fields_accept_float_and_int() {
     assert_eq!(print.chamber_temper, Some(35.0));
     // Unreadable degrades the field, not the frame.
     assert_eq!(print.nozzle_temper, None);
-}
-
-#[test]
-fn test_temperature_boundary_500_and_501() {
-    let HeaterTemps { actual, target } = unpack_temperature(500.0);
-    assert_eq!(actual, 500);
-    assert_eq!(target, 0);
-
-    // 501 = 0x000001F5 → actual=501, target=0 (but > threshold so unpacked)
-    let HeaterTemps { actual, target } = unpack_temperature(501.0);
-    assert_eq!(actual, 501);
-    assert_eq!(target, 0);
-
-    // Real composite: target=60, actual=48 → (60 << 16) | 48 = 3932208
-    let HeaterTemps { actual, target } = unpack_temperature(3932208.0);
-    assert_eq!(actual, 48);
-    assert_eq!(target, 60);
-
-    // Just above the threshold with non-zero upper bits — the direct/composite branches
-    // only diverge once bits above u16 range are actually set, so a boundary case at 500/501
-    // with a zero upper half can't detect an off-by-one in the threshold comparison itself.
-    // (1 << 16) | 501 = 66037 → target=1, actual=501.
-    let HeaterTemps { actual, target } = unpack_temperature(66037.0);
-    assert_eq!(actual, 501);
-    assert_eq!(target, 1);
 }
 
 #[test]

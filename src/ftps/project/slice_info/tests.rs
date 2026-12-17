@@ -249,17 +249,20 @@ fn three_mf(method: u16, comment: &[u8]) -> Vec<u8> {
 }
 
 #[tokio::test]
-async fn test_read_plate_filaments_from_a_deflated_member() {
-    let file = three_mf(ZIP_METHOD_DEFLATE, b"");
-    let plate = read_plate_filaments(&file[..], 2).await.expect("read");
-    assert_eq!(plate, parse_slice_info(XML, 2).unwrap());
-}
-
-#[tokio::test]
-async fn test_read_plate_filaments_from_a_stored_member() {
-    let file = three_mf(ZIP_METHOD_STORED, b"");
-    let plate = read_plate_filaments(&file[..], 1).await.expect("read");
-    assert_eq!(plate.filaments.len(), 2);
+async fn test_read_plate_filaments_from_a_deflated_or_stored_member() {
+    for (label, method, plate_num, filament_count) in [
+        ("deflated", ZIP_METHOD_DEFLATE, 2, None),
+        ("stored", ZIP_METHOD_STORED, 1, Some(2)),
+    ] {
+        let file = three_mf(method, b"");
+        let plate = read_plate_filaments(&file[..], plate_num)
+            .await
+            .expect(label);
+        assert_eq!(plate, parse_slice_info(XML, plate_num).unwrap(), "{label}");
+        if let Some(count) = filament_count {
+            assert_eq!(plate.filaments.len(), count, "{label}");
+        }
+    }
 }
 
 #[tokio::test]

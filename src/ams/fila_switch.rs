@@ -90,61 +90,57 @@ mod tests {
         report(&format!(r#"{{"ams":[{}]}}"#, units.join(",")))
     }
 
+    /// One row per arm of `load_extruder_requirement`'s match, plus the empty-unit-list and
+    /// every off-inlet unit kind.
     #[test]
-    fn test_no_aux_is_unknown() {
-        let ams = units(&[BOUND_IN_A]);
-        assert_eq!(
-            load_extruder_requirement(None, Some(&ams)),
-            LoadExtruderRequirement::Unknown
+    fn test_load_extruder_requirement() {
+        use LoadExtruderRequirement::{Derived, Required, SwitchNotSetUp, Unknown};
+        // (label, switch_installed, AMS units (None = no AMS report), expected)
+        type Row<'a> = (
+            &'a str,
+            Option<bool>,
+            Option<&'a [&'a str]>,
+            LoadExtruderRequirement,
         );
-    }
-
-    #[test]
-    fn test_no_switch_is_derived_whatever_the_units_report() {
-        let ams = units(&[UNBOUND, FIXED]);
-        assert_eq!(
-            load_extruder_requirement(Some(false), Some(&ams)),
-            LoadExtruderRequirement::Derived
-        );
-        assert_eq!(
-            load_extruder_requirement(Some(false), None),
-            LoadExtruderRequirement::Derived
-        );
-    }
-
-    #[test]
-    fn test_switch_without_an_ams_report_is_unknown() {
-        assert_eq!(
-            load_extruder_requirement(Some(true), None),
-            LoadExtruderRequirement::Unknown
-        );
-    }
-
-    #[test]
-    fn test_switch_with_every_unit_on_an_inlet_is_required() {
-        let ams = units(&[BOUND_IN_A, BOUND_IN_B]);
-        assert_eq!(
-            load_extruder_requirement(Some(true), Some(&ams)),
-            LoadExtruderRequirement::Required
-        );
-    }
-
-    #[test]
-    fn test_switch_with_no_units_is_required() {
-        assert_eq!(
-            load_extruder_requirement(Some(true), Some(&units(&[]))),
-            LoadExtruderRequirement::Required
-        );
-    }
-
-    #[test]
-    fn test_switch_with_any_unit_off_an_inlet_is_not_set_up() {
-        for other in [UNBOUND, FIXED, NO_INFO] {
-            let ams = units(&[BOUND_IN_A, other]);
+        let rows: [Row; 9] = [
+            ("no aux", None, Some(&[BOUND_IN_A]), Unknown),
+            // No switch is derived whatever the units report.
+            ("no switch", Some(false), Some(&[UNBOUND, FIXED]), Derived),
+            ("no switch, no AMS report", Some(false), None, Derived),
+            ("switch, no AMS report", Some(true), None, Unknown),
+            (
+                "switch, every unit on an inlet",
+                Some(true),
+                Some(&[BOUND_IN_A, BOUND_IN_B]),
+                Required,
+            ),
+            ("switch, no units", Some(true), Some(&[]), Required),
+            // Any unit off an inlet means the switch is not set up.
+            (
+                "switch, unbound unit",
+                Some(true),
+                Some(&[BOUND_IN_A, UNBOUND]),
+                SwitchNotSetUp,
+            ),
+            (
+                "switch, fixed unit",
+                Some(true),
+                Some(&[BOUND_IN_A, FIXED]),
+                SwitchNotSetUp,
+            ),
+            (
+                "switch, unit without info",
+                Some(true),
+                Some(&[BOUND_IN_A, NO_INFO]),
+                SwitchNotSetUp,
+            ),
+        ];
+        for (label, switch_installed, unit_list, expected) in rows {
+            let ams = unit_list.map(units);
             assert_eq!(
-                load_extruder_requirement(Some(true), Some(&ams)),
-                LoadExtruderRequirement::SwitchNotSetUp,
-                "{other}"
+                load_extruder_requirement(switch_installed, ams.as_ref()),
+                expected,
+                "{label}"
             );
         }
     }

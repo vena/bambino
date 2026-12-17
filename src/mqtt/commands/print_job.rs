@@ -1874,25 +1874,34 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sanitize_flat_mapping_keeps_ams_3h_channels() {
-        // The AMS 3H's flat channels are its global tray ids 28..=36.
-        let kept: Vec<i32> = (28..=36).collect();
-        assert_eq!(sanitize_flat_mapping(kept.clone(), "test", |_| true), kept);
-        assert_eq!(
-            sanitize_flat_mapping(vec![27, 44, 28, 254], "test", |_| true),
-            vec![-1, -1, 28, -1]
-        );
-    }
-
-    #[test]
-    fn sanitize_flat_mapping_keeps_ams_3p_channels() {
-        // The AMS 3P's flat channels are its global tray ids 37..=43.
-        let kept: Vec<i32> = (37..=43).collect();
-        assert_eq!(sanitize_flat_mapping(kept.clone(), "test", |_| true), kept);
-        assert_eq!(
-            sanitize_flat_mapping(vec![36, 44, 37], "test", |_| true),
-            vec![36, -1, 37]
-        );
+    fn sanitize_flat_mapping_keeps_ams_3h_and_3p_channels() {
+        for (label, kept, mixed, expected) in [
+            // The AMS 3H's flat channels are its global tray ids 28..=36.
+            (
+                "AMS 3H",
+                (28..=36).collect::<Vec<i32>>(),
+                vec![27, 44, 28, 254],
+                vec![-1, -1, 28, -1],
+            ),
+            // The AMS 3P's flat channels are its global tray ids 37..=43.
+            (
+                "AMS 3P",
+                (37..=43).collect::<Vec<i32>>(),
+                vec![36, 44, 37],
+                vec![36, -1, 37],
+            ),
+        ] {
+            assert_eq!(
+                sanitize_flat_mapping(kept.clone(), "test", |_| true),
+                kept,
+                "{label}"
+            );
+            assert_eq!(
+                sanitize_flat_mapping(mixed, "test", |_| true),
+                expected,
+                "{label}"
+            );
+        }
     }
 
     #[test]

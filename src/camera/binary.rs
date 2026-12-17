@@ -361,11 +361,7 @@ mod tests {
         assert_eq!(packet[20], 0);
         assert_eq!(&packet[48..56], b"ABCDEF12");
         assert_eq!(packet[56], 0);
-    }
-
-    #[test]
-    fn test_handshake_pads_the_rest_of_the_password_field() {
-        let packet = build_handshake_packet("ABCDEF12").unwrap();
+        // The rest of the password field is zero padding.
         assert!(
             packet[CAMERA_PASSWORD_OFFSET + ACCESS_CODE_LEN..]
                 .iter()
@@ -478,32 +474,23 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn test_read_frame_zero_size() {
-            let data = make_frame_header(0);
-            let cursor = std::io::Cursor::new(data);
-            let mut camera = BinaryCameraStream::new(TokioIo::new(cursor));
-            let result = camera.read_next_frame().await;
-            assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-        }
-
-        #[tokio::test]
-        async fn test_read_frame_rejects_overlapping_markers() {
-            // `FF D8 D9` starts with SOI and ends with EOI only by sharing a byte.
-            let mut data = make_frame_header(3);
-            data.extend_from_slice(&[0xFF, 0xD8, 0xD9]);
-            let mut camera = BinaryCameraStream::new(TokioIo::new(std::io::Cursor::new(data)));
-            let result = camera.read_next_frame().await;
-            assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-        }
-
-        #[tokio::test]
-        async fn test_read_frame_invalid_jpeg_markers() {
-            let mut data = make_frame_header(4);
-            data.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
-            let cursor = std::io::Cursor::new(data);
-            let mut camera = BinaryCameraStream::new(TokioIo::new(cursor));
-            let result = camera.read_next_frame().await;
-            assert!(matches!(result, Err(Error::ProtocolViolation(_))));
+        async fn test_read_frame_rejects_bad_frames() {
+            for (label, size, payload) in [
+                ("zero size", 0u32, &[][..]),
+                // `FF D8 D9` starts with SOI and ends with EOI only by sharing a byte.
+                ("overlapping markers", 3, &[0xFF, 0xD8, 0xD9][..]),
+                ("invalid JPEG markers", 4, &[0x00, 0x00, 0x00, 0x00][..]),
+            ] {
+                let mut data = make_frame_header(size);
+                data.extend_from_slice(payload);
+                let cursor = std::io::Cursor::new(data);
+                let mut camera = BinaryCameraStream::new(TokioIo::new(cursor));
+                let result = camera.read_next_frame().await;
+                assert!(
+                    matches!(result, Err(Error::ProtocolViolation(_))),
+                    "{label}"
+                );
+            }
         }
 
         /// Regression test mirroring `test_read_exact_packet_stalled_connection_times_out` (`src/mqtt/client/frame.rs`): a connection that stalls with zero incoming bytes must not hang `read_next_frame_with_timer` forever.

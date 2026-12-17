@@ -306,32 +306,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_h2_distinct_prefix_resolution() {
-        assert_eq!(resolve_model("09406A521703533", None), PrinterModel::H2D);
-        assert_eq!(resolve_model("09306A521703533", None), PrinterModel::H2S);
-        assert_eq!(resolve_model("23906A521703533", None), PrinterModel::H2DPro);
-        assert_eq!(resolve_model("31B06A521703533", None), PrinterModel::H2C);
-        assert_eq!(resolve_model("32X000000000000", None), PrinterModel::H3C);
-        assert_eq!(resolve_model("331000000000000", None), PrinterModel::P3C);
-    }
-
-    #[test]
-    fn test_p3c_dev_token_resolution() {
-        assert_eq!(resolve_model("999000000", Some("N11")), PrinterModel::P3C);
-        assert_eq!(resolve_model("999000000", Some("n11")), PrinterModel::P3C);
-        assert_eq!(resolve_model("999000000", Some("P3C")), PrinterModel::P3C);
-        assert_eq!(PrinterModel::P3C.display_name(), "P3C");
-    }
-
-    #[test]
-    fn test_h3c_dev_token_resolution() {
-        assert_eq!(resolve_model("999000000", Some("N10")), PrinterModel::H3C);
-        assert_eq!(resolve_model("999000000", Some("n10")), PrinterModel::H3C);
-        assert_eq!(resolve_model("999000000", Some("H3C")), PrinterModel::H3C);
-        assert_eq!(PrinterModel::H3C.display_name(), "H3C");
-    }
-
-    #[test]
     fn test_from_serial_is_none_without_a_matching_prefix() {
         assert_eq!(
             PrinterModel::from_serial("01p06A521703222"),
@@ -342,62 +316,89 @@ mod tests {
     }
 
     #[test]
-    fn test_h2_dev_model_fallback() {
-        assert_eq!(resolve_model("999000000", Some("O1D")), PrinterModel::H2D);
-        assert_eq!(resolve_model("999000000", Some("O1S")), PrinterModel::H2S);
-        assert_eq!(
-            resolve_model("999000000", Some("O1E")),
-            PrinterModel::H2DPro
-        );
-        assert_eq!(
-            resolve_model("999000000", Some("O2D")),
-            PrinterModel::H2DPro
-        );
-        assert_eq!(resolve_model("999000000", Some("O1C")), PrinterModel::H2C);
-        assert_eq!(resolve_model("999000000", Some("O1C2")), PrinterModel::H2C);
+    fn test_serial_prefix_resolution() {
+        for (serial, expected) in [
+            ("00M123456789", PrinterModel::X1C),
+            ("00W123456789", PrinterModel::X1),
+            ("03W123456789", PrinterModel::X1E),
+            ("20P123456789", PrinterModel::X2D),
+            ("01S123456789", PrinterModel::P1P),
+            ("01P123456789", PrinterModel::P1S),
+            ("22E123456789", PrinterModel::P2S),
+            ("030123456789", PrinterModel::A1Mini),
+            ("039123456789", PrinterModel::A1),
+            ("26A123456789", PrinterModel::A2L),
+            ("094123456789", PrinterModel::H2D),
+            ("093123456789", PrinterModel::H2S),
+            ("239123456789", PrinterModel::H2DPro),
+            ("31B123456789", PrinterModel::H2C),
+            // H2 family: distinct prefixes.
+            ("09406A521703533", PrinterModel::H2D),
+            ("09306A521703533", PrinterModel::H2S),
+            ("23906A521703533", PrinterModel::H2DPro),
+            ("31B06A521703533", PrinterModel::H2C),
+            ("32X000000000000", PrinterModel::H3C),
+            ("331000000000000", PrinterModel::P3C),
+        ] {
+            assert_eq!(resolve_model(serial, None), expected, "{serial}");
+        }
     }
 
-    #[test]
-    fn test_all_prefix_resolution() {
-        assert_eq!(resolve_model("00M123456789", None), PrinterModel::X1C);
-        assert_eq!(resolve_model("00W123456789", None), PrinterModel::X1);
-        assert_eq!(resolve_model("03W123456789", None), PrinterModel::X1E);
-        assert_eq!(resolve_model("20P123456789", None), PrinterModel::X2D);
-        assert_eq!(resolve_model("01S123456789", None), PrinterModel::P1P);
-        assert_eq!(resolve_model("01P123456789", None), PrinterModel::P1S);
-        assert_eq!(resolve_model("22E123456789", None), PrinterModel::P2S);
-        assert_eq!(resolve_model("030123456789", None), PrinterModel::A1Mini);
-        assert_eq!(resolve_model("039123456789", None), PrinterModel::A1);
-        assert_eq!(resolve_model("26A123456789", None), PrinterModel::A2L);
-        assert_eq!(resolve_model("094123456789", None), PrinterModel::H2D);
-        assert_eq!(resolve_model("093123456789", None), PrinterModel::H2S);
-        assert_eq!(resolve_model("239123456789", None), PrinterModel::H2DPro);
-        assert_eq!(resolve_model("31B123456789", None), PrinterModel::H2C);
-    }
-
+    /// A serial with no known prefix falls back to the dev_model token: a DevModel code or
+    /// an NT/ST-embedded display name.
     #[test]
     fn test_dev_model_fallback() {
-        assert_eq!(
-            resolve_model("999000000", Some("BL-P001")),
-            PrinterModel::X1C
-        );
-        assert_eq!(
-            resolve_model("999000000", Some("BL-P002")),
-            PrinterModel::X1
-        );
-        assert_eq!(resolve_model("999000000", Some("C13")), PrinterModel::X1E);
-        assert_eq!(resolve_model("999000000", Some("N6")), PrinterModel::X2D);
-        assert_eq!(resolve_model("999000000", Some("N1")), PrinterModel::A1Mini);
-        assert_eq!(resolve_model("999000000", Some("N2S")), PrinterModel::A1);
-        assert_eq!(resolve_model("999000000", Some("N9")), PrinterModel::A2L);
-        assert_eq!(resolve_model("999000000", Some("C11")), PrinterModel::P1P);
-        assert_eq!(resolve_model("999000000", Some("C12")), PrinterModel::P1S);
-        assert_eq!(resolve_model("999000000", Some("N7")), PrinterModel::P2S);
-        assert_eq!(
-            resolve_model("999000000", Some("FUTURE")),
-            PrinterModel::Unknown
-        );
-        assert_eq!(resolve_model("999000000", None), PrinterModel::Unknown);
+        for (dev_model, expected) in [
+            (Some("BL-P001"), PrinterModel::X1C),
+            (Some("BL-P002"), PrinterModel::X1),
+            (Some("C13"), PrinterModel::X1E),
+            (Some("N6"), PrinterModel::X2D),
+            (Some("N1"), PrinterModel::A1Mini),
+            (Some("N2S"), PrinterModel::A1),
+            (Some("N9"), PrinterModel::A2L),
+            (Some("C11"), PrinterModel::P1P),
+            (Some("C12"), PrinterModel::P1S),
+            (Some("N7"), PrinterModel::P2S),
+            (Some("FUTURE"), PrinterModel::Unknown),
+            (None, PrinterModel::Unknown),
+            // H2 family.
+            (Some("O1D"), PrinterModel::H2D),
+            (Some("O1S"), PrinterModel::H2S),
+            (Some("O1E"), PrinterModel::H2DPro),
+            (Some("O2D"), PrinterModel::H2DPro),
+            (Some("O1C"), PrinterModel::H2C),
+            (Some("O1C2"), PrinterModel::H2C),
+            // P3C and H3C.
+            (Some("N11"), PrinterModel::P3C),
+            (Some("n11"), PrinterModel::P3C),
+            (Some("P3C"), PrinterModel::P3C),
+            (Some("N10"), PrinterModel::H3C),
+            (Some("n10"), PrinterModel::H3C),
+            (Some("H3C"), PrinterModel::H3C),
+            // BUG #36: NT/ST-embedded display names (e.g. "P1S" from
+            // urn:bambulab-com:device:P1S:1) must resolve, not just DevModel codes.
+            (Some("P1S"), PrinterModel::P1S),
+            (Some("X1C"), PrinterModel::X1C),
+            // "X1" is the plain X1, not the X1 Carbon (BambuStudio BL-P002.json).
+            (Some("X1"), PrinterModel::X1),
+            (Some("X1E"), PrinterModel::X1E),
+            (Some("X2D"), PrinterModel::X2D),
+            (Some("P1P"), PrinterModel::P1P),
+            (Some("P2S"), PrinterModel::P2S),
+            (Some("A1"), PrinterModel::A1),
+            (Some("A1 Mini"), PrinterModel::A1Mini),
+            (Some("A2L"), PrinterModel::A2L),
+            (Some("H2C"), PrinterModel::H2C),
+            (Some("H2D"), PrinterModel::H2D),
+            (Some("H2D Pro"), PrinterModel::H2DPro),
+            (Some("H2S"), PrinterModel::H2S),
+        ] {
+            assert_eq!(
+                resolve_model("999000000", dev_model),
+                expected,
+                "{dev_model:?}"
+            );
+        }
     }
 
     #[test]
@@ -406,33 +407,6 @@ mod tests {
         assert_eq!(resolve_model("AB", None), PrinterModel::Unknown);
         assert_eq!(resolve_model("00", None), PrinterModel::Unknown);
         assert_eq!(resolve_model("", Some("C12")), PrinterModel::P1S);
-    }
-
-    #[test]
-    fn test_nt_st_display_name_fallback() {
-        // BUG #36: NT/ST-embedded display names (e.g. "P1S" from
-        // urn:bambulab-com:device:P1S:1) must resolve, not just DevModel codes.
-        assert_eq!(resolve_model("999000000", Some("P1S")), PrinterModel::P1S);
-        assert_eq!(resolve_model("999000000", Some("X1C")), PrinterModel::X1C);
-        // "X1" is the plain X1, not the X1 Carbon (BambuStudio BL-P002.json).
-        assert_eq!(resolve_model("999000000", Some("X1")), PrinterModel::X1);
-        assert_eq!(resolve_model("999000000", Some("X1E")), PrinterModel::X1E);
-        assert_eq!(resolve_model("999000000", Some("X2D")), PrinterModel::X2D);
-        assert_eq!(resolve_model("999000000", Some("P1P")), PrinterModel::P1P);
-        assert_eq!(resolve_model("999000000", Some("P2S")), PrinterModel::P2S);
-        assert_eq!(resolve_model("999000000", Some("A1")), PrinterModel::A1);
-        assert_eq!(
-            resolve_model("999000000", Some("A1 Mini")),
-            PrinterModel::A1Mini
-        );
-        assert_eq!(resolve_model("999000000", Some("A2L")), PrinterModel::A2L);
-        assert_eq!(resolve_model("999000000", Some("H2C")), PrinterModel::H2C);
-        assert_eq!(resolve_model("999000000", Some("H2D")), PrinterModel::H2D);
-        assert_eq!(
-            resolve_model("999000000", Some("H2D Pro")),
-            PrinterModel::H2DPro
-        );
-        assert_eq!(resolve_model("999000000", Some("H2S")), PrinterModel::H2S);
     }
 
     #[test]
@@ -570,6 +544,8 @@ mod tests {
         // the "A1 Mini" *wire token*, which is why display_name is never matched against.
         assert_eq!(PrinterModel::A1Mini.display_name(), "A1 mini");
         assert_eq!(PrinterModel::X1C.display_name(), "X1C");
+        assert_eq!(PrinterModel::P3C.display_name(), "P3C");
+        assert_eq!(PrinterModel::H3C.display_name(), "H3C");
         assert_eq!(PrinterModel::Unknown.display_name(), UNKNOWN_DISPLAY_NAME);
 
         for model in supported_models() {

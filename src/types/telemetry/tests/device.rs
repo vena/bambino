@@ -1,14 +1,52 @@
 use super::*;
 
 #[test]
-fn test_door_open_from_home_flag() {
-    let json_open = r#"{ "print": { "home_flag": 8388608 } }"#;
-    let print = parse_print(json_open);
-    assert!(print.is_door_open_from_home_flag());
-
-    let json_closed = r#"{ "print": { "home_flag": 0 } }"#;
-    let print = parse_print(json_closed);
-    assert!(!print.is_door_open_from_home_flag());
+fn test_door_open_from_home_flag_and_stat() {
+    // (label, json, is_door_open_from_home_flag, is_door_open_from_stat); `None` = not asserted.
+    for (label, json, from_home_flag, from_stat) in [
+        (
+            "home_flag open",
+            r#"{ "print": { "home_flag": 8388608 } }"#,
+            Some(true),
+            None,
+        ),
+        (
+            "home_flag closed",
+            r#"{ "print": { "home_flag": 0 } }"#,
+            Some(false),
+            None,
+        ),
+        (
+            "stat open",
+            r#"{ "print": { "stat": "0x00800000" } }"#,
+            None,
+            Some(true),
+        ),
+        (
+            "stat closed",
+            r#"{ "print": { "stat": "0x00000000" } }"#,
+            None,
+            Some(false),
+        ),
+        (
+            "both fields missing",
+            r#"{ "print": {} }"#,
+            Some(false),
+            Some(false),
+        ),
+    ] {
+        let print = parse_print(json);
+        if let Some(open) = from_home_flag {
+            assert_eq!(
+                print.is_door_open_from_home_flag(),
+                open,
+                "{label}: home_flag"
+            );
+        }
+        if let Some(open) = from_stat {
+            assert_eq!(print.is_door_open_from_stat(), open, "{label}: stat");
+        }
+    }
 }
 
 #[test]
@@ -24,17 +62,6 @@ fn test_is_220v_power_from_home_flag() {
     let json_missing = r#"{ "print": {} }"#;
     let print = parse_print(json_missing);
     assert!(!print.is_220v_power());
-}
-
-#[test]
-fn test_door_open_from_stat() {
-    let json_open = r#"{ "print": { "stat": "0x00800000" } }"#;
-    let print = parse_print(json_open);
-    assert!(print.is_door_open_from_stat());
-
-    let json_closed = r#"{ "print": { "stat": "0x00000000" } }"#;
-    let print = parse_print(json_closed);
-    assert!(!print.is_door_open_from_stat());
 }
 
 #[test]
@@ -75,14 +102,6 @@ fn test_new_gen_numeric_ids_and_float_wear_keep_the_frame() {
     let nozzle: NozzleInfo =
         serde_json::from_str(r#"{ "id": 0, "wear": 0.5 }"#).expect("float wear");
     assert_eq!(nozzle.wear, Some(0.5));
-}
-
-#[test]
-fn test_door_open_missing_fields() {
-    let json_empty = r#"{ "print": {} }"#;
-    let print = parse_print(json_empty);
-    assert!(!print.is_door_open_from_home_flag());
-    assert!(!print.is_door_open_from_stat());
 }
 
 #[test]
@@ -219,28 +238,28 @@ fn test_power_on_flag_and_tray_exist_bits_are_nested_under_ams() {
 
 #[test]
 fn test_is_developer_mode() {
-    // Bit 0x20000000 SET → signature required → developer mode OFF
-    assert_eq!(is_developer_mode("3EC1AFFF9CFF"), Some(false));
-    // Bit 0x20000000 CLEAR → developer mode ON
-    assert_eq!(is_developer_mode("3EC18FFF9CFF"), Some(true));
-    // Short value with bit clear
-    assert_eq!(is_developer_mode("0"), Some(true));
-    // Exact bit value
-    assert_eq!(is_developer_mode("20000000"), Some(false));
-    // Invalid hex
-    assert_eq!(is_developer_mode("zzzz"), None);
-    // Empty string
-    assert_eq!(is_developer_mode(""), None);
-}
-
-#[test]
-fn test_is_developer_mode_real_mock_values() {
-    // From pybambu MOCK-H2D.json
-    assert_eq!(is_developer_mode("1AFFF9CFF"), Some(false));
-    // From pybambu MOCK-P2S.json
-    assert_eq!(is_developer_mode("60029FD1A3FF9CB7"), Some(false));
-    // From pybambu MOCK-X2D.json
-    assert_eq!(is_developer_mode("40029FD1B30F9CB7"), Some(false));
+    for (fun_hex, expected) in [
+        // Bit 0x20000000 SET → signature required → developer mode OFF
+        ("3EC1AFFF9CFF", Some(false)),
+        // Bit 0x20000000 CLEAR → developer mode ON
+        ("3EC18FFF9CFF", Some(true)),
+        // Short value with bit clear
+        ("0", Some(true)),
+        // Exact bit value
+        ("20000000", Some(false)),
+        // Invalid hex
+        ("zzzz", None),
+        // Empty string
+        ("", None),
+        // From pybambu MOCK-H2D.json
+        ("1AFFF9CFF", Some(false)),
+        // From pybambu MOCK-P2S.json
+        ("60029FD1A3FF9CB7", Some(false)),
+        // From pybambu MOCK-X2D.json
+        ("40029FD1B30F9CB7", Some(false)),
+    ] {
+        assert_eq!(is_developer_mode(fun_hex), expected, "fun {fun_hex:?}");
+    }
 }
 
 #[test]

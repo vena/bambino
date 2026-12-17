@@ -182,22 +182,50 @@ mod tests {
 
     #[test]
     fn test_hms_alert_decoding() {
-        // Mock attr and code: represents typical module failure
-        // attr = 50331904 (0x03000100) -> attr_high: 0x0300, module: 0x03
-        // code = 65543 (0x00010007)    -> code_low: 0x0007, code_high: 0x0001, severity: Fatal (0x0001)
-        let attr: u32 = 50331904;
-        let code: u32 = 65543;
-
-        let decoded = decode_hms_alert(attr, code);
-
-        assert_eq!(decoded.wiki_key, "0300_0100_0001_0007");
-        assert_eq!(decoded.short_code, "0300_0007");
-        assert_eq!(decoded.module_id, 0x03);
-        assert_eq!(decoded.severity, HmsSeverity::Fatal);
-
-        // is_status_step compares the full code (65543), which is >= 0x4000,
-        // so this is a genuine fault even though its low word (0x0007) alone is < 0x4000.
-        assert!(decoded.is_genuine_fault);
+        // (attr, code) -> (wiki_key, short_code, module_id, severity, is_genuine_fault)
+        for (attr, code, wiki_key, short_code, module_id, severity, genuine) in [
+            // Mock attr and code: represents typical module failure
+            // attr = 50331904 (0x03000100) -> attr_high: 0x0300, module: 0x03
+            // code = 65543 (0x00010007)    -> code_low: 0x0007, code_high: 0x0001, severity: Fatal (0x0001)
+            // is_status_step compares the full code (65543), which is >= 0x4000,
+            // so this is a genuine fault even though its low word (0x0007) alone is < 0x4000.
+            (
+                50331904u32,
+                65543u32,
+                "0300_0100_0001_0007",
+                "0300_0007",
+                0x03u8,
+                HmsSeverity::Fatal,
+                true,
+            ),
+            // From pybambu MOCK-X2D.json: attr=83887616 code=131184
+            (
+                83887616,
+                131184,
+                "0500_0600_0002_0070",
+                "0500_0070",
+                0x05,
+                HmsSeverity::Serious,
+                true,
+            ),
+            // From pybambu MOCK-MISC.json: attr=201327360 code=196615
+            (
+                201327360,
+                196615,
+                "0C00_0300_0003_0007",
+                "0C00_0007",
+                0x0C,
+                HmsSeverity::Warning,
+                true,
+            ),
+        ] {
+            let decoded = decode_hms_alert(attr, code);
+            assert_eq!(decoded.wiki_key, wiki_key, "{wiki_key}");
+            assert_eq!(decoded.short_code, short_code, "{wiki_key}");
+            assert_eq!(decoded.module_id, module_id, "{wiki_key}");
+            assert_eq!(decoded.severity, severity, "{wiki_key}");
+            assert_eq!(decoded.is_genuine_fault, genuine, "{wiki_key}");
+        }
     }
 
     #[test]
@@ -214,15 +242,51 @@ mod tests {
     }
 
     #[test]
-    fn test_user_cancellation_echo_exclusion() {
-        // Simulated cancellation echo code: "0500_400E"
-        // Even though code_low (0x400E) is >= 0x4000, it is mapped as a status confirmation
-        let attr: u32 = 0x05000100;
-        let code: u32 = 0x0001400E;
-
-        let decoded = decode_hms_alert(attr, code);
-        assert_eq!(decoded.short_code, "0500_400E");
-        assert!(!decoded.is_genuine_fault);
+    fn test_cancel_echoes_are_not_genuine_faults() {
+        // (label, decoded short_code, decoded is_genuine_fault), both decoders x both echoes
+        for (label, (short_code, is_genuine_fault), expected) in [
+            // Simulated cancellation echo code: "0500_400E"
+            // Even though code_low (0x400E) is >= 0x4000, it is mapped as a status confirmation
+            (
+                "hms alert, echo B",
+                {
+                    let d = decode_hms_alert(0x05000100, 0x0001400E);
+                    (d.short_code, d.is_genuine_fault)
+                },
+                "0500_400E",
+            ),
+            // Cancel echo A: short_code "0300_400C"
+            // attr_high = 0x0300, code_low = 0x400C
+            (
+                "hms alert, echo A",
+                {
+                    let d = decode_hms_alert(0x03000200, 0x0001400C);
+                    (d.short_code, d.is_genuine_fault)
+                },
+                "0300_400C",
+            ),
+            // print_error = 0x0300400C -> short_code "0300_400C"
+            (
+                "print_error, echo A",
+                {
+                    let d = decode_print_error(0x0300400C).unwrap();
+                    (d.short_code, d.is_genuine_fault)
+                },
+                "0300_400C",
+            ),
+            // print_error = 0x0500400E -> short_code "0500_400E"
+            (
+                "print_error, echo B",
+                {
+                    let d = decode_print_error(0x0500400E).unwrap();
+                    (d.short_code, d.is_genuine_fault)
+                },
+                "0500_400E",
+            ),
+        ] {
+            assert_eq!(short_code, expected, "{label}");
+            assert!(!is_genuine_fault, "{label}");
+        }
     }
 
     #[test]
@@ -258,61 +322,11 @@ mod tests {
     }
 
     #[test]
-    fn test_cancel_echo_a_exclusion() {
-        // Cancel echo A: short_code "0300_400C"
-        // attr_high = 0x0300, code_low = 0x400C
-        let attr: u32 = 0x03000200;
-        let code: u32 = 0x0001400C;
-
-        let decoded = decode_hms_alert(attr, code);
-        assert_eq!(decoded.short_code, "0300_400C");
-        assert!(!decoded.is_genuine_fault);
-    }
-
-    #[test]
-    fn test_print_error_cancel_echo_a() {
-        // print_error = 0x0300400C -> short_code "0300_400C"
-        let decoded = decode_print_error(0x0300400C).unwrap();
-        assert_eq!(decoded.short_code, "0300_400C");
-        assert!(!decoded.is_genuine_fault);
-    }
-
-    #[test]
-    fn test_print_error_cancel_echo_b() {
-        // print_error = 0x0500400E -> short_code "0500_400E"
-        let decoded = decode_print_error(0x0500400E).unwrap();
-        assert_eq!(decoded.short_code, "0500_400E");
-        assert!(!decoded.is_genuine_fault);
-    }
-
-    #[test]
     fn test_print_error_status_step_not_genuine() {
         // code_low = 0x0007 < 0x4000 -> status step
         let decoded = decode_print_error(0x03000007).unwrap();
         assert_eq!(decoded.short_code, "0300_0007");
         assert!(!decoded.is_genuine_fault);
-    }
-
-    #[test]
-    fn test_real_x2d_hms_entry() {
-        // From pybambu MOCK-X2D.json: attr=83887616 code=131184
-        let decoded = decode_hms_alert(83887616, 131184);
-        assert_eq!(decoded.wiki_key, "0500_0600_0002_0070");
-        assert_eq!(decoded.short_code, "0500_0070");
-        assert_eq!(decoded.module_id, 0x05);
-        assert_eq!(decoded.severity, HmsSeverity::Serious);
-        assert!(decoded.is_genuine_fault);
-    }
-
-    #[test]
-    fn test_real_misc_hms_entry() {
-        // From pybambu MOCK-MISC.json: attr=201327360 code=196615
-        let decoded = decode_hms_alert(201327360, 196615);
-        assert_eq!(decoded.wiki_key, "0C00_0300_0003_0007");
-        assert_eq!(decoded.short_code, "0C00_0007");
-        assert_eq!(decoded.module_id, 0x0C);
-        assert_eq!(decoded.severity, HmsSeverity::Warning);
-        assert!(decoded.is_genuine_fault);
     }
 
     #[test]

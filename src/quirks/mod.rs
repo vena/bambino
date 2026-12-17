@@ -3024,79 +3024,92 @@ mod tests {
         assert!(q.validate_gcode("G28 Z", None).is_err());
     }
 
-    // Z-move gcode parameterization tests
+    // Move-gcode parameterization tests
 
+    /// An in-bounds, non-zero, finite move formats to G-code at the given feedrate.
+    ///
+    /// Z moves get the M211/reference-mode wrapping; X/Y moves don't.
     #[test]
-    fn test_z_move_gcode_parameterized() {
-        let gcode = format_move_gcode(Axis::Z, 10.0, 3000, 256.0).unwrap();
-        assert!(gcode.contains("Z10.00"));
-        assert!(gcode.contains("F3000"));
-        assert!(gcode.starts_with("M211 S\nM211 X1 Y1 Z1\n"));
-        assert!(gcode.ends_with("M1002 pop_ref_mode\nM211 R"));
-        assert!(gcode.contains("push_ref_mode"));
+    fn test_move_gcode_accepted() {
+        // (label, axis, distance, feedrate, expected substrings, Z wrapping: Some(true) =
+        // wrapped, Some(false) = no M211, None = not checked)
+        for (label, axis, distance, feedrate, expected, wrapped) in [
+            (
+                "z positive",
+                Axis::Z,
+                10.0,
+                3000,
+                &["Z10.00", "F3000"][..],
+                Some(true),
+            ),
+            (
+                "z negative",
+                Axis::Z,
+                -5.5,
+                1500,
+                &["Z-5.50", "F1500"][..],
+                None,
+            ),
+            (
+                "z at boundary",
+                Axis::Z,
+                256.0,
+                3000,
+                &["Z256.00"][..],
+                None,
+            ),
+            (
+                "x positive",
+                Axis::X,
+                10.0,
+                3000,
+                &["G0 X10.00", "F3000"][..],
+                Some(false),
+            ),
+        ] {
+            let gcode = format_move_gcode(axis, distance, feedrate, 256.0)
+                .unwrap_or_else(|| panic!("{label}: refused"));
+            for want in expected {
+                assert!(gcode.contains(want), "{label}: missing {want}");
+            }
+            match wrapped {
+                Some(true) => {
+                    assert!(gcode.starts_with("M211 S\nM211 X1 Y1 Z1\n"), "{label}");
+                    assert!(gcode.ends_with("M1002 pop_ref_mode\nM211 R"), "{label}");
+                    assert!(gcode.contains("push_ref_mode"), "{label}");
+                }
+                Some(false) => assert!(
+                    !gcode.contains("M211"),
+                    "{label}: X/Y moves don't need Z's M211/reference-mode wrapping"
+                ),
+                None => {}
+            }
+        }
     }
 
+    /// An out-of-bounds, zero or non-finite move is refused.
     #[test]
-    fn test_z_move_gcode_negative_distance() {
-        let gcode = format_move_gcode(Axis::Z, -5.5, 1500, 256.0).unwrap();
-        assert!(gcode.contains("Z-5.50"));
-        assert!(gcode.contains("F1500"));
-    }
-
-    #[test]
-    fn test_z_move_gcode_exceeds_bounds() {
-        assert!(format_move_gcode(Axis::Z, 300.0, 3000, 256.0).is_none());
-        assert!(format_move_gcode(Axis::Z, -300.0, 3000, 256.0).is_none());
-    }
-
-    #[test]
-    fn test_z_move_gcode_rejects_non_finite() {
-        // Regression: NaN failed both the `== 0.0` and `.abs() > z_max` guards,
-        // so a malformed G0 ZNaN command would have reached the printer.
-        assert!(format_move_gcode(Axis::Z, f32::NAN, 3000, 256.0).is_none());
-        assert!(format_move_gcode(Axis::Z, f32::INFINITY, 3000, 256.0).is_none());
-        assert!(format_move_gcode(Axis::Z, f32::NEG_INFINITY, 3000, 256.0).is_none());
-    }
-
-    #[test]
-    fn test_z_move_gcode_zero_distance() {
-        assert!(format_move_gcode(Axis::Z, 0.0, 3000, 256.0).is_none());
-    }
-
-    #[test]
-    fn test_z_move_gcode_at_boundary() {
-        let gcode = format_move_gcode(Axis::Z, 256.0, 3000, 256.0).unwrap();
-        assert!(gcode.contains("Z256.00"));
-    }
-
-    // X/Y-move gcode parameterization tests
-
-    #[test]
-    fn test_xy_move_gcode_parameterized() {
-        let gcode = format_move_gcode(Axis::X, 10.0, 3000, 256.0).unwrap();
-        assert!(gcode.contains("G0 X10.00"));
-        assert!(gcode.contains("F3000"));
-        assert!(
-            !gcode.contains("M211"),
-            "X/Y moves don't need Z's M211/reference-mode wrapping"
-        );
-    }
-
-    #[test]
-    fn test_xy_move_gcode_exceeds_bounds() {
-        assert!(format_move_gcode(Axis::X, 300.0, 3000, 256.0).is_none());
-        assert!(format_move_gcode(Axis::Y, -300.0, 3000, 256.0).is_none());
-    }
-
-    #[test]
-    fn test_xy_move_gcode_rejects_non_finite() {
-        assert!(format_move_gcode(Axis::X, f32::NAN, 3000, 256.0).is_none());
-        assert!(format_move_gcode(Axis::Y, f32::INFINITY, 3000, 256.0).is_none());
-    }
-
-    #[test]
-    fn test_xy_move_gcode_zero_distance() {
-        assert!(format_move_gcode(Axis::X, 0.0, 3000, 256.0).is_none());
+    fn test_move_gcode_refused() {
+        for (label, axis, distance) in [
+            ("z over bound", Axis::Z, 300.0),
+            ("z under bound", Axis::Z, -300.0),
+            // Regression: NaN failed both the `== 0.0` and `.abs() > z_max` guards,
+            // so a malformed G0 ZNaN command would have reached the printer.
+            ("z nan", Axis::Z, f32::NAN),
+            ("z inf", Axis::Z, f32::INFINITY),
+            ("z -inf", Axis::Z, f32::NEG_INFINITY),
+            ("z zero", Axis::Z, 0.0),
+            ("x over bound", Axis::X, 300.0),
+            ("y under bound", Axis::Y, -300.0),
+            ("x nan", Axis::X, f32::NAN),
+            ("y inf", Axis::Y, f32::INFINITY),
+            ("x zero", Axis::X, 0.0),
+        ] {
+            assert!(
+                format_move_gcode(axis, distance, 3000, 256.0).is_none(),
+                "{label}"
+            );
+        }
     }
 
     #[test]

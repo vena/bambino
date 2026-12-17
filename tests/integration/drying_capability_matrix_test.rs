@@ -8,89 +8,82 @@
 use bambino::models::PrinterModel;
 use bambino::quirks::QuirkContext;
 
-/// Every model, with nothing reported — the path that actually runs on real hardware, since
-/// `fun2` is BambuStudio-only and P1/A1 send no capability bitfields at all.
+/// `(model, fun2, firmware, supported?)`.
+type Row = (
+    PrinterModel,
+    Option<&'static str>,
+    Option<&'static str>,
+    bool,
+);
+
+/// The `(model, fun2, firmware)` truth table for `ams_remote_drying_support`.
+///
+/// - With nothing reported, the model rules decide. That is the path that actually runs on
+///   real hardware, since `fun2` is BambuStudio-only and P1/A1 send no capability bitfields
+///   at all.
+/// - A version below each gated model's threshold is the only thing that turns it off.
+/// - A reported `fun2` bit 5 outranks every model rule in both directions. That includes the
+///   never-supported tier, the case most worth pinning, since it is the one place a reported
+///   bit could contradict a model rule.
+/// - A reported bit beats firmware in both directions, so the two inputs cannot deadlock.
+/// - A `fun2` string carrying no hex digits is "didn't say", not a reported zero, so the
+///   model rules still decide. Distinguishing these two is what keeps an empty string from
+///   silently disabling drying everywhere.
 #[test]
-fn test_nothing_reported() {
-    let ctx = QuirkContext::empty();
-    let cases = [
-        // Never: no remote-dry command path (A1), screen-only (P1), named unsupported (X1C, and
-        // the X1 on the same firmware line).
-        (PrinterModel::A1, false),
-        (PrinterModel::A1Mini, false),
-        (PrinterModel::P1P, false),
-        (PrinterModel::P1S, false),
-        (PrinterModel::X1C, false),
-        (PrinterModel::X1, false),
+fn test_remote_drying_truth_table() {
+    let mut rows: Vec<Row> = vec![
+        // Nothing reported.
+        // Never: no remote-dry command path (A1), screen-only (P1), named unsupported (X1C,
+        // and the X1 on the same firmware line).
+        (PrinterModel::A1, None, None, false),
+        (PrinterModel::A1Mini, None, None, false),
+        (PrinterModel::P1P, None, None, false),
+        (PrinterModel::P1S, None, None, false),
+        (PrinterModel::X1C, None, None, false),
+        (PrinterModel::X1, None, None, false),
         // Firmware-gated, but an unread version falls back to the model answer rather than
         // denying — "nobody asked" is not "too old".
-        (PrinterModel::P2S, true),
-        (PrinterModel::H2D, true),
-        (PrinterModel::H2DPro, true),
-        (PrinterModel::H2S, true),
-        (PrinterModel::H2C, true),
-        (PrinterModel::X2D, true),
+        (PrinterModel::P2S, None, None, true),
+        (PrinterModel::H2D, None, None, true),
+        (PrinterModel::H2DPro, None, None, true),
+        (PrinterModel::H2S, None, None, true),
+        (PrinterModel::H2C, None, None, true),
+        (PrinterModel::X2D, None, None, true),
         // Every published release has it.
-        (PrinterModel::A2L, true),
-        // `DryRule::Unstated`: no vendor source states the release, so an unread version assumes it.
-        (PrinterModel::H3C, true),
-        (PrinterModel::P3C, true),
+        (PrinterModel::A2L, None, None, true),
+        // `DryRule::Unstated`: no vendor source states the release, so an unread version
+        // assumes it.
+        (PrinterModel::H3C, None, None, true),
+        (PrinterModel::P3C, None, None, true),
         // No source either way.
-        (PrinterModel::X1E, true),
-        (PrinterModel::Unknown, true),
-    ];
-    for (model, expected) in cases {
-        assert_eq!(
-            model
-                .quirks()
-                .ams_remote_drying_support(&ctx)
-                .is_supported(),
-            expected,
-            "{model:?} with nothing reported"
-        );
-    }
-}
-
-/// A version below each gated model's threshold is the only thing that turns it off.
-#[test]
-fn test_firmware_below_threshold_denies_only_gated_models() {
-    let cases = [
-        (PrinterModel::P2S, "01.01.99.99", false),
-        (PrinterModel::H2D, "01.02.99.99", false),
-        (PrinterModel::H2DPro, "01.01.99.99", false),
-        (PrinterModel::H2S, "01.01.99.99", false),
-        (PrinterModel::H2C, "01.01.99.99", false),
-        (PrinterModel::X2D, "01.00.99.99", false),
+        (PrinterModel::X1E, None, None, true),
+        (PrinterModel::Unknown, None, None, true),
+        // Firmware below each gated model's threshold.
+        (PrinterModel::P2S, None, Some("01.01.99.99"), false),
+        (PrinterModel::H2D, None, Some("01.02.99.99"), false),
+        (PrinterModel::H2DPro, None, Some("01.01.99.99"), false),
+        (PrinterModel::H2S, None, Some("01.01.99.99"), false),
+        (PrinterModel::H2C, None, Some("01.01.99.99"), false),
+        (PrinterModel::X2D, None, Some("01.00.99.99"), false),
         // Ungated models ignore the version entirely.
-        (PrinterModel::X1E, "00.00.00.01", true),
-        (PrinterModel::A2L, "00.00.00.01", true),
+        (PrinterModel::X1E, None, Some("00.00.00.01"), true),
+        (PrinterModel::A2L, None, Some("00.00.00.01"), true),
         // Never-supported models stay false on any version.
-        (PrinterModel::A1, "99.99.99.99", false),
-        (PrinterModel::P1S, "99.99.99.99", false),
-        (PrinterModel::X1C, "99.99.99.99", false),
-        (PrinterModel::X1, "99.99.99.99", false),
+        (PrinterModel::A1, None, Some("99.99.99.99"), false),
+        (PrinterModel::P1S, None, Some("99.99.99.99"), false),
+        (PrinterModel::X1C, None, Some("99.99.99.99"), false),
+        (PrinterModel::X1, None, Some("99.99.99.99"), false),
+        // A reported bit beats firmware. Bit set, firmware far too old: allowed.
+        (PrinterModel::H2S, Some("20"), Some("01.00.00.00"), true),
+        // Bit clear, firmware new enough: refused.
+        (PrinterModel::H2S, Some("00"), Some("99.99.99.99"), false),
+        // An empty `fun2` is not a reported zero.
+        (PrinterModel::H2S, Some(""), None, true),
+        (PrinterModel::P1S, Some(""), None, false),
+        (PrinterModel::H2S, Some("zz"), None, true),
     ];
-    for (model, firmware, expected) in cases {
-        let ctx = QuirkContext::empty().with_firmware(Some(firmware));
-        assert_eq!(
-            model
-                .quirks()
-                .ams_remote_drying_support(&ctx)
-                .is_supported(),
-            expected,
-            "{model:?} at firmware {firmware}"
-        );
-    }
-}
-
-/// A reported `fun2` bit 5 outranks every model rule in both directions — including the
-/// never-supported tier, which is the case most worth pinning since it is the one place a
-/// reported bit could contradict a model rule.
-#[test]
-fn test_reported_bit_outranks_every_model_rule() {
-    let set = QuirkContext::empty().with_fun2(Some("20"));
-    let clear = QuirkContext::empty().with_fun2(Some("00"));
-
+    // A reported `fun2` bit 5 outranks every model rule. The A1 family sends no `fun2` today,
+    // but a reported bit would still win there too.
     for model in [
         PrinterModel::A1,
         PrinterModel::A1Mini,
@@ -109,72 +102,22 @@ fn test_reported_bit_outranks_every_model_rule() {
         PrinterModel::H3C,
         PrinterModel::P3C,
     ] {
-        // The A1 family sends no `fun2` today, but a reported bit would still win there too.
-        assert!(
+        rows.push((model, Some("20"), None, true));
+        // With bit 5 clear the model must refuse.
+        rows.push((model, Some("00"), None, false));
+    }
+
+    for (model, fun2, firmware, expected) in rows {
+        let ctx = QuirkContext::empty()
+            .with_fun2(fun2)
+            .with_firmware(firmware);
+        assert_eq!(
             model
                 .quirks()
-                .ams_remote_drying_support(&set)
+                .ams_remote_drying_support(&ctx)
                 .is_supported(),
-            "{model:?} with fun2 bit 5 set"
-        );
-        assert!(
-            !model
-                .quirks()
-                .ams_remote_drying_support(&clear)
-                .is_supported(),
-            "{model:?} with fun2 bit 5 clear must refuse"
+            expected,
+            "{model:?} with fun2 {fun2:?}, firmware {firmware:?}"
         );
     }
-}
-
-/// A reported bit beats firmware in both directions, so the two inputs cannot deadlock.
-#[test]
-fn test_reported_bit_beats_firmware() {
-    let h2s = PrinterModel::H2S.quirks();
-
-    // Bit set, firmware far too old: allowed.
-    let old_but_reported = QuirkContext::empty()
-        .with_fun2(Some("20"))
-        .with_firmware(Some("01.00.00.00"));
-    assert!(
-        h2s.ams_remote_drying_support(&old_but_reported)
-            .is_supported()
-    );
-
-    // Bit clear, firmware new enough: refused.
-    let new_but_denied = QuirkContext::empty()
-        .with_fun2(Some("00"))
-        .with_firmware(Some("99.99.99.99"));
-    assert!(
-        !h2s.ams_remote_drying_support(&new_but_denied)
-            .is_supported()
-    );
-}
-
-/// A `fun2` string carrying no hex digits is "didn't say", not a reported zero, so the model
-/// rules still decide. Distinguishing these two is what keeps an empty string from silently
-/// disabling drying everywhere.
-#[test]
-fn test_empty_fun2_is_not_a_reported_zero() {
-    let empty = QuirkContext::empty().with_fun2(Some(""));
-    assert!(
-        PrinterModel::H2S
-            .quirks()
-            .ams_remote_drying_support(&empty)
-            .is_supported()
-    );
-    assert!(
-        !PrinterModel::P1S
-            .quirks()
-            .ams_remote_drying_support(&empty)
-            .is_supported()
-    );
-
-    let junk = QuirkContext::empty().with_fun2(Some("zz"));
-    assert!(
-        PrinterModel::H2S
-            .quirks()
-            .ams_remote_drying_support(&junk)
-            .is_supported()
-    );
 }

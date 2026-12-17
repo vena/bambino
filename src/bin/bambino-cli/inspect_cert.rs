@@ -130,41 +130,26 @@ pub async fn run(ip: &str, serial: &str, port: u16, output: &str) -> Result<(), 
 mod tests {
     use super::chain_member_path;
 
+    /// The leaf keeps the output path verbatim; chain members splice the index before the
+    /// extension, or append it when there is none.
     #[test]
-    fn leaf_keeps_the_output_path_verbatim() {
-        assert_eq!(
-            chain_member_path("printer_leaf_cert.der", 0).to_string_lossy(),
-            "printer_leaf_cert.der"
-        );
-    }
-
-    #[test]
-    fn chain_members_splice_the_index_before_the_extension() {
-        assert_eq!(
-            chain_member_path("printer_leaf_cert.der", 1).to_string_lossy(),
-            "printer_leaf_cert.chain1.der"
-        );
-        assert_eq!(
-            chain_member_path("/tmp/out/cert.der", 2).to_string_lossy(),
-            "/tmp/out/cert.chain2.der"
-        );
-    }
-
-    #[test]
-    fn extensionless_output_appends_the_index() {
-        assert_eq!(
-            chain_member_path("cert", 1).to_string_lossy(),
-            "cert.chain1"
-        );
-    }
-
-    /// A dotfile is all stem and no extension to `Path`, so the suffix must not be mistaken for
-    /// one and duplicated — `.cert` has to stay a single leading dot.
-    #[test]
-    fn dotfile_output_is_not_treated_as_an_extension() {
-        assert_eq!(
-            chain_member_path(".cert", 1).to_string_lossy(),
-            ".cert.chain1"
-        );
+    fn chain_member_paths() {
+        for (output, index, expected) in [
+            // The leaf keeps the output path verbatim.
+            ("printer_leaf_cert.der", 0, "printer_leaf_cert.der"),
+            ("printer_leaf_cert.der", 1, "printer_leaf_cert.chain1.der"),
+            ("/tmp/out/cert.der", 2, "/tmp/out/cert.chain2.der"),
+            // Extensionless output appends the index.
+            ("cert", 1, "cert.chain1"),
+            // A dotfile is all stem and no extension to `Path`, so the suffix must not be
+            // mistaken for one and duplicated — `.cert` has to stay a single leading dot.
+            (".cert", 1, ".cert.chain1"),
+        ] {
+            assert_eq!(
+                chain_member_path(output, index).to_string_lossy(),
+                expected,
+                "{output} #{index}"
+            );
+        }
     }
 }

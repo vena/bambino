@@ -481,98 +481,125 @@ fn test_build_verified_client_config_bad_key_returns_error() {
     );
 }
 
+/// tokio-rustls reports a handshake failure as `io::Error::new(InvalidData, rustls::Error)`
+/// (`tokio_rustls::common::Stream::read_io`), so the typed verdict survives only if the
+/// mapping downcasts for it — `InvalidData` itself maps to `Other` (GitHub issue #157). A
+/// rustls error that isn't a certificate rejection, and a plain socket error, both keep the
+/// pre-existing mapping rather than being forced into a certificate verdict.
 #[test]
-fn test_handshake_error_preserves_rustls_certificate_verdict() {
-    // tokio-rustls reports a handshake failure as `io::Error::new(InvalidData, rustls::Error)`
-    // (`tokio_rustls::common::Stream::read_io`), so the typed verdict survives only if the
-    // mapping downcasts for it — `InvalidData` itself maps to `Other` (GitHub issue #157).
-    let unknown_issuer = std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
-    );
-    assert_eq!(
-        map_tls_handshake_error(unknown_issuer),
-        SocketError::CertificateInvalid(CertificateFailure::UntrustedAnchor)
-    );
-
-    let bad_name = std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        rustls::Error::InvalidCertificate(rustls::CertificateError::NotValidForName),
-    );
-    assert_eq!(
-        map_tls_handshake_error(bad_name),
-        SocketError::CertificateInvalid(CertificateFailure::NameMismatch)
-    );
+fn test_map_tls_handshake_error() {
+    let invalid_data =
+        |error: rustls::Error| std::io::Error::new(std::io::ErrorKind::InvalidData, error);
+    // `None` expects `SocketError::Other(_)`, whatever its message.
+    for (label, error, expected) in [
+        (
+            "unknown issuer",
+            invalid_data(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::UnknownIssuer,
+            )),
+            Some(SocketError::CertificateInvalid(
+                CertificateFailure::UntrustedAnchor,
+            )),
+        ),
+        (
+            "bad name",
+            invalid_data(rustls::Error::InvalidCertificate(
+                rustls::CertificateError::NotValidForName,
+            )),
+            Some(SocketError::CertificateInvalid(
+                CertificateFailure::NameMismatch,
+            )),
+        ),
+        // rustls puts `NoCertificatesPresented` at the top level of `Error`, not under
+        // `CertificateError`, so it is only reached by the second match arm — without it this
+        // lands in `Other` and a caller cannot tell "nothing to capture" from an unrelated
+        // transport failure.
+        (
+            "no certificates presented",
+            invalid_data(rustls::Error::NoCertificatesPresented),
+            Some(SocketError::CertificateInvalid(CertificateFailure::Missing)),
+        ),
+        (
+            "protocol error",
+            invalid_data(rustls::Error::DecryptError),
+            None,
+        ),
+        (
+            "connection refused",
+            std::io::Error::from(std::io::ErrorKind::ConnectionRefused),
+            Some(SocketError::ConnectionRefused),
+        ),
+    ] {
+        let mapped = map_tls_handshake_error(error);
+        match expected {
+            Some(expected) => assert_eq!(mapped, expected, "{label}"),
+            None => assert!(
+                matches!(mapped, SocketError::Other(_)),
+                "{label}: {mapped:?}"
+            ),
+        }
+    }
 }
 
-#[test]
-fn test_handshake_error_non_certificate_paths_unchanged() {
-    // A rustls error that isn't a certificate rejection, and a plain socket error, both keep
-    // the pre-existing mapping rather than being forced into a certificate verdict.
-    let protocol_err =
-        std::io::Error::new(std::io::ErrorKind::InvalidData, rustls::Error::DecryptError);
-    assert!(matches!(
-        map_tls_handshake_error(protocol_err),
-        SocketError::Other(_)
-    ));
-
-    let refused = std::io::Error::from(std::io::ErrorKind::ConnectionRefused);
-    assert_eq!(
-        map_tls_handshake_error(refused),
-        SocketError::ConnectionRefused
-    );
-}
-
+/// Each `*Context` variant carries extra detail but means the same thing to a caller, so it
+/// must not fall through to `Unspecified` alongside its plain twin. `CertificateError::Other`
+/// maps to `PinMismatch` only for the pin marker.
 #[test]
 #[allow(deprecated)] // Same reason as `map_rustls_certificate_error`'s own allow.
-fn test_rustls_certificate_error_mapping_covers_context_twins() {
-    // Each `*Context` variant carries extra detail but means the same thing to a caller, so it
-    // must not fall through to `Unspecified` alongside its plain twin.
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::Expired),
-        CertificateFailure::Expired
-    );
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::NotValidYet),
-        CertificateFailure::NotYetValid
-    );
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::Revoked),
-        CertificateFailure::Revoked
-    );
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::BadEncoding),
-        CertificateFailure::Malformed
-    );
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::UnsupportedSignatureAlgorithm),
-        CertificateFailure::UnsupportedAlgorithm
-    );
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::InvalidPurpose),
-        CertificateFailure::InvalidPurpose
-    );
-    // No portable counterpart — still a rejection, so `Unspecified`, never a softer verdict.
-    assert_eq!(
-        map_rustls_certificate_error(&rustls::CertificateError::UnhandledCriticalExtension),
-        CertificateFailure::Unspecified
-    );
-}
-
-#[test]
-fn test_peer_sent_no_certificates_is_reported_as_missing() {
-    // rustls puts `NoCertificatesPresented` at the top level of `Error`, not under
-    // `CertificateError`, so it is only reached by the second match arm — without it this
-    // lands in `Other` and a caller cannot tell "nothing to capture" from an unrelated
-    // transport failure.
-    let none_presented = std::io::Error::new(
-        std::io::ErrorKind::InvalidData,
-        rustls::Error::NoCertificatesPresented,
-    );
-    assert_eq!(
-        map_tls_handshake_error(none_presented),
-        SocketError::CertificateInvalid(CertificateFailure::Missing)
-    );
+fn test_map_rustls_certificate_error() {
+    for (label, error, expected) in [
+        (
+            "Expired",
+            rustls::CertificateError::Expired,
+            CertificateFailure::Expired,
+        ),
+        (
+            "NotValidYet",
+            rustls::CertificateError::NotValidYet,
+            CertificateFailure::NotYetValid,
+        ),
+        (
+            "Revoked",
+            rustls::CertificateError::Revoked,
+            CertificateFailure::Revoked,
+        ),
+        (
+            "BadEncoding",
+            rustls::CertificateError::BadEncoding,
+            CertificateFailure::Malformed,
+        ),
+        (
+            "UnsupportedSignatureAlgorithm",
+            rustls::CertificateError::UnsupportedSignatureAlgorithm,
+            CertificateFailure::UnsupportedAlgorithm,
+        ),
+        (
+            "InvalidPurpose",
+            rustls::CertificateError::InvalidPurpose,
+            CertificateFailure::InvalidPurpose,
+        ),
+        // No portable counterpart — still a rejection, so `Unspecified`, never a softer
+        // verdict.
+        (
+            "UnhandledCriticalExtension",
+            rustls::CertificateError::UnhandledCriticalExtension,
+            CertificateFailure::Unspecified,
+        ),
+        (
+            "Other(PinMismatchError)",
+            rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError))),
+            CertificateFailure::PinMismatch,
+        ),
+        (
+            "Other(unrelated)",
+            rustls::CertificateError::Other(rustls::OtherError(Arc::new(std::io::Error::other(
+                "custom verifier",
+            )))),
+            CertificateFailure::Unspecified,
+        ),
+    ] {
+        assert_eq!(map_rustls_certificate_error(&error), expected, "{label}");
+    }
 }
 
 // Issue #246: `check_ca_capable` is the single check standing between a peer-supplied
@@ -589,92 +616,88 @@ fn check_ca_capable_der(
 }
 
 #[test]
-fn test_check_ca_capable_accepts_an_unconstrained_ca_with_key_cert_sign() {
+fn test_check_ca_capable_by_intermediate_shape() {
     let (_, ca_issuer, ..) = test_support::generate_test_ca();
-    let good = test_support::generate_ca_variant(
-        &ca_issuer,
-        "usable intermediate",
-        IsCa::Ca(BasicConstraints::Unconstrained),
-        vec![rcgen::KeyUsagePurpose::KeyCertSign],
-        Vec::new(),
-    );
-    assert!(
-        check_ca_capable_der(&good, 0).is_ok(),
-        "a well-formed CA with keyCertSign must be usable as an issuer"
-    );
-}
-
-#[test]
-fn test_check_ca_capable_rejects_non_ca_basic_constraints() {
-    let (_, ca_issuer, ..) = test_support::generate_test_ca();
-    let not_a_ca = test_support::generate_ca_variant(
-        &ca_issuer,
-        "not a CA",
-        IsCa::ExplicitNoCa,
-        vec![rcgen::KeyUsagePurpose::KeyCertSign],
-        Vec::new(),
-    );
-    assert!(
-        check_ca_capable_der(&not_a_ca, 0).is_err(),
-        "basicConstraints CA=false must not be usable as an issuer"
-    );
-}
-
-#[test]
-fn test_check_ca_capable_rejects_exceeded_path_len_constraint() {
-    let (_, ca_issuer, ..) = test_support::generate_test_ca();
-    let constrained = test_support::generate_ca_variant(
-        &ca_issuer,
-        "pathlen 0",
-        IsCa::Ca(BasicConstraints::Constrained(0)),
-        vec![rcgen::KeyUsagePurpose::KeyCertSign],
-        Vec::new(),
-    );
-    // pathLenConstraint counts intermediates beneath this one (RFC 5280 §4.2.1.9), so zero
-    // below is legal and one below is not.
-    assert!(check_ca_capable_der(&constrained, 0).is_ok());
-    assert!(
-        check_ca_capable_der(&constrained, 1).is_err(),
-        "an intermediate beneath a pathLenConstraint of 0 must be rejected"
-    );
-}
-
-#[test]
-fn test_check_ca_capable_rejects_key_usage_without_key_cert_sign() {
-    let (_, ca_issuer, ..) = test_support::generate_test_ca();
-    let no_cert_sign = test_support::generate_ca_variant(
-        &ca_issuer,
-        "signing only",
-        IsCa::Ca(BasicConstraints::Unconstrained),
-        vec![rcgen::KeyUsagePurpose::DigitalSignature],
-        Vec::new(),
-    );
-    assert!(
-        check_ca_capable_der(&no_cert_sign, 0).is_err(),
-        "a present keyUsage without keyCertSign must be rejected"
-    );
-}
-
-#[test]
-fn test_check_ca_capable_rejects_malformed_key_usage_rather_than_treating_it_as_absent() {
-    let (_, ca_issuer, ..) = test_support::generate_test_ca();
-    // keyUsage (2.5.29.15) must be a BIT STRING; this is an INTEGER, so `x509-parser` returns
-    // `Err` ("present but unparseable") rather than `Ok(None)` ("absent"). Only the latter is
-    // RFC 5280 §4.2.1.3's unrestricted case — collapsing the two would let this through.
-    let malformed = test_support::generate_ca_variant(
-        &ca_issuer,
-        "malformed keyUsage",
-        IsCa::Ca(BasicConstraints::Unconstrained),
-        Vec::new(),
-        vec![rcgen::CustomExtension::from_oid_content(
-            &[2, 5, 29, 15],
-            vec![0x02, 0x01, 0x05],
-        )],
-    );
-    assert!(
-        check_ca_capable_der(&malformed, 0).is_err(),
-        "a malformed keyUsage must fail closed, not read as unrestricted"
-    );
+    // (common name, basicConstraints, keyUsage, custom extensions, intermediates below,
+    // usable as an issuer?, message)
+    for (common_name, is_ca, key_usages, custom_extensions, intermediates_below, ok, message) in [
+        (
+            "usable intermediate",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            vec![rcgen::KeyUsagePurpose::KeyCertSign],
+            Vec::new(),
+            0,
+            true,
+            "a well-formed CA with keyCertSign must be usable as an issuer",
+        ),
+        (
+            "not a CA",
+            IsCa::ExplicitNoCa,
+            vec![rcgen::KeyUsagePurpose::KeyCertSign],
+            Vec::new(),
+            0,
+            false,
+            "basicConstraints CA=false must not be usable as an issuer",
+        ),
+        // pathLenConstraint counts intermediates beneath this one (RFC 5280 §4.2.1.9), so zero
+        // below is legal and one below is not.
+        (
+            "pathlen 0",
+            IsCa::Ca(BasicConstraints::Constrained(0)),
+            vec![rcgen::KeyUsagePurpose::KeyCertSign],
+            Vec::new(),
+            0,
+            true,
+            "zero intermediates beneath a pathLenConstraint of 0 is legal",
+        ),
+        (
+            "pathlen 0",
+            IsCa::Ca(BasicConstraints::Constrained(0)),
+            vec![rcgen::KeyUsagePurpose::KeyCertSign],
+            Vec::new(),
+            1,
+            false,
+            "an intermediate beneath a pathLenConstraint of 0 must be rejected",
+        ),
+        (
+            "signing only",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            vec![rcgen::KeyUsagePurpose::DigitalSignature],
+            Vec::new(),
+            0,
+            false,
+            "a present keyUsage without keyCertSign must be rejected",
+        ),
+        // keyUsage (2.5.29.15) must be a BIT STRING; this is an INTEGER, so `x509-parser`
+        // returns `Err` ("present but unparseable") rather than `Ok(None)` ("absent"). Only
+        // the latter is RFC 5280 §4.2.1.3's unrestricted case — collapsing the two would let
+        // this through.
+        (
+            "malformed keyUsage",
+            IsCa::Ca(BasicConstraints::Unconstrained),
+            Vec::new(),
+            vec![rcgen::CustomExtension::from_oid_content(
+                &[2, 5, 29, 15],
+                vec![0x02, 0x01, 0x05],
+            )],
+            0,
+            false,
+            "a malformed keyUsage must fail closed, not read as unrestricted",
+        ),
+    ] {
+        let der = test_support::generate_ca_variant(
+            &ca_issuer,
+            common_name,
+            is_ca,
+            key_usages,
+            custom_extensions,
+        );
+        assert_eq!(
+            check_ca_capable_der(&der, intermediates_below).is_ok(),
+            ok,
+            "{common_name}, {intermediates_below} below: {message}"
+        );
+    }
 }
 
 /// A self-signed cert for `name` and the loopback port of a TLS server presenting it to one client.
@@ -739,22 +762,6 @@ async fn test_pinned_connector_rejects_another_cert_as_pin_mismatch() {
         Err(SocketError::CertificateInvalid(
             CertificateFailure::PinMismatch
         ))
-    );
-}
-
-#[test]
-fn test_rustls_other_error_maps_to_pin_mismatch_only_for_the_pin_marker() {
-    let pin = rustls::CertificateError::Other(rustls::OtherError(Arc::new(PinMismatchError)));
-    assert_eq!(
-        map_rustls_certificate_error(&pin),
-        CertificateFailure::PinMismatch
-    );
-    let unrelated = rustls::CertificateError::Other(rustls::OtherError(Arc::new(
-        std::io::Error::other("custom verifier"),
-    )));
-    assert_eq!(
-        map_rustls_certificate_error(&unrelated),
-        CertificateFailure::Unspecified
     );
 }
 

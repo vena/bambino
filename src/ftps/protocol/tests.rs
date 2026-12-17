@@ -370,84 +370,49 @@ async fn test_write_command_sends_single_write_call() {
 }
 
 #[test]
-fn test_valid_pasv_response() {
-    let port = parse_pasv_port("Entering Passive Mode (127,0,0,1,192,168).").expect("valid PASV");
-    assert_eq!(port, 49320);
-}
-
-#[test]
-fn test_pasv_low_port() {
-    let port = parse_pasv_port("Entering Passive Mode (127,0,0,1,0,21).").expect("valid PASV");
-    assert_eq!(port, 21);
-}
-
-#[test]
-fn test_pasv_port_zero() {
-    let result = parse_pasv_port("Entering Passive Mode (127,0,0,1,0,0).");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_component_over_255_rejected() {
-    // `0,300` and `1,300` used to sum to a valid port (300, 556); each component is one byte.
-    for text in [
-        "Entering Passive Mode (127,0,0,1,0,300).",
-        "Entering Passive Mode (127,0,0,1,1,300).",
+fn test_parse_pasv_port_accepts() {
+    for (text, expected) in [
+        ("Entering Passive Mode (127,0,0,1,192,168).", 49320),
+        // Low port.
+        ("Entering Passive Mode (127,0,0,1,0,21).", 21),
+        // A server formatting the tuple as `(127, 0, 0, 1, 192, 168)` yields `" 192"` per
+        // component, which Rust's integer parser rejects (no leading-whitespace skipping) — the
+        // connection failed with "Failed to parse PORT_1 in PASV" even though the reply is
+        // unambiguous. Not RFC 959-legal, but the rest of this parser is deliberately lenient.
+        ("Entering Passive Mode (127, 0, 0, 1, 192, 168).", 49320),
     ] {
-        assert!(matches!(
-            parse_pasv_port(text),
-            Err(Error::ProtocolViolation(_))
-        ));
+        let port = parse_pasv_port(text).unwrap_or_else(|e| panic!("{text}: {e:?}"));
+        assert_eq!(port, expected, "{text}");
     }
 }
 
 #[test]
-fn test_pasv_missing_parentheses() {
-    let result = parse_pasv_port("227 No parentheses here");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_tolerates_whitespace_after_commas() {
-    // A server formatting the tuple as `(127, 0, 0, 1, 192, 168)` yields `" 192"` per
-    // component, which Rust's integer parser rejects (no leading-whitespace skipping) — the
-    // connection failed with "Failed to parse PORT_1 in PASV" even though the reply is
-    // unambiguous. Not RFC 959-legal, but the rest of this parser is deliberately lenient.
-    let port = parse_pasv_port("Entering Passive Mode (127, 0, 0, 1, 192, 168).")
-        .expect("PASV with spaces after commas");
-    assert_eq!(port, 49320);
-}
-
-#[test]
-fn test_pasv_non_numeric_port() {
-    let result = parse_pasv_port("(127,0,0,1,abc,168)");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_incomplete_components() {
-    let result = parse_pasv_port("(127,0,0,1,192)");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_empty_parens() {
-    let result = parse_pasv_port("()");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_port_overflow() {
-    let result = parse_pasv_port("(127,0,0,1,256,0)");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
-}
-
-#[test]
-fn test_pasv_reversed_parentheses_does_not_panic() {
-    // Regression test: a ')' appearing before a '(' used to make `start + 1..end` a
-    // reversed range, which panics. Must return a clean error instead of crashing.
-    let result = parse_pasv_port("227 Response ) some text ( more");
-    assert!(matches!(result, Err(Error::ProtocolViolation(_))));
+fn test_parse_pasv_port_rejects() {
+    for text in [
+        // Port zero.
+        "Entering Passive Mode (127,0,0,1,0,0).",
+        // `0,300` and `1,300` used to sum to a valid port (300, 556); each component is one byte.
+        "Entering Passive Mode (127,0,0,1,0,300).",
+        "Entering Passive Mode (127,0,0,1,1,300).",
+        // Missing parentheses.
+        "227 No parentheses here",
+        // Non-numeric port component.
+        "(127,0,0,1,abc,168)",
+        // Incomplete components.
+        "(127,0,0,1,192)",
+        // Empty parentheses.
+        "()",
+        // Port component overflow.
+        "(127,0,0,1,256,0)",
+        // Regression test: a ')' appearing before a '(' used to make `start + 1..end` a
+        // reversed range, which panics. Must return a clean error instead of crashing.
+        "227 Response ) some text ( more",
+    ] {
+        assert!(
+            matches!(parse_pasv_port(text), Err(Error::ProtocolViolation(_))),
+            "{text}"
+        );
+    }
 }
 
 #[test]
@@ -495,40 +460,26 @@ fn test_validate_ftp_path_rejects_leading_dash_in_final_segment() {
 }
 
 #[test]
-fn test_validate_ftp_path_rejects_crlf_and_nul_injection() {
-    // The command-injection case `validate_ftp_path` exists for: a `\r\n` inside a path is a
-    // second, caller-invisible command on the control channel. Covered only incidentally by
-    // the `b < FTP_PATH_CONTROL_CHAR_MAX` predicate, so narrowing that predicate to an
-    // allow-list (plausible — it also rejects tab, stricter than any FTP spec) could weaken
-    // the guard with the suite still green.
-    assert!(matches!(
-        validate_ftp_path("/model/a\r\nDELE /model/b"),
-        Err(Error::ProtocolViolation(_))
-    ));
-    assert!(matches!(
-        validate_ftp_path("/model/a\nDELE /model/b"),
-        Err(Error::ProtocolViolation(_))
-    ));
-    assert!(matches!(
-        validate_ftp_path("/model/a\r"),
-        Err(Error::ProtocolViolation(_))
-    ));
-    assert!(matches!(
-        validate_ftp_path("/model/job\0.3mf"),
-        Err(Error::ProtocolViolation(_))
-    ));
-}
-
-#[test]
-fn test_validate_ftp_path_rejects_non_crlf_control_chars() {
-    assert!(matches!(
-        validate_ftp_path("/cache/\x01file.3mf"),
-        Err(Error::ProtocolViolation(_))
-    ));
-    assert!(matches!(
-        validate_ftp_path("/cache/file\x7f.3mf"),
-        Err(Error::ProtocolViolation(_))
-    ));
+fn test_validate_ftp_path_rejects_control_bytes() {
+    for path in [
+        // The command-injection case `validate_ftp_path` exists for: a `\r\n` inside a path is a
+        // second, caller-invisible command on the control channel. Covered only incidentally by
+        // the `b < FTP_PATH_CONTROL_CHAR_MAX` predicate, so narrowing that predicate to an
+        // allow-list (plausible — it also rejects tab, stricter than any FTP spec) could weaken
+        // the guard with the suite still green.
+        "/model/a\r\nDELE /model/b",
+        "/model/a\nDELE /model/b",
+        "/model/a\r",
+        "/model/job\0.3mf",
+        // Non-CR/LF control bytes.
+        "/cache/\x01file.3mf",
+        "/cache/file\x7f.3mf",
+    ] {
+        assert!(
+            matches!(validate_ftp_path(path), Err(Error::ProtocolViolation(_))),
+            "{path:?}"
+        );
+    }
 }
 
 /// Each I/O error kind paired with the `SocketError` it must reach: out-of-memory keeps its own

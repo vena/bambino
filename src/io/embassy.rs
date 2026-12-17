@@ -964,84 +964,81 @@ mod pool_policy_tests {
         State::LastAck,
     ];
 
+    /// `Closed` and `TimeWait` are idle at any age; every other state drains before
+    /// `DRAIN_BOUND_MS` and resets from it; a clock reading before the drop time drains.
     #[test]
-    fn closed_and_time_wait_are_idle_at_any_age() {
-        for state in [State::Closed, State::TimeWait] {
-            for now in [
-                SINCE,
-                SINCE + 1,
-                SINCE + DRAIN_BOUND_MS,
-                SINCE + 10 * DRAIN_BOUND_MS,
-            ] {
-                assert_eq!(
-                    settle(state, SINCE, now),
-                    SettleAction::Idle,
-                    "{state:?} at {now}"
-                );
+    fn settle_by_state_and_age() {
+        let rows: [(&str, &[State], &[u64], SettleAction); 4] = [
+            (
+                "closed and time-wait are idle at any age",
+                &[State::Closed, State::TimeWait],
+                &[
+                    SINCE,
+                    SINCE + 1,
+                    SINCE + DRAIN_BOUND_MS,
+                    SINCE + 10 * DRAIN_BOUND_MS,
+                ],
+                SettleAction::Idle,
+            ),
+            (
+                "every other state drains before the bound",
+                &STILL_CLOSING,
+                &[SINCE, SINCE + DRAIN_BOUND_MS - 1],
+                SettleAction::Drain,
+            ),
+            (
+                "every other state resets from the bound",
+                &STILL_CLOSING,
+                &[SINCE + DRAIN_BOUND_MS, SINCE + DRAIN_BOUND_MS + 1],
+                SettleAction::Reset,
+            ),
+            (
+                "clock before drop time drains",
+                &[State::FinWait1],
+                &[SINCE - 1],
+                SettleAction::Drain,
+            ),
+        ];
+        for (label, states, nows, expected) in rows {
+            for &state in states {
+                for &now in nows {
+                    assert_eq!(
+                        settle(state, SINCE, now),
+                        expected,
+                        "{label}: {state:?} at {now}"
+                    );
+                }
             }
         }
     }
 
     #[test]
-    fn every_other_state_drains_before_the_bound() {
-        for state in STILL_CLOSING {
-            for now in [SINCE, SINCE + DRAIN_BOUND_MS - 1] {
-                assert_eq!(
-                    settle(state, SINCE, now),
-                    SettleAction::Drain,
-                    "{state:?} at {now}"
-                );
-            }
+    fn choose_slot_by_pool_state() {
+        let rows: [(&str, &[SlotView], Choice); 5] = [
+            (
+                "reuses first idle slot",
+                &[SlotView::Leased, SlotView::Idle, SlotView::Idle],
+                Choice::Reuse(1),
+            ),
+            (
+                "waits behind a closing slot even with one idle",
+                &[SlotView::Idle, SlotView::Closing, SlotView::Leased],
+                Choice::Wait,
+            ),
+            (
+                "waits when the only free slot is closing",
+                &[SlotView::Leased, SlotView::Closing],
+                Choice::Wait,
+            ),
+            (
+                "exhausted when every slot is leased",
+                &[SlotView::Leased, SlotView::Leased],
+                Choice::Exhausted,
+            ),
+            ("empty pool is exhausted", &[], Choice::Exhausted),
+        ];
+        for (label, slots, expected) in rows {
+            assert_eq!(choose_slot(slots), expected, "{label}");
         }
-    }
-
-    #[test]
-    fn every_other_state_resets_from_the_bound() {
-        for state in STILL_CLOSING {
-            for now in [SINCE + DRAIN_BOUND_MS, SINCE + DRAIN_BOUND_MS + 1] {
-                assert_eq!(
-                    settle(state, SINCE, now),
-                    SettleAction::Reset,
-                    "{state:?} at {now}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn clock_before_drop_time_drains() {
-        assert_eq!(
-            settle(State::FinWait1, SINCE, SINCE - 1),
-            SettleAction::Drain
-        );
-    }
-
-    #[test]
-    fn reuses_first_idle_slot() {
-        let slots = [SlotView::Leased, SlotView::Idle, SlotView::Idle];
-        assert_eq!(choose_slot(&slots), Choice::Reuse(1));
-    }
-
-    #[test]
-    fn waits_behind_a_closing_slot_even_with_one_idle() {
-        let slots = [SlotView::Idle, SlotView::Closing, SlotView::Leased];
-        assert_eq!(choose_slot(&slots), Choice::Wait);
-    }
-
-    #[test]
-    fn waits_when_the_only_free_slot_is_closing() {
-        let slots = [SlotView::Leased, SlotView::Closing];
-        assert_eq!(choose_slot(&slots), Choice::Wait);
-    }
-
-    #[test]
-    fn exhausted_when_every_slot_is_leased() {
-        let slots = [SlotView::Leased, SlotView::Leased];
-        assert_eq!(choose_slot(&slots), Choice::Exhausted);
-    }
-
-    #[test]
-    fn empty_pool_is_exhausted() {
-        assert_eq!(choose_slot(&[]), Choice::Exhausted);
     }
 }

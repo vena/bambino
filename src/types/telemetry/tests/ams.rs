@@ -122,6 +122,7 @@ fn test_ams_lite_on_a2l_unit_id_16_is_normalized_to_6_on_ingest() {
     assert_eq!(units[1].id, "128");
 }
 
+/// Parses an `info` bitmask from JSON and decodes every field through the real accessors.
 #[test]
 fn test_ams_unit_info_bitmask() {
     let json = r#"{
@@ -153,6 +154,14 @@ fn test_ams_unit_info_bitmask() {
     // to claim; asserting through the typed accessor makes the claim checkable instead of prose.
     assert_eq!(unit.unit_model(), Some(AmsUnitModel::Ams2Pro));
     assert_eq!(unit.extruder_assignment(), Some(1)); // Left/deputy extruder
+
+    // "11002103": bits 0-3 = 3, bits 4-7 = 0, bits 8-11 = 1, bits 22-23 = 0
+    assert_eq!(unit.parse_info(), Some(0x11002103));
+    assert_eq!(unit.dry_status(), Some(AmsDryStatus::Off));
+    assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Off));
+    // Bits 18-21 are 0: both dry fans read Off.
+    assert_eq!(unit.dry_fan1_status(), Some(AmsDryFanStatus::Off));
+    assert_eq!(unit.dry_fan2_status(), Some(AmsDryFanStatus::Off));
 }
 
 /// A `print.ams` block shaped like ha-bambulab's `MOCK-H3C.json` (unit id 32, type 6, two zones),
@@ -431,13 +440,19 @@ fn test_primary_dry_block_reason_falls_back_to_first_reported() {
 }
 
 #[test]
-fn test_ams_unit_model_none_when_info_absent_or_unknown() {
+fn test_ams_unit_info_absent_or_unknown_type() {
     let mut unit = AmsUnit {
         id: "0".into(),
         temp: Some("26.0".into()),
         humidity: Some("3".into()),
         ..Default::default()
     };
+    // No `info`: every accessor reads None.
+    assert_eq!(unit.parse_info(), None);
+    assert_eq!(unit.ams_type(), None);
+    assert_eq!(unit.dry_status(), None);
+    assert_eq!(unit.extruder_assignment(), None);
+    assert_eq!(unit.dry_sub_status(), None);
     // Older firmware omits `info` entirely; "unknown" must not read as a capability.
     assert_eq!(unit.unit_model(), None);
 
@@ -505,20 +520,6 @@ fn test_p1s_capture_reports_an_ams_2_pro() {
 }
 
 #[test]
-fn test_ams_unit_info_accessors_full_bitmask() {
-    // "11002103": bits 0-3 = 3, bits 4-7 = 0, bits 8-11 = 1, bits 22-23 = 0
-    let unit = unit_with_info("11002103");
-    assert_eq!(unit.parse_info(), Some(0x11002103));
-    assert_eq!(unit.ams_type(), Some(3));
-    assert_eq!(unit.dry_status(), Some(AmsDryStatus::Off));
-    assert_eq!(unit.extruder_assignment(), Some(1));
-    assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Off));
-    // Bits 18-21 are 0: both dry fans read Off.
-    assert_eq!(unit.dry_fan1_status(), Some(AmsDryFanStatus::Off));
-    assert_eq!(unit.dry_fan2_status(), Some(AmsDryFanStatus::Off));
-}
-
-#[test]
 fn test_ams_unit_info_accessors_dry_sub_status_distinct_bits() {
     // "19c0153": type=3 (bits 0-3), dry_status=5 (bits 4-7), extruder=1 (bits 8-11),
     // fan1=3 (bits 18-19), fan2=1 (bits 20-21), dry_sub_status=2 (bits 22-23),
@@ -582,21 +583,6 @@ fn test_ams_unit_info_uninitialized_extruder() {
     let unit = unit_with_info("E03");
     assert_eq!(unit.ams_type(), Some(3));
     assert_eq!(unit.extruder_assignment(), None);
-}
-
-#[test]
-fn test_ams_unit_info_absent() {
-    let unit = AmsUnit {
-        id: "0".into(),
-        temp: Some("26.0".into()),
-        humidity: Some("3".into()),
-        ..Default::default()
-    };
-    assert_eq!(unit.parse_info(), None);
-    assert_eq!(unit.ams_type(), None);
-    assert_eq!(unit.dry_status(), None);
-    assert_eq!(unit.extruder_assignment(), None);
-    assert_eq!(unit.dry_sub_status(), None);
 }
 
 #[test]

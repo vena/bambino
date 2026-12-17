@@ -781,52 +781,31 @@ mod tests {
     }
 
     #[test]
-    fn test_empty_listing() {
-        let files = parse_unix_listing(
-            "",
-            CurrentDateTime {
-                year: 2026,
-                month: 6,
-                day: 17,
-                hour: 15,
-                minute: 0,
-            },
-        );
-        assert!(files.is_empty());
-    }
-
-    #[test]
-    fn test_whitespace_only_listing() {
-        let files = parse_unix_listing(
-            "   \n  \n\r\n",
-            CurrentDateTime {
-                year: 2026,
-                month: 6,
-                day: 17,
-                hour: 15,
-                minute: 0,
-            },
-        );
-        assert!(files.is_empty());
-    }
-
-    #[test]
-    fn test_malformed_lines_skipped() {
-        let payload = "not a valid listing line\n\
-                       -rw-r--r--    1 1000     1000      1024 Jun 17 12:00 valid.3mf\n\
-                       truncated\n";
-        let files = parse_unix_listing(
-            payload,
-            CurrentDateTime {
-                year: 2026,
-                month: 6,
-                day: 17,
-                hour: 15,
-                minute: 0,
-            },
-        );
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].name, "valid.3mf");
+    fn test_listing_skips_blank_and_malformed_lines() {
+        for (label, payload, expected) in [
+            ("empty", "", &[][..]),
+            ("whitespace only", "   \n  \n\r\n", &[][..]),
+            (
+                "malformed lines skipped",
+                "not a valid listing line\n\
+                 -rw-r--r--    1 1000     1000      1024 Jun 17 12:00 valid.3mf\n\
+                 truncated\n",
+                &["valid.3mf"][..],
+            ),
+        ] {
+            let files = parse_unix_listing(
+                payload,
+                CurrentDateTime {
+                    year: 2026,
+                    month: 6,
+                    day: 17,
+                    hour: 15,
+                    minute: 0,
+                },
+            );
+            let names: Vec<&str> = files.iter().map(|f| f.name.as_str()).collect();
+            assert_eq!(names, expected, "{label}");
+        }
     }
 
     #[test]
@@ -879,28 +858,32 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_mdtm_timestamp_accepts_canonical_reply() {
-        let t = parse_mdtm_timestamp("20241103094107").expect("valid MDTM body");
-        assert_eq!(
-            t,
-            FtpTimestamp {
-                year: 2024,
-                month: 11,
-                day: 3,
-                hour: 9,
-                minute: 41,
-                second: 7,
-            }
-        );
-    }
-
-    #[test]
-    fn test_parse_mdtm_timestamp_ignores_fractional_seconds_and_padding() {
-        // RFC 3659 permits a fractional-second suffix; vsFTPd doesn't emit one, but the reply
-        // is the printer's to choose. Surrounding whitespace comes from the reply-line split.
-        let t = parse_mdtm_timestamp(" 20241103094107.250 ").expect("valid MDTM body");
-        assert_eq!(t.second, 7);
-        assert_eq!(t.year, 2024);
+    fn test_parse_mdtm_timestamp_accepts() {
+        let ts = |year, month, day, hour, minute, second| FtpTimestamp {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+        };
+        for (body, expected) in [
+            // Canonical reply.
+            ("20241103094107", ts(2024, 11, 3, 9, 41, 7)),
+            // RFC 3659 permits a fractional-second suffix; vsFTPd doesn't emit one, but the reply
+            // is the printer's to choose. Surrounding whitespace comes from the reply-line split.
+            (" 20241103094107.250 ", ts(2024, 11, 3, 9, 41, 7)),
+            // 2024 is a leap year, so Feb 29 is real.
+            ("20240229120000", ts(2024, 2, 29, 12, 0, 0)),
+            // Second 60 is representable in UTC.
+            ("20241103094160", ts(2024, 11, 3, 9, 41, 60)),
+        ] {
+            let t =
+                parse_mdtm_timestamp(body).unwrap_or_else(|| panic!("{body:?}: valid MDTM body"));
+            assert_eq!(t, expected, "{body:?}");
+        }
+        // 2023 is not a leap year.
+        assert!(parse_mdtm_timestamp("20230229120000").is_none());
     }
 
     #[test]
@@ -918,14 +901,5 @@ mod tests {
         assert!(parse_mdtm_timestamp("20241103244107").is_none()); // hour 24
         assert!(parse_mdtm_timestamp("20241103096107").is_none()); // minute 61
         assert!(parse_mdtm_timestamp("20241103094161").is_none()); // second 61
-    }
-
-    #[test]
-    fn test_parse_mdtm_timestamp_accepts_leap_day_and_leap_second() {
-        // 2024 is a leap year, so Feb 29 is real; second 60 is representable in UTC.
-        assert!(parse_mdtm_timestamp("20240229120000").is_some());
-        // 2023 is not.
-        assert!(parse_mdtm_timestamp("20230229120000").is_none());
-        assert!(parse_mdtm_timestamp("20241103094160").is_some());
     }
 }

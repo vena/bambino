@@ -295,52 +295,104 @@ mod tests {
     }
 
     #[test]
-    fn test_ams_3h_global_tray_ids_and_exist_bits() {
-        // BambuStudio `DevAms::GetTrayId` ZMULTI_A: 28 + slot, slots 0..=8.
-        for slot in 0..9u8 {
-            assert_eq!(resolve_global_tray_id(32, slot), Some(28 + slot));
+    fn test_ams_3h_3p_global_tray_ids_and_exist_bits() {
+        // (unit, slots, global id base, all-bits mask, slots checked for no label,
+        // (tray_now, printing global id))
+        for (unit, slots, base, full_mask, unlabelled, (tray_now, printing)) in [
+            // BambuStudio `DevAms::GetTrayId` ZMULTI_A: 28 + slot, slots 0..=8.
             // Bits 28..=36: the top five are above bit 31, so the mask is read as 64 bits.
-            let mask = format!("{:x}", 1u64 << (28 + u32::from(slot)));
-            assert_eq!(evaluate_spool_presence(&mask, 32, slot), Some(true));
-            assert_eq!(evaluate_spool_presence("1", 32, slot), Some(false));
+            // No label for it: the legacy formula would mislabel 28-36.
+            // `snow` carries the raw slot with unit 32; the normalizer leaves it alone.
+            (32u8, 9u8, 28u8, "ffffffffff", 0..1u8, (2u8, 30u8)),
+            // BambuStudio `DevAms::GetTrayId` ZMULTI_B: 37 + slot, slots 0..=6.
+            (33, 7, 37, "ffffffffffff", 0..7, (4, 41)),
+        ] {
+            for slot in 0..slots {
+                assert_eq!(
+                    resolve_global_tray_id(unit, slot),
+                    Some(base + slot),
+                    "{unit}/{slot}"
+                );
+                let mask = format!("{:x}", 1u64 << (u32::from(base) + u32::from(slot)));
+                assert_eq!(
+                    evaluate_spool_presence(&mask, unit, slot),
+                    Some(true),
+                    "{unit}/{slot}"
+                );
+                assert_eq!(
+                    evaluate_spool_presence("1", unit, slot),
+                    Some(false),
+                    "{unit}/{slot}"
+                );
+            }
+            for slot in unlabelled {
+                assert_eq!(slot_label(unit, slot, 2), None, "{unit}/{slot}");
+            }
+            assert_eq!(resolve_global_tray_id(unit, slots), None, "{unit}");
+            assert_eq!(
+                evaluate_spool_presence(full_mask, unit, slots),
+                None,
+                "{unit}"
+            );
+            assert_eq!(
+                resolve_printing_global_id(tray_now, Some(0), &[unit]),
+                Some(printing),
+                "{unit}"
+            );
         }
-        assert_eq!(resolve_global_tray_id(32, 9), None);
-        assert_eq!(evaluate_spool_presence("ffffffffff", 32, 9), None);
         // 28 + 8 = bit 36 only.
         assert_eq!(evaluate_spool_presence("1000000000", 32, 8), Some(true));
         // Unit 31/34 are neither rack unit.
         assert_eq!(resolve_global_tray_id(31, 0), None);
         assert_eq!(resolve_global_tray_id(34, 0), None);
-        // No label for it: the legacy formula would mislabel 28-36.
-        assert_eq!(slot_label(32, 0, 2), None);
-        // `snow` carries the raw slot with unit 32; the normalizer leaves it alone.
-        assert_eq!(resolve_printing_global_id(2, Some(0), &[32]), Some(30));
     }
 
     #[test]
-    fn test_ams_3p_global_tray_ids_and_exist_bits() {
-        // BambuStudio `DevAms::GetTrayId` ZMULTI_B: 37 + slot, slots 0..=6.
-        for slot in 0..7u8 {
-            assert_eq!(resolve_global_tray_id(33, slot), Some(37 + slot));
-            let mask = format!("{:x}", 1u64 << (37 + u32::from(slot)));
-            assert_eq!(evaluate_spool_presence(&mask, 33, slot), Some(true));
-            assert_eq!(evaluate_spool_presence("1", 33, slot), Some(false));
-            assert_eq!(slot_label(33, slot, 2), None);
+    fn test_evaluate_spool_presence_standard_units() {
+        for (mask, ams_id, slot, expected) in [
+            // Hex "f" is binary 1111 -> slots 0, 1, 2, 3 all present on AMS 0
+            ("0xf", 0, 0, true),
+            ("f", 0, 3, true),
+            // Hex "2" is binary 0010 -> slot 1 present, slot 0 absent on AMS 0
+            ("0x2", 0, 0, false),
+            ("0x2", 0, 1, true),
+            ("2", 0, 1, true),
+            // Hex "ff10" = binary ...1111_1111_0001_0000
+            // AMS 0 slots: bits 0-3 = 0000 (none present)
+            // AMS 1 slots: bits 4-7 = 0001 (slot 0 present)
+            // AMS 2 slots: bits 8-11 = 1111 (all present)
+            // AMS 3 slots: bits 12-15 = 1111 (all present)
+            ("ff10", 0, 0, false),
+            ("ff10", 1, 0, true),
+            ("ff10", 1, 1, false),
+            ("ff10", 2, 0, true),
+            ("ff10", 2, 3, true),
+        ] {
+            assert_eq!(
+                evaluate_spool_presence(mask, ams_id, slot),
+                Some(expected),
+                "{mask} {ams_id}/{slot}"
+            );
         }
-        assert_eq!(resolve_global_tray_id(33, 7), None);
-        assert_eq!(evaluate_spool_presence("ffffffffffff", 33, 7), None);
-        assert_eq!(resolve_printing_global_id(4, Some(0), &[33]), Some(41));
-    }
-
-    #[test]
-    fn test_evaluate_spool_presence_standard() {
-        // Hex "f" is binary 1111 -> slots 0, 1, 2, 3 all present on AMS 0
-        assert_eq!(evaluate_spool_presence("0xf", 0, 0), Some(true));
-        assert_eq!(evaluate_spool_presence("f", 0, 3), Some(true));
-
-        // Hex "2" is binary 0010 -> slot 1 present, slot 0 absent on AMS 0
-        assert_eq!(evaluate_spool_presence("0x2", 0, 0), Some(false));
-        assert_eq!(evaluate_spool_presence("0x2", 0, 1), Some(true));
+        // A zero mask means every slot is empty, on every unit kind.
+        for ams_id in [0, 1, 3, 6, 32, 33, 128, 135] {
+            let slots = if ams_id == 32 {
+                9
+            } else if ams_id == 33 {
+                7
+            } else if ams_id >= 128 {
+                1
+            } else {
+                4
+            };
+            for slot in 0..slots {
+                assert_eq!(
+                    evaluate_spool_presence("0", ams_id, slot),
+                    Some(false),
+                    "{ams_id}/{slot}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -362,53 +414,211 @@ mod tests {
         assert_eq!(evaluate_spool_presence("20000", 128, 1), None);
     }
 
+    /// A tray that isn't loaded is reset to its id, its state (9 when none was reported) and
+    /// `remain: Some(-1)`; a loaded tray is left as it was.
     #[test]
-    fn test_zero_mask_means_every_slot_empty() {
-        for ams_id in [0, 1, 3, 6, 32, 33, 128, 135] {
-            let slots = if ams_id == 32 {
-                9
-            } else if ams_id == 33 {
-                7
-            } else if ams_id >= 128 {
-                1
-            } else {
-                4
+    fn test_clean_stale_tray_data() {
+        // (label, tray, ams_id, Some(state after the reset) if cleared, None if kept)
+        let rows: [(&str, AmsTray, u8, Option<Option<u32>>); 11] = [
+            (
+                "state 9",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(9),
+                    tray_type: Some("PLA".into()),
+                    tray_color: Some("FFFFFFFF".into()),
+                    tray_info_idx: Some("GFA01".into()),
+                    tag_uid: Some("ABCDEF1234567890".into()),
+                    tray_uuid: Some("UUID_SOME_MOCK_VAL".into()),
+                    remain: Some(85),
+                    tray_temp: Some("50".into()),
+                    tray_time: Some("240".into()),
+                    drying_temp: Some("55".into()),
+                    drying_time: Some("480".into()),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(9)),
+            ),
+            (
+                "state 10, empty tray_type",
+                AmsTray {
+                    id: "1".into(),
+                    state: Some(10),            // Supposedly present but retracted
+                    tray_type: Some("".into()), // Empty type constitutes a clearing signal
+                    tray_color: Some("FFFFFFFF".into()),
+                    remain: Some(100),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(10)),
+            ),
+            // State 10 (spool present but not yet fed to the extruder) with a populated
+            // tray_type used to be treated as "keep" — this locked in the wrong behavior. Verified
+            // against pybambu/Bambuddy's independent reverse-engineering (see
+            // AMS_TRAY_STATE_SPOOL_NOT_FED's doc comment): state 10 is one of the firmware's two
+            // explicit "not loaded" signals (alongside state 9) regardless of what stale metadata
+            // is still attached, so it must clear here too.
+            (
+                "state 10 with type",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(10),
+                    tray_type: Some("PLA".into()),
+                    tray_color: Some("FF0000FF".into()),
+                    tray_info_idx: Some("GFA01".into()),
+                    remain: Some(85),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(10)),
+            ),
+            // State 10 with absent tray_type — H2D incremental case, should clear
+            (
+                "state 10 without type",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(10),
+                    tray_color: Some("FF0000FF".into()),
+                    remain: Some(85),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(10)),
+            ),
+            (
+                "no state, no metadata defaults to 9",
+                AmsTray {
+                    id: "2".into(),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(AMS_TRAY_STATE_EMPTY)),
+            ),
+            // Some firmware sends a complete tray payload with no `state` key at all. An omitted
+            // field is not a report of emptiness — falling back to the filament metadata is what
+            // pybambu's `_has_filament_metadata` does when `state` was never reported.
+            (
+                "absent state with metadata",
+                AmsTray {
+                    id: "1".into(),
+                    tray_type: Some("PLA".into()),
+                    tray_color: Some("09FF00FF".into()),
+                    tray_info_idx: Some("GFA01".into()),
+                    remain: Some(72),
+                    ..Default::default()
+                },
+                0,
+                None,
+            ),
+            // `tray_info_idx` alone is sufficient metadata — pybambu accepts it without a
+            // `tray_type`.
+            (
+                "absent state, tray_info_idx alone",
+                AmsTray {
+                    id: "1".into(),
+                    tray_info_idx: Some("GFA01".into()),
+                    ..Default::default()
+                },
+                0,
+                None,
+            ),
+            // A literal "Empty" tray_type is not filament metadata, so the absent state still
+            // clears — and `is_type_cleared` would fire on it regardless.
+            (
+                "absent state, \"Empty\" tray_type",
+                AmsTray {
+                    id: "1".into(),
+                    tray_type: Some("Empty".into()),
+                    tray_color: Some("FF0000FF".into()),
+                    ..Default::default()
+                },
+                0,
+                Some(Some(AMS_TRAY_STATE_EMPTY)),
+            ),
+            // State 11 (Loaded) with an omitted tray_type (common in incremental
+            // updates) must NOT be treated as a clearing signal — confirmed against
+            // reference/05_materials_ams.md's Bambuddy cross-check (state 11 is
+            // unconditionally "loaded" regardless of tray_type).
+            (
+                "state 11 with absent type",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(11),
+                    tray_color: Some("FF0000FF".into()),
+                    remain: Some(85),
+                    ..Default::default()
+                },
+                0,
+                None,
+            ),
+            // On AMS-HT units (ams_id 128-135), state 9 on a partial power-on frame means
+            // loaded, not empty — the opposite of a standard AMS. Must not wipe live spool data.
+            (
+                "AMS-HT state 9",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(9),
+                    tray_type: Some("PLA".into()),
+                    tray_color: Some("FF0000FF".into()),
+                    remain: Some(85),
+                    ..Default::default()
+                },
+                128,
+                None,
+            ),
+            // State 10 on an AMS-HT (ams_id 128) is a spool-present-but-retracted signal, not a
+            // "not loaded" one — like state 9, an HT tray must not have its live spool data wiped.
+            // Bambuddy skips the state heuristic for HT units entirely (issue #181).
+            (
+                "AMS-HT state 10",
+                AmsTray {
+                    id: "0".into(),
+                    state: Some(10),
+                    tray_type: Some("PLA".into()),
+                    tray_color: Some("FF0000FF".into()),
+                    remain: Some(85),
+                    ..Default::default()
+                },
+                128,
+                None,
+            ),
+        ];
+        for (label, mut tray, ams_id, cleared) in rows {
+            let before = tray.clone();
+            clean_stale_tray_data(&mut tray, ams_id);
+            assert_eq!(tray.id, before.id, "{label}");
+            let fields = |t: &AmsTray| {
+                [
+                    ("tray_type", t.tray_type.clone()),
+                    ("tray_color", t.tray_color.clone()),
+                    ("tray_info_idx", t.tray_info_idx.clone()),
+                    ("tag_uid", t.tag_uid.clone()),
+                    ("tray_uuid", t.tray_uuid.clone()),
+                    ("tray_temp", t.tray_temp.clone()),
+                    ("tray_time", t.tray_time.clone()),
+                    ("drying_temp", t.drying_temp.clone()),
+                    ("drying_time", t.drying_time.clone()),
+                ]
             };
-            for slot in 0..slots {
-                assert_eq!(evaluate_spool_presence("0", ams_id, slot), Some(false));
+            match cleared {
+                Some(state) => {
+                    assert_eq!(tray.state, state, "{label}");
+                    assert_eq!(tray.remain, Some(-1), "{label}");
+                    for (field, value) in fields(&tray) {
+                        assert_eq!(value, None, "{label}: {field}");
+                    }
+                }
+                None => {
+                    assert_eq!(tray.state, before.state, "{label}");
+                    assert_eq!(tray.remain, before.remain, "{label}");
+                    for ((field, after), (_, was)) in fields(&tray).into_iter().zip(fields(&before))
+                    {
+                        assert_eq!(after, was, "{label}: {field}");
+                    }
+                }
             }
         }
-        assert_eq!(evaluate_spool_presence("2", 0, 1), Some(true));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_state_9() {
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(9),
-            tray_type: Some("PLA".into()),
-            tray_color: Some("FFFFFFFF".into()),
-            tray_info_idx: Some("GFA01".into()),
-            tag_uid: Some("ABCDEF1234567890".into()),
-            tray_uuid: Some("UUID_SOME_MOCK_VAL".into()),
-            remain: Some(85),
-            tray_temp: Some("50".into()),
-            tray_time: Some("240".into()),
-            drying_temp: Some("55".into()),
-            drying_time: Some("480".into()),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_type, None);
-        assert_eq!(tray.tray_color, None);
-        assert_eq!(tray.tag_uid, None);
-        assert_eq!(tray.remain, Some(-1));
-        assert_eq!(tray.tray_temp, None);
-        assert_eq!(tray.tray_time, None);
-        assert_eq!(tray.drying_temp, None);
-        assert_eq!(tray.drying_time, None);
     }
 
     #[test]
@@ -436,71 +646,52 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_stale_tray_data_empty_string() {
-        let mut tray = AmsTray {
-            id: "1".into(),
-            state: Some(10),            // Supposedly present but retracted
-            tray_type: Some("".into()), // Empty type constitutes a clearing signal
-            tray_color: Some("FFFFFFFF".into()),
-            remain: Some(100),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_color, None);
-        assert_eq!(tray.remain, Some(-1));
-    }
-
-    #[test]
-    fn test_resolve_global_tray_id_standard() {
-        assert_eq!(resolve_global_tray_id(0, 0), Some(0));
-        assert_eq!(resolve_global_tray_id(0, 3), Some(3));
-        assert_eq!(resolve_global_tray_id(1, 2), Some(6));
-        assert_eq!(resolve_global_tray_id(2, 0), Some(8));
-        assert_eq!(resolve_global_tray_id(3, 3), Some(15));
-    }
-
-    #[test]
-    fn test_resolve_global_tray_id_ams_ht() {
-        assert_eq!(resolve_global_tray_id(128, 0), Some(128));
-        assert_eq!(resolve_global_tray_id(135, 0), Some(135));
-
-        // AMS-HT is single-slot: a non-zero tray_id is rejected, matching
-        // evaluate_spool_presence's own `tray_id != 0` guard on the same id range, so the two
-        // functions cannot disagree about the same (ams_id, tray_id) pair.
-        assert_eq!(resolve_global_tray_id(128, 1), None);
-        assert_eq!(resolve_global_tray_id(135, 3), None);
-        assert_eq!(resolve_global_tray_id(130, 255), None);
+    fn test_resolve_global_tray_id() {
+        for (ams_id, tray_id, expected) in [
+            // Standard units.
+            (0, 0, Some(0)),
+            (0, 3, Some(3)),
+            (1, 2, Some(6)),
+            (2, 0, Some(8)),
+            (3, 3, Some(15)),
+            // AMS-HT.
+            (128, 0, Some(128)),
+            (135, 0, Some(135)),
+            // AMS-HT is single-slot: a non-zero tray_id is rejected, matching
+            // evaluate_spool_presence's own `tray_id != 0` guard on the same id range, so the two
+            // functions cannot disagree about the same (ams_id, tray_id) pair.
+            (128, 1, None),
+            (135, 3, None),
+            (130, 255, None),
+            // IDEX left external spool (ams_id 254, slot 0)
+            (254, 0, Some(254)),
+            // IDEX right / single-nozzle external spool (ams_id 255, slot 0)
+            (255, 0, Some(255)),
+            // Single-nozzle telemetry reports tray_now=254
+            (254, 254, Some(254)),
+            // ams_id outside valid ranges
+            (8, 0, None),
+            (64, 0, None),
+            (127, 0, None),
+            (136, 0, None),
+            // tray_id out of range on standard path
+            (0, 4, None),
+            (3, 255, None),
+            // An A2L-attached AMS Lite is addressed by its *normalized* id 6; the raw physical 16 must
+            // still be rejected, so a caller that skipped normalization fails loudly.
+            (AMS_LITE_ON_A2L_PHYSICAL_ID, 0, None),
+        ] {
+            assert_eq!(
+                resolve_global_tray_id(ams_id, tray_id),
+                expected,
+                "({ams_id}, {tray_id})"
+            );
+        }
+        // The AMS-HT single-slot guard, on the evaluate_spool_presence side.
         assert_eq!(evaluate_spool_presence("0xffffffff", 128, 1), None);
-    }
-
-    #[test]
-    fn test_resolve_global_tray_id_external_spool() {
-        // IDEX left external spool (ams_id 254, slot 0)
-        assert_eq!(resolve_global_tray_id(254, 0), Some(254));
-        // IDEX right / single-nozzle external spool (ams_id 255, slot 0)
-        assert_eq!(resolve_global_tray_id(255, 0), Some(255));
-        // Single-nozzle telemetry reports tray_now=254
-        assert_eq!(resolve_global_tray_id(254, 254), Some(254));
         // External spools have no tray_exist_bits bit: presence is unknown, not a bad shift.
         assert_eq!(evaluate_spool_presence("f", 254, 0), None);
         assert_eq!(evaluate_spool_presence("f", 255, 0), None);
-    }
-
-    #[test]
-    fn test_resolve_global_tray_id_invalid() {
-        // ams_id outside valid ranges
-        assert_eq!(resolve_global_tray_id(8, 0), None);
-        assert_eq!(resolve_global_tray_id(64, 0), None);
-        assert_eq!(resolve_global_tray_id(127, 0), None);
-        assert_eq!(resolve_global_tray_id(136, 0), None);
-        // tray_id out of range on standard path
-        assert_eq!(resolve_global_tray_id(0, 4), None);
-        assert_eq!(resolve_global_tray_id(3, 255), None);
-        // An A2L-attached AMS Lite is addressed by its *normalized* id 6; the raw physical 16 must
-        // still be rejected, so a caller that skipped normalization fails loudly.
-        assert_eq!(resolve_global_tray_id(AMS_LITE_ON_A2L_PHYSICAL_ID, 0), None);
     }
 
     #[test]
@@ -598,227 +789,24 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_printing_global_id_idex_standard_ams() {
-        let ams_extruder_map = [0u8, 1u8];
-        assert_eq!(
-            resolve_printing_global_id(2, Some(1), &ams_extruder_map),
-            Some(6)
-        );
-        assert_eq!(
-            resolve_printing_global_id(0, Some(0), &ams_extruder_map),
-            Some(0)
-        );
-    }
-
-    #[test]
-    fn test_resolve_printing_global_id_idex_external_spool() {
-        // Extruder 0 → AMS 0 (standard), Extruder 1 → external spool right (255)
-        let ams_extruder_map = [0u8, 255u8];
-        assert_eq!(
-            resolve_printing_global_id(0, Some(1), &ams_extruder_map),
-            Some(255)
-        );
-    }
-
-    #[test]
-    fn test_resolve_printing_global_id_no_extruder() {
-        let ams_extruder_map = [0u8, 1u8];
-        assert_eq!(resolve_printing_global_id(0, None, &ams_extruder_map), None);
-    }
-
-    #[test]
-    fn test_resolve_printing_global_id_out_of_bounds() {
-        let ams_extruder_map = [0u8];
-        assert_eq!(
-            resolve_printing_global_id(0, Some(5), &ams_extruder_map),
-            None
-        );
-    }
-
-    #[test]
-    fn test_evaluate_spool_presence_multi_ams() {
-        // Hex "ff10" = binary ...1111_1111_0001_0000
-        // AMS 0 slots: bits 0-3 = 0000 (none present)
-        // AMS 1 slots: bits 4-7 = 0001 (slot 0 present)
-        // AMS 2 slots: bits 8-11 = 1111 (all present)
-        // AMS 3 slots: bits 12-15 = 1111 (all present)
-        assert_eq!(evaluate_spool_presence("ff10", 0, 0), Some(false));
-        assert_eq!(evaluate_spool_presence("ff10", 1, 0), Some(true));
-        assert_eq!(evaluate_spool_presence("ff10", 1, 1), Some(false));
-        assert_eq!(evaluate_spool_presence("ff10", 2, 0), Some(true));
-        assert_eq!(evaluate_spool_presence("ff10", 2, 3), Some(true));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_state_10_with_type_clears() {
-        // State 10 (spool present but not yet fed to the extruder) with a populated
-        // tray_type used to be treated as "keep" — this locked in the wrong behavior. Verified
-        // against pybambu/Bambuddy's independent reverse-engineering (see
-        // AMS_TRAY_STATE_SPOOL_NOT_FED's doc comment): state 10 is one of the firmware's two
-        // explicit "not loaded" signals (alongside state 9) regardless of what stale metadata
-        // is still attached, so it must clear here too.
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(10),
-            tray_type: Some("PLA".into()),
-            tray_color: Some("FF0000FF".into()),
-            tray_info_idx: Some("GFA01".into()),
-            remain: Some(85),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_type, None);
-        assert_eq!(tray.tray_color, None);
-        assert_eq!(tray.remain, Some(-1));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_state_10_without_type() {
-        // State 10 with absent tray_type — H2D incremental case, should clear
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(10),
-            tray_color: Some("FF0000FF".into()),
-            remain: Some(85),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_color, None);
-        assert_eq!(tray.remain, Some(-1));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_none_state_defaults_to_9() {
-        let mut tray = AmsTray {
-            id: "2".into(),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.state, Some(AMS_TRAY_STATE_EMPTY));
-        assert_eq!(tray.remain, Some(-1));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_absent_state_with_metadata_not_cleared() {
-        // Some firmware sends a complete tray payload with no `state` key at all. An omitted
-        // field is not a report of emptiness — falling back to the filament metadata is what
-        // pybambu's `_has_filament_metadata` does when `state` was never reported.
-        let mut tray = AmsTray {
-            id: "1".into(),
-            tray_type: Some("PLA".into()),
-            tray_color: Some("09FF00FF".into()),
-            tray_info_idx: Some("GFA01".into()),
-            remain: Some(72),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.state, None);
-        assert_eq!(tray.tray_type, Some("PLA".into()));
-        assert_eq!(tray.tray_color, Some("09FF00FF".into()));
-        assert_eq!(tray.tray_info_idx, Some("GFA01".into()));
-        assert_eq!(tray.remain, Some(72));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_absent_state_idx_alone_not_cleared() {
-        // `tray_info_idx` alone is sufficient metadata — pybambu accepts it without a
-        // `tray_type`.
-        let mut tray = AmsTray {
-            id: "1".into(),
-            tray_info_idx: Some("GFA01".into()),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_info_idx, Some("GFA01".into()));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_absent_state_empty_type_cleared() {
-        // A literal "Empty" tray_type is not filament metadata, so the absent state still
-        // clears — and `is_type_cleared` would fire on it regardless.
-        let mut tray = AmsTray {
-            id: "1".into(),
-            tray_type: Some("Empty".into()),
-            tray_color: Some("FF0000FF".into()),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.state, Some(AMS_TRAY_STATE_EMPTY));
-        assert_eq!(tray.tray_color, None);
-        assert_eq!(tray.remain, Some(-1));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_state_11_loaded_with_absent_type_not_cleared() {
-        // State 11 (Loaded) with an omitted tray_type (common in incremental
-        // updates) must NOT be treated as a clearing signal — confirmed against
-        // reference/05_materials_ams.md's Bambuddy cross-check (state 11 is
-        // unconditionally "loaded" regardless of tray_type).
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(11),
-            tray_color: Some("FF0000FF".into()),
-            remain: Some(85),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_color, Some("FF0000FF".into()));
-        assert_eq!(tray.remain, Some(85));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_ams_ht_state_9_not_cleared() {
-        // On AMS-HT units (ams_id 128-135), state 9 on a partial power-on frame means
-        // loaded, not empty — the opposite of a standard AMS. Must not wipe live spool data.
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(9),
-            tray_type: Some("PLA".into()),
-            tray_color: Some("FF0000FF".into()),
-            remain: Some(85),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 128);
-
-        assert_eq!(tray.tray_type, Some("PLA".into()));
-        assert_eq!(tray.tray_color, Some("FF0000FF".into()));
-        assert_eq!(tray.remain, Some(85));
-    }
-
-    #[test]
-    fn test_clean_stale_tray_data_ams_ht_state_10_not_cleared() {
-        // State 10 on an AMS-HT (ams_id 128) is a spool-present-but-retracted signal, not a
-        // "not loaded" one — like state 9, an HT tray must not have its live spool data wiped.
-        // Bambuddy skips the state heuristic for HT units entirely (issue #181).
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(10),
-            tray_type: Some("PLA".into()),
-            tray_color: Some("FF0000FF".into()),
-            remain: Some(85),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 128);
-
-        assert_eq!(tray.tray_type, Some("PLA".into()));
-        assert_eq!(tray.tray_color, Some("FF0000FF".into()));
-        assert_eq!(tray.remain, Some(85));
+    fn test_resolve_printing_global_id() {
+        for (tray_now, extruder, ams_extruder_map, expected) in [
+            // IDEX, standard AMS on both extruders.
+            (2, Some(1), &[0u8, 1u8][..], Some(6)),
+            (0, Some(0), &[0, 1][..], Some(0)),
+            // Extruder 0 → AMS 0 (standard), Extruder 1 → external spool right (255)
+            (0, Some(1), &[0, 255][..], Some(255)),
+            // No active extruder.
+            (0, None, &[0, 1][..], None),
+            // Active extruder past the end of the map.
+            (0, Some(5), &[0][..], None),
+        ] {
+            assert_eq!(
+                resolve_printing_global_id(tray_now, extruder, ams_extruder_map),
+                expected,
+                "{tray_now} {extruder:?} {ams_extruder_map:?}"
+            );
+        }
     }
 
     #[test]

@@ -1562,33 +1562,39 @@ mod map_tests {
     }
 
     #[tokio::test]
-    async fn test_file_source_reads_at_offsets_with_a_short_final_read() {
-        let path = temp_file("offsets", b"0123456789");
-        let mut source = FileSource::open(&path).unwrap();
-        assert_eq!(UploadSource::len(&source), 10);
-
-        let mut buf = [0u8; 4];
-        assert_eq!(source.read_at(0, &mut buf).await.unwrap(), 4);
-        assert_eq!(&buf, b"0123");
-        assert_eq!(source.read_at(3, &mut buf).await.unwrap(), 4);
-        assert_eq!(&buf, b"3456");
-
-        // Only two bytes remain: a short final read, then nothing.
-        assert_eq!(source.read_at(8, &mut buf).await.unwrap(), 2);
-        assert_eq!(&buf[..2], b"89");
-        assert_eq!(source.read_at(10, &mut buf).await.unwrap(), 0);
-        assert_eq!(source.read_at(500, &mut buf).await.unwrap(), 0);
-        let _ = fs::remove_file(path);
-    }
-
-    #[tokio::test]
-    async fn test_file_source_of_an_empty_file_is_empty() {
-        let path = temp_file("empty", b"");
-        let mut source = FileSource::open(&path).unwrap();
-        assert!(UploadSource::is_empty(&source));
-        let mut buf = [0u8; 4];
-        assert_eq!(source.read_at(0, &mut buf).await.unwrap(), 0);
-        let _ = fs::remove_file(path);
+    async fn test_file_source_reads_at_offsets() {
+        // (tag, contents, len, is_empty, reads as (offset, bytes read))
+        type Row<'a> = (&'a str, &'a [u8], u64, bool, &'a [(u64, &'a [u8])]);
+        let rows: [Row; 2] = [
+            (
+                "offsets",
+                b"0123456789",
+                10,
+                false,
+                &[
+                    (0, b"0123"),
+                    (3, b"3456"),
+                    // Only two bytes remain: a short final read, then nothing.
+                    (8, b"89"),
+                    (10, b""),
+                    (500, b""),
+                ],
+            ),
+            ("empty", b"", 0, true, &[(0, b"")]),
+        ];
+        for (tag, contents, len, is_empty, reads) in rows {
+            let path = temp_file(tag, contents);
+            let mut source = FileSource::open(&path).unwrap();
+            assert_eq!(UploadSource::len(&source), len, "{tag}");
+            assert_eq!(UploadSource::is_empty(&source), is_empty, "{tag}");
+            let mut buf = [0u8; 4];
+            for &(offset, expected) in reads {
+                let n = source.read_at(offset, &mut buf).await.unwrap();
+                assert_eq!(n, expected.len(), "{tag} at {offset}");
+                assert_eq!(&buf[..n], expected, "{tag} at {offset}");
+            }
+            let _ = fs::remove_file(path);
+        }
     }
 
     #[test]
