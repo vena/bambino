@@ -4,29 +4,6 @@ use crate::client::transfer_keepalive::NoHook;
 use crate::test_support::MockIo;
 
 #[tokio::test]
-async fn test_read_line_raw_carries_leftover_bytes_across_calls() {
-    // Regression test: a single socket read delivering two full
-    // FTP response lines back-to-back must not lose the second line. The first call to
-    // `read_line_raw` must return only the first line; the second call must return the
-    // second line using the bytes already buffered from the first read, without issuing
-    // any further socket read (the mock's queue only has one chunk).
-    let mut stream =
-        MockIo::with_chunks(&[b"150 Opening data connection\r\n226 Transfer complete\r\n"]);
-    let mut line_buf = Vec::new();
-    let mut fill_buf = Vec::new();
-
-    read_line_raw(&mut stream, &mut line_buf, &mut fill_buf, &DummyTimer, None)
-        .await
-        .expect("first line");
-    assert_eq!(line_buf, b"150 Opening data connection\r\n");
-
-    read_line_raw(&mut stream, &mut line_buf, &mut fill_buf, &DummyTimer, None)
-        .await
-        .expect("second line");
-    assert_eq!(line_buf, b"226 Transfer complete\r\n");
-}
-
-#[tokio::test]
 async fn test_read_line_raw_assembles_line_split_across_reads() {
     // A line with no '\n' in the first socket read (partial line) must still be assembled
     // correctly once the rest arrives in a second read.

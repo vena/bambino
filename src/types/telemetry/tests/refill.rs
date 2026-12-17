@@ -1,7 +1,7 @@
 //! `print.RefillInfo`, parsed the way BambuStudio's `DevFilaAutoRefillMgr::ParseRefillInfo` does.
 //!
 //! **The only capture is an empty `"RefillInfo": []`** (ha-bambulab's `MOCK-H3C.json` and
-//! `MOCK-P3C.json`; see `test_refill_info_parses_the_captured_empty_array`). The populated
+//! `MOCK-P3C.json`; see `test_refill_info_non_array_is_present_and_empty`). The populated
 //! fixtures are built from the parser's shape and from the example tag in
 //! `DevFilaAutoRefillMgr.h` (`GFA00_2_1_C12E1FFF_H_0.4`), so they prove the decode, not the
 //! printer's behaviour.
@@ -75,13 +75,6 @@ fn test_refill_info_parses_groups_and_slots() {
     assert_eq!(external.head(), Some(RefillSlot::new(255, 0)));
     assert!(external.color.is_none() && external.nozzle.is_none());
     assert_eq!(external.spool[0].origin(), None);
-}
-
-/// The shape ha-bambulab's H3C and P3C mocks carry: an empty array beside `fun2` `19F833B7F`.
-#[test]
-fn test_refill_info_parses_the_captured_empty_array() {
-    let print = parse_print(r#"{"print":{"RefillInfo":[],"fun2":"19F833B7F"}}"#);
-    assert!(print.refill_info.expect("present").groups.is_empty());
 }
 
 #[test]

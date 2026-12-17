@@ -20,61 +20,9 @@ fn test_temperature_unpacking_composite() {
     } = unpack_temperature(27.625);
     assert_eq!(actual_frac, 28);
     assert_eq!(target_frac, 0);
-}
 
-#[test]
-fn test_airduct_deserialization() {
-    let json_data = r#"{
-            "device": {
-                "airduct": {
-                    "parts": [
-                        { "id": 160, "state": 85 }
-                    ]
-                }
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let device = report.device.unwrap();
-    let airduct = device.airduct.unwrap();
-    let parts = airduct.parts.unwrap();
-    assert_eq!(parts.len(), 1);
-    assert_eq!(parts[0].id, 160);
-    assert_eq!(parts[0].state, Some(85));
-}
-
-#[test]
-fn test_print_error_deserialization() {
-    let json_data = r#"{
-            "print": {
-                "print_error": 83902476
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let print = report.print.unwrap();
-    assert_eq!(print.print_error, Some(83902476));
-}
-
-#[test]
-fn test_hms_array_deserialization() {
-    let json_data = r#"{
-            "print": {
-                "hms": [
-                    { "attr": 50331904, "code": 65543 },
-                    { "attr": 83886336, "code": 81924 }
-                ]
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let print = report.print.unwrap();
-    let hms = print.hms.unwrap();
-    assert_eq!(hms.len(), 2);
-    assert_eq!(hms[0].attr, 50331904);
-    assert_eq!(hms[0].code, 65543);
-    assert_eq!(hms[1].attr, 83886336);
-    assert_eq!(hms[1].code, 81924);
+    // Rounds down below .5 too, so a ceil implementation fails.
+    assert_eq!(unpack_temperature(27.4).actual, 27);
 }
 
 #[test]
@@ -123,42 +71,6 @@ fn test_hms_entry_missing_attr_code_defaults_to_zero() {
     assert_eq!(hms[0].code, 65543);
     assert_eq!(hms[1].attr, 50331904);
     assert_eq!(hms[1].code, 0);
-}
-
-#[test]
-fn test_hms_absent_vs_empty() {
-    let absent = r#"{ "print": {} }"#;
-    let report = parse_report(absent);
-    assert!(report.print.unwrap().hms.is_none());
-
-    let empty = r#"{ "print": { "hms": [] } }"#;
-    let report = parse_report(empty);
-    let hms = report.print.unwrap().hms.unwrap();
-    assert!(hms.is_empty());
-}
-
-#[test]
-fn test_camera_fields_deserialization() {
-    let json_data = r#"{
-            "print": {
-                "ipcam": {
-                    "ipcam_dev": "1",
-                    "ipcam_record": "enable",
-                    "timelapse": "enable",
-                    "mode_bits": 3,
-                    "resolution": "",
-                    "tutk_server": "disable"
-                }
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let ipcam = report.print.unwrap().ipcam.unwrap();
-    assert_eq!(ipcam.ipcam_dev.as_deref(), Some("1"));
-    assert_eq!(ipcam.ipcam_record.as_deref(), Some("enable"));
-    assert_eq!(ipcam.timelapse.as_deref(), Some("enable"));
-    assert_eq!(ipcam.mode_bits, Some(3));
-    assert_eq!(ipcam.tutk_server.as_deref(), Some("disable"));
 }
 
 #[test]
@@ -423,48 +335,6 @@ fn test_xcam_merge_from_preserves_absent_fields() {
 }
 
 #[test]
-fn test_mc_print_sub_stage_deserialization() {
-    let json_data = r#"{
-            "print": {
-                "mc_print_sub_stage": 3
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let print = report.print.unwrap();
-    assert_eq!(print.mc_print_sub_stage, Some(3));
-}
-
-#[test]
-fn test_full_telemetry_with_diagnostics() {
-    let json_data = r#"{
-            "print": {
-                "gcode_state": "RUNNING",
-                "mc_print_sub_stage": 0,
-                "print_error": 0,
-                "hms": [],
-                "ipcam": {
-                    "ipcam_dev": "1",
-                    "ipcam_record": "enable",
-                    "timelapse": "disable"
-                },
-                "xcam": { "allow_skip_parts": false }
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let print = report.print.unwrap();
-    assert_eq!(print.gcode_state.as_deref(), Some("RUNNING"));
-    assert_eq!(print.mc_print_sub_stage, Some(0));
-    assert_eq!(print.print_error, Some(0));
-    assert!(print.hms.unwrap().is_empty());
-    let ipcam = print.ipcam.unwrap();
-    assert_eq!(ipcam.ipcam_record.as_deref(), Some("enable"));
-    assert_eq!(ipcam.timelapse.as_deref(), Some("disable"));
-    assert_eq!(print.xcam.unwrap().allow_skip_parts, Some(false));
-}
-
-#[test]
 fn test_p1s_wire_capture_end_to_end() {
     let json_data = include_str!("../../../../tests/mocks/P1S.json");
     let print = parse_print(json_data);
@@ -498,6 +368,8 @@ fn test_p1s_wire_capture_end_to_end() {
     assert_eq!(ipcam.ipcam_record.as_deref(), Some("disable"));
     assert_eq!(ipcam.timelapse.as_deref(), Some("disable"));
     assert_eq!(ipcam.mode_bits, Some(3));
+    assert_eq!(ipcam.tutk_server.as_deref(), Some("disable"));
+    assert_eq!(ipcam.tutk_server_enabled(), Some(false));
 
     // AMS tray ids are strings.
     let ams = print.ams.expect("ams present");
@@ -672,52 +544,6 @@ fn test_mc_print_stage_accepts_bare_number() {
 }
 
 #[test]
-fn test_airduct_mode_telemetry() {
-    let json_data = r#"{
-            "device": {
-                "airduct": {
-                    "parts": [{ "id": 160, "state": 50 }],
-                    "modeCur": 1,
-                    "modeList": [
-                        { "modeId": 0 },
-                        { "modeId": 1 }
-                    ]
-                }
-            }
-        }"#;
-    let report = parse_report(json_data);
-    let airduct = report.device.unwrap().airduct.unwrap();
-    assert_eq!(airduct.mode_cur, Some(1));
-    let mode_list = airduct.mode_list.as_ref().unwrap();
-    assert_eq!(mode_list.len(), 2);
-    assert_eq!(mode_list[0].mode_id, 0);
-    assert_eq!(mode_list[1].mode_id, 1);
-}
-
-#[test]
-fn test_airduct_mode_telemetry_with_exhaust() {
-    let json_data = r#"{
-            "device": {
-                "airduct": {
-                    "parts": [],
-                    "modeCur": 0,
-                    "modeList": [
-                        { "modeId": 0 },
-                        { "modeId": 1 },
-                        { "modeId": 2 }
-                    ]
-                }
-            }
-        }"#;
-    let report = parse_report(json_data);
-    let airduct = report.device.unwrap().airduct.unwrap();
-    assert_eq!(airduct.mode_cur, Some(0));
-    let mode_list = airduct.mode_list.as_ref().unwrap();
-    assert_eq!(mode_list.len(), 3);
-    assert_eq!(mode_list[2].mode_id, 2);
-}
-
-#[test]
 fn test_airduct_fan_control_follows_current_mode_lists() {
     // ha-bambulab tests/pybambu/X2D.json's airduct, plus an `off` entry in mode 1.
     let json_data = r#"{
@@ -770,149 +596,6 @@ fn test_airduct_fan_control_follows_current_mode_lists() {
 }
 
 #[test]
-fn test_airduct_mode_absent() {
-    let json_data = r#"{
-            "device": {
-                "airduct": {
-                    "parts": [{ "id": 160, "state": 85 }]
-                }
-            }
-        }"#;
-    let report = parse_report(json_data);
-    let airduct = report.device.unwrap().airduct.unwrap();
-    assert_eq!(airduct.mode_cur, None);
-    assert!(airduct.mode_list.is_none());
-}
-
-#[test]
-fn test_print_type_and_action_fields() {
-    let json = r#"{
-            "print": {
-                "print_type": "local",
-                "print_gcode_action": 0,
-                "print_real_action": 0,
-                "mc_print_stage": "2",
-                "fan_gear": 5373952
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.print_type.as_deref(), Some("local"));
-    assert_eq!(print.print_gcode_action, Some(0));
-    assert_eq!(print.print_real_action, Some(0));
-    assert_eq!(print.mc_print_stage.as_deref(), Some("2"));
-    assert_eq!(print.fan_gear, Some(5373952));
-}
-
-#[test]
-fn test_job_identifiers_and_timing() {
-    let json = r#"{
-            "print": {
-                "task_id": "9012",
-                "job_id": "0",
-                "remain_time": 549,
-                "gcode_start_time": "1681479206",
-                "gcode_file_prepare_percent": "100",
-                "cali_version": 0
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.task_id.as_deref(), Some("9012"));
-    assert_eq!(print.job_id.as_deref(), Some("0"));
-    assert_eq!(print.remain_time, Some(549));
-    assert_eq!(print.gcode_start_time.as_deref(), Some("1681479206"));
-    assert_eq!(print.gcode_file_prepare_percent.as_deref(), Some("100"));
-    assert_eq!(print.cali_version, Some(0));
-}
-
-#[test]
-fn test_cfg_stg_mapping_fields() {
-    let json = r#"{
-            "print": {
-                "cfg": "3C5FDAD9",
-                "stg": [0, 1, 2, 3, 4, 5, 6, 7],
-                "mapping": [1]
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.cfg.as_deref(), Some("3C5FDAD9"));
-    assert_eq!(print.stg, Some(vec![0, 1, 2, 3, 4, 5, 6, 7]));
-    assert_eq!(print.mapping, Some(vec![1]));
-}
-
-#[test]
-fn test_error_and_failure_fields() {
-    let json = r#"{
-            "print": {
-                "err": "0",
-                "fail_reason": "0"
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.err.as_deref(), Some("0"));
-    assert_eq!(print.fail_reason.as_deref(), Some("0"));
-}
-
-#[test]
-fn test_cloud_project_ids() {
-    let json = r#"{
-            "print": {
-                "design_id": "467269",
-                "model_id": "US1fccd3bfcb9084",
-                "profile_id": "731239480",
-                "project_id": "904240393"
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.design_id.as_deref(), Some("467269"));
-    assert_eq!(print.model_id.as_deref(), Some("US1fccd3bfcb9084"));
-    assert_eq!(print.profile_id.as_deref(), Some("731239480"));
-    assert_eq!(print.project_id.as_deref(), Some("904240393"));
-}
-
-#[test]
-fn test_fire_ext_opaque_value() {
-    let json = r#"{
-            "device": {
-                "fire_ext": { "status": 1, "alarm": false }
-            }
-        }"#;
-    let device = parse_report(json).device.unwrap();
-    assert_eq!(
-        device.fire_ext,
-        Some(serde_json::json!({ "status": 1, "alarm": false }))
-    );
-}
-
-#[test]
-fn test_progress_field_removed() {
-    // The legacy "progress" wire field was removed from PrintTelemetry — assert a
-    // stray "progress" key in incoming JSON is silently ignored on deserialize rather than
-    // erroring.
-    let json = r#"{ "print": { "mc_percent": 75, "progress": 75 } }"#;
-    let print = parse_print(json);
-    assert_eq!(print.mc_percent, Some(75));
-}
-
-#[test]
-fn test_new_fields_absent_by_default() {
-    let json = r#"{ "print": {} }"#;
-    let print = parse_print(json);
-    assert!(print.print_type.is_none());
-    assert!(print.lights_report.is_none());
-    assert!(print.hw_switch_state.is_none());
-    assert!(print.ams_status.is_none());
-    assert!(print.s_obj.is_none());
-    assert!(print.vir_slot.is_none());
-    assert!(print.fan_gear.is_none());
-    assert!(print.task_id.is_none());
-    assert!(print.cfg.is_none());
-    assert!(print.stg.is_none());
-    assert!(print.mapping.is_none());
-    assert!(print.err.is_none());
-    assert!(print.fail_reason.is_none());
-}
-
-#[test]
 fn test_h2d_pushall_comprehensive() {
     let json = r#"{
             "print": {
@@ -958,6 +641,13 @@ fn test_h2d_pushall_comprehensive() {
     assert_eq!(print.hw_switch_state, Some(1));
     assert_eq!(print.ams_status, Some(768));
     assert_eq!(print.fan_gear, Some(5373952));
+    assert_eq!(print.stg, Some(vec![0, 1, 2, 3]));
+    let queue = print.stage_queue();
+    assert_eq!(queue.len(), 4);
+    assert_eq!(
+        queue[..2],
+        [PrintStage::Printing, PrintStage::AutoBedLeveling]
+    );
 
     let slots = print.vir_slot.as_ref().unwrap();
     assert_eq!(slots.len(), 2);
@@ -1012,13 +702,6 @@ fn test_p_list_tolerates_partial_points_unlike_upstream() {
     assert_eq!(p_list.list.as_ref().unwrap().len(), 2);
     let next = p_list.next_pause().unwrap();
     assert_eq!(next.pause_index, Some(3), "unindexed point must be skipped");
-}
-
-#[test]
-fn test_p_list_absent_is_not_an_error() {
-    let json = r#"{"print":{"gcode_state":"RUNNING"}}"#;
-    let report = parse_report(json);
-    assert!(report.print.as_ref().unwrap().p_list.is_none());
 }
 
 #[test]

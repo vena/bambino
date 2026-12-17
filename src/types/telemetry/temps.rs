@@ -176,25 +176,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_unpack_rounds_instead_of_truncating() {
-        assert_eq!(unpack_temperature(27.625).actual, 28);
-        assert_eq!(unpack_temperature(27.4).actual, 27);
-    }
-
-    #[test]
-    fn test_unpack_composite() {
-        // 45 << 16 | 38
-        let temps = unpack_temperature(f64::from((45u32 << 16) | 38));
-        assert_eq!(
-            temps,
-            HeaterTemps {
-                actual: 38,
-                target: 45
-            }
-        );
-    }
-
-    #[test]
     fn test_bed_none_when_nothing_reported() {
         assert_eq!(decode_bed_temperatures(None, None, None), None);
         assert!(decode_nozzle_temperatures(None, None, None).is_empty());

@@ -921,19 +921,6 @@ mod tests {
     }
 
     #[test]
-    fn test_ftp_timestamp_converts_to_reference_clock_dropping_seconds() {
-        let t = parse_mdtm_timestamp("20260202085730").expect("valid MDTM body");
-        let now: CurrentDateTime = t.into();
-        assert_eq!(now.year, 2026);
-        assert_eq!(now.month, 2);
-        assert_eq!(now.day, 2);
-        assert_eq!(now.hour, 8);
-        assert_eq!(now.minute, 57);
-        // A LIST line has no seconds column, so the rollover comparison never sees one.
-        assert_eq!(t.second, 30);
-    }
-
-    #[test]
     fn test_parse_mdtm_timestamp_accepts_leap_day_and_leap_second() {
         // 2024 is a leap year, so Feb 29 is real; second 60 is representable in UTC.
         assert!(parse_mdtm_timestamp("20240229120000").is_some());

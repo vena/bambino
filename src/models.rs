@@ -578,11 +578,4 @@ mod tests {
         }
         assert_eq!(format!("{}", PrinterModel::Unknown), "Unknown");
     }
-
-    #[test]
-    fn test_unknown_has_no_serial_prefix() {
-        assert_eq!(PrinterModel::Unknown.serial_prefix(), None);
-        assert_eq!(PrinterModel::H2C.serial_prefix(), Some("31B"));
-        assert!(!supported_models().any(|m| m == PrinterModel::Unknown));
-    }
 }

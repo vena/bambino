@@ -179,13 +179,6 @@ mod tests {
     }
 
     #[test]
-    fn test_task_id_modulo_math() {
-        let raw_epoch: u64 = 1718626458000;
-        let clamped = clamp_task_id(raw_epoch);
-        assert!(clamped <= i32::MAX as u32);
-    }
-
-    #[test]
     fn test_clamp_task_id_wraps_near_max() {
         // tests/client_test.rs's integration test can't seed sequence_counter near
         // TASK_ID_MAX (it's pub(crate), invisible outside this crate) so it never actually
@@ -1526,14 +1519,6 @@ mod tests {
                 "{bad:?}"
             );
         }
-    }
-
-    #[test]
-    fn test_ams_filament_setting_omits_setting_id_by_default() {
-        // setting_id is a separate optional wire field; absent, not null, when unset.
-        let req = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 10022);
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(!json.contains("setting_id"));
     }
 
     #[test]

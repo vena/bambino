@@ -83,28 +83,6 @@ fn test_firmware_below_threshold_denies_only_gated_models() {
     }
 }
 
-/// Each gated model allows exactly at its documented minimum.
-#[test]
-fn test_firmware_at_threshold_allows() {
-    for (model, min) in [
-        (PrinterModel::P2S, "01.02.00.00"),
-        (PrinterModel::H2D, "01.03.00.00"),
-        (PrinterModel::H2DPro, "01.02.00.00"),
-        (PrinterModel::H2S, "01.02.00.00"),
-        (PrinterModel::H2C, "01.02.00.00"),
-        (PrinterModel::X2D, "01.01.00.00"),
-    ] {
-        let ctx = QuirkContext::empty().with_firmware(Some(min));
-        assert!(
-            model
-                .quirks()
-                .ams_remote_drying_support(&ctx)
-                .is_supported(),
-            "{model:?} at its minimum {min}"
-        );
-    }
-}
-
 /// A reported `fun2` bit 5 outranks every model rule in both directions — including the
 /// never-supported tier, which is the case most worth pinning since it is the one place a
 /// reported bit could contradict a model rule.

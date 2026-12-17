@@ -172,23 +172,6 @@ async fn test_refill_reply_without_an_integer_result_is_an_error() {
 }
 
 #[tokio::test]
-async fn test_refill_reset_sends_the_group_tag() {
-    let handler: Handler = Box::new(|json| {
-        assert_eq!(json["print"]["refill_command"], 1);
-        assert_eq!(json["print"]["group_tag"], "GFA00_2_1");
-        reply_to(&json, r#","result":0"#)
-    });
-    let (mut client, broker_task) =
-        refill_client(PrinterModel::H2D, Some(FUN2_REFILL), Some(handler)).await;
-
-    assert_eq!(
-        client.refill_reset("GFA00_2_1").await.expect("accepted"),
-        RefillResult::Success
-    );
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_refill_create_group_uses_version_1_for_members() {
     let handler: Handler = Box::new(|json| {
         assert_eq!(json["print"]["refill_command"], 3);

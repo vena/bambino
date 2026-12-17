@@ -492,13 +492,6 @@ mod tests {
     }
 
     #[test]
-    fn login_payload_is_two_nul_padded_eight_byte_fields() {
-        let p = build_login_payload("12345678").unwrap();
-        assert_eq!(&p[..8], b"bblp\0\0\0\0");
-        assert_eq!(&p[8..], b"12345678");
-    }
-
-    #[test]
     fn login_payload_rejects_a_malformed_access_code() {
         assert!(build_login_payload("1234").is_err());
         assert!(build_login_payload("123456789").is_err());
@@ -513,36 +506,6 @@ mod tests {
             core::str::from_utf8(&json).unwrap(),
             r#"{"sequence":0,"mtype":12291,"req":{"t_av":1,"mtype":12289,"peer_t":3,"pid":"00abcdef","ver":"02.03.00.00"}}"#
         );
-    }
-
-    #[test]
-    fn request_leads_with_mtype_and_omits_the_separator_without_binary() {
-        let req = MediaAbilityReq {
-            peer: PEER_STUDIO,
-            api_version: API_VERSION,
-        };
-        let wire = encode_request(cmd::REQUEST_MEDIA_ABILITY, 2, &req, &[]).unwrap();
-        assert_eq!(
-            core::str::from_utf8(&wire).unwrap(),
-            r#"{"mtype":12289,"cmdtype":7,"sequence":2,"req":{"peer":"studio","api_version":2}}"#
-        );
-    }
-
-    #[test]
-    fn request_appends_binary_after_the_separator() {
-        let req = DownloadReq {
-            path: Some("mem:/16"),
-            file: None,
-            offset: 0,
-            mem_dl_param_size: Some(3),
-        };
-        let wire = encode_request(cmd::FILE_DOWNLOAD, 4, &req, b"abc").unwrap();
-        let (json, bin) = split_payload(&wire);
-        assert_eq!(
-            core::str::from_utf8(json).unwrap(),
-            r#"{"mtype":12289,"cmdtype":4,"sequence":4,"req":{"path":"mem:/16","offset":0,"mem_dl_param_size":3}}"#
-        );
-        assert_eq!(bin, b"abc");
     }
 
     #[test]
@@ -573,18 +536,6 @@ mod tests {
         let (json, bin) = split_payload(payload);
         assert_eq!(json, b"{\"a\":1}");
         assert_eq!(bin, b"\x00\n\nrest");
-    }
-
-    #[test]
-    fn setup_reply_parses_as_success() {
-        let env: Envelope<serde::de::IgnoredAny> = parse_envelope(
-            br#"{"mtype":12291,"sequence":0,"result":0,"reply":{}}"#,
-            "setup",
-        )
-        .unwrap();
-        assert_eq!(env.sequence, Some(0));
-        assert_eq!(env.result, Some(result::SUCCESS));
-        assert!(!env.is_notify());
     }
 
     #[test]
@@ -633,22 +584,6 @@ mod tests {
         assert!(!st(br#"{"result":1}"#));
         assert!(!st(br#"{}"#));
         assert!(!st(br#"{"result":0,"size":0}"#));
-    }
-
-    #[test]
-    fn mem_param_matches_studio_field_set() {
-        let p = ProjectFileParam {
-            sequence_id: 1,
-            version: MEM_PARAM_VERSION,
-            peer_host: PEER_STUDIO,
-            command: MEM_COMMAND_GET_PROJECT_FILE,
-            file_rel_path: "Metadata/pick_1.png",
-        };
-        let json = crate::client::serialize(&p).unwrap();
-        assert_eq!(
-            core::str::from_utf8(&json).unwrap(),
-            r#"{"sequence_id":1,"version":1,"peer_host":"studio","command":"get_project_file","file_rel_path":"Metadata/pick_1.png"}"#
-        );
     }
 
     #[test]

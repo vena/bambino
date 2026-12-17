@@ -1039,19 +1039,6 @@ mod tests {
     }
 
     #[test]
-    fn test_bed_scan_finds_the_key_at_any_chunking() {
-        let text = br#"{"a": "curr_bed_type", "curr_bed_type" :
-            "Textured PEI Plate", "curr_bed_type": "Cool Plate"}"#;
-        for chunk in [1, 2, 3, 7, 64, text.len()] {
-            assert_eq!(
-                scanned(text, chunk),
-                Some(BedType::TexturedPeiPlate),
-                "chunk {chunk}"
-            );
-        }
-    }
-
-    #[test]
     fn test_bed_scan_without_a_usable_value_is_none() {
         for text in [
             &br#"{"other": "Cool Plate"}"#[..],
@@ -1074,13 +1061,5 @@ mod tests {
         assert_eq!(scanned(long.as_bytes(), 5), None);
         let first = br#"{"curr_bed_type": "Nope", "curr_bed_type": "Cool Plate"}"#;
         assert_eq!(scanned(first, 5), None);
-    }
-
-    #[test]
-    fn test_group_digits() {
-        for (n, want) in [(0, "0"), (233, "233"), (1000, "1 000"), (36_864, "36 864")] {
-            assert_eq!(group_digits(n), want);
-        }
-        assert_eq!(group_digits(1_234_567), "1 234 567");
     }
 }

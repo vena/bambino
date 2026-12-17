@@ -57,21 +57,12 @@ async fn test_single_nozzle_legacy_field_matches_legacy_nozzle() {
         client.telemetry().legacy_nozzle().0
     );
     assert_eq!(scope.extruder_id, None);
+    assert_eq!(scope.nozzle_flow, None);
 
     let err = client.k_profile_scope(0, 2).unwrap_err();
     assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
     let err = client.k_profile_scope(9, 0).unwrap_err();
     assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
-}
-
-#[tokio::test]
-async fn test_single_nozzle_with_per_nozzle_entries_only() {
-    let ams = format!(r#","ams":{{"ams":[{{"id":"0","tray":[{TRAY}]}}]}}"#);
-    let device = r#","device":{"nozzle":{"info":[{"id":0,"diameter":0.6,"type":"HS00"}]}}"#;
-    let (client, _broker) = scoped_client!(PrinterModel::P1S, frame(&ams, device));
-    assert_eq!(client.telemetry().legacy_nozzle().0, None);
-    let scope = client.k_profile_scope(0, 1).expect("scope");
-    assert_eq!(scope.nozzle_diameter, "0.6");
 }
 
 const H2D_DEVICE: &str = r#","device":{
@@ -109,9 +100,11 @@ async fn test_dual_nozzle_slots_resolve_per_extruder_and_external_spools() {
     let ext_left = client.k_profile_scope(254, 0).expect("ext left");
     assert_eq!(ext_left.filament_id, "GFB00");
     assert_eq!(ext_left.nozzle_diameter, "0.6");
+    assert_eq!(ext_left.extruder_id, Some(1));
     let ext_right = client.k_profile_scope(255, 0).expect("ext right");
     assert_eq!(ext_right.filament_id, "GFB01");
     assert_eq!(ext_right.nozzle_diameter, "0.4");
+    assert_eq!(ext_right.extruder_id, Some(0));
 }
 
 #[tokio::test]

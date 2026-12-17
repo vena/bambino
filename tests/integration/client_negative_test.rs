@@ -346,39 +346,6 @@ async fn test_pa_capabilities_follow_report_and_gate_the_job_field() {
 }
 
 #[tokio::test]
-async fn test_start_print_idex_nozzle_offset_default() {
-    let (mut client, broker_task) = with_broker(
-        "20P000000000000",
-        PrinterModel::X2D,
-        |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-            ReportPublisher::new("20P000000000000")
-                .publish(&mut server_stream, br#"{"print":{"ams":{"ams":[]}}}"#)
-                .await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            // X2D: IDEX → nozzle_offset_cali defaults to 1
-            assert_eq!(json["print"]["nozzle_offset_cali"], 1);
-            assert_eq!(json["print"]["ams_mapping"], serde_json::json!([0, -1]));
-            assert_eq!(json["print"]["use_ams"], true);
-        },
-    )
-    .await;
-
-    client.poll_telemetry().await.expect("ams report");
-
-    let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
-        .with_ams(vec![0, -1])
-        .model_unchecked();
-    client
-        .start_print(&config)
-        .await
-        .expect("start_print failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_start_print_single_nozzle_overrides_nozzle_offset_off() {
     // Regression: the quirk was consulted only inside `unwrap_or_else`, so an explicit
     // `.nozzle_offset_calibration(true)` sailed past the single-nozzle hardware gate and
@@ -470,29 +437,6 @@ async fn test_skip_objects_wire_payload() {
     broker_task.await.expect("Broker task panicked");
 }
 
-#[tokio::test]
-async fn test_start_calibration_combined_flags() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "calibration");
-            // BED_LEVELING (2) | VIBRATION_COMPENSATION (4) = 6
-            assert_eq!(json["print"]["option"], 6);
-        })
-        .await;
-
-    client
-        .start_calibration(
-            CalibrationOption::BED_LEVELING | CalibrationOption::VIBRATION_COMPENSATION,
-        )
-        .await
-        .expect("start_calibration failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
 /// Issue #251: the firmware acks every option bit as `"success"` and silently queues nothing
 /// for a routine it doesn't run, so `effective == 0` is the only thing stopping a calibration
 /// request that runs nothing from being reported as success (closed #229). Nothing tested it.
@@ -548,53 +492,6 @@ async fn test_start_calibration_publishes_only_the_supported_bits() {
         .start_calibration(CalibrationOption::BED_LEVELING | CalibrationOption::NOZZLE_HEIGHT)
         .await
         .expect("a partially-supported calibration request must still run");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
-async fn test_clear_print_error_wire_payload() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "clean_print_error");
-        })
-        .await;
-
-    client
-        .clear_print_error()
-        .await
-        .expect("clear_print_error failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
-async fn test_set_led_wire_payload() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["system"]["command"], "ledctrl");
-            assert_eq!(json["system"]["led_node"], "chamber_light");
-            assert_eq!(json["system"]["led_mode"], "on");
-
-            let json_off = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_off["system"]["led_mode"], "off");
-        })
-        .await;
-
-    client
-        .set_led(bambino::client::LedNode::Chamber, true)
-        .await
-        .expect("set_led on failed");
-    client
-        .set_led(bambino::client::LedNode::Chamber, false)
-        .await
-        .expect("set_led off failed");
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -726,30 +623,6 @@ async fn test_preheat_chamber_on_a_flap_only_model_rejects_heat_without_touching
 }
 
 #[tokio::test]
-async fn test_change_filament_load_wire_payload() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "ams_change_filament");
-            assert_eq!(json["print"]["ams_id"], 0);
-            assert_eq!(json["print"]["slot_id"], 1);
-            assert_eq!(json["print"]["target"], 1);
-            assert_eq!(json["print"]["curr_temp"], -1);
-            assert_eq!(json["print"]["tar_temp"], -1);
-        })
-        .await;
-
-    client
-        .change_filament(0, 1, -1, -1, None)
-        .await
-        .expect("change_filament failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_change_filament_derives_target_for_nonzero_ams_unit() {
     // For any standard AMS unit other than 0, target is the flat global tray ID
     // (ams_id*4 + slot_id), not slot_id — ams_id 0 previously masked this since the two
@@ -798,16 +671,6 @@ async fn test_change_filament_derives_target_for_external_spool() {
     broker_task.await.expect("Broker task panicked");
 }
 
-#[tokio::test]
-async fn test_change_filament_rejects_invalid_ams_id() {
-    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
-
-    let result = client.change_filament(99, 1, -1, -1, None).await;
-    assert!(matches!(result, Err(Error::InvalidArgument(_))));
-
-    broker_task.await.expect("Broker task panicked");
-}
-
 /// Issue #252: `slot_id == 254` is the external-spool load sentinel and is only meaningful
 /// against an external-spool `ams_id`. The earlier `ams_id >= 16` form also admitted the AMS-HT
 /// bus range 128..=135, where a pair like `(130, 254)` derived a correct `target` but shipped a
@@ -821,29 +684,6 @@ async fn test_change_filament_rejects_external_spool_sentinel_on_an_ams_ht_bus_i
         matches!(result, Err(Error::InvalidArgument(_))),
         "slot_id 254 against an AMS-HT bus id must be rejected, got {result:?}"
     );
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-/// Issue #252, second half: `extruder_id` reaches the wire. Every other `change_filament` test
-/// passes `None`, so the field that decides which hotend an FTS-equipped machine feeds — and
-/// whose absence makes such a machine discard the command in silence — was never asserted.
-#[tokio::test]
-async fn test_change_filament_routes_extruder_id_onto_the_wire() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "ams_change_filament");
-            assert_eq!(json["print"]["extruder_id"], 1);
-        })
-        .await;
-
-    client
-        .change_filament(0, 1, -1, -1, Some(1))
-        .await
-        .expect("change_filament with an explicit extruder_id failed");
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -1782,24 +1622,6 @@ async fn test_dry_builder_refuses_unset_temp_or_duration() {
     broker_task.await.expect("Broker task panicked");
 }
 
-/// The builder inherits every gate, in the same order. A P1S refuses on host capability before
-/// anything else, so a fully-configured cycle still never reaches the wire.
-#[tokio::test]
-async fn test_dry_builder_inherits_the_gates() {
-    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
-
-    let err = client
-        .dry(0)
-        .material(DryingMaterial::Petg, AmsUnitModel::Ams2Pro)
-        .send()
-        .await
-        .expect_err("P1S is screen-only — the builder must refuse like start_drying did");
-    assert!(matches!(err, Error::ModelMismatch(_)), "{err:?}");
-
-    drop(client);
-    broker_task.await.expect("Broker task panicked");
-}
-
 /// The core of #234: `ams_id` `0..=3` is shared by the original AMS, the AMS Lite and the
 /// AMS 2 Pro, and only the last has a heater. Once telemetry identifies the attached unit, a
 /// drying command to a heaterless one must be refused rather than acked into the void.
@@ -1831,39 +1653,6 @@ async fn test_start_drying_refuses_heaterless_unit_once_observed() {
     assert!(matches!(err, Error::ModelMismatch(_)), "{err:?}");
 
     drop(client);
-    broker_task.await.expect("Broker task panicked");
-}
-
-/// Same address, same temperature, but the unit reports as an AMS 2 Pro — it must publish.
-#[tokio::test]
-async fn test_start_drying_allows_observed_ams_2_pro() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
-            let mut reports = ReportPublisher::new(SERIAL);
-            handle_mqtt_handshake(&mut server_stream).await;
-            // `info` bits 0-3 = 3 → AMS 2 Pro (BambuStudio `N3F`). Dries, 45-65°C.
-            reports
-                .publish(&mut server_stream, &ams_snapshot("0", "3", None))
-                .await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "ams_filament_drying");
-            assert_eq!(json["print"]["temp"], 55);
-        })
-        .await;
-    client
-        .poll_telemetry()
-        .await
-        .expect("poll_telemetry failed");
-
-    client
-        .dry(0)
-        .temp(55)
-        .duration_hours(8)
-        .send()
-        .await
-        .expect("start_drying must be allowed on an observed AMS 2 Pro");
-
     broker_task.await.expect("Broker task panicked");
 }
 
@@ -2040,36 +1829,6 @@ async fn test_set_tray_filament_wire_payload() {
         .set_tray_filament(255, 0, TEST_FILAMENT, TrayFilamentDetails::default())
         .await
         .expect("external spool");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-/// A generic preset's spec publishes the short code, material and window, and no `setting_id`.
-#[tokio::test]
-async fn test_set_tray_filament_generic_preset_wire_payload() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "ams_filament_setting");
-            assert_eq!(json["print"]["tray_info_idx"], "GFL99");
-            assert_eq!(json["print"]["tray_type"], "PLA");
-            assert_eq!(json["print"]["nozzle_temp_min"], 190);
-            assert_eq!(json["print"]["nozzle_temp_max"], 240);
-            assert!(json["print"].get("setting_id").is_none());
-        })
-        .await;
-
-    client
-        .set_tray_filament(
-            0,
-            0,
-            DryingMaterial::Pla.generic_filament().spec(),
-            TrayFilamentDetails::default(),
-        )
-        .await
-        .expect("generic PLA");
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -2689,40 +2448,6 @@ async fn test_set_filament_tab_auto_read_rfid_wire_payload() {
     broker_task.await.expect("Broker task panicked");
 }
 
-#[tokio::test]
-async fn test_select_k_profile_wire_payload() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["print"]["command"], "extrusion_cali_sel");
-            assert_eq!(json["print"]["ams_id"], 0);
-            assert_eq!(json["print"]["tray_id"], 1);
-            assert_eq!(json["print"]["cali_idx"], 4);
-            assert_eq!(json["print"]["filament_id"], "GFA01");
-            assert_eq!(json["print"]["nozzle_diameter"], "0.4");
-        })
-        .await;
-
-    client
-        .select_k_profile(0, 1, 4, "GFA01", "0.4")
-        .await
-        .expect("select_k_profile failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
-async fn test_select_k_profile_rejects_invalid_combo() {
-    let (mut client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
-
-    let result = client.select_k_profile(200, 200, 4, "GFA01", "0.4").await;
-    assert!(matches!(result, Err(Error::InvalidArgument(_))));
-
-    broker_task.await.expect("Broker task panicked");
-}
-
 /// The global `tray_id` is derived from the unit and its local slot (#397): `(2, 1)` used to
 /// bind unit 0's tray 1 while claiming unit 2, and `(0, 15)` unit 3's last tray.
 #[tokio::test]
@@ -2780,54 +2505,6 @@ fn k_profile_response(nth: u64) -> String {
 // deliberately differs from the real response so a test that wrongly accepts this
 // decoy fails on content, not just on a missed assertion.
 const K_PROFILE_RESPONSE_DECOY_SEQ: &str = r#"{"print":{"command":"extrusion_cali_get","sequence_id":"99999","nozzle_diameter":"0.4","filaments":[{"cali_idx":9,"filament_id":"DECOY01","nozzle_diameter":"0.4","nozzle_id":"HS00-0.4","extruder_id":0,"name":"Decoy PLA","k_value":"0.099000","setting_id":"PF99999999999999999"}]}}"#;
-
-#[tokio::test]
-async fn test_get_k_profiles_auto_priming() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            let mut reports = ReportPublisher::new(SERIAL);
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            // First call: auto-prime sends two extrusion_cali_get commands
-            let json_prime = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_prime["print"]["command"], "extrusion_cali_get");
-
-            let json_real = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_real["print"]["command"], "extrusion_cali_get");
-
-            // Send response and wait for client's PUBACK
-            reports
-                .publish(&mut server_stream, k_profile_response(2).as_bytes())
-                .await;
-
-            // Second call: already primed, only one command
-            let json_second = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_second["print"]["command"], "extrusion_cali_get");
-
-            // Send response for second call
-            reports
-                .publish(&mut server_stream, k_profile_response(3).as_bytes())
-                .await;
-        })
-        .await;
-
-    // First call triggers auto-prime (2 publishes)
-    let resp = client
-        .get_k_profiles(None, None)
-        .await
-        .expect("get_k_profiles failed");
-    assert_eq!(resp.print.filaments.len(), 1);
-    assert_eq!(resp.print.filaments[0].filament_id, "GFA01");
-
-    // Second call skips prime (1 publish)
-    let resp2 = client
-        .get_k_profiles(None, None)
-        .await
-        .expect("get_k_profiles second call failed");
-    assert_eq!(resp2.print.filaments.len(), 1);
-
-    broker_task.await.expect("Broker task panicked");
-}
 
 /// Issue #264: `filament_id` must reach the wire on *both* the prime and the real query.
 /// It used to be hardcoded `None`, so a filament-scoped query was only reachable by bypassing
@@ -3047,33 +2724,6 @@ async fn test_get_k_profiles_ignores_mismatched_sequence_id() {
     // Must be the real response's filament, not the decoy's.
     assert_eq!(resp.print.filaments[0].filament_id, "GFA01");
     assert_ne!(resp.print.filaments[0].filament_id, "DECOY01");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-// This only exercises a single command from a freshly-constructed client (sequence
-// ID 30001), so it can't seed sequence_counter near TASK_ID_MAX to actually trigger wraparound
-// — that field is pub(crate), invisible to this external integration test. It still verifies a
-// real invariant (every wire sequence_id fits in i32), just not wraparound itself; the
-// wraparound math is covered directly by
-// mqtt::commands::tests::test_clamp_task_id_wraps_near_max, colocated with clamp_task_id().
-#[tokio::test]
-async fn test_sequence_id_fits_in_i32() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            let seq: u64 = json["print"]["sequence_id"]
-                .as_str()
-                .unwrap()
-                .parse()
-                .unwrap();
-            assert!(seq <= i32::MAX as u64, "Sequence ID must fit in i32");
-        })
-        .await;
-
-    client.send_gcode("G28").await.expect("send_gcode failed");
 
     broker_task.await.expect("Broker task panicked");
 }

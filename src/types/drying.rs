@@ -873,11 +873,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_display_is_the_wire_name() {
-        assert_eq!(DryingMaterial::Petg.to_string(), "PETG");
-    }
-
     /// `GENERIC` is indexed by `material as usize`: every material resolves to a distinct row,
     /// and no row has an inverted or empty nozzle window.
     #[test]
@@ -930,23 +925,5 @@ mod tests {
         );
         let pps = DryingMaterial::Pps.generic_filament();
         assert_eq!((pps.preset, pps.nozzle_temp_max), ("GFT97", 340));
-    }
-
-    #[test]
-    fn test_generic_filament_spec_carries_every_field() {
-        let spec = DryingMaterial::Tpu.generic_filament().spec();
-        assert_eq!(
-            spec,
-            FilamentSpec {
-                preset: "GFU99",
-                material: "TPU",
-                nozzle_temp_min: 200,
-                nozzle_temp_max: 250,
-            }
-        );
-        assert_eq!(
-            FilamentSpec::from(DryingMaterial::Tpu.generic_filament()),
-            spec
-        );
     }
 }

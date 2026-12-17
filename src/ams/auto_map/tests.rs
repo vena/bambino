@@ -237,17 +237,6 @@ fn test_remain_tie_break_prefers_less_filament() {
 }
 
 #[test]
-fn test_single_colour_tray_beats_a_closer_gradient_tray() {
-    let mut gradient = tray(0, "PLA", RED, "", None);
-    gradient.cols = Some(vec!["FF0000FF".into(), "0000FFFF".into()]);
-    let single = tray(1, "PLA", BLUE, "", None);
-    let ams = report(vec![unit("0", None, vec![gradient, single])]);
-    let file = plate(vec![filament(1, "PLA", "#FF0000", "")], None);
-    let result = derive_ams_mapping(&file, Some(&ams), &[], MappingNozzles::Single);
-    assert_eq!(sources(&result), [standard(0, 1)]);
-}
-
-#[test]
 fn test_any_colour_list_or_colour_type_takes_the_penalty() {
     // #697: BambuStudio e0cb39dc penalises a tray with one `cols` entry or a non-zero `ctype`
     // too, because a sliced filament carries neither. So an exact red tray that reports either

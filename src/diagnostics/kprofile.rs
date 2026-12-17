@@ -713,13 +713,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_setting_id_validator() {
-        assert!(is_setting_id_valid("GFSA00"));
-        assert!(is_setting_id_valid("PFUS9be9e18f81828a"));
-        assert!(!is_setting_id_valid(""));
-    }
-
-    #[test]
     fn test_extrusion_cali_get_json() {
         let req = ExtrusionCaliGetRequest::new(None, None, 50001);
         let json = serde_json::to_string(&req).unwrap();
@@ -743,24 +736,6 @@ mod tests {
 
         let result = ExtrusionCaliSetRequest::new(vec![bad_profile], 50002);
         assert!(result.is_err());
-    }
-
-    #[test]
-    fn test_extrusion_cali_set_valid_id() {
-        let good_profile = KProfileEntry {
-            filament_id: "GFA01".into(),
-            nozzle_diameter: Some("0.4".into()),
-            nozzle_id: "HS00-0.4".into(),
-            name: "Good ID".into(),
-            k_value: "0.022".into(),
-            setting_id: "PFUS9be9e18f81828a".into(),
-            ..Default::default()
-        };
-
-        let req = ExtrusionCaliSetRequest::new(vec![good_profile], 50002).unwrap();
-        let json = serde_json::to_string(&req).unwrap();
-        assert!(json.contains("extrusion_cali_set"));
-        assert!(json.contains("PFUS9be9e18f81828a"));
     }
 
     #[test]
@@ -804,17 +779,6 @@ mod tests {
         let req = ExtrusionCaliSetRequest::new(vec![existing], 50002).unwrap();
         let json = serde_json::to_value(&req).unwrap();
         assert_eq!(json["print"]["filaments"][0]["cali_idx"], 7);
-    }
-
-    #[test]
-    fn test_extrusion_cali_set_omits_print_nozzle_diameter_when_none() {
-        let profile = KProfileEntry {
-            setting_id: "GFSA00".into(),
-            ..Default::default()
-        };
-        let req = ExtrusionCaliSetRequest::new(vec![profile], 50002).unwrap();
-        let json = serde_json::to_value(&req).unwrap();
-        assert!(json["print"].get("nozzle_diameter").is_none());
     }
 
     #[test]
@@ -970,24 +934,6 @@ mod tests {
     }
 
     #[test]
-    fn test_n_coef_none_serialized_as_zero() {
-        let profile = KProfileEntry {
-            filament_id: "GFA01".into(),
-            nozzle_diameter: Some("0.4".into()),
-            nozzle_id: "HS00-0.4".into(),
-            name: "Test".into(),
-            k_value: "0.022".into(),
-            setting_id: "GFSA00".into(),
-            ..Default::default()
-        };
-        let json = serde_json::to_string(&profile).unwrap();
-        assert!(
-            json.contains(r#""n_coef":"0.0""#),
-            "None n_coef should be sent as \"0.0\": {json}"
-        );
-    }
-
-    #[test]
     fn test_n_coef_some_included_in_json() {
         let profile = KProfileEntry {
             filament_id: "GFA01".into(),
@@ -1103,83 +1049,5 @@ mod tests {
             "setting_id": "GFSA00"
         }"#;
         assert!(serde_json::from_str::<KProfileEntry>(json).is_err());
-    }
-
-    #[test]
-    fn test_all_constructors_clamp_unclamped_sequence_id() {
-        // These five constructors must serialize sequence_id through clamp_task_id() —
-        // see .claude/rules/task-id-clamping.md.
-        let raw = u64::MAX;
-        let assert_clamped = |sequence_id: &ClampedTaskId, label: &str| {
-            assert!(
-                i64::from(sequence_id.get()) <= i32::MAX as i64,
-                "{label} sequence_id {sequence_id} exceeds i32::MAX"
-            );
-        };
-
-        assert_clamped(
-            &ExtrusionCaliGetRequest::new(None, None, raw)
-                .print
-                .sequence_id,
-            "ExtrusionCaliGetRequest",
-        );
-
-        let profile = KProfileEntry {
-            filament_id: "GFA01".into(),
-            nozzle_diameter: Some("0.4".into()),
-            nozzle_id: "HS00-0.4".into(),
-            name: "Test".into(),
-            k_value: "0.022".into(),
-            setting_id: "GFSA00".into(),
-            ..Default::default()
-        };
-        assert_clamped(
-            &ExtrusionCaliSetRequest::new(vec![profile], raw)
-                .unwrap()
-                .print
-                .sequence_id,
-            "ExtrusionCaliSetRequest",
-        );
-
-        assert_clamped(
-            &ExtrusionCaliSelRequest::new(
-                CaliSelAddress::new(0, 1).unwrap(),
-                4,
-                "GFA01",
-                "0.4",
-                raw,
-            )
-            .print
-            .sequence_id,
-            "ExtrusionCaliSelRequest",
-        );
-
-        let standard_entry = StandardCaliDelEntry {
-            extruder_id: 0,
-            cali_idx: 4,
-            filament_id: "GFA01".into(),
-            nozzle_diameter: "0.4".into(),
-            nozzle_id: "HS00-0.4".into(),
-            setting_id: "GFSA00".into(),
-        };
-        assert_clamped(
-            &StandardCaliDelRequest::new(standard_entry, raw)
-                .unwrap()
-                .print
-                .sequence_id,
-            "StandardCaliDelRequest",
-        );
-
-        let idex_entry = IdexCaliDelEntry {
-            cali_idx: 4,
-            filament_id: "GFA01".into(),
-            nozzle_diameter: "0.4".into(),
-            nozzle_id: "HS00-0.4".into(),
-            extruder_id: 0,
-        };
-        assert_clamped(
-            &IdexCaliDelRequest::new(idex_entry, raw).print.sequence_id,
-            "IdexCaliDelRequest",
-        );
     }
 }

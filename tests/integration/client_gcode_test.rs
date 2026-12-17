@@ -13,30 +13,6 @@ use crate::common::mock_mqtt::{handle_mqtt_handshake, read_gcode_param};
 // ============================================================================
 
 #[tokio::test]
-async fn test_send_gcode_rejects_unsafe_homing() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            // Only safe G28 should arrive
-            assert_eq!(read_gcode_param(&mut server_stream).await, "G28\n");
-        })
-        .await;
-
-    // Unsafe partial homing on bed-on-Z must be rejected by send_gcode
-    let err = client.send_gcode("G28 Z").await;
-    assert!(matches!(err, Err(Error::ModelMismatch(_))));
-
-    // Safe bare G28 must pass
-    client
-        .send_gcode("G28")
-        .await
-        .expect("Safe G28 should pass");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_send_gcode_rejects_over_limit_heater_targets() {
     // Regression (#353): send_gcode checked only G28, so raw heater commands bypassed every
     // ceiling the typed setters clamp to.

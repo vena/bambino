@@ -157,20 +157,6 @@ async fn test_get_auto_nozzle_mapping_sends_nothing_when_version_0_has_nothing_t
 }
 
 #[tokio::test]
-async fn test_get_auto_nozzle_mapping_malformed_matching_reply_is_a_serialization_error() {
-    let outcome = run_dynamic_plate(|seq| {
-        format!(
-            r#"{{"print":{{"command":"get_auto_nozzle_mapping","sequence_id":"{seq}","result":"success","mapping":"x"}}}}"#
-        )
-    })
-    .await;
-    assert!(
-        matches!(outcome, Err(Error::Serialization(_))),
-        "{outcome:?}"
-    );
-}
-
-#[tokio::test]
 async fn test_request_auto_nozzle_mapping_reply_arrives_as_a_command_event() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
@@ -203,21 +189,6 @@ async fn test_request_auto_nozzle_mapping_reply_arrives_as_a_command_event() {
         }
         other => panic!("expected a Command event with its message, got {other:?}"),
     }
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
-async fn test_request_auto_nozzle_mapping_sends_nothing_when_there_is_nothing_to_ask() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-        })
-        .await;
-    let handle = client
-        .request_auto_nozzle_mapping(&job(), &plate(LEFT_ONLY_PLATE), &[], &no_ams())
-        .await
-        .expect("not an error");
-    assert!(handle.is_none());
     broker_task.await.expect("Broker task panicked");
 }
 

@@ -54,8 +54,10 @@ fn test_ams_nested_wire_format() {
                             "id": "0",
                             "temp": "26.0",
                             "humidity": "3",
+                            "humidity_raw": "8",
                             "tray": [
-                                { "id": "0", "state": 10, "tray_type": "PLA", "tray_color": "FF0000FF", "remain": 85 },
+                                { "id": "0", "state": 10, "tray_type": "PLA", "tray_color": "FF0000FF", "remain": 85,
+                                  "nozzle_temp_min": "190", "nozzle_temp_max": "220" },
                                 { "id": "1", "state": 11, "tray_type": "PETG", "tray_color": "0000FFFF", "remain": 42 },
                                 { "id": "2" },
                                 { "id": "3", "state": 10, "tray_type": "PLA", "tray_color": "FFFFFFFF", "remain": 100 }
@@ -83,10 +85,12 @@ fn test_ams_nested_wire_format() {
     assert_eq!(unit.id, "0");
     assert_eq!(unit.temp.as_deref(), Some("26.0"));
     assert_eq!(unit.humidity.as_deref(), Some("3"));
+    assert_eq!(unit.humidity_raw.as_deref(), Some("8"));
     let unit_tray = unit.tray.as_ref().unwrap();
     assert_eq!(unit_tray.len(), 4);
 
     assert_eq!(unit_tray[0].tray_type.as_deref(), Some("PLA"));
+    assert_eq!(unit_tray[0].nozzle_temp_range(), Some((190, 220)));
     assert_eq!(unit_tray[0].state, Some(10));
     assert_eq!(unit_tray[1].state, Some(11));
     assert_eq!(unit_tray[1].tray_type.as_deref(), Some("PETG"));
@@ -116,212 +120,6 @@ fn test_ams_lite_on_a2l_unit_id_16_is_normalized_to_6_on_ingest() {
     let units = &report.print.unwrap().ams.unwrap().ams.unwrap();
     assert_eq!(units[0].id, "0");
     assert_eq!(units[1].id, "128");
-}
-
-#[test]
-fn test_ams_drying_fields() {
-    let json_data = r#"{
-            "print": {
-                "ams": {
-                    "ams": [
-                        {
-                            "id": "0",
-                            "temp": "55.0",
-                            "humidity": "1",
-                            "humidity_raw": "8",
-                            "dry_time": 142,
-                            "dry_setting": {
-                                "dry_temperature": 55,
-                                "dry_duration": 8,
-                                "dry_filament": "PA-CF"
-                            },
-                            "tray": []
-                        }
-                    ]
-                }
-            }
-        }"#;
-
-    let report = parse_report(json_data);
-    let unit = &report.print.unwrap().ams.unwrap().ams.unwrap()[0];
-    assert_eq!(unit.dry_time, Some(142));
-    assert_eq!(unit.humidity_raw.as_deref(), Some("8"));
-    let dry = unit.dry_setting.as_ref().unwrap();
-    assert_eq!(dry.dry_temperature, Some(55));
-    assert_eq!(dry.dry_duration, Some(8));
-    assert_eq!(dry.dry_filament.as_deref(), Some("PA-CF"));
-}
-
-#[test]
-fn test_virtual_tray_deserialization() {
-    let json_data = r#"{
-            "print": {
-                "vt_tray": {
-                    "id": "254",
-                    "tray_type": "PLA",
-                    "tray_color": "FF0000FF",
-                    "nozzle_temp_max": "220",
-                    "nozzle_temp_min": "190",
-                    "tray_diameter": "1.75",
-                    "remain": 85,
-                    "k": 0.02,
-                    "n": 1,
-                    "cali_idx": -1,
-                    "tag_uid": "0000000000000000",
-                    "tray_uuid": "00000000000000000000000000000000"
-                }
-            }
-        }"#;
-    let print = parse_print(json_data);
-    let vt = print.vt_tray.unwrap();
-    assert_eq!(vt.id, "254");
-    assert_eq!(vt.tray_type.as_deref(), Some("PLA"));
-    assert_eq!(vt.tray_color.as_deref(), Some("FF0000FF"));
-    assert_eq!(vt.nozzle_temp_max.as_deref(), Some("220"));
-    assert_eq!(vt.remain, Some(85));
-    assert_eq!(vt.cali_idx, Some(-1));
-}
-
-#[test]
-fn test_virtual_tray_empty() {
-    let json_data = r#"{
-            "print": {
-                "vt_tray": {
-                    "id": "254",
-                    "tray_type": "",
-                    "tray_color": "FFFFFF00",
-                    "remain": 0
-                }
-            }
-        }"#;
-    let vt = parse_print(json_data).vt_tray.unwrap();
-    assert_eq!(vt.tray_type.as_deref(), Some(""));
-    assert_eq!(vt.remain, Some(0));
-}
-
-#[test]
-fn test_hw_switch_state_and_ams_status() {
-    let json = r#"{
-            "print": {
-                "hw_switch_state": 1,
-                "ams_status": 768,
-                "s_obj": [2, 5, 7]
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.hw_switch_state, Some(1));
-    assert_eq!(print.ams_status, Some(768));
-    assert_eq!(print.s_obj, Some(vec![2, 5, 7]));
-}
-
-#[test]
-fn test_vir_slot_deserialization() {
-    let json = r#"{
-            "print": {
-                "vir_slot": [
-                    {
-                        "id": "254",
-                        "tray_type": "PLA",
-                        "tray_color": "76D9F4FF",
-                        "remain": 0,
-                        "cali_idx": -1,
-                        "k": 0.02
-                    },
-                    {
-                        "id": "255",
-                        "tray_type": "PETG",
-                        "tray_color": "FF0000FF",
-                        "remain": 50
-                    }
-                ]
-            }
-        }"#;
-    let print = parse_print(json);
-    let slots = print.vir_slot.unwrap();
-    assert_eq!(slots.len(), 2);
-    assert_eq!(slots[0].id, "254");
-    assert_eq!(slots[0].tray_type.as_deref(), Some("PLA"));
-    assert_eq!(slots[1].id, "255");
-    assert_eq!(slots[1].tray_type.as_deref(), Some("PETG"));
-    assert_eq!(slots[1].remain, Some(50));
-}
-
-#[test]
-fn test_ams_status_report_extra_fields() {
-    let json = r#"{
-            "print": {
-                "ams": {
-                    "ams": [],
-                    "tray_read_done_bits": "ff",
-                    "tray_reading_bits": "0",
-                    "tray_tar": "3",
-                    "insert_flag": true,
-                    "power_on_flag": false,
-                    "cali_id": 1,
-                    "cali_stat": 0
-                }
-            }
-        }"#;
-    let ams = parse_print(json).ams.unwrap();
-    assert_eq!(ams.tray_read_done_bits.as_deref(), Some("ff"));
-    assert_eq!(ams.tray_reading_bits.as_deref(), Some("0"));
-    assert_eq!(ams.tray_tar.as_deref(), Some("3"));
-    assert_eq!(ams.insert_flag, Some(true));
-    assert_eq!(ams.power_on_flag, Some(false));
-    assert_eq!(ams.cali_id, Some(1));
-    assert_eq!(ams.cali_stat, Some(0));
-}
-
-#[test]
-fn test_ams_status_report_calibrate_remain_flag_and_cfs() {
-    // calibrate_remain_flag (bool) and cfs (typed Vec<AmsFilamentStep>).
-    let json = r#"{
-            "print": {
-                "ams": {
-                    "ams": [],
-                    "calibrate_remain_flag": true,
-                    "cfs": [2, 9, 5, 7]
-                }
-            }
-        }"#;
-    let ams = parse_print(json).ams.unwrap();
-    assert_eq!(ams.calibrate_remain_flag, Some(true));
-    assert_eq!(
-        ams.cfs,
-        Some(vec![
-            AmsFilamentStep::HeatNozzle,
-            AmsFilamentStep::SwitchExtruder,
-            AmsFilamentStep::PushNewFilament,
-            AmsFilamentStep::PurgeOldFilament,
-        ])
-    );
-}
-
-#[test]
-fn test_ams_filament_step_unknown_value_preserved() {
-    let json = r#"{
-            "print": {
-                "ams": { "ams": [], "cfs": [99] }
-            }
-        }"#;
-    let ams = parse_print(json).ams.unwrap();
-    assert_eq!(ams.cfs, Some(vec![AmsFilamentStep::Unknown(99)]));
-}
-
-#[test]
-fn test_ams_unit_dry_fan_status() {
-    // Bits 18-19 = dry_fan1_status, bits 20-21 = dry_fan2_status.
-    // "3c0000" = 0b0011_1100 at bits 16-23: fan1 (bits18-19) = 0b11 = 3, fan2 (bits20-21) = 0b11 = 3.
-    let unit = unit_with_info("3c0000");
-    assert_eq!(unit.dry_fan1_status(), Some(AmsDryFanStatus::Other(3)));
-    assert_eq!(unit.dry_fan2_status(), Some(AmsDryFanStatus::Other(3)));
-
-    let unit_off = AmsUnit {
-        info: Some("0".into()),
-        ..unit
-    };
-    assert_eq!(unit_off.dry_fan1_status(), Some(AmsDryFanStatus::Off));
-    assert_eq!(unit_off.dry_fan2_status(), Some(AmsDryFanStatus::Off));
 }
 
 #[test]
@@ -707,43 +505,6 @@ fn test_p1s_capture_reports_an_ams_2_pro() {
 }
 
 #[test]
-fn test_kprofile_ams_linking_fields() {
-    let json = r#"{
-            "cali_idx": 4,
-            "filament_id": "GFA01",
-            "nozzle_diameter": "0.4",
-            "nozzle_id": "HS00-0.4",
-            "extruder_id": 0,
-            "name": "PLA Matte",
-            "k_value": "0.022000",
-            "setting_id": "GFSA00",
-            "ams_id": 0,
-            "tray_id": 2
-        }"#;
-    let entry: crate::diagnostics::KProfileEntry = serde_json::from_str(json).unwrap();
-    assert_eq!(entry.ams_id, 0);
-    assert_eq!(entry.tray_id, 2);
-}
-
-#[test]
-fn test_kprofile_ams_fields_absent() {
-    let json = r#"{
-            "cali_idx": 4,
-            "filament_id": "GFA01",
-            "nozzle_diameter": "0.4",
-            "nozzle_id": "HS00-0.4",
-            "extruder_id": 0,
-            "name": "PLA",
-            "k_value": "0.022",
-            "setting_id": "GFSA00"
-        }"#;
-    let entry: crate::diagnostics::KProfileEntry = serde_json::from_str(json).unwrap();
-    assert_eq!(entry.ams_id, 0);
-    assert_eq!(entry.tray_id, 0);
-    assert_eq!(entry.slot_id, 0);
-}
-
-#[test]
 fn test_ams_unit_info_accessors_full_bitmask() {
     // "11002103": bits 0-3 = 3, bits 4-7 = 0, bits 8-11 = 1, bits 22-23 = 0
     let unit = unit_with_info("11002103");
@@ -752,17 +513,9 @@ fn test_ams_unit_info_accessors_full_bitmask() {
     assert_eq!(unit.dry_status(), Some(AmsDryStatus::Off));
     assert_eq!(unit.extruder_assignment(), Some(1));
     assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Off));
-}
-
-#[test]
-fn test_ams_unit_info_accessors_short_bitmask() {
-    // "2103": bits 0-3 = 3, bits 4-7 = 0, bits 8-11 = 1, bits 22-25 = 0
-    let unit = unit_with_info("2103");
-    assert_eq!(unit.parse_info(), Some(0x2103));
-    assert_eq!(unit.ams_type(), Some(3));
-    assert_eq!(unit.dry_status(), Some(AmsDryStatus::Off));
-    assert_eq!(unit.extruder_assignment(), Some(1));
-    assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Off));
+    // Bits 18-21 are 0: both dry fans read Off.
+    assert_eq!(unit.dry_fan1_status(), Some(AmsDryFanStatus::Off));
+    assert_eq!(unit.dry_fan2_status(), Some(AmsDryFanStatus::Off));
 }
 
 #[test]
@@ -780,22 +533,6 @@ fn test_ams_unit_info_accessors_dry_sub_status_distinct_bits() {
     assert_eq!(unit.dry_fan1_status(), Some(AmsDryFanStatus::Other(3)));
     assert_eq!(unit.dry_fan2_status(), Some(AmsDryFanStatus::On));
     assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Dehumidifying));
-}
-
-#[test]
-fn test_ams_unit_info_accessors_right_extruder() {
-    // "2003": bits 0-3 = 3, bits 4-7 = 0, bits 8-11 = 0 (right/main)
-    let unit = AmsUnit {
-        id: "1".into(),
-        temp: Some("25.0".into()),
-        humidity: Some("4".into()),
-        info: Some("2003".into()),
-        ..Default::default()
-    };
-    assert_eq!(unit.ams_type(), Some(3));
-    assert_eq!(unit.dry_status(), Some(AmsDryStatus::Off));
-    assert_eq!(unit.extruder_assignment(), Some(0));
-    assert_eq!(unit.dry_sub_status(), Some(AmsDrySubStatus::Off));
 }
 
 #[test]
@@ -872,88 +609,15 @@ fn test_ams_unit_info_with_dry_status() {
 }
 
 #[test]
-fn test_ams_status_report_merge_from_preserves_array_on_partial_update() {
-    // Confirmed via a real P1S wire capture — an incremental `print.ams` push during
-    // a tray-switch can carry only `{"tray_tar": "3"}`, with the unit/tray array (and every
-    // other field) entirely absent rather than explicitly emptied.
-    let mut cached = AmsStatusReport {
-        ams: Some(vec![AmsUnit {
-            id: "0".into(),
-            temp: Some("26.0".into()),
-            humidity: Some("3".into()),
-            ..Default::default()
-        }]),
-        ams_exist_bits: Some("1".into()),
-        tray_exist_bits: Some("b".into()),
-        tray_now: Some("3".into()),
-        version: Some(20),
-        ..Default::default()
-    };
-
-    let partial = AmsStatusReport {
-        ams: None,
-        tray_tar: Some("3".into()),
-        ..Default::default()
-    };
-
-    cached.merge_from(&partial);
-
-    assert_eq!(
-        cached.units().len(),
-        1,
-        "unit array must survive a partial push"
-    );
-    assert_eq!(cached.units()[0].id, "0");
-    assert_eq!(cached.tray_tar.as_deref(), Some("3"), "new field applies");
-    assert_eq!(
-        cached.tray_now.as_deref(),
-        Some("3"),
-        "untouched field stays cached"
-    );
-    assert_eq!(cached.ams_exist_bits.as_deref(), Some("1"));
-    assert_eq!(cached.version, Some(20));
-}
-
-#[test]
-fn test_ams_status_report_merge_from_prunes_units_not_in_incoming_array() {
-    // BambuStudio's `DevFilaSystemParser::ParseV1_0` (`DevFilaSystem.cpp`) drops every cached
-    // unit absent from a present `ams.ams` list. A push mentioning only unit "1" therefore
-    // removes cached unit "0" while merging unit "1" into place.
-    let mut cached = AmsStatusReport {
-        ams: Some(vec![AmsUnit {
-            id: "0".into(),
-            temp: Some("26.0".into()),
-            ..Default::default()
-        }]),
-        ..Default::default()
-    };
-
-    let incoming = AmsStatusReport {
-        ams: Some(vec![AmsUnit {
-            id: "1".into(),
-            temp: Some("27.0".into()),
-            ..Default::default()
-        }]),
-        ..Default::default()
-    };
-
-    cached.merge_from(&incoming);
-
-    assert_eq!(
-        cached.units().len(),
-        1,
-        "unit 0 is pruned by a unit-1-only list"
-    );
-    assert_eq!(cached.units()[0].id, "1");
-}
-
-#[test]
 fn test_ams_status_report_merge_from_ams_list_absent_vs_present_vs_empty() {
     fn report(json: &str) -> AmsStatusReport {
         serde_json::from_str(json).unwrap()
     }
     fn cached() -> AmsStatusReport {
-        report(r#"{"ams":[{"id":"0","temp":"25.0"},{"id":"1","temp":"26.0"}]}"#)
+        report(
+            r#"{"ams":[{"id":"0","temp":"25.0"},{"id":"1","temp":"26.0"}],
+                "ams_exist_bits":"1","tray_now":"3","version":20}"#,
+        )
     }
     let ids = |r: &AmsStatusReport| r.units().iter().map(|u| u.id.clone()).collect::<Vec<_>>();
 
@@ -962,6 +626,11 @@ fn test_ams_status_report_merge_from_ams_list_absent_vs_present_vs_empty() {
     c.merge_from(&report(r#"{"tray_tar":"3"}"#));
     assert_eq!(ids(&c), ["0", "1"]);
     assert_eq!(c.tray_tar.as_deref(), Some("3"));
+    // Scalar fields the partial push omits stay cached (a real P1S tray-switch push
+    // carries only `{"tray_tar": "3"}`).
+    assert_eq!(c.tray_now.as_deref(), Some("3"));
+    assert_eq!(c.ams_exist_bits.as_deref(), Some("1"));
+    assert_eq!(c.version, Some(20));
 
     // Present list naming unit 0 only: unit 1 is pruned, unit 0's fields merge.
     let mut c = cached();
@@ -1169,14 +838,6 @@ fn test_ams_tray_remain_g_and_filament_setting_id() {
     // get_filament_remain_weight().
     assert_eq!(trays[2].remain_g, Some(0));
     assert_eq!(trays[2].remaining_weight_grams(), None);
-}
-
-#[test]
-fn test_ams_tray_remain_g_absent() {
-    let tray = AmsTray::default();
-    assert_eq!(tray.remain_g, None);
-    assert_eq!(tray.remaining_weight_grams(), None);
-    assert_eq!(tray.filament_setting_id, None);
 }
 
 #[test]
@@ -1448,16 +1109,6 @@ fn test_ams_filament_change_fields_parse() {
     );
     assert_eq!(ams.csl, Some(vec![8192, 8193]));
     assert_eq!(ams.cs, Some(vec![1]));
-}
-
-/// The H3C/P3C captures (ha-bambulab `MOCK-H3C.json`, `MOCK-P3C.json`) idle with these values.
-#[test]
-fn test_ams_filament_change_fields_idle_capture_shape() {
-    let ams = parse_ams_status(r#"{"ams":[],"cfs":[2,5,7],"cfs_m":[],"csl":[8192],"stat":0}"#);
-    assert_eq!(ams.cfs_m, Some(vec![]));
-    assert_eq!(ams.csl, Some(vec![8192]));
-    assert_eq!(ams.cs, None);
-    assert_eq!(ams.task_run_status(), Some(AmsTaskRunStatus::Normal));
 }
 
 #[test]

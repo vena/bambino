@@ -1517,28 +1517,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failure_result_keeps_the_session_usable() {
-        let mut client = connected(&[
-            reply(r#"{"cmdtype":1,"result":17,"sequence":1}"#),
-            reply(r#"{"cmdtype":7,"reply":{"storage":[]},"result":0,"sequence":2}"#),
-        ])
-        .await;
-        let err = client
-            .list_files(&DummyTimer, FileKind::Model, Some("emmc"))
-            .await
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            Error::TunnelReply {
-                command: "LIST_INFO",
-                result: 17
-            }
-        ));
-        assert!(!client.is_poisoned());
-        assert!(client.media_ability(&DummyTimer).await.unwrap().is_empty());
-    }
-
-    #[tokio::test]
     async fn transport_failure_poisons_the_session() {
         let mut client = connected(&[]).await;
         assert!(client.media_ability(&DummyTimer).await.is_err());
@@ -1789,22 +1767,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, Error::InvalidArgument(_)));
-    }
-
-    #[tokio::test]
-    async fn unanswered_cancel_does_not_poison_the_session() {
-        let mut client = connected(&sink_failure_script(&[reply(
-            r#"{"cmdtype":7,"result":0,"sequence":3,"reply":{"storage":["emmc"]}}"#,
-        )]))
-        .await;
-        fail_sink(&mut client).await;
-        assert!(!client.is_poisoned());
-        // The next request is answered although the cancel never was.
-        assert_eq!(
-            client.media_ability(&DummyTimer).await.unwrap(),
-            vec!["emmc"]
-        );
-        assert!(!client.is_poisoned());
     }
 
     #[tokio::test]

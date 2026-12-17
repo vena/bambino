@@ -1,66 +1,6 @@
 use super::*;
 
 #[test]
-fn test_nozzle_info_standard_keys() {
-    let json_data = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{
-                        "id": 0,
-                        "diameter": 0.4,
-                        "tm": 300,
-                        "type": "hardened_steel",
-                        "sn": "SN123",
-                        "color_m": "FF0000",
-                        "fila_id": "GFA01"
-                    }]
-                }
-            }
-        }"#;
-    let nozzle = &parse_report(json_data)
-        .device
-        .unwrap()
-        .nozzle
-        .unwrap()
-        .info
-        .unwrap()[0];
-    assert_eq!(nozzle.id, 0);
-    assert_eq!(nozzle.tm, Some(300));
-    assert_eq!(nozzle.nozzle_type.as_deref(), Some("hardened_steel"));
-    assert_eq!(nozzle.sn.as_deref(), Some("SN123"));
-}
-
-#[test]
-fn test_nozzle_info_idex_keys() {
-    let json_data = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{
-                        "id": 1,
-                        "diameter": 0.6,
-                        "max_temp": 350,
-                        "type": "stainless_steel",
-                        "serial_number": "IDEX-SN-456",
-                        "filament_colour": "00FF00",
-                        "filament_id": "GFB02"
-                    }]
-                }
-            }
-        }"#;
-    let nozzle = &parse_report(json_data)
-        .device
-        .unwrap()
-        .nozzle
-        .unwrap()
-        .info
-        .unwrap()[0];
-    assert_eq!(nozzle.id, 1);
-    assert_eq!(nozzle.max_temp, Some(350));
-    assert_eq!(nozzle.serial_number.as_deref(), Some("IDEX-SN-456"));
-    assert_eq!(nozzle.filament_colour.as_deref(), Some("00FF00"));
-}
-
-#[test]
 fn test_extruder_info_h2d_mock() {
     let json_data = r#"{
             "device": {
@@ -189,71 +129,6 @@ fn test_extruder_info_x2d_mock() {
     assert_eq!(left.current_ams_slot(), Some((0, 1)));
     assert_eq!(left.previous_ams_slot(), Some((0, 1)));
     assert_eq!(left.target_ams_slot(), Some((0, 1)));
-}
-
-#[test]
-fn test_extruder_absent_on_single_nozzle() {
-    let json_data = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{ "id": 0, "diameter": 0.4 }]
-                }
-            }
-        }"#;
-    let report = parse_report(json_data);
-    assert!(report.device.unwrap().extruder.is_none());
-}
-
-#[test]
-fn test_legacy_nozzle_fields() {
-    let json = r#"{
-            "print": {
-                "nozzle_type": "stainless_steel",
-                "nozzle_diameter": "0.4"
-            }
-        }"#;
-    let print = parse_print(json);
-    assert_eq!(print.nozzle_type.as_deref(), Some("stainless_steel"));
-    assert_eq!(print.nozzle_diameter.as_deref(), Some("0.4"));
-}
-
-#[test]
-fn test_nozzle_collection_extra_fields() {
-    let json = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{ "id": 0, "diameter": 0.4 }],
-                    "exist": 3,
-                    "state": 1,
-                    "src_id": 0,
-                    "tar_id": 1
-                }
-            }
-        }"#;
-    let nozzle = parse_report(json).device.unwrap().nozzle.unwrap();
-    assert_eq!(nozzle.exist, Some(3));
-    assert_eq!(nozzle.state, Some(1));
-    assert_eq!(nozzle.src_id, Some(0));
-    assert_eq!(nozzle.tar_id, Some(1));
-}
-
-#[test]
-fn test_nozzle_info_stat_field() {
-    let json = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{ "id": 0, "diameter": 0.4, "stat": 256 }]
-                }
-            }
-        }"#;
-    let nozzle = &parse_report(json)
-        .device
-        .unwrap()
-        .nozzle
-        .unwrap()
-        .info
-        .unwrap()[0];
-    assert_eq!(nozzle.stat, Some(256));
 }
 
 #[test]

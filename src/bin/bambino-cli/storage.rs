@@ -1592,38 +1592,6 @@ mod map_tests {
     }
 
     #[test]
-    fn test_file_source_open_fails_for_a_missing_file() {
-        let path = std::env::temp_dir().join("bambino_cli_map_test_does_not_exist.3mf");
-        assert!(FileSource::open(&path).is_err());
-    }
-
-    #[test]
-    fn test_tray_label_names_every_source_readably() {
-        let cases = [
-            (
-                MaterialSource::StandardAms {
-                    ams_id: 0,
-                    slot_id: 2,
-                },
-                "AMS 0 slot 2",
-            ),
-            (MaterialSource::AmsHt { ams_id: 128 }, "AMS-HT 128"),
-            (MaterialSource::AmsLite { slot_id: 3 }, "AMS Lite slot 3"),
-            (MaterialSource::ExternalSpool, "external spool"),
-            (MaterialSource::ExternalSpoolLeft, "external left"),
-            (MaterialSource::ExternalSpoolRight, "external right"),
-            (
-                MaterialSource::ExternalInput { ams_id: 247 },
-                "external input 247",
-            ),
-            (MaterialSource::Unmapped, "unmapped"),
-        ];
-        for (source, label) in cases {
-            assert_eq!(tray_label(source), label);
-        }
-    }
-
-    #[test]
     fn test_refuse_if_busy_refuses_busy_unknown_and_missing_states() {
         for status in [
             PrintStatus::Preparing,

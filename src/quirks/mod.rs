@@ -1789,34 +1789,6 @@ mod tests {
         }
     }
 
-    /// A reported `fun2` bit 5 outranks every model rule, in both directions. Checked against a
-    /// firmware-gated model and against the P1 override, so neither can quietly stop honoring
-    /// the report (#240).
-    #[test]
-    fn test_reported_fun2_bit_outranks_model_rules() {
-        let x1c = PrinterModel::X1C.quirks();
-        let p1s = PrinterModel::P1S.quirks();
-
-        // Bit 5 set beats the X1C's and the P1's never rules.
-        let reported_yes = QuirkContext::empty().with_fun2(Some("20"));
-        assert!(x1c.ams_remote_drying_support(&reported_yes).is_supported());
-        assert!(p1s.ams_remote_drying_support(&reported_yes).is_supported());
-
-        // Bit 5 clear beats a met firmware minimum.
-        let reported_no = QuirkContext::empty()
-            .with_fun2(Some("00"))
-            .with_firmware(Some("99.99.99.99"));
-        assert!(!x1c.ams_remote_drying_support(&reported_no).is_supported());
-
-        // A fun2 carrying no hex digits is "didn't say", not a reported zero, so the model
-        // rules still decide — which for both of these is never.
-        let said_nothing = QuirkContext::empty()
-            .with_fun2(Some(""))
-            .with_firmware(Some("99.99.99.99"));
-        assert!(!x1c.ams_remote_drying_support(&said_nothing).is_supported());
-        assert!(!p1s.ams_remote_drying_support(&said_nothing).is_supported());
-    }
-
     /// The model rules, which are what actually run on hardware — `fun2` is BambuStudio-only and
     /// absent on P1/A1 entirely, so these paths carry the weight. Sourced from the vendor release
     /// histories and drying guide (`reference/05_materials_ams.md` §5.4).
@@ -1889,6 +1861,14 @@ mod tests {
                 "{model:?}"
             );
         }
+        let x2d_first = QuirkContext::empty().with_firmware(Some("01.01.00.00"));
+        assert!(
+            PrinterModel::X2D
+                .quirks()
+                .ams_remote_drying_support(&x2d_first)
+                .is_supported(),
+            "X2D at its earliest release"
+        );
 
         // No vendor source either way: assumed allowed.
         assert_eq!(
@@ -3087,14 +3067,6 @@ mod tests {
     fn test_z_move_gcode_at_boundary() {
         let gcode = format_move_gcode(Axis::Z, 256.0, 3000, 256.0).unwrap();
         assert!(gcode.contains("Z256.00"));
-    }
-
-    #[test]
-    fn test_z_move_via_trait() {
-        let q = PrinterModel::P1P.quirks();
-        let gcode = q.relative_move_gcode(Axis::Z, 15.0, 2000).unwrap();
-        assert!(gcode.contains("Z15.00"));
-        assert!(gcode.contains("F2000"));
     }
 
     // X/Y-move gcode parameterization tests

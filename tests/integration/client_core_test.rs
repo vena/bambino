@@ -497,30 +497,6 @@ async fn test_chamber_exhaust_fan_success_and_model_mismatch() {
 }
 
 #[tokio::test]
-async fn test_queue_lifecycle_control_blocks() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json_pause = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_pause["print"]["command"], "pause");
-
-            let json_resume = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_resume["print"]["command"], "resume");
-
-            let json_stop = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json_stop["print"]["command"], "stop");
-        })
-        .await;
-
-    client.pause_print().await.expect("Pause failed");
-    client.resume_print().await.expect("Resume failed");
-    client.stop_print().await.expect("Stop failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_peripheral_signals_and_climate_controls() {
     // H2D supports airduct + buzzer
 

@@ -338,14 +338,4 @@ mod tests {
             PrintStage::from_wire(18).label()
         );
     }
-
-    #[test]
-    fn display_is_the_label() {
-        assert_eq!(
-            PrintStage::from_wire(25).to_string(),
-            "Motor noise cancellation"
-        );
-        assert_eq!(PrintStage::from_wire(255).to_string(), "Idle");
-        assert_eq!(PrintStage::from_wire(999).to_string(), "Unknown stage 999");
-    }
 }

@@ -1151,13 +1151,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_ams_mapping_ams_ht() {
-        let allocations = [(1, MaterialSource::AmsHt { ams_id: 128 })];
-        let flat_map = build_ams_mapping(&allocations);
-        assert_eq!(flat_map, vec![128]);
-    }
-
-    #[test]
     fn test_build_ams_mapping_keeps_all_24_channels_of_a_full_h2d_pool() {
         // The cap used to be 20, derived from an assumption of at most 4 AMS-HT units. H2C,
         // H2D, H2D Pro, H2S and X2D all report Independent { max_standard: 4, max_ht: 8 }, so

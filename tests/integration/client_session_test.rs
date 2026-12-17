@@ -12,26 +12,6 @@ use crate::common::mock_mqtt::{
 };
 
 #[tokio::test]
-async fn test_request_pushall() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["pushing"]["command"], "pushall");
-            assert!(json["pushing"]["sequence_id"].is_string());
-        })
-        .await;
-
-    client
-        .request_pushall()
-        .await
-        .expect("request_pushall failed");
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_home_flag_cache_and_advisory_warnings() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {

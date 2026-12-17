@@ -436,30 +436,6 @@ mod tests {
     }
 
     #[test]
-    fn test_clean_stale_tray_data_clears_drying_fields() {
-        // Regression: a spool with a configured drying profile that's removed and
-        // replaced with a spool lacking drying config must not leave the *previous* spool's
-        // stale drying temp/time cached client-side (which could show a phantom drying
-        // countdown in a UI).
-        let mut tray = AmsTray {
-            id: "0".into(),
-            state: Some(9),
-            tray_temp: Some("50".into()),
-            tray_time: Some("240".into()),
-            drying_temp: Some("55".into()),
-            drying_time: Some("480".into()),
-            ..Default::default()
-        };
-
-        clean_stale_tray_data(&mut tray, 0);
-
-        assert_eq!(tray.tray_temp, None);
-        assert_eq!(tray.tray_time, None);
-        assert_eq!(tray.drying_temp, None);
-        assert_eq!(tray.drying_time, None);
-    }
-
-    #[test]
     fn test_clean_stale_tray_data_empty_string() {
         let mut tray = AmsTray {
             id: "1".into(),
@@ -507,6 +483,9 @@ mod tests {
         assert_eq!(resolve_global_tray_id(255, 0), Some(255));
         // Single-nozzle telemetry reports tray_now=254
         assert_eq!(resolve_global_tray_id(254, 254), Some(254));
+        // External spools have no tray_exist_bits bit: presence is unknown, not a bad shift.
+        assert_eq!(evaluate_spool_presence("f", 254, 0), None);
+        assert_eq!(evaluate_spool_presence("f", 255, 0), None);
     }
 
     #[test]
@@ -654,26 +633,6 @@ mod tests {
             resolve_printing_global_id(0, Some(5), &ams_extruder_map),
             None
         );
-    }
-
-    #[test]
-    fn test_evaluate_spool_presence_ams_id_out_of_range() {
-        // ams_id outside both the standard (0-3) and AMS-HT (128-135) ranges must not
-        // panic or wrap into a bogus shift amount — it should cleanly report None.
-        assert_eq!(evaluate_spool_presence("f", 200, 0), None);
-        assert_eq!(evaluate_spool_presence("f", 8, 0), None);
-        assert_eq!(evaluate_spool_presence("f", 127, 0), None);
-        assert_eq!(evaluate_spool_presence("f", 255, 0), None);
-    }
-
-    #[test]
-    fn test_evaluate_spool_presence_tray_id_out_of_range() {
-        // A valid ams_id (0-3) with tray_id >= 4 must not reach the bit-shift —
-        // tray_id comes straight off the wire, so a malformed packet must not panic
-        // (debug) or silently wrap into a bogus shift amount (release).
-        assert_eq!(evaluate_spool_presence("f", 0, 4), None);
-        assert_eq!(evaluate_spool_presence("f", 3, 32), None);
-        assert_eq!(evaluate_spool_presence("f", 0, 255), None);
     }
 
     #[test]

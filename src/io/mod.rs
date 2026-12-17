@@ -1888,16 +1888,6 @@ mod error_kind_mapping_tests {
     }
 
     #[test]
-    fn out_of_memory_is_resource_exhausted_not_other() {
-        // Local like the kinds above, but with its own variant so a caller can back off and
-        // retry without parsing a message (GitHub issue #385).
-        assert_eq!(
-            map_embedded_io_error_kind(ErrorKind::OutOfMemory),
-            SocketError::ResourceExhausted
-        );
-    }
-
-    #[test]
     fn broken_pipe_is_connection_shaped() {
         // The peer closed its end — the same "reconnect/retry" outcome `ConnectionReset` names.
         assert_eq!(

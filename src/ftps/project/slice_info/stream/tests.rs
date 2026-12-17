@@ -675,18 +675,6 @@ fn test_stream_stops_once_the_named_images_are_in() {
 }
 
 #[test]
-fn test_stream_reads_only_the_gcode_list_at_the_first_gcode() {
-    let dialog = dialog_archive();
-    let (fed, stream) = run(
-        &ProjectReadOptions::default().gcode_plates(),
-        &dialog.bytes,
-        1,
-    );
-    assert_eq!(fed, dialog.gcode_name_end);
-    assert_eq!(stream.finish().unwrap().0.gcode_plates, Some(vec![1, 2]));
-}
-
-#[test]
 fn test_stream_settles_absent_parts_at_the_central_directory() {
     // No model_settings or project_settings: the bed types read as absent, not as an error.
     let bytes = archive(&[

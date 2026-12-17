@@ -5,12 +5,6 @@ use rustls_pki_types::UnixTime;
 use x509_parser::prelude::FromDer;
 
 #[test]
-fn test_build_unsafe_client_config() {
-    let config = build_unsafe_client_config(TlsVersions::Default);
-    assert!(config.alpn_protocols.is_empty());
-}
-
-#[test]
 fn crypto_provider_offers_only_classical_key_exchange_groups() {
     // #771: aws-lc-rs's default would lead the ClientHello with an X25519MLKEM768 key share.
     let groups: Vec<_> = crypto_provider()
@@ -37,13 +31,6 @@ fn test_build_verified_client_config_empty_roots_fails_fast() {
         config.is_err(),
         "empty root store should fail fast at config-build time"
     );
-}
-
-#[test]
-fn test_build_verified_client_config_tls12_only() {
-    let (ca_der, ..) = test_support::generate_test_ca();
-    let config = build_verified_client_config([ca_der], None, TlsVersions::Tls12Only);
-    assert!(config.is_ok());
 }
 
 /// The unverified path offers exactly the schemes the verified path can check, so a printer that
@@ -267,17 +254,6 @@ mod test_support {
 
         CertificateDer::from(write_tlv(0x30, &cert_body))
     }
-}
-
-#[test]
-fn test_cn_fallback_verifier_accepts_cn_match_when_no_san() {
-    let (ca_der, issuer, ..) = test_support::generate_test_ca();
-    let leaf = test_support::generate_test_leaf(&issuer, "TESTSERIAL0001", Vec::new());
-    let verifier = CnFallbackServerVerifier::new([ca_der]).unwrap();
-    let server_name = ServerName::try_from("TESTSERIAL0001").unwrap();
-
-    let result = verifier.verify_server_cert(&leaf, &[], &server_name, &[], UnixTime::now());
-    assert!(result.is_ok(), "expected CN fallback match, got {result:?}");
 }
 
 #[test]

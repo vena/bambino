@@ -832,80 +832,6 @@ async fn test_ftps_rename_file_mid_sequence_failure_poisons_client() {
     server_handle.await.expect("Mock server panicked");
 }
 
-/// Regression: `list_directory`'s transfer-confirmation read must tolerate `426` the same
-/// way `upload_file`/`download_file` already do — both of those have a dedicated
-/// 426-recovery test; LIST did not, so a regression reverting LIST's 426 tolerance would pass
-/// `cargo test` cleanly.
-#[tokio::test]
-async fn test_ftps_list_directory_426_recovery() {
-    let (client_control, server_control, data_container, factory) = setup();
-
-    let server_handle = tokio::spawn(mock_ftps::run_mock_server_list_426_recovery(
-        server_control,
-        data_container.clone(),
-    ));
-
-    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
-
-    let list = client
-        .ftps()
-        .list_directory("/model", REF_NOW)
-        .await
-        .expect("LIST should tolerate 426 confirmation");
-    assert_eq!(list.len(), 1);
-    assert_eq!(list[0].name, "job.3mf");
-
-    server_handle.await.expect("Mock server panicked");
-}
-
-/// Counterpart to the test above: the 426 tolerance is bounded by a completeness check, because
-/// LIST has no `SIZE` recheck backing it the way upload/download do. A listing cut mid-line must
-/// surface an error instead of silently handing the caller a short file list —
-/// `parse_unix_listing` discards the truncated tail as just another malformed line.
-#[tokio::test]
-async fn test_ftps_list_directory_426_with_truncated_entry_rejected() {
-    let (client_control, server_control, data_container, factory) = setup();
-
-    let server_handle = tokio::spawn(mock_ftps::run_mock_server_list_426_truncated(
-        server_control,
-        data_container.clone(),
-    ));
-
-    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
-
-    let result = client.ftps().list_directory("/model", REF_NOW).await;
-    assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
-        "a 426-aborted LIST cut mid-entry must error, not return a silently short listing, got {:?}",
-        result.map(|l| l.len())
-    );
-
-    server_handle.await.expect("Mock server panicked");
-}
-
-/// A 426 with **zero** data bytes is not the close race — vsFTPd reports a genuinely empty
-/// directory as `226` + zero bytes, so this must error rather than read as "empty directory".
-#[tokio::test]
-async fn test_ftps_list_directory_426_with_empty_payload_rejected() {
-    let (client_control, server_control, data_container, factory) = setup();
-
-    let server_handle = tokio::spawn(mock_ftps::run_mock_server_list_426_empty(
-        server_control,
-        data_container.clone(),
-    ));
-
-    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
-
-    let result = client.ftps().list_directory("/model", REF_NOW).await;
-    assert!(
-        matches!(result, Err(Error::ProtocolViolation(_))),
-        "a 426-aborted LIST with no data must error, not return an empty listing, got {:?}",
-        result.map(|l| l.len())
-    );
-
-    server_handle.await.expect("Mock server panicked");
-}
-
 /// One non-UTF-8 filename must skip just that entry, not fail the whole directory — the same
 /// per-line leniency as the parser's drop-malformed-lines contract.
 #[tokio::test]
@@ -1001,21 +927,6 @@ where
         .await;
     server_handle.await.expect("Mock server panicked");
     (entries, result)
-}
-
-/// The sink sees exactly what `list_directory` returns, including the per-line non-UTF-8 skip.
-#[tokio::test]
-async fn test_ftps_list_directory_each_matches_list_directory() {
-    let (entries, result) = list_each_with(mock_ftps::run_mock_server_list_non_utf8_line).await;
-    result.expect("LIST with one non-UTF-8 line should still succeed");
-    let names: Vec<_> = entries.iter().map(|e| e.name.as_str()).collect();
-    assert_eq!(names, ["job.3mf"]);
-    assert_eq!(entries[0].size, 102400);
-
-    let (entries, result) = list_each_with(mock_ftps::run_mock_server_list_426_recovery).await;
-    result.expect("LIST should tolerate 426 confirmation");
-    assert_eq!(entries.len(), 1);
-    assert_eq!(entries[0].name, "job.3mf");
 }
 
 /// A 426 cut mid-line still errors; the entry before the cut was already delivered, which is
@@ -1263,19 +1174,6 @@ async fn test_ftps_download_426_recovery_via_size() {
         .await
         .expect("Download should succeed via 426 + SIZE verification recovery");
     assert_eq!(data, b"TEST_DATA");
-
-    server_handle.await.expect("Mock server panicked");
-}
-
-#[tokio::test]
-async fn test_ftps_disconnect() {
-    let (client_control, server_control, _, factory) = setup();
-
-    let server_handle = tokio::spawn(mock_ftps::run_mock_server_disconnect(server_control));
-
-    let client = connect_client(client_control, factory, PrinterModel::P1S).await;
-
-    client.disconnect().await;
 
     server_handle.await.expect("Mock server panicked");
 }

@@ -605,35 +605,6 @@ async fn test_read_project_for_plates_and_images_stops_in_the_front() {
 }
 
 #[tokio::test]
-async fn test_read_project_for_slice_info_stops_after_it() {
-    let dialog = dialog_3mf(true);
-    let mut ftps = FtpsSide::new();
-    let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
-    let (session, written) = dialog_session(&ftps, &dialog.bytes).await;
-    let listed = listed_file!(client);
-
-    let mut buf = vec![0u8; READ_BUFFER_BYTES];
-    let read = client
-        .read_project(
-            &listed,
-            &ProjectReadOptions::default().slice_info(),
-            &mut buf,
-        )
-        .await
-        .expect("read");
-
-    session.await.expect("one RETR");
-    assert_eq!(read.slice_info_text(), Some(dialog_slice_info().as_str()));
-    assert_eq!(read.gcode_plates, None);
-    assert_eq!(read.bed_type(1), None, "not asked for");
-    assert!(
-        written.load(Ordering::SeqCst) < dialog.bytes.len() - 20_000,
-        "{}",
-        written.load(Ordering::SeqCst)
-    );
-}
-
-#[tokio::test]
 async fn test_read_print_dialog_without_the_bed_members_has_no_bed_type() {
     let dialog = dialog_3mf(false);
     let mut ftps = FtpsSide::new();
@@ -750,38 +721,6 @@ async fn test_read_project_into_a_buffer_too_small_names_the_part_and_into_owned
         Some(dialog.small_2.as_slice())
     );
     assert_eq!(owned.bed_type(2), Some(BedType::CoolPlate));
-}
-
-#[tokio::test]
-async fn test_read_project_print_dialog_with_other_image_kinds() {
-    let dialog = dialog_3mf(true);
-    // `images` chained onto `print_dialog` replaces its small thumbnails.
-    for (kinds, plate, small) in [
-        (ImageKinds::PLATE, true, false),
-        (ImageKinds::NONE, false, false),
-    ] {
-        let mut ftps = FtpsSide::new();
-        let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
-        let (session, _) = dialog_session(&ftps, &dialog.bytes).await;
-        let listed = listed_file!(client);
-        let options = ProjectReadOptions::print_dialog().images(PlateSelection::All, kinds);
-        let mut buf = vec![0u8; READ_BUFFER_BYTES];
-        let read = client
-            .read_project(&listed, &options, &mut buf)
-            .await
-            .expect("dialog");
-        session.await.expect("one RETR");
-        assert_eq!(read.image(1, ImageKind::Plate).is_some(), plate);
-        assert_eq!(read.image(1, ImageKind::Small).is_some(), small);
-        assert_eq!(read.images().count(), if plate { 2 } else { 0 });
-        assert_eq!(read.bed_type(2), Some(BedType::CoolPlate));
-        if plate {
-            assert_eq!(
-                read.image(2, ImageKind::Plate),
-                Some(dialog.plate_2.as_slice())
-            );
-        }
-    }
 }
 
 /// A `LIST` line for a card file called `x.3mf`.

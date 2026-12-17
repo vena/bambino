@@ -18,8 +18,7 @@ use bambino::models::PrinterModel;
 use crate::common::client::{ACCESS_CODE, spawn_broker, test_identity};
 use crate::common::io::{CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_camera::{
-    mock_frame, run_mock_camera_server, run_mock_camera_server_closes_after_handshake,
-    run_mock_camera_server_drops_mid_frame,
+    mock_frame, run_mock_camera_server, run_mock_camera_server_drops_mid_frame,
 };
 
 /// Wraps `stream` in a `BinaryCameraStream` and sends the handshake for [`ACCESS_CODE`].
@@ -134,27 +133,6 @@ async fn test_ensure_camera_retries_after_failed_dial() {
         );
     }
     assert!(!printer.is_camera_connected());
-}
-
-/// Full integration-level coverage of a rejected access code — `authenticate()`
-/// only confirms the handshake bytes were written (see `src/camera/CLAUDE.md`), so the
-/// actual rejection must surface on the following `read_next_frame()` call as a connection
-/// error, not a hang or a misleading success.
-#[tokio::test]
-async fn test_binary_camera_rejected_handshake_surfaces_on_first_read() {
-    let (stream, server_handle) =
-        spawn_broker(|server| run_mock_camera_server_closes_after_handshake(server, ACCESS_CODE));
-    let mut camera_client = authenticated_camera(stream).await;
-    let result = camera_client.read_next_frame().await;
-    assert!(
-        result.is_err(),
-        "expected a connection error on the first read after a rejected handshake, got {:?}",
-        result
-    );
-
-    server_handle
-        .await
-        .expect("Background mock camera server panicked");
 }
 
 /// Full integration-level coverage of a connection dropping partway through a

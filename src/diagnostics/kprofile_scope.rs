@@ -435,39 +435,6 @@ mod tests {
             {"id":1,"diameter":0.6,"type":"HH01"}]}}"#;
 
     #[test]
-    fn test_dual_nozzle_slot_resolves_per_extruder() {
-        let dev = device(H2D_DEVICE);
-        // info 0x...001: extruder 1 (deputy).
-        let left = unit(Some("101"));
-        let mut i = inputs(&left, NozzleLayout::Dual);
-        i.device = Some(&dev);
-        let scope = resolve(&i).unwrap();
-        assert_eq!(scope.filament_id, "GFA01");
-        assert_eq!(scope.nozzle_diameter, "0.6");
-        assert_eq!(scope.extruder_id, Some(1));
-        assert_eq!(scope.nozzle_flow, Some(NozzleFlow::HighFlow));
-
-        let right = unit(Some("001"));
-        let mut i = inputs(&right, NozzleLayout::Dual);
-        i.device = Some(&dev);
-        let scope = resolve(&i).unwrap();
-        assert_eq!(scope.nozzle_diameter, "0.4");
-        assert_eq!(scope.extruder_id, Some(0));
-        assert_eq!(scope.nozzle_flow, Some(NozzleFlow::Standard));
-    }
-
-    #[test]
-    fn test_single_nozzle_legacy_field() {
-        let report = unit(None);
-        let mut i = inputs(&report, NozzleLayout::Single);
-        i.legacy_diameter = Some("0.4");
-        let scope = resolve(&i).unwrap();
-        assert_eq!(scope.nozzle_diameter, "0.4");
-        assert_eq!(scope.extruder_id, None);
-        assert_eq!(scope.nozzle_flow, None);
-    }
-
-    #[test]
     fn test_single_nozzle_per_nozzle_entries_only() {
         let dev = device(r#"{"nozzle":{"info":[{"id":0,"diameter":0.2,"type":"HS00"}]}}"#);
         let report = unit(None);
@@ -510,27 +477,6 @@ mod tests {
         // Before any `aux` it cannot be told apart.
         i.filament_switch = None;
         assert!(resolve(&i).is_err());
-    }
-
-    #[test]
-    fn test_external_spool_main_and_deputy() {
-        let dev = device(H2D_DEVICE);
-        let vt: AmsTray =
-            serde_json::from_str(r#"{"id":"254","tray_info_idx":"GFB00","tray_type":"PETG"}"#)
-                .unwrap();
-        let report = unit(None);
-        let mut i = inputs(&report, NozzleLayout::Dual);
-        i.ams_id = 254;
-        i.external = true;
-        i.tray = Some(&vt);
-        i.device = Some(&dev);
-        let scope = resolve(&i).unwrap();
-        assert_eq!(scope.nozzle_diameter, "0.6");
-        assert_eq!(scope.extruder_id, Some(1));
-        i.ams_id = 255;
-        let scope = resolve(&i).unwrap();
-        assert_eq!(scope.nozzle_diameter, "0.4");
-        assert_eq!(scope.extruder_id, Some(0));
     }
 
     #[test]

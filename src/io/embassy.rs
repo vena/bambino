@@ -1009,16 +1009,6 @@ mod pool_policy_tests {
     }
 
     #[test]
-    fn fin_wait_2_is_not_settled() {
-        // Our FIN is acked, but the printer may not have read our data yet; an RST here could
-        // truncate an upload.
-        assert_eq!(
-            settle(State::FinWait2, SINCE, SINCE + 1),
-            SettleAction::Drain
-        );
-    }
-
-    #[test]
     fn clock_before_drop_time_drains() {
         assert_eq!(
             settle(State::FinWait1, SINCE, SINCE - 1),

@@ -249,17 +249,4 @@ mod tests {
         assert!(!firmware_at_least("01.09.00.00-beta", "01.09.00.00"));
         assert!(!firmware_at_least("01.09.00.00", "not-a-version"));
     }
-
-    #[test]
-    fn test_context_builders() {
-        let ctx = QuirkContext::empty()
-            .with_fun2(Some("20"))
-            .with_firmware(Some("01.09.00.00"));
-        assert_eq!(ctx.fun2, Some("20"));
-        assert_eq!(ctx.firmware, Some("01.09.00.00"));
-
-        let empty = QuirkContext::empty();
-        assert_eq!(empty.fun2, None);
-        assert_eq!(empty.firmware, None);
-    }
 }

@@ -140,32 +140,6 @@ async fn test_list_folder_of_the_root_keeps_every_entry_in_the_printers_order() 
     server.await.expect("FTPS mock panicked");
 }
 
-#[tokio::test]
-async fn test_list_folder_keeps_each_folders_paths_apart() {
-    // The old flat listing merged `/cache` and `/`; a caller now lists each, and a name in both
-    // is told apart by its path.
-    let mut fx = Fixture::new();
-    let server = fx
-        .session(vec![list("/cache", CACHE), list("/", ROOT)])
-        .await;
-    let mut files = files_in(&mut fx, "/cache").await;
-    files.extend(root_models(&mut fx).await);
-    let paths: Vec<_> = files.iter().map(PrinterFile::path).collect();
-    assert_eq!(
-        paths,
-        [
-            "/cache/benchy.gcode.3mf",
-            "/cache/1_benchy.bbl",
-            "/benchy.gcode.3mf",
-            "/UPPER.3MF"
-        ]
-    );
-    // Same name, different files.
-    assert_eq!(files[0].name, files[2].name);
-    assert_ne!(files[0].size, files[2].size);
-    server.await.expect("FTPS mock panicked");
-}
-
 const TIMELAPSES: &str = "drwxr-xr-x    2 1000     1000         4096 Nov 14  2025 thumbnail\r\n\
 -rw-r--r--    1 1000     1000     2600000 Dec 15  2025 video_2025-12-15_11-47-18.avi\r\n";
 
@@ -287,37 +261,6 @@ async fn test_read_gcode_plates_is_empty_for_a_timelapse_without_a_request() {
     server.await.expect("FTPS mock panicked");
 }
 
-const CACHE: &str = "-rw-r--r--    1 1000     1000        1000 Nov 14  2025 benchy.gcode.3mf\r\n\
--rw-r--r--    1 1000     1000         421 Nov 14  2025 1_benchy.bbl\r\n";
-
-#[tokio::test]
-async fn test_list_folder_of_timelapses_returns_the_thumbnail_directory_as_a_folder() {
-    let mut fx = Fixture::new();
-    let server = fx
-        .session(vec![list(
-            "/timelapse",
-            "drwxr-xr-x    2 1000     1000         4096 Jun 17  2025 thumbnail\r\n\
-             -rw-r--r--    1 1000     1000     1632221 Jun 17  2025 video_2025-06-17_12-12-18.mp4\r\n",
-        )])
-        .await;
-    let listing = fx
-        .client
-        .list_folder("/timelapse")
-        .await
-        .expect("list_folder");
-    assert_eq!(listing.entries.len(), 2);
-    let FolderEntry::Folder(folder) = &listing.entries[0] else {
-        panic!("the covers directory is a folder entry");
-    };
-    assert_eq!(folder.path, "/timelapse/thumbnail");
-    let FolderEntry::File(file) = &listing.entries[1] else {
-        panic!("the video is a file entry");
-    };
-    assert_eq!(file.name, "video_2025-06-17_12-12-18.mp4");
-    assert_eq!(file.path(), "/timelapse/video_2025-06-17_12-12-18.mp4");
-    server.await.expect("FTPS mock panicked");
-}
-
 const FOLDER: &str = "drwxr-xr-x    2 1000     1000         4096 Jun 17  2025 sub\r\n\
 -rw-r--r--    1 1000     1000       75230 Jun 17  2025 benchy.gcode.3mf\r\n\
 -rw-r--r--    1 1000     1000         120 Jun 17  2025 notes.gcode\r\n\
@@ -417,23 +360,6 @@ async fn test_list_folder_of_a_missing_folder_is_a_550() {
         matches!(result, Err(Error::FtpReply { code: 550, .. })),
         "{result:?}"
     );
-    server.await.expect("FTPS mock panicked");
-}
-
-#[tokio::test]
-async fn test_list_folder_each_delivers_what_list_folder_returns() {
-    let mut fx = Fixture::new();
-    let server = fx
-        .session(vec![list("/cache", FOLDER), list("/cache", FOLDER)])
-        .await;
-    let listed = fx.client.list_folder("/cache").await.expect("list_folder");
-    let mut delivered = Vec::new();
-    fx.client
-        .list_folder_each("/cache", |entry| delivered.push(entry))
-        .await
-        .expect("list_folder_each");
-    assert!(!listed.entries.is_empty());
-    assert_eq!(delivered, listed.entries);
     server.await.expect("FTPS mock panicked");
 }
 

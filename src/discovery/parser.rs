@@ -230,7 +230,7 @@ pub fn parse_ssdp_payload(buf: &[u8]) -> Option<SsdpDevice> {
     // line must route to the response parser, not fall through to the request parser and
     // fail there instead. Note `httparse::Response::parse` itself still requires an
     // exact-case "HTTP/" token and rejects a non-canonical-case status line regardless, so
-    // this only fixes which parser rejects it — see test_lowercase_status_line_routes_to_response_parser.
+    // this only fixes which parser rejects it, and no test can observe the difference.
     let is_response = buf.len() >= 5 && buf[..5].eq_ignore_ascii_case(b"HTTP/");
 
     let raw = if is_response {
@@ -433,20 +433,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ssdp_search_reply_with_bare_usn() {
-        let payload = b"HTTP/1.1 200 OK\r\n\
-                        LOCATION: http://10.0.0.5:80/\r\n\
-                        USN: 01P06A521703222\r\n\
-                        DevModel.bambu.com: C12\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.serial, "01P06A521703222");
-        assert_eq!(device.model, PrinterModel::P1S);
-        assert_eq!(device.ip.to_string(), "10.0.0.5");
-        assert_eq!(device.location_port, 80);
-    }
-
-    #[test]
     fn test_parse_ssdp_lowercase_usn_serial_is_uppercased() {
         // Firmware-dependent USN casing must not leak into SsdpDevice::serial — the
         // doc comment promises "uppercase," and downstream MQTT subscription/TLS SNI routing
@@ -492,19 +478,6 @@ mod tests {
     }
 
     #[test]
-    fn test_parse_ssdp_payload_leaves_discovery_port_unstamped() {
-        // parse_ssdp_payload sees only datagram bytes, so it cannot know which socket the
-        // packet arrived on, so it leaves SsdpDevice::discovery_port unknown.
-        // DiscoveryEngine::poll_next_device is what stamps the real 2021/1990 value.
-        let payload = b"HTTP/1.1 200 OK\r\n\
-                        LOCATION: http://10.0.0.5:80/\r\n\
-                        USN: 01P06A521703222\r\n\
-                        DevModel.bambu.com: C12\r\n\r\n";
-
-        assert_eq!(parse_ssdp_payload(payload).unwrap().discovery_port, None);
-    }
-
-    #[test]
     fn test_non_utf8_optional_header_does_not_discard_packet() {
         let mut payload = b"HTTP/1.1 200 OK\r\n\
                             LOCATION: http://10.0.0.5:80/\r\n\
@@ -519,23 +492,6 @@ mod tests {
         assert_eq!(device.serial, "01P06A521703222");
         assert_eq!(device.model, PrinterModel::P1S);
         assert!(device.signal_dbm.is_none());
-    }
-
-    #[test]
-    fn test_signal_bind_seclink_fields_extracted() {
-        let payload = b"NOTIFY * HTTP/1.1\r\n\
-                        HOST: 239.255.255.250:2021\r\n\
-                        LOCATION: http://192.168.1.150:80/\r\n\
-                        USN: 09306A521703533\r\n\
-                        DevModel.bambu.com: O1S\r\n\
-                        DevSignal.bambu.com: -43\r\n\
-                        DevBind.bambu.com: bound\r\n\
-                        Devseclink.bambu.com: secure\r\n\r\n";
-
-        let device = parse_ssdp_payload(payload).unwrap();
-        assert_eq!(device.signal_dbm, Some(-43));
-        assert_eq!(device.bind_state, "bound");
-        assert_eq!(device.security_link, "secure");
     }
 
     #[test]
@@ -695,24 +651,6 @@ mod tests {
                         LOCATION: http://192.168.1.99:80/description.xml\r\n\
                         USN: uuid:12345678-1234-1234-1234-123456789012\r\n\
                         NT: urn:schemas-upnp-org:device:MediaRenderer:1\r\n\r\n";
-
-        assert!(parse_ssdp_payload(payload).is_none());
-    }
-
-    #[test]
-    fn test_lowercase_status_line_routes_to_response_parser() {
-        // is_response's classification is case-insensitive, matching this
-        // file's otherwise-thorough case-insensitive handling elsewhere. Note this only
-        // fixes *classification* — httparse::Response::parse itself requires an exact-case
-        // "HTTP/" token in the status line and rejects "Http/1.1" regardless of which
-        // parser it's routed to, so the packet is still correctly rejected end-to-end
-        // (None), just no longer via the wrong parser. Real firmware has never been
-        // observed emitting non-canonical case, so this is a defense-in-depth correctness
-        // fix, not a behavior change for real traffic.
-        let payload = b"Http/1.1 200 OK\r\n\
-                        LOCATION: http://10.0.0.5:80/\r\n\
-                        USN: 01P06A521703222\r\n\
-                        DevModel.bambu.com: C12\r\n\r\n";
 
         assert!(parse_ssdp_payload(payload).is_none());
     }

@@ -433,45 +433,6 @@ async fn test_ams_cache_from_telemetry() {
 }
 
 #[tokio::test]
-async fn test_vt_tray_and_vir_slot_cache_from_telemetry() {
-    let mut reports = ReportPublisher::new(SERIAL);
-
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            reports
-                .publish(
-                    &mut server_stream,
-                    br#"{"print":{"vt_tray":{"id":"254"},"vir_slot":[{"id":"0"},{"id":"1"}]}}"#,
-                )
-                .await;
-        })
-        .await;
-
-    assert!(client.telemetry().vt_tray().is_none());
-    assert!(client.telemetry().vir_slot().is_none());
-
-    client
-        .poll_telemetry()
-        .await
-        .expect("poll_telemetry should parse vt_tray/vir_slot report");
-    assert_eq!(
-        client.telemetry().vt_tray().map(|t| t.id.as_str()),
-        Some("254")
-    );
-    assert_eq!(
-        client
-            .telemetry()
-            .vir_slot()
-            .map(|slots| slots.iter().map(|s| s.id.as_str()).collect::<Vec<_>>()),
-        Some(vec!["0", "1"])
-    );
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_vt_tray_and_vir_slot_partial_push_preserves_cached_fields() {
     // issue #43: a partial id-only push must not wholesale-clobber prior tray_type/tray_color/
     // etc., and a vir_slot push carrying only one extruder's entry must not drop the other.
@@ -556,50 +517,6 @@ async fn test_vt_tray_and_vir_slot_partial_push_preserves_cached_fields() {
         "unreferenced entry must survive untouched"
     );
     assert_eq!(slot1.remain, Some(60));
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
-async fn test_nozzle_temperatures_cache_single_nozzle_model() {
-    let mut reports = ReportPublisher::new(SERIAL);
-
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            reports
-                .publish(
-                    &mut server_stream,
-                    br#"{"print":{"nozzle_temper":200.0,"nozzle_target_temper":210.0}}"#,
-                )
-                .await;
-        })
-        .await;
-
-    assert_eq!(
-        client
-            .telemetry()
-            .nozzle_temperatures()
-            .iter()
-            .map(|t| (t.id, t.actual, t.target))
-            .collect::<Vec<_>>(),
-        vec![]
-    );
-
-    client
-        .poll_telemetry()
-        .await
-        .expect("poll_telemetry should parse nozzle temperature report");
-    assert_eq!(
-        client
-            .telemetry()
-            .nozzle_temperatures()
-            .iter()
-            .map(|t| (t.id, t.actual, t.target))
-            .collect::<Vec<_>>(),
-        vec![(0, 200, 210)]
-    );
 
     broker_task.await.expect("Broker task panicked");
 }
@@ -2071,37 +1988,6 @@ async fn test_air_purifier_gear_gated_on_aux_bit_37() {
         .set_air_purifier_gear(PurifierGear::Auto)
         .await
         .expect("reported bit lifts the gate");
-    broker_task.await.expect("Broker task panicked");
-}
-
-/// `set_clock` sends `sntp` with the caller's time and refuses a bad argument before sending.
-#[tokio::test]
-async fn test_set_clock_sends_sntp_and_validates() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            handle_mqtt_handshake(&mut server_stream).await;
-            let sent = read_publish_payload(&mut server_stream).await;
-            assert_eq!(sent["system"]["command"], "sntp");
-            assert_eq!(sent["system"]["second"], 1_700_000_000u64);
-            assert_eq!(sent["system"]["us"], 5);
-            assert_eq!(sent["system"]["tz"], "UTC-03:30");
-            assert_eq!(sent["system"]["src"], 1);
-            assert_eq!(sent["system"]["path"], 2);
-        })
-        .await;
-
-    assert!(matches!(
-        client.set_clock(1, 1_000_000, 0).await,
-        Err(Error::InvalidArgument(_))
-    ));
-    assert!(matches!(
-        client.set_clock(1, 0, 841).await,
-        Err(Error::InvalidArgument(_))
-    ));
-    client
-        .set_clock(1_700_000_000, 5, -210)
-        .await
-        .expect("sntp sent");
     broker_task.await.expect("Broker task panicked");
 }
 

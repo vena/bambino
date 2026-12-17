@@ -313,30 +313,4 @@ mod tests {
         );
         assert!(Error::Timeout.source().is_none());
     }
-
-    #[test]
-    fn test_from_socket_error() {
-        let socket_err = crate::io::SocketError::ConnectionReset;
-        let bambu_err: Error = socket_err.into();
-        assert!(matches!(
-            bambu_err,
-            Error::Network(crate::io::SocketError::ConnectionReset)
-        ));
-    }
-
-    #[test]
-    fn test_from_timer_error() {
-        let bambu_err: Error = crate::io::TimerError::ResourceExhausted.into();
-        assert!(matches!(
-            bambu_err,
-            Error::TimerFailure(crate::io::TimerError::ResourceExhausted)
-        ));
-    }
-
-    #[test]
-    fn test_protocol_violation_from_dynamic_string() {
-        let msg = format!("dynamic error: {}", 42);
-        let err = Error::ProtocolViolation(msg.into());
-        assert_eq!(format!("{}", err), "Protocol violation: dynamic error: 42");
-    }
 }

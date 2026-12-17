@@ -976,28 +976,4 @@ mod tests {
             assert_eq!(resolve_flat_channel(none, false, false), None, "{none}");
         }
     }
-
-    #[test]
-    fn test_mismatch_error_lists_every_finding() {
-        let findings = alloc_findings();
-        let error = crate::error::Error::MappingMismatch(findings);
-        assert_eq!(
-            error.to_string(),
-            "AMS mapping refused: filament 1: mapped to no tray; \
-             filament 2: mapped to AMS 0 slot 1, which is empty"
-        );
-    }
-
-    fn alloc_findings() -> Vec<MappingFinding> {
-        vec![
-            MappingFinding {
-                filament_id: 1,
-                issue: MappingIssue::Unmapped,
-            },
-            MappingFinding {
-                filament_id: 2,
-                issue: MappingIssue::EmptyTray { entry: entry(0, 1) },
-            },
-        ]
-    }
 }

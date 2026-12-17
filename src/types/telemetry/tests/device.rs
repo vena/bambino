@@ -112,23 +112,6 @@ fn test_device_nesting_in_pushall() {
 }
 
 #[test]
-fn test_device_incremental_top_level() {
-    let json_data = r#"{
-            "device": {
-                "nozzle": {
-                    "info": [{ "id": 0, "diameter": 0.4 }, { "id": 1, "diameter": 0.6 }]
-                }
-            }
-        }"#;
-    let report = parse_report(json_data);
-    assert!(report.print.is_none());
-    let device = report.device().cloned().unwrap();
-    let nozzles = device.nozzle.unwrap().info.unwrap();
-    assert_eq!(nozzles.len(), 2);
-    assert_eq!(nozzles[1].id, 1);
-}
-
-#[test]
 fn test_ethernet_active_net_conf_bitmask() {
     // is_ethernet_active() reads print.net.conf bit 0, not the confirmed-wrong
     // home_flag bit 18.
@@ -222,9 +205,11 @@ fn test_power_on_flag_and_tray_exist_bits_are_nested_under_ams() {
     assert_eq!(ams.power_on_flag, Some(false));
     assert_eq!(ams.tray_exist_bits.as_deref(), Some("c"));
 
-    let json_true = r#"{ "print": { "ams": { "power_on_flag": true } } }"#;
+    let json_true =
+        r#"{ "print": { "ams": { "power_on_flag": true, "calibrate_remain_flag": true } } }"#;
     let ams = parse_print(json_true).ams.unwrap();
     assert_eq!(ams.power_on_flag, Some(true));
+    assert_eq!(ams.calibrate_remain_flag, Some(true));
 
     let json_missing = r#"{ "print": { "ams": {} } }"#;
     let ams = parse_print(json_missing).ams.unwrap();
@@ -281,91 +266,6 @@ fn test_lights_report_deserialization() {
 }
 
 #[test]
-fn test_ext_tool_laser_mounted() {
-    let json = r#"{
-            "device": {
-                "ext_tool": {
-                    "calib": 0,
-                    "low_prec": false,
-                    "mount": 1,
-                    "th_temp": 29,
-                    "type": "LB00"
-                }
-            }
-        }"#;
-    let device = parse_report(json).device.unwrap();
-    let ext_tool = device.ext_tool.unwrap();
-    assert_eq!(ext_tool.mount, Some(1));
-    assert_eq!(ext_tool.tool_type.as_deref(), Some("LB00"));
-    assert_eq!(ext_tool.calib, Some(0));
-    assert_eq!(ext_tool.low_prec, Some(false));
-    assert_eq!(ext_tool.th_temp, Some(29));
-}
-
-#[test]
-fn test_ext_tool_not_mounted() {
-    let json = r#"{
-            "device": {
-                "ext_tool": { "mount": 0 }
-            }
-        }"#;
-    let ext_tool = parse_report(json).device.unwrap().ext_tool.unwrap();
-    assert_eq!(ext_tool.mount, Some(0));
-    assert!(ext_tool.tool_type.is_none());
-}
-
-#[test]
-fn test_ipcam_rtsp_url() {
-    let json = r#"{
-            "print": {
-                "ipcam": {
-                    "ipcam_dev": "1",
-                    "ipcam_record": "enable",
-                    "timelapse": "disable",
-                    "rtsp_url": "rtsps://192.168.1.64/streaming/live/1"
-                }
-            }
-        }"#;
-    let ipcam = parse_print(json).ipcam.unwrap();
-    assert_eq!(
-        ipcam.rtsp_url.as_deref(),
-        Some("rtsps://192.168.1.64/streaming/live/1")
-    );
-}
-
-#[test]
-fn test_ipcam_rtsp_url_disabled() {
-    let json = r#"{
-            "print": {
-                "ipcam": {
-                    "rtsp_url": "disable"
-                }
-            }
-        }"#;
-    let ipcam = parse_print(json).ipcam.unwrap();
-    assert_eq!(ipcam.rtsp_url.as_deref(), Some("disable"));
-}
-
-#[test]
-fn test_version_module_extra_fields() {
-    let json = r#"{
-            "name": "ap2",
-            "hw_ver": "AP04",
-            "sw_ver": "00.01.02.03",
-            "sn": "00W000000000001",
-            "project_name": "C12",
-            "loader_ver": "00.00.02.04",
-            "ota_ver": "01.00.00.00",
-            "flag": 0
-        }"#;
-    let module: crate::types::version::VersionModule = serde_json::from_str(json).unwrap();
-    assert_eq!(module.project_name.as_deref(), Some("C12"));
-    assert_eq!(module.loader_ver.as_deref(), Some("00.00.02.04"));
-    assert_eq!(module.ota_ver.as_deref(), Some("01.00.00.00"));
-    assert_eq!(module.flag, Some(0));
-}
-
-#[test]
 fn test_device_both_present_top_level_wins() {
     let json = r#"{
             "device": {
@@ -383,13 +283,6 @@ fn test_device_both_present_top_level_wins() {
         device.airduct.as_ref().unwrap().parts.as_ref().unwrap()[0].id,
         1
     );
-}
-
-#[test]
-fn test_device_absent() {
-    for json in [r#"{ "print": {} }"#, "{}"] {
-        assert!(parse_report(json).device().is_none(), "{json}");
-    }
 }
 
 #[test]

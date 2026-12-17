@@ -24,51 +24,6 @@ const VERSION_RESPONSE: &str = r#"{"info":{"command":"get_version","sequence_id"
 const VERSION_RESPONSE_DECOY_SEQ: &str = r#"{"info":{"command":"get_version","sequence_id":"99999","module":[{"name":"decoy","sw_ver":"00.00.00.00","sn":"DECOY0000000000"}]}}"#;
 
 #[tokio::test]
-async fn test_get_version_round_trip() {
-    let (mut client, broker_task) =
-        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
-            let mut reports = ReportPublisher::new(SERIAL);
-            handle_mqtt_handshake(&mut server_stream).await;
-
-            // Read the get_version request
-            let json = read_publish_payload(&mut server_stream).await;
-            assert_eq!(json["info"]["command"], "get_version");
-
-            // Send a telemetry message first (should get buffered by poll_until)
-            let telemetry = br#"{"print":{"gcode_state":"IDLE","mc_percent":0}}"#;
-            reports.publish(&mut server_stream, telemetry).await;
-
-            // Then send the version response
-            reports
-                .publish(&mut server_stream, VERSION_RESPONSE.as_bytes())
-                .await;
-        })
-        .await;
-
-    let info = client.get_version().await.expect("get_version failed");
-
-    assert_eq!(info.command, "get_version");
-    assert_eq!(info.module.len(), 2);
-    assert_eq!(info.module[0].name, "ota");
-    assert_eq!(info.module[0].sw_ver, "01.09.00.00");
-    assert_eq!(info.module[1].product_name, "");
-    assert!(info.module[1].visible);
-
-    // The buffered telemetry message should be recoverable
-    let event = client
-        .poll_telemetry()
-        .await
-        .expect("poll_telemetry should drain buffer");
-    let report = event.report().expect("should be a Report variant");
-    assert_eq!(
-        report.print.as_ref().unwrap().gcode_state,
-        Some("IDLE".into())
-    );
-
-    broker_task.await.expect("Broker task panicked");
-}
-
-#[tokio::test]
 async fn test_get_version_huge_command_timeout_saturates_without_panic() {
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {

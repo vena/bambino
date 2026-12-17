@@ -70,21 +70,6 @@ pub async fn run_mock_camera_server(
     }
 }
 
-/// Variant that reads and validates the handshake exactly like
-/// [`run_mock_camera_server`], then closes the connection immediately instead of streaming any
-/// frame — simulating a rejected access code. Per `src/camera/CLAUDE.md`, `authenticate()`
-/// only confirms the handshake packet was *written*; a real rejection surfaces later as a
-/// connection error from the first `read_next_frame()` call. This lets a test assert that
-/// shape end-to-end instead of only at the unit level.
-pub async fn run_mock_camera_server_closes_after_handshake(
-    mut stream: tokio::io::DuplexStream,
-    expected_access_code: &str,
-) {
-    expect_handshake(&mut stream, expected_access_code).await;
-    // No frame data written — drop the stream immediately, as a printer would after
-    // rejecting the access code.
-}
-
 /// Variant that streams a valid frame header advertising `payload_len` bytes, then
 /// closes the connection after writing only `bytes_before_drop` of that payload — simulating a
 /// network blip or printer-side disconnect mid-frame. No unit test in `src/camera/binary.rs`

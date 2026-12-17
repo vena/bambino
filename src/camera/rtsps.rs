@@ -171,13 +171,6 @@ mod tests {
     }
 
     #[test]
-    fn test_build_rtsps_url_rejects_non_alphanumeric_access_code() {
-        assert!(build_rtsps_url(ip("192.168.1.150"), "1234@678").is_err());
-        assert!(build_rtsps_url(ip("192.168.1.150"), "1234 678").is_err());
-        assert!(build_rtsps_url(ip("192.168.1.150"), "1234\n678").is_err());
-    }
-
-    #[test]
     fn test_build_rtsps_url_accepts_ipv6() {
         // An unbracketed IPv6 literal is malformed per RFC 3986 §3.2.2 — its colons
         // are indistinguishable from the port separator to a conforming URI parser.

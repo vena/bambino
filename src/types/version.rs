@@ -194,27 +194,4 @@ mod tests {
             assert_eq!(info.firmware_version(), None, "{json}");
         }
     }
-
-    #[test]
-    fn test_version_info_empty_modules() {
-        let json = r#"{
-            "command": "get_version",
-            "sequence_id": "10002"
-        }"#;
-
-        let info: VersionInfo = serde_json::from_str(json).unwrap();
-        assert!(info.module.is_empty());
-    }
-
-    #[test]
-    fn test_version_module_visible_false() {
-        let json = r#"{
-            "name": "internal",
-            "sw_ver": "1.0.0",
-            "visible": false
-        }"#;
-
-        let module: VersionModule = serde_json::from_str(json).unwrap();
-        assert!(!module.visible);
-    }
 }

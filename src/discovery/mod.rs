@@ -476,17 +476,6 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    #[test]
-    fn test_ssdp_message_kind_names_the_start_line() {
-        assert_eq!(ssdp_message_kind(b"NOTIFY * HTTP/1.1\r\n"), "NOTIFY");
-        assert_eq!(ssdp_message_kind(b"HTTP/1.1 200 OK\r\n"), "M-SEARCH reply");
-        assert_eq!(
-            ssdp_message_kind(b"M-SEARCH * HTTP/1.1\r\n"),
-            "unrecognized"
-        );
-        assert_eq!(ssdp_message_kind(b""), "unrecognized");
-    }
-
     /// Mock socket to test DiscoveryEngine search broadcasts and response parsing.
     struct MockDiscoverySocket {
         sent_payloads: Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
@@ -640,24 +629,6 @@ mod tests {
 
         let result = engine.broadcast_search().await;
         assert!(result.is_ok());
-    }
-
-    /// Genuinely about the tokio backend — it asserts `TokioTimer::now_millis` tracks real
-    /// wall-clock time, which no platform-agnostic double can stand in for. Gated rather than
-    /// migrated, per #291.
-    #[cfg(feature = "tokio")]
-    #[tokio::test]
-    async fn test_tokio_timer_now_millis_advances() {
-        use crate::io::tokio::TokioTimer;
-
-        let timer = TokioTimer::new();
-        let t0 = timer.now_millis();
-        timer
-            .sleep(core::time::Duration::from_millis(10))
-            .await
-            .unwrap();
-        let t1 = timer.now_millis();
-        assert!(t1 > t0, "now_millis must advance with real time");
     }
 
     /// Asserts the listen loop really does terminate on *wall-clock* time, so it needs a real

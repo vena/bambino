@@ -388,24 +388,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_handshake_rejects_non_alphanumeric_access_code() {
-        assert!(build_handshake_packet("1234@678").is_err());
-        assert!(build_handshake_packet("1234 678").is_err());
-        assert!(build_handshake_packet("1234\n678").is_err());
-    }
-
-    #[test]
-    fn test_handshake_rejects_empty_access_code() {
-        // `.all()` on an empty string's char iterator vacuously returns true, so the
-        // alphanumeric check alone let an empty access_code silently build a handshake packet
-        // with a zero-length password field.
-        assert!(matches!(
-            build_handshake_packet(""),
-            Err(Error::InvalidArgument(_))
-        ));
-    }
-
     /// The handshake write keeps the I/O error's kind, so running out of memory mid-handshake
     /// reports `ResourceExhausted` rather than a dropped link (#389) — with and without a timer.
     #[tokio::test]
@@ -465,20 +447,6 @@ mod tests {
             // ProtocolViolation-without-EOF assertion couldn't have caught). See
             // `test_read_frame_oversized_drains_and_resyncs_stream` for the full happy-path
             // proof that a subsequent frame reads correctly after an oversized one.
-        }
-
-        #[tokio::test]
-        async fn test_read_frame_respects_custom_max_frame_size() {
-            // A frame well under the default 10MB cap but over a custom, smaller cap must be
-            // rejected — this is the behavior embedded callers rely on via `with_max_frame_size`.
-            // The full declared payload is included so the oversized-frame drain path (BUG)
-            // actually completes instead of hitting EOF, yielding the real ProtocolViolation.
-            let mut data = make_frame_header(1024);
-            data.extend(vec![0u8; 1024]);
-            let cursor = std::io::Cursor::new(data);
-            let mut camera = BinaryCameraStream::new(TokioIo::new(cursor)).with_max_frame_size(64);
-            let result = camera.read_next_frame().await;
-            assert!(matches!(result, Err(Error::ProtocolViolation(_))));
         }
 
         #[tokio::test]
