@@ -5,8 +5,9 @@
 //! and [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) reads the file
 //! once and returns them as a [`ProjectRead`]. [`read_project`](super::read_project) takes the
 //! same options for a `.3mf` the caller holds itself, as any [`UploadSource`](crate::upload::UploadSource),
-//! and returns the same result and the same errors. Over FTPS the transfer stops as soon as the last wanted part is
-//! settled, so a read that wants only plates and images ends in the file's front section, and
+//! and returns the same result, with the error kinds of the file tunnel route. Over FTPS the
+//! transfer stops as soon as the last wanted part is settled, so a read that wants only plates
+//! and images ends in the file's front section, and
 //! anything from `slice_info.config` costs about a whole download (the slicers write it after
 //! the G-code: `reference/02_ftps.md` [REF-FTPS-3MF-FRONT]).
 //!

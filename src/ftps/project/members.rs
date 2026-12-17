@@ -184,8 +184,9 @@ impl<S: UploadSource> MemberSource for ArchiveMembers<S> {
 ///
 /// This is [`PrinterClient::read_project`](crate::client::PrinterClient::read_project) for a file
 /// the caller holds itself (a card, a desktop file, a buffer), with the same
-/// [`ProjectReadOptions`], the same [`ProjectRead`] and the same errors. Size `buf` as that
-/// method documents. Options that ask for nothing return an empty result without a read.
+/// [`ProjectReadOptions`], the same [`ProjectRead`] and the error kinds of its file tunnel route:
+/// a member over its read cap is [`Error::ProtocolViolation`], where an FTPS read reports
+/// [`Error::InvalidArgument`]. Size `buf` as that method documents. Options that ask for nothing return an empty result without a read.
 ///
 /// **What it costs.** A read that wants the G-code plates, or the images of every plate
 /// ([`PlateSelection::All`]), first streams the front of the file, which stops at the first plate
