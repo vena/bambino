@@ -20,13 +20,15 @@ finds a stored PNG's end after its `IEND` chunk, and a deflated entry's end by t
 descriptor that follows it (its compressed size equals the distance walked, and a ZIP header
 follows). The front walk never inflates. See `reference/02_ftps.md` [REF-FTPS-3MF-FRONT].
 
-What does inflate is [`read_plate_filaments`](#read-plate-filaments), which reads a plate's filament list from
-`Metadata/slice_info.config`: that member sits near the end of the file, deflated, so it is
-found through the ZIP's central directory (see the `slice_info` module) from a file the
-caller holds, not from the front prefix. From a printer, [`ProjectReadOptions`](#projectreadoptions) and
-[`ProjectRead`](#projectread) describe one pass over the whole file that returns the G-code plates,
-`slice_info.config`, the bed types and plate images together
-([`PrinterClient::read_project`](../../client/index.md#printerclient)).
+What does inflate is the read of members near the end of the file, such as
+`Metadata/slice_info.config`: deflated, so it is found through the ZIP's central directory (see
+the `slice_info` module) from a file the caller holds, not from the front prefix.
+[`ProjectReadOptions`](#projectreadoptions) and [`ProjectRead`](#projectread) describe one read of a `.3mf` that returns the
+G-code plates, `slice_info.config`, the bed types, the filament sequence and plate images
+together: from a file on a printer
+([`PrinterClient::read_project`](../../client/index.md#printerclient)), and from a
+`.3mf` the caller holds ([`read_project`](#read-project), over any
+[`UploadSource`](../../upload/index.md#uploadsource)).
 
 ## Quick Reference
 
@@ -186,6 +188,24 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
   [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate;
   [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids.
 
+- <span id="projectread-filament-sequence"></span>`fn filament_sequence(&self, plate: u32) -> Result<Vec<u32>, Error>` — [`Error`](../../error/index.md#error)
+
+  Plate `plate`'s filament change order: the filament ids in the order the slice changes to them, **1-based as the file writes them**.
+
+  This is what
+  [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+  takes. The member is `Metadata/filament_sequence.json`, `{"plate_N": {"filament_sequence":
+  [1, 2, ...]}}`, and BambuStudio falls back to the key `"sequence"` when a plate has no
+  `"filament_sequence"` (`_BBS_3MF_Importer`, `bbs_3mf.cpp`; [`parse_filament_sequence`](#parse-filament-sequence)).
+  A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
+  sends the printer an empty filament sequence.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) when [`filament_sequence`](read/index.md#projectreadoptions)
+  wasn't asked for; [`Error::ProtocolViolation`](../../error/index.md#error) when the member isn't JSON this reader
+  follows.
+
 - <span id="projectread-bed-type"></span>`fn bed_type(&self, plate: u32) -> Option<BedType>` — [`BedType`](../../mqtt/commands/print_job/index.md#bedtype)
 
   The bed type the file records for `plate`, or `None`.
@@ -232,7 +252,7 @@ struct ProjectReadOptions {
 }
 ```
 
-What [`PrinterClient::read_project`](../../client/index.md#printerclient) reads of a `.3mf`; the default asks for nothing.
+What [`PrinterClient::read_project`](../../client/index.md#printerclient) and [`read_project`](members/index.md#read-project) read of a `.3mf`; the default asks for nothing.
 
 Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
 [`print_dialog`](read/index.md#projectreadoptions) is what a print dialog needs.
@@ -282,6 +302,22 @@ Built by chaining: `ProjectReadOptions::default().gcode_plates().slice_info()`.
   keys wanted are scanned out as they inflate, in a 32 KiB window borrowed from the end of the
   buffer (the caller's slice, or a `Vec` grown for the read) and released when the member
   ends. So the bed types cost a transient 32 KiB, plus 16 KB kept for a multi-plate file.
+
+- <span id="projectreadoptions-filament-sequence"></span>`fn filament_sequence(self) -> Self`
+
+  Wants each plate's filament change order ([`ProjectRead::filament_sequence`](read/index.md#projectread)), from `Metadata/filament_sequence.json`.
+
+  The ids are the order the slice changes to filaments, **1-based as the file writes them**,
+  which is what
+  [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
+  takes. BambuStudio reads a plate's list from the key `filament_sequence` and falls back to
+  `sequence`. A file with no such member is not an error: the plate's sequence is empty,
+  which is what BambuStudio then sends the printer.
+
+  The member sits after the G-code, so over FTPS this alone reads about a whole download, and
+  it is known absent only at the central directory. Over the file tunnel it is one `SUB_FILE`
+  request, and from a local file one central directory lookup. A kept member is held whole in
+  the buffer (a few KB).
 
 - <span id="projectreadoptions-images"></span>`fn images(self, plates: PlateSelection, kinds: ImageKinds) -> Self` — [`PlateSelection`](#plateselection), [`ImageKinds`](#imagekinds)
 
@@ -688,6 +724,65 @@ Which plates' images a read keeps.
 
 ## Functions
 
+### `read_project`
+
+```rust
+async fn read_project<'b>(source: impl UploadSource, options: &super::read::ProjectReadOptions, buf: &'b mut [u8]) -> Result<super::read::ProjectRead<'b>, crate::error::Error>
+```
+
+**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`ProjectReadOptions`](#projectreadoptions), [`ProjectRead`](#projectread), [`Error`](../../error/index.md#error)
+
+Reads the parts `options` asks for of the `.3mf` in `source`, keeping them in `buf`.
+
+This is [`PrinterClient::read_project`](../../client/index.md#printerclient) for a file
+the caller holds itself (a card, a desktop file, a buffer), with the same
+[`ProjectReadOptions`](#projectreadoptions), the same [`ProjectRead`](#projectread) and the error kinds of its file tunnel route:
+a member over its read cap is [`Error::ProtocolViolation`](../../error/index.md#error), where an FTPS read reports
+[`Error::InvalidArgument`](../../error/index.md#error). Size `buf` as that method documents. Options that ask for nothing return an empty result without a read.
+
+**What it costs.** A read that wants the G-code plates, or the images of every plate
+([`PlateSelection::All`](read/index.md#plateselection)), first streams the front of the file, which stops at the first plate
+G-code (a few hundred KB however long the G-code is), or at the first member the slicers write
+after it. Then each member that is read by name costs one central directory lookup: the
+file's last 4 KiB (64 KiB only for an archive with a long comment), the central directory in
+4 KiB pieces, and the member's own bytes. `slice_info.config` is always read by name, for
+`sliced_for` and `plate_filaments` alike (so no printer's nozzle count is needed), and
+`project_settings.config` is scanned for its keys and not kept.
+
+# Errors
+
+- [`Error::InvalidArgument`](../../error/index.md#error) for a member over its cap or what is left of `buf` (the message
+  names it and its size), a plate's filaments the file doesn't list, and a `source` that ends
+  before its own length.
+- [`Error::NotSliced`](../../error/index.md#error) for an archive with no `slice_info.config` when it was asked for.
+- [`Error::ProtocolViolation`](../../error/index.md#error) for bytes that aren't a `.3mf` this reader follows (no end of
+  central directory, a Zip64 or multi-disk archive, an encrypted member, a method other than
+  stored or deflate, a failed inflate or CRC-32), a member over its read cap, or a
+  `slice_info.config` or `filament_sequence.json` that isn't UTF-8.
+
+Whatever `source`'s own read fails with.
+
+### `read_project_with_progress`
+
+```rust
+async fn read_project_with_progress<'b>(source: impl UploadSource, options: &super::read::ProjectReadOptions, buf: &'b mut [u8], progress: impl FnMut(u64) -> core::ops::ControlFlow<()>) -> Result<super::read::ProjectRead<'b>, crate::error::Error>
+```
+
+**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`ProjectReadOptions`](#projectreadoptions), [`ProjectRead`](#projectread), [`Error`](../../error/index.md#error)
+
+[`read_project`](#read-project) that reports how far the front phase has got, and that its caller can stop.
+
+`progress` is called with the bytes of the file the front phase has read so far, after each
+chunk. It runs on the reading task between chunks, so a caller updates a progress bar or
+checks a Cancel flag there. Return `ControlFlow::Break` to stop: the read returns
+[`Error::Cancelled`](../../error/index.md#error) and keeps nothing. The members read by name are quick and are not
+reported, and a read with no front phase never calls `progress`. The cost is that of
+[`read_project`](#read-project).
+
+# Errors
+
+As [`read_project`](#read-project), and [`Error::Cancelled`](../../error/index.md#error) when `progress` stopped it.
+
 ### `parse_filament_sequence`
 
 ```rust
@@ -749,79 +844,6 @@ plates carry no id or an empty one.
 - [`Error::NotSliced`](../../error/index.md#error) when the file lists no sliced plate: an unsliced project.
 - [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids (or one has none), or for
   markup [`parse_slice_info`](#parse-slice-info) can't scan.
-
-### `read_filament_sequence`
-
-```rust
-async fn read_filament_sequence(source: impl UploadSource, plate: u32) -> Result<Vec<u32>, crate::error::Error>
-```
-
-**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`Error`](../../error/index.md#error)
-
-Reads plate `plate`'s filament change order from the `.3mf` in `source`, found as [`read_plate_filaments`](#read-plate-filaments) finds `slice_info.config`.
-
-The member is `Metadata/filament_sequence.json`. Returns the filament ids in the order the
-slice changes to them, **1-based as the file writes them**, which is what
-[`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
-takes. A file with no such member, or none for `plate`, gives an empty list: BambuStudio then
-sends the printer an empty filament sequence.
-
-# Errors
-
-- [`Error::ProtocolViolation`](../../error/index.md#error) when the member isn't JSON this reader follows, or for the
-  unreadable archives [`read_plate_filaments`](#read-plate-filaments) refuses.
-
-Whatever `source`'s own read fails with.
-
-### `read_plate_filaments`
-
-```rust
-async fn read_plate_filaments(source: impl UploadSource, plate: u32) -> Result<PlateFilaments, crate::error::Error>
-```
-
-**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`PlateFilaments`](#platefilaments), [`Error`](../../error/index.md#error)
-
-Reads plate `plate`'s filaments from the `.3mf` in `source`, found through the ZIP's central directory.
-
-`plate` is 1-based. Reads the file's last 4 KiB (64 KiB only for an archive with a long
-comment), the central directory in 4 KiB pieces, and then the one member, inflating it with
-a cap of 2 MiB.
-
-# Errors
-
-- [`Error::NotSliced`](../../error/index.md#error) when there is no `Metadata/slice_info.config`, or it lists no plate:
-  an unsliced project.
-- [`Error::InvalidArgument`](../../error/index.md#error) when `slice_info.config` lists plates but not `plate`, or
-  `source` fails its own length.
-- [`Error::ProtocolViolation`](../../error/index.md#error) when the bytes aren't a ZIP this reader follows: no end of
-  central directory, a Zip64 or multi-disk archive, an encrypted or oversized member, a
-  method other than stored or deflate, a failed inflate or CRC-32, or XML it can't read.
-
-Whatever `source`'s own read fails with.
-
-### `read_sliced_for`
-
-```rust
-async fn read_sliced_for(source: impl UploadSource) -> Result<Option<String>, crate::error::Error>
-```
-
-**Types:** [`UploadSource`](../../upload/index.md#uploadsource), [`Error`](../../error/index.md#error)
-
-Reads the printer type id the `.3mf` in `source` was sliced for, found as [`read_plate_filaments`](#read-plate-filaments) finds the file.
-
-Returns the first plate's `printer_model_id` (BambuStudio writes the same one on every plate
-of a file), or `None` when the file records none. Check it against a printer with
-[`ModelQuirks::accepts_sliced_for`](../../quirks/index.md#modelquirks), and
-pass it to [`PrintJobConfig::sliced_for`](../../mqtt/index.md).
-
-# Errors
-
-- [`Error::NotSliced`](../../error/index.md#error) when there is no `slice_info.config`, or it lists no plate: an
-  unsliced project.
-- [`Error::ProtocolViolation`](../../error/index.md#error) when two plates name different ids, or for the unreadable
-  archives [`read_plate_filaments`](#read-plate-filaments) refuses.
-
-Whatever `source`'s own read fails with.
 
 ### `front_members`
 

@@ -566,7 +566,7 @@ defaults for calibration flags.
   `start_print` reads the file's `slice_info.config` through the port-6000 file tunnel where
   the printer serves it, over FTPS (a read of the whole file) where it doesn't, and refuses
   when the read fails. A caller can instead read a local copy with
-  [`read_sliced_for`](../ftps/project/index.md) or override. The tunnel lookup
+  [`read_project`](../ftps/project/index.md) or override. The tunnel lookup
   is not verified on hardware (#637), nor is the FTPS read's timing (#717).
 
 #### Implementations
@@ -598,7 +598,7 @@ defaults for calibration flags.
   [`with_ams_mapping2`](commands/print_job/index.md#printjobconfig) or [`with_ams`](commands/print_job/index.md#printjobconfig), or choose
   the external spool explicitly with [`external_spool`](commands/print_job/index.md#printjobconfig). Read the
   plate's filaments for a derived mapping with
-  [`read_plate_filaments`](../ftps/project/index.md). See
+  [`ProjectRead::plate_filaments`](../ftps/project/index.md). See
   `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
 
 - <span id="printjobconfig-for-file"></span>`fn for_file(file: &PrinterFile, plate_gcode_path: &str) -> Result<Self, Error>` — [`PrinterFile`](../client/index.md#printerfile), [`Error`](../error/index.md#error)
@@ -669,8 +669,9 @@ defaults for calibration flags.
   Makes [`start_print`](../client/index.md#printerclient) refuse a mapping that feeds one of `filaments` from a tray that can't print it.
 
   `filaments` is the plate this job prints, from
-  [`read_plate_filaments`](../ftps/project/index.md) or
-  [`ProjectRead::plate_filaments`](../ftps/project/index.md); its
+  [`ProjectRead::plate_filaments`](../ftps/project/index.md), from
+  [`read_project`](../ftps/project/index.md) or
+  [`PrinterClient::read_project`](../client/index.md#printerclient); its
   [`plate`](../ftps/project/slice_info/index.md#platefilaments) must be the one `plate_gcode_path` names, or `start_print`
   refuses with [`Error::InvalidArgument`](../error/index.md#error). After its other mapping checks `start_print` runs
   [`check_ams_mapping`](../client/index.md#printerclient)'s comparison and
@@ -687,7 +688,7 @@ defaults for calibration flags.
   Supplies the printer type id the file was sliced for, so [`start_print`](../client/index.md#printerclient) can refuse a file for another model.
 
   `Some(id)` is the file's `printer_model_id`, from
-  [`read_sliced_for`](../ftps/project/index.md) or
+  [`ProjectRead::sliced_for`](../ftps/project/index.md) or
   `PrinterFile::sliced_for`. `None` says the file
   was read and records no id, which is refused like a mismatch. See [`SlicedFor`](commands/print_job/index.md#slicedfor).
 
@@ -697,7 +698,7 @@ defaults for calibration flags.
 
   Also what to call when the file's id can't be had: a `.3mf` already on a printer without
   the file tunnel (P1 and A1 series), when no local copy is at hand for
-  [`read_sliced_for`](../ftps/project/index.md).
+  [`read_project`](../ftps/project/index.md).
 
   **Don't add this casually.** A file's start G-code is written for the model it was sliced
   for. An A1 file started on a P1S turned the soft endstops off and commanded X -48.2, 66 mm
@@ -1312,7 +1313,8 @@ send (`SelectMachineDialog::is_blocking_printing`,
 `SelectMachine.cpp`), for a fresh slice and for a file already on the printer, whose plate
 `printer_model_id` it fetches through the file tunnel; bambino refuses where Studio blocks.
 
-Read the id with [`read_sliced_for`](../ftps/project/index.md), or take
+Read the id with [`ProjectRead::sliced_for`](../ftps/project/index.md)
+from [`read_project`](../ftps/project/index.md), or take
 `PrinterFile::sliced_for` from
 [`PrinterClient::upload_file`](../client/index.md#printerclient), and pass it to
 [`PrintJobConfig::sliced_for`](commands/print_job/index.md#printjobconfig).

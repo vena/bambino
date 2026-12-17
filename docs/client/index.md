@@ -2317,8 +2317,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Derives an `ams_mapping2` for `filaments` from the cached AMS telemetry, as BambuStudio does before every send; does no I/O.
 
   `filaments` is the plate's filament list, from
-  [`read_plate_filaments`](../ftps/project/index.md) on a file the caller
-  holds, or built by the caller. The whole result goes to
+  [`ProjectRead::plate_filaments`](../ftps/project/index.md) from
+  [`read_project`](../ftps/project/index.md) on a file the caller holds, or built by the caller. The whole result goes to
   [`PrintJobConfig::with_ams_mapping_result`](../mqtt/index.md).
   `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
   model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
@@ -3412,7 +3412,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   it records none. Nothing is sent. An A1 file started on a P1S drove the carriage into the
   frame (#657). [`Error::NotSliced`](../error/index.md#error) under [`ModelCheck::Enforce`](files/index.md#modelcheck) for an unsliced project,
   with nothing sent. Other errors from reading the file's `slice_info.config`
-  ([`read_sliced_for`](../ftps/project/index.md#read-sliced-for)) also refuse the upload: a file that can't be read can't be checked.
+  ([`read_project`](../ftps/project/index.md)) also refuse the upload: a file that can't be read can't be checked.
   [`Skip`](https://docs.rs/core/latest/core/iter/adapters/skip/struct.Skip.html) sends the file anyway.
 
   The file's id comes back as [`PrinterFile::sliced_for`](files/index.md#printerfile); pass it to
@@ -4199,7 +4199,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   **Supply the id when you have it**: take it from
   `PrinterFile::sliced_for` after
   [`upload_file`](#printerclient), or from
-  [`read_sliced_for`](../ftps/project/index.md) on a local copy, and pass it to
+  [`ProjectRead::sliced_for`](../ftps/project/index.md) from
+  [`read_project`](../ftps/project/index.md) on a local copy, and pass it to
   [`PrintJobConfig::sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig).
 
   Without one, `start_print` looks it up on the printer. On a printer that serves the
@@ -4337,8 +4338,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Which request goes out follows `plate`: version 1 (the plate's nozzle groups) when
   [`dynamic_nozzle_map`](../ftps/project/slice_info/index.md#platefilaments) is set, else version 0 (the
   filament sequence, the AMS mapping and the hotends). `filament_sequence` is
-  [`read_filament_sequence`](../ftps/project/index.md)'s result for the
-  plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`](../mqtt/commands/print_job/index.md#autonozzlemappingrequest) and
+  [`ProjectRead::filament_sequence`](../ftps/project/index.md)'s
+  result for the plate, and only version 0 reads it. See [`AutoNozzleMappingRequest::v0`](../mqtt/commands/print_job/index.md#autonozzlemappingrequest) and
   [`AutoNozzleMappingRequest::v1`](../mqtt/commands/print_job/index.md#autonozzlemappingrequest) for what each sends.
 
   `Ok(None)` means the printer wasn't asked, or didn't answer with a mapping, and the job

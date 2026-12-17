@@ -13,7 +13,7 @@ mapping needs; see `reference/05_materials_ams.md`, "Choosing a Mapping When the
 Asked".
 
 [`derive_ams_mapping`](#derive-ams-mapping) takes the plate's filaments (from
-[`read_plate_filaments`](../../ftps/project/index.md), or built by the caller)
+[`ProjectRead::plate_filaments`](../../ftps/project/index.md), or built by the caller)
 and the cached AMS telemetry, and does no I/O. Its [`AmsMappingResult`](#amsmappingresult) holds the
 `ams_mapping2` array [`PrintJobConfig::with_ams_mapping2`](../../mqtt/index.md)
 takes and, per filament, which tray it matched, so a consumer can say "filament 3 has no
