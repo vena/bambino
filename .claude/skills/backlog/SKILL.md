@@ -55,6 +55,19 @@ Re-verify, don't assume settled: reopen, or file a new issue referencing the old
 
 If these rules hit a genuine conflict or an undefined case, stop and flag it — don't resolve it silently.
 
+## One task per session
+
+**End the session once an issue (or one batch, per `fixing.md`) is committed and pushed, and start the next issue in a new session.** Do the same before switching to an unrelated issue mid-session. Every model call resends the whole context: sessions that worked several issues in a row grew to 400–660k tokens, and the context above 150k alone cost about 16% of all usage in December 2026. A "fix everything open" run still ends after each batch; its list query resumes from live state.
+
+Before ending, make the next session cheap to start, so it doesn't rebuild what this one learned:
+
+1. **What to do goes in the body.** Anything the next session must act on (remaining steps, decisions the owner made, non-goals) goes into the issue body, per Issue format.
+2. **What was learned goes in one handoff comment.** The files and `file:line` locations already worked out, what was tried and ruled out, what is committed and what is left, and anything the owner said that isn't a decision yet. Point at the body for steps rather than repeating them.
+3. **No uncommitted work across the handoff.** Commit the batch, or say in the comment exactly which files hold uncommitted edits and why.
+4. **Hand off in one line**, naming the issue and the skill: "Work vena/bambino #N with the `backlog` skill." Nothing the next session needs lives only in that line.
+
+Stay in the session only when the owner asks to, or when the next issue continues the same code and the session is still small.
+
 ## Release bar
 
 Zero open `P-critical`, zero open `P-high`. `P-low` doesn't block. (If this changes, edit this line only.)
