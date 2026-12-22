@@ -577,11 +577,15 @@ impl<'a> Telemetry<'a> {
     /// method (`ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`) — no
     /// `ams_extruder_map` inversion needed, since `snow` self-identifies both the AMS unit and
     /// slot directly. `None` when `device.extruder` telemetry hasn't been observed yet (common
-    /// on single-nozzle models, which may not populate this sub-object at all) or the active
-    /// extruder's `snow` is the unmapped sentinel.
+    /// on single-nozzle models, which may not populate this sub-object at all), the active
+    /// extruder's `snow` is the unmapped sentinel, or the printer is switching extruders. With
+    /// no extruder `state` reported, extruder 0 counts as active, as in BambuStudio.
     pub fn printing_tray_global_id(&self) -> Option<u8> {
         let extruder = self.state.cache.last_device.as_ref()?.extruder.as_ref()?;
-        let active_idx = extruder.active_extruder_index();
+        if extruder.is_switching_extruders() {
+            return None;
+        }
+        let active_idx = extruder.active_extruder_index().unwrap_or(0);
         let info = extruder
             .info
             .as_deref()

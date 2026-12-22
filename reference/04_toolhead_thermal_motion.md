@@ -109,7 +109,7 @@ On dual-extruder IDEX architectures (such as the H2D), standard telemetry keys a
 ##### Extruder Collection State Bitmask
 The `device.extruder.state` field is a 32-bit unsigned integer encoding the physical extruder topology:
 *   **Bits 0–3 (low nibble)**: Extruder count (e.g. `2` for dual-nozzle IDEX).
-*   **Bits 4–7**: Active extruder index (`0` = Right/Main, `1` = Left/Deputy).
+*   **Bits 4–7**: Active extruder index (`0` = Right/Main, `1` = Left/Deputy). `0xF` means the printer is switching extruders and none is active: BambuStudio's `DevExtderSystem::GetExtderById` (`DeviceCore/DevExtruderSystem.cpp`) returns no extruder for it and logs "the extruder maybe changing", which makes its extrude and retract buttons refuse (`StatusPanel::on_axis_ctrl_e_down_10`).
 
 To extract: `extruder_count = state & 0xF`, `active_index = (state >> 4) & 0xF`.
 

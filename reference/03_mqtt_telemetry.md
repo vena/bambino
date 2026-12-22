@@ -230,16 +230,18 @@ The structured array nested within `device.nozzle.info` contains nozzle characte
     *   `"bind_ams"`: Integer list of bound AMS ids; `[]` or `null` in the capture. Issue #681 waits on a capture with a non-empty one. bambino: `NozzleInfo::bind_ams`.
 
 ##### Empty Hotend Reporting and Stale `diameter`
-An **empty mounted position is still reported** in `nozzle_info`, and it keeps the **diameter of the nozzle it last held**. Measured on an idle H2C, an unoccupied position read `diameter: 0.4`, `max_temp: 0`, serial `"N/A"`. Two consequences:
+An **empty mounted position is still reported** in `nozzle_info`, and it keeps the **diameter of the nozzle it last held**. Measured on an idle H2C, an unoccupied position read `diameter: 0.4`, `max_temp: 0`, serial `"N/A"`. *(bambuddy issue #2885.)* So `diameter` cannot be trusted without first establishing that a hotend is present.
 
-1.  `diameter` cannot be trusted without first establishing that a hotend is actually present.
-2.  Presence has to be **stated**, not inferred from one field. The serial must be the firmware's explicit `"N/A"` **and** the temperature rating must be absent or zero. Either check alone gives a wrong answer on some model, because a firmware that reports neither field normalizes to the same shape as an empty hotend.
+**Read presence from `device.nozzle.exist`**, the bitmask indexed by the entry's `id`. BambuStudio's `DevNozzle::IsExist()` uses nothing else, and counts the hotend as present when `exist` is absent (`DevNozzleSystemParser::ParseV2_0`, `DevNozzleSystem.cpp`). bambino: `NozzleCollection::is_present()`.
 
-`stat` is **not** usable for this — it read `0` on every entry, occupied and empty alike.
+**The entry's own fields do not state it:**
 
-An empty **rack dock** is a different case: it is absent from the payload entirely, so an id in `16`-`21` already implies a nozzle is in it. The rule above is about a mounted position, not a rack slot.
+*   Serial `"N/A"` with no temperature rating is what an empty H2C carriage (id `0`) reads, but the H2C's fixed left hotend (id `1`) has no chip and reads the same with a nozzle fitted. *(bambuddy issue #3803, real H2C.)* bambuddy, which does not read `exist`, applies the serial-and-rating test to the carriage only.
+*   `stat` read `0` on every entry, occupied and empty alike.
 
-bambino implements the two-field test as `NozzleInfo::is_installed()`. *(Verification source: bambuddy issue #2885.)*
+ha-bambulab's `MOCK-H2C.json` has `exist: 3080195`: bits 0 and 1 for the two mounted hotends, and 16-19 and 21 for the rack, matching the ids it lists. No capture shows `exist` with the H2C carriage empty.
+
+An empty **rack dock** is absent from the payload entirely, so an id in `16`-`21` already implies a nozzle is in it.
 
 ##### `type` Carries Two Vocabularies by Generation
 The `"type"` key (bambino's `NozzleInfo::nozzle_type`) reports the nozzle **material** on legacy printers (e.g. `"hardened_steel"`) but a **packed tool code** on H2-generation printers. Do not assume one and parse the other.

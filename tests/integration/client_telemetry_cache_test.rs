@@ -557,6 +557,43 @@ async fn test_printing_tray_global_id_prefers_snow_field() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// With no `state` reported extruder 0 counts as active; while switching, none does.
+#[tokio::test]
+async fn test_printing_tray_global_id_without_an_active_extruder() {
+    let mut reports = ReportPublisher::new(SERIAL);
+
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+
+            // snow 513 = (2 << 8) | 1: ams_id 2, slot 1.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"device":{"extruder":{"info":[
+                {"id":0,"snow":513},
+                {"id":1,"snow":65535}
+            ]}}}"#,
+                )
+                .await;
+            // 242 = 0xF2: two extruders, switching.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"device":{"extruder":{"state":242}}}"#,
+                )
+                .await;
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("info report");
+    assert_eq!(client.telemetry().printing_tray_global_id(), Some(9));
+    client.poll_telemetry().await.expect("switching report");
+    assert_eq!(client.telemetry().printing_tray_global_id(), None);
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// Issue #258: an AMS Lite attached to an A2L reports physical unit id 16 — not the 0 the same
 /// unit uses as an A1's only AMS, because on an A2L it sits alongside up to four shared-pool
 /// units already holding ids 0-3. The `snow` decode path did not normalize it, so

@@ -698,6 +698,10 @@ impl NozzleCollection {
     ///
     /// `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
     /// default of present; this accessor leaves that choice to the caller.
+    ///
+    /// Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature
+    /// rating also describes a fitted hotend without a chip, such as the H2C's fixed left one
+    /// (id 1), and [`NozzleInfo::diameter`] and [`NozzleInfo::stat`] don't state it either.
     #[must_use]
     pub fn is_present(&self, nozzle: &NozzleInfo) -> Option<bool> {
         Some(bit_set(self.exist?, u32::from(nozzle.id)))
@@ -827,7 +831,7 @@ pub struct NozzleInfo {
     /// **Can be stale.** An empty hotend is still reported in `nozzle_info`, carrying the
     /// diameter of the nozzle it last held — measured on an idle H2C, where an unoccupied
     /// position read `diameter: 0.4` alongside `max_temp: 0` and serial `"N/A"`. Establish
-    /// presence with [`NozzleInfo::is_installed()`] before trusting this.
+    /// presence with [`NozzleCollection::is_present()`] before trusting this.
     #[serde(
         default,
         deserialize_with = "super::loose::deserialize_permissive_opt_f32"
@@ -882,7 +886,7 @@ pub struct NozzleInfo {
     /// Nozzle status bitmask.
     ///
     /// **Not a presence indicator.** It read `0` on every entry of an H2C's `nozzle_info`,
-    /// occupied and empty alike — use [`NozzleInfo::is_installed()`] instead.
+    /// occupied and empty alike — use [`NozzleCollection::is_present()`] instead.
     #[serde(default)]
     pub stat: Option<u32>,
 
@@ -1066,33 +1070,6 @@ impl NozzleInfo {
     /// (`src/client/thermal.rs`'s H2C nozzle-ID validation, `src/quirks/mod.rs`).
     pub fn is_rack_stored(&self) -> bool {
         (self.id >> 4) & 0xF == 1
-    }
-
-    /// Returns whether a hotend is physically mounted in this position.
-    ///
-    /// An empty hotend is **not** omitted from `nozzle_info` — it is still reported, keeping
-    /// the [`diameter`](Self::diameter) of whatever it last held. Measured on an idle H2C, an
-    /// unoccupied position read `diameter: 0.4`, `max_temp: 0`, serial `"N/A"`. So presence has
-    /// to be *stated*, and neither field states it alone:
-    ///
-    /// * the serial must be the firmware's explicit `"N/A"` sentinel, **and**
-    /// * the temperature rating must be absent or zero.
-    ///
-    /// Either check on its own gives a wrong answer on some model, because a firmware that
-    /// reports neither field normalizes to the same shape as an empty hotend. Requiring both
-    /// means a not-reported entry reads as installed, which is the safe direction: it defers to
-    /// whatever the caller does with a present-but-unknown hotend rather than silently hiding
-    /// one.
-    ///
-    /// [`stat`](Self::stat) is not usable for this — it read `0` on every entry, occupied and
-    /// empty alike. An empty **rack dock** is a different case: it is absent from the payload
-    /// entirely, so an id in `16..=21` already implies a nozzle is in it (see
-    /// [`is_rack_stored()`](Self::is_rack_stored)).
-    pub fn is_installed(&self) -> bool {
-        let serial_says_empty = self.serial().is_some_and(|s| s.eq_ignore_ascii_case("N/A"));
-        let rating_says_empty = self.max_temp_c().unwrap_or(0) == 0;
-
-        !(serial_says_empty && rating_says_empty)
     }
 
     /// What kind of tool this entry is, decoded from [`nozzle_type`](Self::nozzle_type), or `None`
@@ -1340,6 +1317,9 @@ fn parse_nozzle_type(nozzle_type: Option<&str>) -> (Option<NozzleTool>, Option<N
     }
 }
 
+/// Active-extruder index in `extruder.state` meaning the printer is switching extruders.
+const EXTRUDER_INDEX_SWITCHING: u8 = 0xF;
+
 /// IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtruderCollection {
@@ -1350,14 +1330,34 @@ pub struct ExtruderCollection {
     #[serde(default)]
     pub info: Option<Vec<ExtruderInfo>>,
 
-    /// Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index.
+    /// Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
     pub state: Option<u32>,
 }
 
 impl ExtruderCollection {
-    /// Returns the active extruder index extracted from the `state` bitmask.
-    pub fn active_extruder_index(&self) -> u8 {
-        self.state.map_or(0, |s| ((s >> 4) & 0xF) as u8)
+    /// The active extruder's index from the `state` bitmask, matching [`ExtruderInfo::id`].
+    ///
+    /// `None` when `state` is absent, or while the printer is switching extruders.
+    /// [`is_switching_extruders`](Self::is_switching_extruders) tells the two apart. For an
+    /// absent `state`, BambuStudio keeps its default of extruder 0 (`m_current_extder_id`).
+    #[must_use]
+    pub fn active_extruder_index(&self) -> Option<u8> {
+        self.raw_active_index()
+            .filter(|&index| index != EXTRUDER_INDEX_SWITCHING)
+    }
+
+    /// Whether the printer is switching extruders, so that none is active.
+    ///
+    /// The active index then reads `0xF`. BambuStudio's `DevExtderSystem::GetExtderById`
+    /// returns no extruder for it and logs "the extruder maybe changing".
+    #[must_use]
+    pub fn is_switching_extruders(&self) -> bool {
+        self.raw_active_index() == Some(EXTRUDER_INDEX_SWITCHING)
+    }
+
+    /// Bits 4–7 of `state`, undecoded.
+    fn raw_active_index(&self) -> Option<u8> {
+        self.state.map(|s| ((s >> 4) & 0xF) as u8)
     }
 
     /// Returns the extruder count extracted from the `state` bitmask.

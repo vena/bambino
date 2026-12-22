@@ -34,7 +34,7 @@ fn test_extruder_info_h2d_mock() {
     let info = extruder.info.as_ref().unwrap();
     assert_eq!(info.len(), 2);
     assert_eq!(extruder.extruder_count(), 2);
-    assert_eq!(extruder.active_extruder_index(), 0);
+    assert_eq!(extruder.active_extruder_index(), Some(0));
 
     // id 0 (right/main): temp 16056565 = 0x00F500F5 → composite packed
     let right = &info[0];
@@ -97,7 +97,7 @@ fn test_extruder_info_x2d_mock() {
 
     // state 33042: low 4 bits = 2 (count), bits 4-7 = 1 (active = left)
     assert_eq!(extruder.extruder_count(), 2);
-    assert_eq!(extruder.active_extruder_index(), 1);
+    assert_eq!(extruder.active_extruder_index(), Some(1));
 
     // id 0: temp 50 (direct, ≤ 500)
     let right = &info[0];
@@ -129,6 +129,23 @@ fn test_extruder_info_x2d_mock() {
     assert_eq!(left.current_ams_slot(), Some((0, 1)));
     assert_eq!(left.previous_ams_slot(), Some((0, 1)));
     assert_eq!(left.target_ams_slot(), Some((0, 1)));
+}
+
+#[test]
+fn test_active_extruder_index_while_switching_or_unreported() {
+    let extruder = |state| ExtruderCollection { info: None, state };
+
+    // 0x2F2: two extruders, active index 0xF, and a higher bit set that is not part of it.
+    let switching = extruder(Some(0x2F2));
+    assert_eq!(switching.active_extruder_index(), None);
+    assert!(switching.is_switching_extruders());
+    assert_eq!(switching.extruder_count(), 2);
+
+    let unreported = extruder(None);
+    assert_eq!(unreported.active_extruder_index(), None);
+    assert!(!unreported.is_switching_extruders());
+
+    assert!(!extruder(Some(0x12)).is_switching_extruders());
 }
 
 #[test]

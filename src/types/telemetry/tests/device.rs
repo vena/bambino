@@ -875,69 +875,23 @@ fn test_ext_tool_telemetry_merge_from_preserves_fields_independently() {
     assert_eq!(cached.mount_3d, Some(0));
 }
 
-// An empty hotend is still reported in nozzle_info, keeping a stale diameter. Presence must be
-// stated by the "N/A" serial *and* an absent/zero temperature rating together — either check
-// alone gives a wrong answer on some model.
+// Issue #801: the H2C's fixed left hotend (id 1) has no chip, so it reads serial "N/A" and no
+// rating with a nozzle fitted, exactly like an empty carriage (id 0). Only `exist` tells them apart.
 #[test]
-fn test_nozzle_info_is_installed() {
-    let empty_h2c = NozzleInfo {
-        id: 0,
-        diameter: Some(0.4), // stale: the diameter of whatever it last held
-        tm: None,
-        max_temp: Some(0),
-        nozzle_type: None,
-        wear: None,
-        serial_number: None,
-        sn: Some("N/A".into()),
-        filament_colour: None,
-        color_m: None,
-        filament_id: None,
-        fila_id: None,
-        stat: Some(0), // reads 0 on occupied entries too; not usable for presence
-        p_t: None,
-        snow: None,
-        addr_id: None,
-        bind_ams: None,
-        temp: None,
-        c_t: None,
-    };
-    assert!(!empty_h2c.is_installed());
+fn test_is_present_tells_a_chipless_hotend_from_an_empty_one() {
+    let mut nozzles: NozzleCollection = serde_json::from_str(
+        r#"{"exist": 2, "info": [
+            {"id": 0, "diameter": 0.4, "sn": "N/A", "tm": 0, "stat": 0},
+            {"id": 1, "diameter": 0.4, "sn": "N/A", "tm": 0, "stat": 0}
+        ]}"#,
+    )
+    .expect("nozzle collection parses");
+    let info = nozzles.info.clone().expect("info present");
+    assert_eq!(nozzles.is_present(&info[0]), Some(false));
+    assert_eq!(nozzles.is_present(&info[1]), Some(true));
 
-    let occupied = NozzleInfo {
-        sn: Some("ABC12345".into()),
-        max_temp: Some(300),
-        ..empty_h2c.clone()
-    };
-    assert!(occupied.is_installed());
-
-    // Serial says empty but the rating is real — not an empty hotend.
-    let serial_only = NozzleInfo {
-        sn: Some("N/A".into()),
-        max_temp: Some(300),
-        ..empty_h2c.clone()
-    };
-    assert!(serial_only.is_installed());
-
-    // A firmware reporting neither field normalizes to the empty shape; requiring both means it
-    // reads as installed, which is the safe direction.
-    let reports_neither = NozzleInfo {
-        sn: None,
-        serial_number: None,
-        max_temp: None,
-        tm: None,
-        ..empty_h2c.clone()
-    };
-    assert!(reports_neither.is_installed());
-
-    // The verbose IDEX key pair must behave the same as the abbreviated one.
-    let empty_verbose = NozzleInfo {
-        sn: None,
-        serial_number: Some("N/A".into()),
-        max_temp: None,
-        tm: Some(0),
-        ..empty_h2c.clone()
-    };
-    assert!(!empty_verbose.is_installed());
+    nozzles.exist = None;
+    assert_eq!(nozzles.is_present(&info[1]), None);
 }
 
 #[test]

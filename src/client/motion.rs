@@ -192,7 +192,8 @@ where
     /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
     /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
     /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
-    /// fields, whose per-nozzle routing is not reliable enough to gate on.
+    /// fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
+    /// while they switch; [`extrude()`](Self::extrude) refuses that before asking.
     fn extruding_nozzle_temperature(&self) -> Option<u16> {
         let temps = self.telemetry().nozzle_temperatures();
         let device = self.core.mqtt.cache.last_device.as_ref();
@@ -203,7 +204,9 @@ where
         if temps.len() > 1 && !has_extruder_info {
             return None;
         }
-        let active = extruder.map_or(0, |e| e.active_extruder_index());
+        let active = extruder
+            .and_then(|e| e.active_extruder_index())
+            .unwrap_or(0);
         temps
             .iter()
             .find(|t| t.id == active)
@@ -263,6 +266,10 @@ where
     /// [`Error::ModelMismatch`] when an explicit `feedrate` exceeds the model's maximum, or when
     /// the nozzle is below 170 °C.
     ///
+    /// [`Error::InvalidState`] while the last-known telemetry shows the printer switching
+    /// extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
+    /// too. Poll and retry.
+    ///
     /// Nothing is published on any error.
     pub async fn extrude(
         &mut self,
@@ -293,6 +300,22 @@ where
                 f
             }
         };
+        let extruder = self
+            .core
+            .mqtt
+            .cache
+            .last_device
+            .as_ref()
+            .and_then(|d| d.extruder.as_ref());
+        if extruder.is_some_and(|e| e.is_switching_extruders()) {
+            return Err(Error::InvalidState(
+                "the printer is switching extruders; extrude or retract once it has finished"
+                    .into(),
+            ));
+        }
+        let extruder_index = extruder
+            .and_then(|e| e.active_extruder_index())
+            .map_or(0, i32::from);
         match self.extruding_nozzle_temperature() {
             Some(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
                 return Err(Error::ModelMismatch(
@@ -326,14 +349,6 @@ where
                     "extrude: np firmware takes no feedrate, so the explicit {feedrate} mm/min is not sent"
                 );
             }
-            let extruder_index = self
-                .core
-                .mqtt
-                .cache
-                .last_device
-                .as_ref()
-                .and_then(|d| d.extruder.as_ref())
-                .map_or(0, |e| i32::from(e.active_extruder_index()));
             return self
                 .dispatch(|seq| {
                     crate::mqtt::SetExtrusionLengthRequest::new(extruder_index, whole_mm, seq)

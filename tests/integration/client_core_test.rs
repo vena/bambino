@@ -917,6 +917,55 @@ async fn test_extrude_np_addresses_the_active_extruder() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// Issue #807: index 0xF means "switching", and used to go out as `extruder_index` 15.
+#[tokio::test]
+async fn test_extrude_refuses_while_switching_extruders() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // `state` 242 = 0xF2: two extruders, switching. 18 = 0x12: extruder 1 active.
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"device":{"extruder":{"state":242}}}"#,
+                )
+                .await;
+            reports.publish(&mut server_stream, NP_PROBE_FRAME).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"device":{"extruder":{"state":18}}}"#,
+                )
+                .await;
+            // The first publish is the call after the switch: the refused ones sent nothing.
+            let sent = read_publish_payload(&mut server_stream).await;
+            assert_eq!(sent["print"]["command"], "set_extrusion_length");
+            assert_eq!(sent["print"]["extruder_index"], 1);
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("switching report");
+    // Before the np probe this would take the G-code path.
+    assert!(matches!(
+        client.extrude(None, None).await,
+        Err(Error::InvalidState(_))
+    ));
+    client.poll_telemetry().await.expect("np report");
+    assert!(matches!(
+        client.extrude(None, None).await,
+        Err(Error::InvalidState(_))
+    ));
+    assert!(matches!(
+        client.retract(None, None).await,
+        Err(Error::InvalidState(_))
+    ));
+    client.poll_telemetry().await.expect("switched report");
+    client.extrude(None, None).await.expect("extrude");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 #[tokio::test]
 async fn test_extrude_np_refuses_cold_nozzle() {
     let (mut client, broker_task) =
