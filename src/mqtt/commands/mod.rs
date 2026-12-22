@@ -360,6 +360,19 @@ mod tests {
                 "quirks default, IDEX",
                 PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode"),
                 PrinterModel::X2D,
+                r#""nozzle_offset_cali":2"#,
+            ),
+            (
+                "quirks default, one extruder with a nozzle rack",
+                PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode"),
+                PrinterModel::H3C,
+                r#""nozzle_offset_cali":2"#,
+            ),
+            (
+                "explicit on",
+                PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+                    .nozzle_offset_calibration(true),
+                PrinterModel::X2D,
                 r#""nozzle_offset_cali":1"#,
             ),
             (

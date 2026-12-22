@@ -507,7 +507,9 @@ pub struct PrintJobConfig {
     pub timelapse: bool,
     /// Whether to run first-layer inspection during the print.
     pub layer_inspect: bool,
-    /// `None` defers to the quirks engine default in `PrinterClient::start_print()`.
+    /// Nozzle-offset calibration before the print; `None` sends `Auto` where the model supports it.
+    ///
+    /// A model with one nozzle always gets `Off`, whatever is set here.
     pub nozzle_offset_cali: Option<CalibrationMode>,
     /// AMS routing, set by [`with_ams`](Self::with_ams), [`with_ams_mapping2`](Self::with_ams_mapping2) or [`with_ams_mapping_result`](Self::with_ams_mapping_result).
     ///
@@ -572,8 +574,9 @@ impl PrintJobConfig {
     /// Builds a job config for a file and plate, with the defaults below.
     ///
     /// Bed leveling and flow calibration are on, **timelapse recording and first-layer
-    /// inspection are on**, vibration compensation is off, there is no AMS mapping, and the
-    /// nozzle-offset calibration is the model's own default.
+    /// inspection are on**, vibration compensation is off, there is no AMS mapping, and
+    /// nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
+    /// runs it only if the offsets weren't calibrated recently) and off on the others.
     ///
     /// For a file already on the printer, the three values a job needs besides its name and
     /// plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
@@ -1006,6 +1009,9 @@ impl PrintJobConfig {
     }
 
     /// Overrides the model's default nozzle-offset-calibration behavior for this job.
+    ///
+    /// An H3C refuses a job that uses several hotends when this is `Off` (HMS `0502-4014`,
+    /// `reference/03_mqtt_telemetry.md`, "Nozzle Offset Calibration Flag").
     #[must_use]
     pub fn nozzle_offset_calibration(mut self, mode: impl Into<CalibrationMode>) -> Self {
         self.nozzle_offset_cali = Some(mode.into());
@@ -1125,8 +1131,8 @@ impl ProjectFileRequest {
     /// Constructs a print job request from a `PrintJobConfig`, model, and sequence ID.
     ///
     /// `nozzle_offset_cali` is gated on the model's `supports_nozzle_offset_calibration()`
-    /// quirk as a hard ceiling, not a default: it is enabled automatically on IDEX and
-    /// tool-changer platforms when the caller left it `None`, and forced off on every
+    /// quirk as a hard ceiling, not a default: it is `Auto` on IDEX and tool-changer
+    /// platforms when the caller left it `None`, and forced off on every
     /// single-nozzle model even when the caller explicitly asked for it — the printer has no
     /// second carriage to calibrate.
     ///
@@ -1239,7 +1245,7 @@ impl ProjectFileRequest {
         // `.nozzle_offset_calibration(true)` serialized `nozzle_offset_cali: 1` to a P1S/A1/X1
         // that has no second carriage to calibrate.
         let nozzle_offset = if quirks.supports_nozzle_offset_calibration() {
-            config.nozzle_offset_cali.unwrap_or(CalibrationMode::On)
+            config.nozzle_offset_cali.unwrap_or(CalibrationMode::Auto)
         } else {
             CalibrationMode::Off
         };
