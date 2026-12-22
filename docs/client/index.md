@@ -525,6 +525,16 @@ Created by `Telemetry::capabilities()`. See the
   [`PrinterClient::set_tray_filament`](#printerclient) adds
   the two fields when this is supported. Nothing reported means `Assumed(false)`.
 
+- <span id="capabilities-timelapse-memory-support"></span>`fn timelapse_memory_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the printer supports what BambuStudio calls timelapse memory, with its provenance.
+
+  Reported by `fun2` bit 36, else by `flag3` bit 20: BambuStudio reads both into
+  `is_support_timelapse_memory`, `fun2` last (`DeviceManager.cpp`). Its send dialog forces
+  timelapse off on a bed-slinger (A1, A1 mini, A2L) without this. Nothing reported means
+  `Assumed(false)`. Informational: `start_print` sends
+  [`PrintJobConfig::timelapse`](../mqtt/commands/index.md) as given.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../types/control/index.md#xcammodule), [`Support`](../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../quirks/index.md#modelquirks).
@@ -2055,9 +2065,9 @@ return outlive it.
 
   Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying it.
 
-  [`FanTarget::Auxiliary2`](../types/control/index.md#fantarget) (X2D/P2S, port 10; right on the X2D, left on the P2S)
-  reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
-  [REF-CLIM-FANS] — which this handles.
+  Read from `device.airduct.parts`, already a percentage, on a printer that lists airduct
+  modes, else from the 0-15 step strings [REF-CLIM-FANS]. [`FanTarget::Auxiliary2`](../types/control/index.md#fantarget) (X2D/P2S,
+  port 10; right on the X2D, left on the P2S) is only ever reported as an airduct part.
 
 - <span id="telemetry-heatbreak-fan-speed"></span>`fn heatbreak_fan_speed(&self) -> Option<u8>`
 
@@ -6002,12 +6012,13 @@ Target onboard cooling fans [REF-CLIM-FANS].
 
   The M106 `P` port that drives this fan.
 
-- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> Option<u32>`
+- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> u32`
 
-  The `device.airduct.parts[].id` this fan reports under, for the one fan read from there.
+  The `device.airduct.parts[].id` this fan reports under: 16, 32, 48 or 160.
 
-  A different address space from [`write_port`](../types/control/index.md#fantarget): the three other fans
-  report through `print.*_fan_speed` strings instead and return `None`.
+  The fan's [`write_port`](../types/control/index.md#fantarget) shifted left 4, the shift BambuStudio's
+  `DevFan::ParseV3_0` undoes. A printer that sends no airduct parts reports the first three
+  fans only through the `print.*_fan_speed` strings.
 
 - <span id="fantarget-is-supported-by"></span>`fn is_supported_by(self, quirks: &crate::quirks::ModelQuirks) -> bool` — [`ModelQuirks`](../quirks/index.md#modelquirks)
 

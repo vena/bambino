@@ -15,6 +15,7 @@ Device-level hardware telemetry (extruders, nozzles, bed, fans, airduct, CTC, ca
   - [`AirductPart`](#airductpart)
   - [`BedInfo`](#bedinfo)
   - [`BedTelemetry`](#bedtelemetry)
+  - [`CamTelemetry`](#camtelemetry)
   - [`DeviceTelemetry`](#devicetelemetry)
   - [`ExtToolTelemetry`](#exttooltelemetry)
   - [`ExtruderCollection`](#extrudercollection)
@@ -42,6 +43,7 @@ Device-level hardware telemetry (extruders, nozzles, bed, fans, airduct, CTC, ca
 | [`AirductPart`](#airductpart) | struct | Represents an individual auxiliary routing component. |
 | [`BedInfo`](#bedinfo) | struct | Bed info segment with composite-packed temperature. |
 | [`BedTelemetry`](#bedtelemetry) | struct | Bed telemetry sub-object from `device.bed` on new-protocol printers. |
+| [`CamTelemetry`](#camtelemetry) | struct | Timelapse storage counters from `device.cam`, per BambuStudio's `DevStorage::ParseV1_0`. |
 | [`DeviceTelemetry`](#devicetelemetry) | struct | Device hardware state properties containing physical tooling descriptions. |
 | [`ExtToolTelemetry`](#exttooltelemetry) | struct | Laser/cutter external tool telemetry from `device.ext_tool`. |
 | [`ExtruderCollection`](#extrudercollection) | struct | IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder]. |
@@ -394,6 +396,85 @@ Bed telemetry sub-object from `device.bed` on new-protocol printers.
 
 - <span id="bedtelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `CamTelemetry`
+
+```rust
+struct CamTelemetry {
+    pub tl_internal_free_kb: Option<i64>,
+    pub tl_internal_total_kb: Option<i64>,
+    pub tl_external_free_kb: Option<i64>,
+    pub tl_external_total_kb: Option<i64>,
+}
+```
+
+Timelapse storage counters from `device.cam`, per BambuStudio's `DevStorage::ParseV1_0`.
+
+Captured on the X2D, H3C and P3C (ha-bambulab's mocks). Other printers send `device.cam`
+without the counters, or no `device.cam`, so every field is `None` there.
+
+#### Fields
+
+- **`tl_internal_free_kb`**: `Option<i64>`
+
+  Free internal storage for timelapses, in KB (`tl_internal_free_kb`).
+
+- **`tl_internal_total_kb`**: `Option<i64>`
+
+  Total internal storage for timelapses, in KB (`tl_internal_total_kb`).
+
+- **`tl_external_free_kb`**: `Option<i64>`
+
+  Free external storage for timelapses, in KB (`tl_external_free_kb`).
+
+- **`tl_external_total_kb`**: `Option<i64>`
+
+  Total external storage for timelapses, in KB (`tl_external_total_kb`).
+
+#### Implementations
+
+- <span id="camtelemetry-is-internal-timelapse-storage-low"></span>`fn is_internal_timelapse_storage_low(&self) -> Option<bool>`
+
+  Whether internal storage has too little room for a timelapse (under 20480 KB free).
+
+  `None` when the counter is absent or negative.
+
+- <span id="camtelemetry-is-external-timelapse-storage-low"></span>`fn is_external_timelapse_storage_low(&self) -> Option<bool>`
+
+  Whether external storage has too little room for a timelapse (under 20480 KB free).
+
+  `None` when the counter is absent or negative. A printer reporting 0 KB free of 0 KB total
+  (captured on an X2D) reads `Some(true)`, as in BambuStudio.
+
+#### Trait Implementations
+
+##### `impl Clone for CamTelemetry`
+
+- <span id="camtelemetry-clone"></span>`fn clone(&self) -> CamTelemetry` — [`CamTelemetry`](#camtelemetry)
+
+##### `impl Debug for CamTelemetry`
+
+- <span id="camtelemetry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for CamTelemetry`
+
+- <span id="camtelemetry-default"></span>`fn default() -> CamTelemetry` — [`CamTelemetry`](#camtelemetry)
+
+##### `impl Deserialize<'de> for CamTelemetry`
+
+- <span id="camtelemetry-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for CamTelemetry`
+
+##### `impl Eq for CamTelemetry`
+
+##### `impl PartialEq for CamTelemetry`
+
+- <span id="camtelemetry-partialeq-eq"></span>`fn eq(&self, other: &CamTelemetry) -> bool` — [`CamTelemetry`](#camtelemetry)
+
+##### `impl Serialize for CamTelemetry`
+
+- <span id="camtelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `DeviceTelemetry`
 
 ```rust
@@ -409,6 +490,7 @@ struct DeviceTelemetry {
     pub aps: Option<AirPurifierTelemetry>,
     pub ht: Option<Box<HtDryerTelemetry>>,
     pub holder: Option<Box<HolderTelemetry>>,
+    pub cam: Option<Box<CamTelemetry>>,
 }
 ```
 
@@ -473,6 +555,12 @@ Appears at two locations on the wire:
 - **`holder`**: `Option<Box<HolderTelemetry>>`
 
   Hotend rack status (H3C, P3C); absent on printers without a rack.
+  
+  Boxed for stack size, see this directory's `CLAUDE.md`.
+
+- **`cam`**: `Option<Box<CamTelemetry>>`
+
+  Timelapse storage counters (`device.cam`).
   
   Boxed for stack size, see this directory's `CLAUDE.md`.
 

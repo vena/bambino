@@ -1320,6 +1320,8 @@ defaults for calibration flags.
 - **`timelapse`**: `bool`
 
   Whether timelapse capture is enabled.
+  
+  Opt-in: `false` by default on every model, regardless of what BambuStudio does.
 
 - **`layer_inspect`**: `bool`
 
@@ -1376,9 +1378,9 @@ defaults for calibration flags.
 
   Builds a job config for a file and plate, with the defaults below.
 
-  Bed leveling and flow calibration are on, **timelapse recording and first-layer
-  inspection are on**, vibration compensation is off, there is no AMS mapping, and
-  nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
+  Bed leveling and flow calibration are on, first-layer inspection is on, **timelapse
+  recording is off** (opt in with [`timelapse`](print_job/index.md#printjobconfig)), vibration compensation is
+  off, there is no AMS mapping, and nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
   runs it only if the offsets weren't calibrated recently) and off on the others.
 
   For a file already on the printer, the three values a job needs besides its name and
@@ -1590,6 +1592,11 @@ defaults for calibration flags.
 - <span id="printjobconfig-timelapse"></span>`fn timelapse(self, enabled: bool) -> Self`
 
   Enables or disables timelapse capture for this job.
+
+  Opt-in: off by default on every model, regardless of what BambuStudio does. Note that
+  BambuStudio forces it off on a bed-slinger (A1, A1 mini, A2L) unless the printer reports
+  `Capabilities::timelapse_memory_support`.
+  This doesn't check.
 
 - <span id="printjobconfig-layer-inspect"></span>`fn layer_inspect(self, enabled: bool) -> Self`
 

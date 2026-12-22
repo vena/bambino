@@ -1465,6 +1465,85 @@ Bed telemetry sub-object from `device.bed` on new-protocol printers.
 
 - <span id="bedtelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `CamTelemetry`
+
+```rust
+struct CamTelemetry {
+    pub tl_internal_free_kb: Option<i64>,
+    pub tl_internal_total_kb: Option<i64>,
+    pub tl_external_free_kb: Option<i64>,
+    pub tl_external_total_kb: Option<i64>,
+}
+```
+
+Timelapse storage counters from `device.cam`, per BambuStudio's `DevStorage::ParseV1_0`.
+
+Captured on the X2D, H3C and P3C (ha-bambulab's mocks). Other printers send `device.cam`
+without the counters, or no `device.cam`, so every field is `None` there.
+
+#### Fields
+
+- **`tl_internal_free_kb`**: `Option<i64>`
+
+  Free internal storage for timelapses, in KB (`tl_internal_free_kb`).
+
+- **`tl_internal_total_kb`**: `Option<i64>`
+
+  Total internal storage for timelapses, in KB (`tl_internal_total_kb`).
+
+- **`tl_external_free_kb`**: `Option<i64>`
+
+  Free external storage for timelapses, in KB (`tl_external_free_kb`).
+
+- **`tl_external_total_kb`**: `Option<i64>`
+
+  Total external storage for timelapses, in KB (`tl_external_total_kb`).
+
+#### Implementations
+
+- <span id="camtelemetry-is-internal-timelapse-storage-low"></span>`fn is_internal_timelapse_storage_low(&self) -> Option<bool>`
+
+  Whether internal storage has too little room for a timelapse (under 20480 KB free).
+
+  `None` when the counter is absent or negative.
+
+- <span id="camtelemetry-is-external-timelapse-storage-low"></span>`fn is_external_timelapse_storage_low(&self) -> Option<bool>`
+
+  Whether external storage has too little room for a timelapse (under 20480 KB free).
+
+  `None` when the counter is absent or negative. A printer reporting 0 KB free of 0 KB total
+  (captured on an X2D) reads `Some(true)`, as in BambuStudio.
+
+#### Trait Implementations
+
+##### `impl Clone for CamTelemetry`
+
+- <span id="camtelemetry-clone"></span>`fn clone(&self) -> CamTelemetry` — [`CamTelemetry`](telemetry/device/index.md#camtelemetry)
+
+##### `impl Debug for CamTelemetry`
+
+- <span id="camtelemetry-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for CamTelemetry`
+
+- <span id="camtelemetry-default"></span>`fn default() -> CamTelemetry` — [`CamTelemetry`](telemetry/device/index.md#camtelemetry)
+
+##### `impl Deserialize<'de> for CamTelemetry`
+
+- <span id="camtelemetry-deserialize"></span>`fn deserialize<__D>(__deserializer: __D) -> _serde::__private228::Result<Self, <__D as >::Error>`
+
+##### `impl DeserializeOwned for CamTelemetry`
+
+##### `impl Eq for CamTelemetry`
+
+##### `impl PartialEq for CamTelemetry`
+
+- <span id="camtelemetry-partialeq-eq"></span>`fn eq(&self, other: &CamTelemetry) -> bool` — [`CamTelemetry`](telemetry/device/index.md#camtelemetry)
+
+##### `impl Serialize for CamTelemetry`
+
+- <span id="camtelemetry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
+
 ### `CtcInfo`
 
 ```rust
@@ -1573,6 +1652,7 @@ struct DeviceTelemetry {
     pub aps: Option<AirPurifierTelemetry>,
     pub ht: Option<Box<HtDryerTelemetry>>,
     pub holder: Option<Box<HolderTelemetry>>,
+    pub cam: Option<Box<CamTelemetry>>,
 }
 ```
 
@@ -1637,6 +1717,12 @@ Appears at two locations on the wire:
 - **`holder`**: `Option<Box<HolderTelemetry>>`
 
   Hotend rack status (H3C, P3C); absent on printers without a rack.
+  
+  Boxed for stack size, see this directory's `CLAUDE.md`.
+
+- **`cam`**: `Option<Box<CamTelemetry>>`
+
+  Timelapse storage counters (`device.cam`).
   
   Boxed for stack size, see this directory's `CLAUDE.md`.
 
@@ -3289,7 +3375,9 @@ raw field and re-implementing the decode:
   
   Bit 9 is BambuStudio's `is_enable_ams_np`, the AMS-side "np" flag
   (`DeviceManager.cpp`), read alongside the `cfg`/`fun`/`aux`/`stat` probe — see
-  [`Self::reports_np_format`](telemetry/report/index.md#printertelemetry). Masked into `u32` like [`home_flag`](telemetry/report/index.md#printertelemetry).
+  [`Self::reports_np_format`](telemetry/report/index.md#printertelemetry). Bit 20 is timelapse memory, see
+  `Capabilities::timelapse_memory_support`. Masked into `u32` like
+  [`home_flag`](telemetry/report/index.md#printertelemetry).
 
 - **`stg`**: `Option<Vec<i32>>`
 
@@ -4898,12 +4986,13 @@ Target onboard cooling fans [REF-CLIM-FANS].
 
   The M106 `P` port that drives this fan.
 
-- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> Option<u32>`
+- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> u32`
 
-  The `device.airduct.parts[].id` this fan reports under, for the one fan read from there.
+  The `device.airduct.parts[].id` this fan reports under: 16, 32, 48 or 160.
 
-  A different address space from [`write_port`](control/index.md#fantarget): the three other fans
-  report through `print.*_fan_speed` strings instead and return `None`.
+  The fan's [`write_port`](control/index.md#fantarget) shifted left 4, the shift BambuStudio's
+  `DevFan::ParseV3_0` undoes. A printer that sends no airduct parts reports the first three
+  fans only through the `print.*_fan_speed` strings.
 
 - <span id="fantarget-is-supported-by"></span>`fn is_supported_by(self, quirks: &crate::quirks::ModelQuirks) -> bool` — [`ModelQuirks`](../quirks/index.md#modelquirks)
 

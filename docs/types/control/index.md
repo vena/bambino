@@ -407,12 +407,13 @@ Target onboard cooling fans [REF-CLIM-FANS].
 
   The M106 `P` port that drives this fan.
 
-- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> Option<u32>`
+- <span id="fantarget-airduct-part-id"></span>`const fn airduct_part_id(self) -> u32`
 
-  The `device.airduct.parts[].id` this fan reports under, for the one fan read from there.
+  The `device.airduct.parts[].id` this fan reports under: 16, 32, 48 or 160.
 
-  A different address space from [`write_port`](#fantarget): the three other fans
-  report through `print.*_fan_speed` strings instead and return `None`.
+  The fan's [`write_port`](#fantarget) shifted left 4, the shift BambuStudio's
+  `DevFan::ParseV3_0` undoes. A printer that sends no airduct parts reports the first three
+  fans only through the `print.*_fan_speed` strings.
 
 - <span id="fantarget-is-supported-by"></span>`fn is_supported_by(self, quirks: &crate::quirks::ModelQuirks) -> bool` — [`ModelQuirks`](../../quirks/index.md#modelquirks)
 

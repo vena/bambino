@@ -230,6 +230,16 @@ Created by `Telemetry::capabilities()`. See the
   [`PrinterClient::set_tray_filament`](../index.md#printerclient) adds
   the two fields when this is supported. Nothing reported means `Assumed(false)`.
 
+- <span id="capabilities-timelapse-memory-support"></span>`fn timelapse_memory_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Whether the printer supports what BambuStudio calls timelapse memory, with its provenance.
+
+  Reported by `fun2` bit 36, else by `flag3` bit 20: BambuStudio reads both into
+  `is_support_timelapse_memory`, `fun2` last (`DeviceManager.cpp`). Its send dialog forces
+  timelapse off on a bed-slinger (A1, A1 mini, A2L) without this. Nothing reported means
+  `Assumed(false)`. Informational: `start_print` sends
+  [`PrintJobConfig::timelapse`](../../mqtt/commands/index.md) as given.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../../types/control/index.md#xcammodule), [`Support`](../../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../../quirks/index.md#modelquirks).

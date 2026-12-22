@@ -69,6 +69,7 @@ struct QuirkContext<'a> {
     pub fun2: Option<&'a str>,
     pub firmware: Option<&'a str>,
     pub fun: Option<&'a str>,
+    pub flag3: Option<u32>,
     pub home_flag: Option<u32>,
     pub xcam_cfg: Option<u32>,
     pub support_flow_calibration: Option<bool>,
@@ -109,6 +110,12 @@ site.
   Absent on the P1 and A1 families, like `fun2`. Where present it carries per-setting
   support bits for several `print_option` settings, and BambuStudio lets it override the
   matching `home_flag` bit.
+
+- **`flag3`**: `Option<u32>`
+
+  The `flag3` capability bitfield, if the printer reported one.
+  
+  Sent by the P1 and A1 families, which send no `fun2`, and by the A2L.
 
 - **`home_flag`**: `Option<u32>`
 
@@ -173,6 +180,10 @@ site.
 - <span id="quirkcontext-with-fun"></span>`fn with_fun(self, fun: Option<&'a str>) -> Self`
 
   Sets the `fun` capability bitfield.
+
+- <span id="quirkcontext-with-flag3"></span>`fn with_flag3(self, flag3: Option<u32>) -> Self`
+
+  Sets the `flag3` capability bitfield.
 
 - <span id="quirkcontext-with-home-flag"></span>`fn with_home_flag(self, home_flag: Option<u32>) -> Self`
 
