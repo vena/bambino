@@ -355,6 +355,8 @@ struct AmsFilamentSettingPayload {
     pub nozzle_temp_min: u32,
     pub nozzle_temp_max: u32,
     pub setting_id: Option<String>,
+    pub cols: Option<Vec<String>>,
+    pub ctype: Option<i32>,
 }
 ```
 
@@ -442,6 +444,18 @@ Overwrites physical attributes or custom slicer presets assigned to a specific t
   
   Distinct from [`tray_info_idx`](#amsfilamentsettingpayload), which takes the *short* code — see
   that field for what goes wrong when the two are conflated.
+
+- **`cols`**: `Option<Vec<String>>`
+
+  The slot's colours, each in the form of [`tray_color`](#amsfilamentsettingpayload); omitted when `None`.
+  
+  A printer that sets `fun2` bit 23 takes the slot's colour from here and keeps the old one
+  without it; both upstreams send it to those printers only. Set with
+  [`ctype`](#amsfilamentsettingpayload) by [`AmsFilamentSettingRequest::with_color_list`](#amsfilamentsettingrequest).
+
+- **`ctype`**: `Option<i32>`
+
+  How [`cols`](#amsfilamentsettingpayload) combine: `0` gradient, `1` multi-colour, `2` single (BambuStudio `DevFilaColorType`).
 
 #### Trait Implementations
 
@@ -1292,8 +1306,9 @@ The optional parts of an `ams_filament_setting`, each applied only when `Some`.
 Passed to `PrinterClient::set_tray_filament` beside the required [`FilamentSpec`](#filamentspec). Each field
 maps to the [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest) builder of the same meaning:
 
-* `color` is [`with_color`](#amsfilamentsettingrequest), so it is normalized and an
-  invalid value is an error.
+* `color` is [`with_color`](#amsfilamentsettingrequest), or
+  [`with_color_list`](#amsfilamentsettingrequest) on a printer that reports
+  `fun2` bit 23, so it is normalized and an invalid value is an error.
 * `sub_brands` is [`with_sub_brands`](#amsfilamentsettingrequest).
 * `setting_id` is [`with_setting_id`](#amsfilamentsettingrequest).
 

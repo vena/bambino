@@ -220,6 +220,16 @@ Created by `Telemetry::capabilities()`. See the
   This is what gates [`PrinterClient::refill_query`](../index.md#printerclient)
   and the other `refill_*` methods.
 
+- <span id="capabilities-manual-multi-color-support"></span>`fn manual_multi_color_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Whether the printer takes a slot's colour from `ams_filament_setting`'s `cols`/`ctype`, with its provenance.
+
+  Reported by `fun2` bit 23 only (BambuStudio `is_support_filament_manual_multi_color`,
+  bambuddy `manual_multi_color`). Such a printer keeps the slot's old colour when it gets
+  `tray_color` alone, so
+  [`PrinterClient::set_tray_filament`](../index.md#printerclient) adds
+  the two fields when this is supported. Nothing reported means `Assumed(false)`.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../../types/control/index.md#xcammodule), [`Support`](../../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../../quirks/index.md#modelquirks).

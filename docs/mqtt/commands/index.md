@@ -644,8 +644,9 @@ The optional parts of an `ams_filament_setting`, each applied only when `Some`.
 Passed to `PrinterClient::set_tray_filament` beside the required [`FilamentSpec`](ams/index.md#filamentspec). Each field
 maps to the [`AmsFilamentSettingRequest`](ams/index.md#amsfilamentsettingrequest) builder of the same meaning:
 
-* `color` is [`with_color`](ams/index.md#amsfilamentsettingrequest), so it is normalized and an
-  invalid value is an error.
+* `color` is [`with_color`](ams/index.md#amsfilamentsettingrequest), or
+  [`with_color_list`](ams/index.md#amsfilamentsettingrequest) on a printer that reports
+  `fun2` bit 23, so it is normalized and an invalid value is an error.
 * `sub_brands` is [`with_sub_brands`](ams/index.md#amsfilamentsettingrequest).
 * `setting_id` is [`with_setting_id`](ams/index.md#amsfilamentsettingrequest).
 
@@ -1962,6 +1963,19 @@ The `print` namespace envelope a command payload is published in.
   ack echoes the value that was sent and reports `result: "success"`, and only the next
   AMS push status reveals it (measured on a P1S running firmware `01.10.00.00` —
   `09ff00ff` stored as `09000000`, `090000FF` intact).
+
+  # Errors
+
+  [`Error::InvalidArgument`](../../error/index.md#error) for anything that isn't 6 or 8 hex digits.
+
+- <span id="print-with-color-list"></span>`fn with_color_list(self, color_hex: &str) -> Result<Self, Error>` — [`Error`](../../error/index.md#error)
+
+  Sets one colour as [`with_color`](#print) does, and also as a one-entry `cols` list.
+
+  For a printer that sets `fun2` bit 23, which ignores `tray_color` alone: sends
+  `cols: [tray_color]` with `ctype` `2` (single), as BambuStudio's
+  `AMSMaterialsSetting::on_select_ok` does. `PrinterClient::set_tray_filament` picks between
+  the two methods.
 
   # Errors
 

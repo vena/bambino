@@ -475,6 +475,16 @@ Created by `Telemetry::capabilities()`. See the
   This is what gates [`PrinterClient::refill_query`](#printerclient)
   and the other `refill_*` methods.
 
+- <span id="capabilities-manual-multi-color-support"></span>`fn manual_multi_color_support(&self) -> Support` — [`Support`](../quirks/index.md#support)
+
+  Whether the printer takes a slot's colour from `ams_filament_setting`'s `cols`/`ctype`, with its provenance.
+
+  Reported by `fun2` bit 23 only (BambuStudio `is_support_filament_manual_multi_color`,
+  bambuddy `manual_multi_color`). Such a printer keeps the slot's old colour when it gets
+  `tray_color` alone, so
+  [`PrinterClient::set_tray_filament`](#printerclient) adds
+  the two fields when this is supported. Nothing reported means `Assumed(false)`.
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../types/control/index.md#xcammodule), [`Support`](../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../quirks/index.md#modelquirks).
@@ -2453,6 +2463,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   acks `success` while storing a corrupted colour (see
   [`AmsFilamentSettingRequest::with_color`](../mqtt/index.md)),
   and `reference/03_mqtt_telemetry.md` ("Effect Signals") lists this command's signal.
+
+  **Poll a full status report before setting a colour.** A printer that reports `fun2` bit 23
+  (the H3C does) keeps the slot's old colour unless the command also carries `cols`/`ctype`.
+  They are added when
+  `Capabilities::manual_multi_color_support`
+  is supported, which is unknown, and so treated as false, until the printer has reported
+  `fun2`.
 
   # Errors
 
@@ -5024,6 +5041,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
     [`ModelQuirks::is_valid_nozzle_id`](../quirks/index.md#modelquirks).
 
   Values exceeding the model's maximum nozzle temperature are clamped automatically.
+
+  On a model with one extruder
+  ([`ModelQuirks::extruder_count`](../quirks/index.md#modelquirks)), nozzle `0`
+  is sent as `M104 S<t>` with no `T`, as BambuStudio and bambuddy do: an H3C ignores
+  `M104 T0`. Every other case is `M104 T<id> S<t>`.
 
 - <span id="superprinterclient-set-chamber-temperature"></span>`async fn set_chamber_temperature(&mut self, target_temp: u16) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 

@@ -413,6 +413,10 @@ must adapt to.
 
   Returns the number of physical hotends: `1` single, `2` IDEX, `7` on the H2C's rack (1 fixed + 6 interchangeable), `9` on the H3C's, `7` on the P3C's.
 
+- <span id="modelquirks-extruder-count"></span>`fn extruder_count(&self) -> u8`
+
+  Returns the number of extruders: `2` on the H2D, H2D Pro, X2D and H2C, `1` elsewhere, the H3C and P3C included.
+
 - <span id="modelquirks-has-nozzle-rack"></span>`fn has_nozzle_rack(&self) -> bool`
 
   Returns true if the model mounts its hotends from a swappable tool-changer rack (H2C, H3C, P3C) — see [`NozzleLayout::Rack`](#nozzlelayout).
@@ -524,7 +528,7 @@ must adapt to.
 
 - <span id="modelquirks-is-valid-nozzle-id"></span>`fn is_valid_nozzle_id(&self, id: u8) -> bool`
 
-  Whether `id` addresses a nozzle on this model, as `M104 T<id>` and the print-job nozzle mapping use it.
+  Whether `id` addresses a nozzle on this model, as `PrinterClient::set_nozzle_temperature` and the print-job nozzle mapping use it.
 
   On a tool changer ([`has_nozzle_rack`](#modelquirks), H2C, H3C and P3C) that is `0` or
   a dock id in [`rack_nozzle_ids`](#modelquirks) (`16..=21` on the H2C, `16..=24` on
@@ -533,11 +537,9 @@ must adapt to.
 
   **`0` stays valid on every rack model, the H3C included, though the H3C has no fixed
   hotend** and its telemetry lists only ids `16..=24`. `0` addresses the extruder, meaning
-  whichever hotend is currently mounted: BambuStudio's own H3C end G-code (`Bambu Lab H3C 0.4
-  nozzle template machine_end_gcode.json`) sends `M104 S0 T0`, Studio's main temperature
-  control sends `set_nozzle_temp` with `extruder_index` 0 (`MAIN_EXTRUDER_ID`), and bambuddy
-  defaults to `M104 T0`. A nonzero `M104 T0` on an H3C has not been captured; the
-  temperature is clamped to `nozzle_temp_max` regardless.
+  whichever hotend is currently mounted. It is not a `T` word to put in the G-code: an H3C
+  ignores `M104 T0 S<t>` (bambuddy #3962), so on a model with one
+  [extruder](#modelquirks) `set_nozzle_temperature` sends plain `M104 S<t>` for `0`.
 
   `reference/04_toolhead_thermal_motion.md` §4 confirms `16..=21` for the H2C rack slots'
   telemetry `stat` field only, not that a write to a passively stored tool does anything, so
@@ -1121,6 +1123,13 @@ How a model's hotends are arranged.
 - <span id="nozzlelayout-nozzle-count"></span>`fn nozzle_count(self) -> u8`
 
   Returns the number of physical hotends, rack docks and the fixed hotend included.
+
+- <span id="nozzlelayout-extruder-count"></span>`fn extruder_count(self) -> u8`
+
+  Returns the number of extruders: `2` on an IDEX and on a rack with a fixed hotend (H2C), otherwise `1`.
+
+  A rack with no fixed hotend (H3C, P3C) swaps all its hotends onto one extruder, so this is
+  `1` there although [`nozzle_count`](#nozzlelayout) is `9` or `7`.
 
 - <span id="nozzlelayout-rack-nozzle-ids"></span>`fn rack_nozzle_ids(self) -> Option<core::ops::RangeInclusive<u8>>`
 
