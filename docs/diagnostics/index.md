@@ -472,7 +472,8 @@ the whole `extrusion_cali_get` reply, which `get_k_profiles` would then wait out
 
   Serial number of that nozzle, paired with [`nozzle_pos`](kprofile/index.md#kprofileentry).
   
-  [`ExtrusionCaliSetRequest::new`](kprofile/index.md#extrusioncalisetrequest) drops it when there is no position.
+  [`ExtrusionCaliSetRequest::new`](kprofile/index.md#extrusioncalisetrequest) drops it when there is no position, and sends it empty
+  when there is a position but no serial.
 
 #### Implementations
 
@@ -535,7 +536,7 @@ Sent as `nozzle_pos` and `nozzle_sn`. Get one from [`KProfileEntry::rack_nozzle`
 
 - **`serial`**: `Option<&'a str>`
 
-  Wire `nozzle_sn`, or `None` when the printer reported no serial.
+  Wire `nozzle_sn`, or `None` when the printer reported no serial, which is sent as `""`.
 
 #### Trait Implementations
 
