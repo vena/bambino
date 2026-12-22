@@ -83,7 +83,7 @@ async fn test_temperature_clamping() {
             assert_eq!(read_gcode_param(&mut server_stream).await, "M140 S110\n");
 
             // Nozzle temp 999 should be clamped to X1E max (320)
-            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 T0 S320\n");
+            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 S320\n");
 
             // Chamber temp 200 should be clamped to X1E max (60)
             assert_eq!(read_gcode_param(&mut server_stream).await, "M141 S60\n");
@@ -121,7 +121,7 @@ async fn test_temperature_clamping_lower_bound() {
 
             assert_eq!(read_gcode_param(&mut server_stream).await, "M140 S0\n");
 
-            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 T0 S0\n");
+            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 S0\n");
 
             assert_eq!(read_gcode_param(&mut server_stream).await, "M141 S0\n");
         },

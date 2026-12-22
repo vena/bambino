@@ -67,8 +67,9 @@ pub struct FilamentSpec<'a> {
 /// Passed to `PrinterClient::set_tray_filament` beside the required [`FilamentSpec`]. Each field
 /// maps to the [`AmsFilamentSettingRequest`] builder of the same meaning:
 ///
-/// * `color` is [`with_color`](AmsFilamentSettingRequest::with_color), so it is normalized and an
-///   invalid value is an error.
+/// * `color` is [`with_color`](AmsFilamentSettingRequest::with_color), or
+///   [`with_color_list`](AmsFilamentSettingRequest::with_color_list) on a printer that reports
+///   `fun2` bit 23, so it is normalized and an invalid value is an error.
 /// * `sub_brands` is [`with_sub_brands`](AmsFilamentSettingRequest::with_sub_brands).
 /// * `setting_id` is [`with_setting_id`](AmsFilamentSettingRequest::with_setting_id).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -142,7 +143,20 @@ pub struct AmsFilamentSettingPayload {
     /// that field for what goes wrong when the two are conflated.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub setting_id: Option<String>,
+    /// The slot's colours, each in the form of [`tray_color`](Self::tray_color); omitted when `None`.
+    ///
+    /// A printer that sets `fun2` bit 23 takes the slot's colour from here and keeps the old one
+    /// without it; both upstreams send it to those printers only. Set with
+    /// [`ctype`](Self::ctype) by [`AmsFilamentSettingRequest::with_color_list`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cols: Option<Vec<String>>,
+    /// How [`cols`](Self::cols) combine: `0` gradient, `1` multi-colour, `2` single (BambuStudio `DevFilaColorType`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ctype: Option<i32>,
 }
+
+/// `ctype` of a single-colour filament (BambuStudio `DevFilaColorType::CTYPE_SINGLE`, `DevDefs.h`).
+pub(crate) const FILAMENT_COLOR_TYPE_SINGLE: i32 = 2;
 
 /// Sets filament properties (type, color, temperature range) on an AMS tray or external spool.
 pub type AmsFilamentSettingRequest = super::Print<AmsFilamentSettingPayload>;
@@ -225,6 +239,8 @@ impl AmsFilamentSettingRequest {
                 nozzle_temp_min: filament.nozzle_temp_min,
                 nozzle_temp_max: filament.nozzle_temp_max,
                 setting_id: None,
+                cols: None,
+                ctype: None,
             },
         }
     }
@@ -250,7 +266,26 @@ impl AmsFilamentSettingRequest {
     /// [`Error::InvalidArgument`] for anything that isn't 6 or 8 hex digits.
     pub fn with_color(mut self, color_hex: &str) -> Result<Self, Error> {
         self.print.tray_color = normalize_tray_color(color_hex)?;
+        self.print.cols = None;
+        self.print.ctype = None;
         Ok(self)
+    }
+
+    /// Sets one colour as [`with_color`](Self::with_color) does, and also as a one-entry `cols` list.
+    ///
+    /// For a printer that sets `fun2` bit 23, which ignores `tray_color` alone: sends
+    /// `cols: [tray_color]` with `ctype` `2` (single), as BambuStudio's
+    /// `AMSMaterialsSetting::on_select_ok` does. `PrinterClient::set_tray_filament` picks between
+    /// the two methods.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] for anything that isn't 6 or 8 hex digits.
+    pub fn with_color_list(self, color_hex: &str) -> Result<Self, Error> {
+        let mut request = self.with_color(color_hex)?;
+        request.print.cols = Some(Vec::from([request.print.tray_color.clone()]));
+        request.print.ctype = Some(FILAMENT_COLOR_TYPE_SINGLE);
+        Ok(request)
     }
 
     /// Attaches the full preset identifier, which is a separate wire field from

@@ -283,6 +283,8 @@ pub(crate) const FUN2_INTERNAL_MODEL_READ_BIT: u32 = 17;
 pub(crate) const FUN2_DOOR_OPEN_CHECK_SLOW_DOWN_BIT: u32 = 27;
 /// `fun2` bit 32: non-visual air-printing detection (`air_printing_detection`) supported (BambuStudio `is_support_detect`, `DevPrintOptions.cpp`).
 pub(crate) const FUN2_NON_VISUAL_AIR_PRINT_DETECT_BIT: u32 = 32;
+/// `fun2` bit 23: a slot's colour is set through `cols`/`ctype` (BambuStudio `is_support_filament_manual_multi_color`, `DeviceManager.cpp`, `parse_new_info`; bambuddy `manual_multi_color`).
+pub(crate) const FUN2_MANUAL_MULTI_COLOR_BIT: u32 = 23;
 /// `fun2` bit 25: the printer reports refill groups as `print.RefillInfo` and takes the `refill` command (BambuStudio selects `RefillVersion::RefillInfo` from it, `DeviceManager.cpp`, `parse_new_info`).
 pub(crate) const FUN2_REFILL_INFO_BIT: u32 = 25;
 /// `fun2` bit 26: refill groups may be edited by hand (BambuStudio `DevFilaAutoRefillMgr::SetSupportManualEdit`, `DeviceManager.cpp`, `parse_new_info`).

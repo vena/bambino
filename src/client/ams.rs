@@ -628,6 +628,13 @@ where
     /// [`AmsFilamentSettingRequest::with_color`](crate::mqtt::AmsFilamentSettingRequest::with_color)),
     /// and `reference/03_mqtt_telemetry.md` ("Effect Signals") lists this command's signal.
     ///
+    /// **Poll a full status report before setting a colour.** A printer that reports `fun2` bit 23
+    /// (the H3C does) keeps the slot's old colour unless the command also carries `cols`/`ctype`.
+    /// They are added when
+    /// [`Capabilities::manual_multi_color_support`](crate::client::Capabilities::manual_multi_color_support)
+    /// is supported, which is unknown, and so treated as false, until the printer has reported
+    /// `fun2`.
+    ///
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for an address no unit answers to, or for an invalid
@@ -667,7 +674,16 @@ where
         let mut request =
             crate::mqtt::AmsFilamentSettingRequest::new(ams_id, slot_id, filament, 0u64);
         if let Some(color) = details.color {
-            request = request.with_color(color)?;
+            request = if self
+                .telemetry()
+                .capabilities()
+                .manual_multi_color_support()
+                .is_supported()
+            {
+                request.with_color_list(color)?
+            } else {
+                request.with_color(color)?
+            };
         }
         if let Some(sub_brands) = details.sub_brands {
             request = request.with_sub_brands(sub_brands);

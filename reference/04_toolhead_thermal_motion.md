@@ -208,10 +208,17 @@ Sets the target temperature of the heatbed to 60°C:
 ```gcode
 M140 S60
 ```
-Sets the target temperature of the Right/Main hotend (T0) to 220°C:
+Sets the nozzle target to 220°C on a printer with one extruder (every single-nozzle model, and the H3C and P3C, which swap hotends onto one extruder):
+```gcode
+M104 S220
+```
+**No `T` word there: an H3C ignores `M104 T0 S220`** while the command still succeeds (bambuddy #3962, seen on an H3C). BambuStudio (`MachineObject::command_set_nozzle`) and bambuddy (`BambuMQTTClient.set_nozzle_temperature`) both send the plain form when the printer has one extruder.
+
+Sets the Right/Main hotend (T0) to 220°C on a printer with two extruders (H2D, H2D Pro, X2D, H2C); `T1` is the Left/Deputy:
 ```gcode
 M104 T0 S220
 ```
+bambuddy sends this form too. BambuStudio instead sends a JSON command there (`MachineObject::command_set_nozzle_new`): `{"print":{"command":"set_nozzle_temp","extruder_index":0,"target_temp":220}}`, with a rack position id of `0x10` or above sent as `id - 0x10`. bambino keeps the G-code.
 
 #### Manual Active Chamber Temperature Target
 Sets the target temperature of the active chamber heating loop to 45°C (supported on enclosed models equipped with active PTC chamber heaters: `X1E`, `X2D`, `H2S`, `H2D`, `H2D Pro`, `H2C`). Note: `P2S` has a chamber temperature sensor and airduct-based heat retention but no dedicated PTC heater element — `M141` is silently ignored by P2S firmware:

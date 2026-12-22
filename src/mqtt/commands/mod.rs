@@ -1504,6 +1504,26 @@ mod tests {
     }
 
     #[test]
+    fn test_ams_filament_setting_with_color_list() {
+        let list = AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 10027)
+            .with_color_list("#ff5100")
+            .unwrap();
+        let json = serde_json::to_string(&list).unwrap();
+        assert!(json.contains(r#""tray_color":"FF5100FF""#), "{json}");
+        assert!(json.contains(r#""cols":["FF5100FF"],"ctype":2"#), "{json}");
+
+        // `with_color` drops the list, so the two can't name different colours.
+        let plain = list.with_color("00FF00").unwrap();
+        let json = serde_json::to_string(&plain).unwrap();
+        assert!(!json.contains("cols") && !json.contains("ctype"), "{json}");
+
+        assert!(matches!(
+            AmsFilamentSettingRequest::new(0, 1, PLA_SPEC, 1).with_color_list("FFF"),
+            Err(crate::error::Error::InvalidArgument(_))
+        ));
+    }
+
+    #[test]
     fn test_ams_filament_setting_with_setting_id() {
         // The long preset id belongs here, not in tray_info_idx — a 19-character id in the
         // short field is what an A1 stored as 8 characters while acking success.

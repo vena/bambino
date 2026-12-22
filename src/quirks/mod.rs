@@ -239,6 +239,19 @@ impl NozzleLayout {
         }
     }
 
+    /// Returns the number of extruders: `2` on an IDEX and on a rack with a fixed hotend (H2C), otherwise `1`.
+    ///
+    /// A rack with no fixed hotend (H3C, P3C) swaps all its hotends onto one extruder, so this is
+    /// `1` there although [`nozzle_count`](Self::nozzle_count) is `9` or `7`.
+    #[must_use]
+    pub fn extruder_count(self) -> u8 {
+        match self {
+            Self::Single => 1,
+            Self::Dual => 2,
+            Self::Rack { fixed_hotend, .. } => 1 + fixed_hotend as u8,
+        }
+    }
+
     /// Returns the physical nozzle ids of a rack's docks, or `None` for a layout without a rack.
     ///
     /// `RACK_NOZZLE_ID_BASE ..= RACK_NOZZLE_ID_BASE + docks - 1`: `16..=21` for 6 docks, `16..=24` for 9.
@@ -697,6 +710,12 @@ impl ModelQuirks {
         self.nozzles.nozzle_count()
     }
 
+    /// Returns the number of extruders: `2` on the H2D, H2D Pro, X2D and H2C, `1` elsewhere, the H3C and P3C included.
+    #[must_use]
+    pub fn extruder_count(&self) -> u8 {
+        self.nozzles.extruder_count()
+    }
+
     /// Returns true if the model mounts its hotends from a swappable tool-changer rack (H2C, H3C, P3C) — see [`NozzleLayout::Rack`].
     #[must_use]
     pub fn has_nozzle_rack(&self) -> bool {
@@ -855,7 +874,7 @@ impl ModelQuirks {
         self.volume
     }
 
-    /// Whether `id` addresses a nozzle on this model, as `M104 T<id>` and the print-job nozzle mapping use it.
+    /// Whether `id` addresses a nozzle on this model, as `PrinterClient::set_nozzle_temperature` and the print-job nozzle mapping use it.
     ///
     /// On a tool changer ([`has_nozzle_rack`](Self::has_nozzle_rack), H2C, H3C and P3C) that is `0` or
     /// a dock id in [`rack_nozzle_ids`](Self::rack_nozzle_ids) (`16..=21` on the H2C, `16..=24` on
@@ -864,11 +883,9 @@ impl ModelQuirks {
     ///
     /// **`0` stays valid on every rack model, the H3C included, though the H3C has no fixed
     /// hotend** and its telemetry lists only ids `16..=24`. `0` addresses the extruder, meaning
-    /// whichever hotend is currently mounted: BambuStudio's own H3C end G-code (`Bambu Lab H3C 0.4
-    /// nozzle template machine_end_gcode.json`) sends `M104 S0 T0`, Studio's main temperature
-    /// control sends `set_nozzle_temp` with `extruder_index` 0 (`MAIN_EXTRUDER_ID`), and bambuddy
-    /// defaults to `M104 T0`. A nonzero `M104 T0` on an H3C has not been captured; the
-    /// temperature is clamped to `nozzle_temp_max` regardless.
+    /// whichever hotend is currently mounted. It is not a `T` word to put in the G-code: an H3C
+    /// ignores `M104 T0 S<t>` (bambuddy #3962), so on a model with one
+    /// [extruder](Self::extruder_count) `set_nozzle_temperature` sends plain `M104 S<t>` for `0`.
     ///
     /// `reference/04_toolhead_thermal_motion.md` §4 confirms `16..=21` for the H2C rack slots'
     /// telemetry `stat` field only, not that a write to a passively stored tool does anything, so
@@ -2923,6 +2940,22 @@ mod tests {
         assert!(!q.has_buzzer());
         assert!(q.accepts_sliced_for("N11"));
         assert!(!q.accepts_sliced_for("N10"));
+    }
+
+    #[test]
+    fn test_extruder_count_per_model() {
+        for (model, expected) in [
+            (PrinterModel::P1S, 1),
+            (PrinterModel::H2S, 1),
+            (PrinterModel::H3C, 1),
+            (PrinterModel::P3C, 1),
+            (PrinterModel::H2D, 2),
+            (PrinterModel::H2DPro, 2),
+            (PrinterModel::X2D, 2),
+            (PrinterModel::H2C, 2),
+        ] {
+            assert_eq!(model.quirks().extruder_count(), expected, "{model:?}");
+        }
     }
 
     #[test]

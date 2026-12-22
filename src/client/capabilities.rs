@@ -283,6 +283,21 @@ impl<'a> Capabilities<'a> {
         }
     }
 
+    /// Whether the printer takes a slot's colour from `ams_filament_setting`'s `cols`/`ctype`, with its provenance.
+    ///
+    /// Reported by `fun2` bit 23 only (BambuStudio `is_support_filament_manual_multi_color`,
+    /// bambuddy `manual_multi_color`). Such a printer keeps the slot's old colour when it gets
+    /// `tray_color` alone, so
+    /// [`PrinterClient::set_tray_filament`](crate::client::PrinterClient::set_tray_filament) adds
+    /// the two fields when this is supported. Nothing reported means `Assumed(false)`.
+    #[must_use]
+    pub fn manual_multi_color_support(&self) -> Support {
+        match self.fun2_bit(bits::FUN2_MANUAL_MULTI_COLOR_BIT) {
+            Some(reported) => Support::Reported(reported),
+            None => Support::Assumed(false),
+        }
+    }
+
     /// One `fun2` bit, `None` while the printer has reported no `fun2`.
     fn fun2_bit(&self, bit: u32) -> Option<bool> {
         hex_bit(self.context.fun2?, bit)
@@ -346,6 +361,23 @@ mod tests {
         let caps = caps(Some("19F833B7F"));
         assert_eq!(caps.refill_info_support(), Support::Reported(true));
         assert_eq!(caps.refill_manual_edit_support(), Support::Reported(true));
+    }
+
+    #[test]
+    fn test_manual_multi_color_support_reads_fun2_bit_23() {
+        for (fun2, expected) in [
+            (None, Support::Assumed(false)),
+            (Some("800000"), Support::Reported(true)),
+            (Some("400000"), Support::Reported(false)),
+            // ha-bambulab's `MOCK-H3C.json` and `MOCK-P3C.json`.
+            (Some("19F833B7F"), Support::Reported(true)),
+        ] {
+            assert_eq!(
+                caps(fun2).manual_multi_color_support(),
+                expected,
+                "{fun2:?}"
+            );
+        }
     }
 
     #[test]

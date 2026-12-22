@@ -60,6 +60,35 @@ async fn test_set_nozzle_temperature_validates_nozzle_id() {
     broker_task_h2d.await.expect("H2D broker task panicked");
 }
 
+/// Nozzle 0 goes out with no `T` word on a one-extruder model, which an H3C needs (#800).
+#[tokio::test]
+async fn test_set_nozzle_temperature_omits_t_on_one_extruder() {
+    for (model, nozzle_id, expected) in [
+        (PrinterModel::P1S, 0, "M104 S220\n"),
+        (PrinterModel::H3C, 0, "M104 S220\n"),
+        (PrinterModel::P3C, 0, "M104 S220\n"),
+        (PrinterModel::H3C, 16, "M104 T16 S220\n"),
+        (PrinterModel::H2D, 0, "M104 T0 S220\n"),
+        (PrinterModel::H2C, 0, "M104 T0 S220\n"),
+    ] {
+        let (mut client, broker_task) =
+            with_broker(SERIAL, model, move |mut server_stream| async move {
+                handle_mqtt_handshake(&mut server_stream).await;
+                assert_eq!(
+                    read_gcode_param(&mut server_stream).await,
+                    expected,
+                    "{model:?} nozzle {nozzle_id}"
+                );
+            })
+            .await;
+        client
+            .set_nozzle_temperature(nozzle_id, 220)
+            .await
+            .expect("set_nozzle_temperature failed");
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
 #[tokio::test]
 async fn test_in_flight_saturation() {
     let (mut client, _broker_task) = with_broker_sized(
@@ -1831,6 +1860,64 @@ async fn test_set_tray_filament_wire_payload() {
         .expect("external spool");
 
     broker_task.await.expect("Broker task panicked");
+}
+
+/// `cols`/`ctype` accompany the colour only once the printer reports `fun2` bit 23 (#802).
+#[tokio::test]
+async fn test_set_tray_filament_color_list_follows_fun2_bit_23() {
+    for (fun2, expect_list) in [
+        (None, false),
+        (Some("400000"), false),
+        (Some("800000"), true),
+    ] {
+        let (mut client, broker_task) = with_broker(
+            SERIAL,
+            PrinterModel::H3C,
+            move |mut server_stream| async move {
+                handle_mqtt_handshake(&mut server_stream).await;
+                if let Some(fun2) = fun2 {
+                    let status =
+                        format!(r#"{{"print":{{"command":"push_status","fun2":"{fun2}"}}}}"#);
+                    ReportPublisher::new(SERIAL)
+                        .publish(&mut server_stream, status.as_bytes())
+                        .await;
+                }
+
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["tray_color"], "09FF00FF", "{fun2:?}");
+                if expect_list {
+                    assert_eq!(json["print"]["cols"], serde_json::json!(["09FF00FF"]));
+                    assert_eq!(json["print"]["ctype"], 2);
+                } else {
+                    assert!(json["print"].get("cols").is_none(), "{fun2:?}");
+                    assert!(json["print"].get("ctype").is_none(), "{fun2:?}");
+                }
+
+                // No colour given, so no list either.
+                let json = read_publish_payload(&mut server_stream).await;
+                assert!(json["print"].get("cols").is_none(), "{fun2:?}");
+                assert!(json["print"].get("ctype").is_none(), "{fun2:?}");
+            },
+        )
+        .await;
+
+        if fun2.is_some() {
+            client.poll_telemetry().await.expect("fun2 report");
+        }
+        let details = TrayFilamentDetails {
+            color: Some("#09ff00"),
+            ..TrayFilamentDetails::default()
+        };
+        client
+            .set_tray_filament(0, 1, TEST_FILAMENT, details)
+            .await
+            .expect("with a colour");
+        client
+            .set_tray_filament(0, 1, TEST_FILAMENT, TrayFilamentDetails::default())
+            .await
+            .expect("without a colour");
+        broker_task.await.expect("Broker task panicked");
+    }
 }
 
 /// Ext-L (`254`) is accepted only on a model with two nozzles.

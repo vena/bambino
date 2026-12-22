@@ -75,6 +75,11 @@ where
     ///   [`ModelQuirks::is_valid_nozzle_id`](crate::quirks::ModelQuirks::is_valid_nozzle_id).
     ///
     /// Values exceeding the model's maximum nozzle temperature are clamped automatically.
+    ///
+    /// On a model with one extruder
+    /// ([`ModelQuirks::extruder_count`](crate::quirks::ModelQuirks::extruder_count)), nozzle `0`
+    /// is sent as `M104 S<t>` with no `T`, as BambuStudio and bambuddy do: an H3C ignores
+    /// `M104 T0`. Every other case is `M104 T<id> S<t>`.
     pub async fn set_nozzle_temperature(
         &mut self,
         nozzle_id: u8,
@@ -92,7 +97,11 @@ where
 
         let max = quirks.nozzle_temp_max();
         let target_temp = super::clamp_temp(target_temp, max, "Nozzle");
-        let gcode = format!("M104 T{} S{}", nozzle_id, target_temp);
+        let gcode = if nozzle_id == 0 && quirks.extruder_count() == 1 {
+            format!("M104 S{}", target_temp)
+        } else {
+            format!("M104 T{} S{}", nozzle_id, target_temp)
+        };
         self.send_gcode_raw(&gcode).await
     }
 

@@ -271,7 +271,7 @@ async fn test_thermal_guards_and_temperatures() {
 
             assert_eq!(read_gcode_param(&mut server_stream).await, "M140 S60\n");
 
-            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 T0 S220\n");
+            assert_eq!(read_gcode_param(&mut server_stream).await, "M104 S220\n");
 
             // Active chamber temperature verification (X1E has active PTC heater)
             assert_eq!(read_gcode_param(&mut server_stream).await, "M141 S45\n");
