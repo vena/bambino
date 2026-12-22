@@ -292,6 +292,46 @@ One nozzle's temperatures, in °C.
 
 - <span id="nozzletemps-partialeq-eq"></span>`fn eq(&self, other: &NozzleTemps) -> bool` — [`NozzleTemps`](#nozzletemps)
 
+### `TrayFilamentWithKProfile`
+
+```rust
+struct TrayFilamentWithKProfile {
+    pub setting: super::CommandOutcome,
+    pub selection: Option<super::CommandHandle>,
+}
+```
+
+What [`PrinterClient::set_tray_filament_with_k_profile`](#printerclient) did.
+
+#### Fields
+
+- **`setting`**: `super::CommandOutcome`
+
+  The printer's answer to the filament setting.
+
+- **`selection`**: `Option<super::CommandHandle>`
+
+  The K-profile selection, sent only when `setting` is `CommandOutcome::Accepted`.
+  
+  Its own outcome is still to come, from [`poll_telemetry`](#printerclient)
+  or [`await_ack`](#printerclient).
+
+#### Trait Implementations
+
+##### `impl Clone for TrayFilamentWithKProfile`
+
+- <span id="trayfilamentwithkprofile-clone"></span>`fn clone(&self) -> TrayFilamentWithKProfile` — [`TrayFilamentWithKProfile`](#trayfilamentwithkprofile)
+
+##### `impl Debug for TrayFilamentWithKProfile`
+
+- <span id="trayfilamentwithkprofile-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for TrayFilamentWithKProfile`
+
+##### `impl PartialEq for TrayFilamentWithKProfile`
+
+- <span id="trayfilamentwithkprofile-partialeq-eq"></span>`fn eq(&self, other: &TrayFilamentWithKProfile) -> bool` — [`TrayFilamentWithKProfile`](#trayfilamentwithkprofile)
+
 ### `Capabilities<'a>`
 
 ```rust
@@ -2459,6 +2499,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   ([`physical_nozzle_count`](../quirks/index.md#modelquirks)). A
   single-nozzle model has only the main external spool, so `254` is refused there.
 
+  **This does not change the slot's K-profile**, so the slot keeps the K value selected for
+  the previous filament. Use
+  [`set_tray_filament_with_k_profile`](#printerclient) to send both
+  and wait for the first, or follow this command's ack with
+  [`select_k_profile`](#printerclient), passing `cali_idx` `-1` for the default K.
+
   **The ack does not say the change took effect.** Read the tray back in the next AMS push:
   `tray_type`, `tray_color`, `tray_info_idx` and `nozzle_temp_min`/`nozzle_temp_max`. A P1S
   acks `success` while storing a corrupted colour (see
@@ -2476,6 +2522,35 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or for an invalid
   `details.color`; nothing is published in either case.
+
+- <span id="superprinterclient-set-tray-filament-with-k-profile"></span>`async fn set_tray_filament_with_k_profile(&mut self, ams_id: u8, slot_id: u8, filament: FilamentSpec<'_>, details: TrayFilamentDetails<'_>, nozzle_diameter: &str, profile: Option<&KProfileEntry>) -> Result<TrayFilamentWithKProfile, Error>` — [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec), [`TrayFilamentDetails`](../mqtt/commands/ams/index.md#trayfilamentdetails), [`KProfileEntry`](../diagnostics/kprofile/index.md#kprofileentry), [`TrayFilamentWithKProfile`](#trayfilamentwithkprofile), [`Error`](../error/index.md#error)
+
+  Sets a slot's filament, then selects the K-profile it prints with, as BambuStudio's AMS material dialog does.
+
+  Sends [`set_tray_filament`](#printerclient), waits for its ack as
+  [`await_ack`](#printerclient) does, and on `CommandOutcome::Accepted` sends
+  [`select_k_profile`](#printerclient). After any other outcome nothing more is sent
+  and [`selection`](ams/index.md#trayfilamentwithkprofile) is `None`, because the slot may
+  still hold the old filament. That includes [`CommandOutcome::NoVerdict`]: P1S firmware
+  01.10.00.00 answers `ams_filament_setting` that way while refusing it (bambuddy #2732).
+  BambuStudio sends the two back to back without waiting.
+
+  * `ams_id`, `slot_id`, `filament`, `details`: as for
+    [`set_tray_filament`](#printerclient). A single-nozzle model's external spool is
+    `255` here; the selection's different address (`254`) is derived.
+  * `nozzle_diameter`: the diameter of the nozzle the slot feeds, for example `"0.4"`.
+  * `profile`: an entry from [`get_k_profiles`](#printerclient) stored for this
+    filament and nozzle, or `None` for the default K. The selection carries the entry's own
+    `filament_id`, which is not compared with `filament.preset`.
+
+  **Blocks the caller's event loop for up to the command timeout.** An event loop that must
+  not block sends the two commands itself.
+
+  # Errors
+
+  [`Error::InvalidArgument`](../error/index.md#error) as for [`set_tray_filament`](#printerclient), with
+  nothing published. A transport error can come from either command or the wait between them,
+  so after one, read the tray back to see whether the filament changed.
 
 - <span id="superprinterclient-set-filament-weight"></span>`async fn set_filament_weight(&mut self, ams_id: u8, slot_id: u8, total: i32, remain: i32) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
