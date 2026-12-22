@@ -1175,6 +1175,20 @@ mod tests {
         assert!(json.contains(r#""param":"resume""#));
         assert!(!json.contains("mc_remind_disable"));
 
+        for (operation, param) in [
+            (AmsControlOp::Pause, "pause"),
+            (AmsControlOp::Reset, "reset"),
+            (AmsControlOp::Done, "done"),
+            (AmsControlOp::Abort, "abort"),
+        ] {
+            assert_eq!(
+                serde_json::to_string(&AmsControlRequest::new(operation, 10015)).unwrap(),
+                format!(
+                    r#"{{"print":{{"command":"ams_control","param":"{param}","sequence_id":"10015"}}}}"#
+                )
+            );
+        }
+
         let req = AmsControlRequest::resume_dont_remind(10016);
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains(r#""command":"ams_control""#));

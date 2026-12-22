@@ -311,6 +311,10 @@ pub enum AmsControlOp {
     Pause,
     /// Reset the feed state (`reset`).
     Reset,
+    /// Confirm that the filament came out of the nozzle (`done`).
+    Done,
+    /// Abandon the filament change in progress (`abort`).
+    Abort,
 }
 
 impl AmsControlOp {
@@ -321,11 +325,13 @@ impl AmsControlOp {
             AmsControlOp::Resume => "resume",
             AmsControlOp::Pause => "pause",
             AmsControlOp::Reset => "reset",
+            AmsControlOp::Done => "done",
+            AmsControlOp::Abort => "abort",
         }
     }
 }
 
-/// Commands standard AMS controllers to resume, pause, or reset physical material feeds.
+/// Payload of `ams_control`: one operation on a filament load or change.
 #[derive(Debug, Clone, Serialize)]
 pub struct AmsControlPayload {
     /// Wire command name, always `"ams_control"`.
@@ -343,7 +349,7 @@ pub struct AmsControlPayload {
     pub mc_remind_disable: Option<bool>,
 }
 
-/// Sends a resume, pause, or reset command to the AMS feed mechanism.
+/// Sends an [`AmsControlOp`] to the AMS feed mechanism.
 pub type AmsControlRequest = super::Print<AmsControlPayload>;
 
 impl AmsControlRequest {
@@ -445,10 +451,11 @@ pub struct SetFilamentWeightPayload {
 
 /// Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
 ///
-/// Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
-/// neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
-/// `ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
-/// hardware.
+/// BambuStudio (`DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`) and
+/// bambuddy (`ams_set_filament_weight`, `bambu_mqtt.py`) send the same fields. The printer answers
+/// with a `set_filament_weight` report carrying `result` and `reason`, which bambuddy logs. Neither
+/// matches that answer by `sequence_id`, so the command is not in `ACK_CORRELATED_COMMANDS` and its
+/// handle settles on publish. bambino's own framing is unverified on hardware.
 pub type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
 
 impl SetFilamentWeightRequest {

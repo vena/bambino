@@ -965,7 +965,7 @@ The directory parameters inside `"ams_filament_setting"` behave polymorphically 
     *   **Dual-Nozzle IDEX Printers (H2D, X2D, H2C series)**: The external spools are mapped as independent virtual units. Both the left external spool (Ext-L, `ams_id: 254`) and the right external spool (Ext-R, `ams_id: 255`) must be configured with `tray_id: 254` (BUG-117; confirmed against BambuStudio's `command_ams_filament_settings`, `DeviceManager.cpp` — `tag_ams_id` `254` or `255` both map to `tag_tray_id = 254`, never `0`).
 
 ##### AMS Physical Control (ams_control)
-Resumes, pauses, or resets material changes and active physical operations inside the expansion bus feed system.
+Answers or controls a filament load or change in progress.
 ```json
 {
   "print": {
@@ -975,6 +975,19 @@ Resumes, pauses, or resets material changes and active physical operations insid
   }
 }
 ```
+
+`param` is one of the five values `MachineObject::command_ams_control` (`DeviceManager.cpp`) accepts:
+
+| `param` | Sent by BambuStudio for | bambino |
+| --- | --- | --- |
+| `done` | Error dialog: filament extruded, continue (`FILAMENT_EXTRUDED`); `DBL_CHECK_DONE` | `confirm_filament_loaded` |
+| `resume` | Error dialog: not extruded yet, retry (`RETRY_FILAMENT_EXTRUDED`); `CONTINUE`; `RETRY_PROBLEM_SOLVED`; the AMS retry button (`StatusPanel::on_ams_retry`) | `retry_filament_load` |
+| `abort` | Error dialog `ABORT`; stopping a filament change (`StatusBasePanel::on_fila_change_abort`, after a confirmation); quitting an extruder switch (`DevExtderSystem::CtrlQuitSwitching`) | `abort_filament_change` |
+| `pause`, `reset` | Accepted, no caller recorded here | `AmsControlOp` only |
+
+The error-dialog buttons are in `DeviceErrorDialog::on_button_click` (`DeviceErrorDialog.cpp`). bambuddy's `execute_hms_action` (`bambu_mqtt.py`) sends the same three for them.
+
+**External-spool load prompt.** After an external-spool load the printer asks whether filament came out of the nozzle, with `print_error` `07FF_8007` (main/right hotend) or `07FE_8007` (deputy/left). It waits until it gets `done` or `resume` (ha-bambulab `FILAMENT_LOAD_CONFIRMATION_ERRORS`, `pybambu/const.py`).
 
 ##### Trigger Physical RFID Scan (ams_get_rfid)
 Commands the designated AMS unit to physically advance the filament in a targeted slot to its internal reader node and execute a passive RFID tag inventory sweep.

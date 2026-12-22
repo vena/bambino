@@ -1750,6 +1750,9 @@ impl AmsTray {
     /// The AMS estimates it only for a spool whose Bambu RFID tag it read, and only while its
     /// `calibrate_remain_flag` setting is on (BambuStudio hides the value otherwise). The
     /// external spool's `0` is not an estimate either: BambuStudio never shows one there.
+    ///
+    /// `Some(0)` can also mean "not measured yet": a newly inserted RFID spool reads `0` until
+    /// the AMS has measured it (bambuddy #4041, single-source).
     #[must_use]
     pub fn remain_percent(&self) -> Option<u8> {
         self.remain

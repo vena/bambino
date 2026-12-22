@@ -2344,6 +2344,36 @@ async fn test_scan_rfid_rejects_invalid_ams_id() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// The filament-load prompt answers and the abort each send their own `ams_control` `param`.
+#[tokio::test]
+async fn test_filament_load_prompt_and_abort_wire_params() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            for param in ["done", "resume", "abort"] {
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "ams_control");
+                assert_eq!(json["print"]["param"], param);
+            }
+        })
+        .await;
+
+    client
+        .confirm_filament_loaded()
+        .await
+        .expect("confirm_filament_loaded");
+    client
+        .retry_filament_load()
+        .await
+        .expect("retry_filament_load");
+    client
+        .abort_filament_change()
+        .await
+        .expect("abort_filament_change");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// `set_filament_weight` sends BambuStudio's payload, with the pair as given.
 #[tokio::test]
 async fn test_set_filament_weight_wire_payload() {
