@@ -266,7 +266,7 @@ This is the shape BambuStudio's `MachineObject::command_set_pa_calibration` (`De
 *   `nozzle_diameter` is set at the `print` level as well as per entry.
 *   `cali_idx` is written **only when it is `>= 0`**. Leaving it out creates a new profile in the next free slot; sending an index that is not already in the table is rejected with `reason: "no matched cali_idx or filament_id"`, so an index cannot be chosen for a new profile. *(open-bamboo-networking `research/12.08-pa-calibration.md`, X2D; single source for the rejection.)*
 *   `tray_id`, `ams_id`, `slot_id`, `setting_id`, `filament_id`, `name`, `k_value` and `n_coef` are always written. `n_coef` is `"0.0"` for a manual save and the measured value after auto-calibration.
-*   `nozzle_pos` and `nozzle_sn` are added to an entry only when its position is `>= 0`.
+*   `nozzle_pos` and `nozzle_sn` are added to an entry only when its position is `>= 0`, and then always both: with no serial known, `nozzle_sn` is `""`.
 *   On an X2D, a frame that left out `tray_id`, `ams_id`, `slot_id` and `setting_id` stored `nozzle_pos` `0` on both extruders, while Studio's full frame stored `nozzle_pos` equal to `extruder_id`. *(open-bamboo-networking, firmware `02.08.04.57`, 2026-10-25; single source.)*
 *   Failure `reason` strings seen: `"no matched cali_idx or filament_id"` on `extrusion_cali_set`, and `"Not find"` on `extrusion_cali_get` for a filament with nothing stored (open-bamboo-networking).
 

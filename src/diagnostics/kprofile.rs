@@ -165,7 +165,8 @@ pub struct KProfileEntry {
     pub nozzle_pos: Option<i32>,
     /// Serial number of that nozzle, paired with [`nozzle_pos`](Self::nozzle_pos).
     ///
-    /// [`ExtrusionCaliSetRequest::new`] drops it when there is no position.
+    /// [`ExtrusionCaliSetRequest::new`] drops it when there is no position, and sends it empty
+    /// when there is a position but no serial.
     #[serde(
         deserialize_with = "deserialize_permissive_opt_string",
         skip_serializing_if = "Option::is_none"
@@ -195,7 +196,7 @@ impl KProfileEntry {
 pub struct RackNozzle<'a> {
     /// Wire `nozzle_pos`: `16 +` the rack slot for a nozzle in a rack. Not sent when negative.
     pub position: i32,
-    /// Wire `nozzle_sn`, or `None` when the printer reported no serial.
+    /// Wire `nozzle_sn`, or `None` when the printer reported no serial, which is sent as `""`.
     pub serial: Option<&'a str>,
 }
 
@@ -206,11 +207,14 @@ fn deserialize_nozzle_pos<'de, D: serde::Deserializer<'de>>(
     Ok(deserialize_permissive_opt_int::<D, i32>(deserializer)?.filter(|pos| *pos >= 0))
 }
 
-/// Clears a `nozzle_pos`/`nozzle_sn` pair that names no position, so neither is sent.
+/// Makes a `nozzle_pos`/`nozzle_sn` pair go out whole or not at all.
 ///
-/// BambuStudio writes both keys only when the position is `>= 0`.
-fn clear_unpositioned_nozzle(nozzle_pos: &mut Option<i32>, nozzle_sn: &mut Option<String>) {
-    if !nozzle_pos.is_some_and(|pos| pos >= 0) {
+/// BambuStudio writes both keys when the position is `>= 0`, with an empty serial if it has
+/// none, and neither key otherwise (`command_set_pa_calibration`, `DeviceManager.cpp`).
+fn normalize_nozzle_pair(nozzle_pos: &mut Option<i32>, nozzle_sn: &mut Option<String>) {
+    if nozzle_pos.is_some_and(|pos| pos >= 0) {
+        nozzle_sn.get_or_insert_with(String::new);
+    } else {
         *nozzle_pos = None;
         *nozzle_sn = None;
     }
@@ -483,7 +487,7 @@ impl ExtrusionCaliSetRequest {
     ) -> Result<Self, Error> {
         for profile in &mut profiles {
             ensure_valid_setting_id(&profile.setting_id)?;
-            clear_unpositioned_nozzle(&mut profile.nozzle_pos, &mut profile.nozzle_sn);
+            normalize_nozzle_pair(&mut profile.nozzle_pos, &mut profile.nozzle_sn);
         }
 
         let nozzle_diameter = profiles.first().and_then(|p| p.nozzle_diameter.clone());
@@ -590,7 +594,7 @@ impl ExtrusionCaliSelRequest {
     pub fn with_rack_nozzle(mut self, nozzle: RackNozzle<'_>) -> Self {
         self.print.nozzle_pos = Some(nozzle.position);
         self.print.nozzle_sn = nozzle.serial.map(String::from);
-        clear_unpositioned_nozzle(&mut self.print.nozzle_pos, &mut self.print.nozzle_sn);
+        normalize_nozzle_pair(&mut self.print.nozzle_pos, &mut self.print.nozzle_sn);
         self
     }
 }
@@ -766,7 +770,7 @@ impl StandardCaliDelRequest {
         sequence_id: impl Into<ClampedTaskId>,
     ) -> Result<Self, Error> {
         ensure_valid_setting_id(&target.setting_id)?;
-        clear_unpositioned_nozzle(&mut target.nozzle_pos, &mut target.nozzle_sn);
+        normalize_nozzle_pair(&mut target.nozzle_pos, &mut target.nozzle_sn);
 
         Ok(Self {
             print: StandardCaliDelPayload {
@@ -799,7 +803,7 @@ impl IdexCaliDelRequest {
 
     /// Builds a dual-nozzle carriage deletion transaction keyed on physical coordinates.
     pub fn new(mut target: IdexCaliDelEntry, sequence_id: impl Into<ClampedTaskId>) -> Self {
-        clear_unpositioned_nozzle(&mut target.nozzle_pos, &mut target.nozzle_sn);
+        normalize_nozzle_pair(&mut target.nozzle_pos, &mut target.nozzle_sn);
         Self {
             print: IdexCaliDelPayload {
                 command: Self::COMMAND,
@@ -1071,6 +1075,17 @@ mod tests {
         for json in writes_of(&entry) {
             assert_eq!(json["nozzle_pos"], 17, "{json}");
             assert_eq!(json["nozzle_sn"], "NOZZLE-A", "{json}");
+        }
+    }
+
+    #[test]
+    fn test_nozzle_position_without_serial_sends_an_empty_one() {
+        // BambuStudio and bambuddy send both keys whenever there is a position.
+        let entry: KProfileEntry =
+            serde_json::from_str(r#"{"setting_id": "GFSA00", "nozzle_pos": 16}"#).unwrap();
+        for json in writes_of(&entry) {
+            assert_eq!(json["nozzle_pos"], 16, "{json}");
+            assert_eq!(json["nozzle_sn"], "", "{json}");
         }
     }
 
