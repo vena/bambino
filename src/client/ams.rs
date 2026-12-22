@@ -260,7 +260,13 @@ where
     /// slightly first, as the prompt says. BambuStudio's dialog sends the same `resume` for its
     /// Continue and "problem solved" retry buttons, so outside this prompt it resumes whatever AMS
     /// step is waiting.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the job may only be resumed at the printer, as for
+    /// [`resume_print`](Self::resume_print). Nothing is published.
     pub async fn retry_filament_load(&mut self) -> Result<CommandHandle, Error> {
+        self.core.mqtt.check_remote_resume("retry_filament_load")?;
         self.dispatch(|seq| AmsControlRequest::new(AmsControlOp::Resume, seq))
             .await
     }
@@ -857,11 +863,9 @@ where
     /// is not enforced here.
     ///
     /// **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
-    /// [`filament_weight_edit_support`](Telemetry::filament_weight_edit_support). The printer must
-    /// report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
-    /// `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
-    /// printer that has not reported them is refused too: poll telemetry first. Whether the tray
-    /// holds a Bambu spool comes from its cached `tag_uid`; an uncached tray counts as not Bambu.
+    /// [`filament_weight_edit_support`](Telemetry::filament_weight_edit_support). BambuStudio
+    /// offers it on the H3C and P3C only. Whether the tray holds a Bambu spool comes from its
+    /// cached `tag_uid`; an uncached tray counts as not Bambu.
     /// Read the result back from the tray's `remain_g` and `tray_weight` in the next AMS push;
     /// the ack is not tracked.
     ///
@@ -883,8 +887,8 @@ where
     ///
     /// * [`Error::InvalidArgument`] for an address no unit answers to, or a weight pair that
     ///   breaks a rule above.
-    /// * [`Error::ModelMismatch`] when the printer reports the needed flag `false`, or has not
-    ///   reported it.
+    /// * [`Error::ModelMismatch`] when the model doesn't support it, or the printer reports the
+    ///   needed flag `false`.
     ///
     /// Nothing is published in any of these cases.
     pub async fn set_filament_weight(
@@ -927,7 +931,7 @@ where
         let support = self.telemetry().filament_weight_edit_support(rfid_spool);
         if !support.is_supported() {
             let reason = match support {
-                Support::Reported(_) | Support::Inferred(_) => format!(
+                Support::Reported(_) => format!(
                     "the printer reports no support for editing the weight of {} \
                      (support_filament_remain_edit{})",
                     if rfid_spool {
@@ -937,9 +941,11 @@ where
                     },
                     if rfid_spool { "_rfid" } else { "" },
                 ),
-                Support::Assumed(_) => "the printer has not reported support for editing a \
-                     tray's weight (support_filament_remain_edit); poll telemetry first"
-                    .to_string(),
+                Support::Inferred(_) | Support::Assumed(_) => format!(
+                    "BambuStudio doesn't offer editing a tray's weight on the {}, and the printer \
+                     hasn't reported support for it (support_filament_remain_edit)",
+                    self.model()
+                ),
             };
             return Err(Error::ModelMismatch(
                 format!("set_filament_weight: {reason}").into(),
@@ -1253,23 +1259,28 @@ impl<'a> Telemetry<'a> {
 
     /// Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
     ///
-    /// BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
-    /// `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
-    /// non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
-    /// flag as `false`; that case is [`Support::Assumed`]`(false)`, a reported `false` is
-    /// [`Support::Reported`]. Reads cached telemetry, so poll it first. This is the check
+    /// BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs
+    /// `support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a non-zero
+    /// `tag_uid`) also `support_filament_remain_edit_rfid`. Both come from BambuStudio's printer
+    /// profile, so the answer is normally the model rule
+    /// ([`ModelQuirks::supports_filament_weight_edit`](crate::quirks::ModelQuirks::supports_filament_weight_edit)),
+    /// as [`Support::Inferred`], and needs no telemetry. A flag the printer did send overrides
+    /// the rule, as in BambuStudio, and is [`Support::Reported`]. This is the check
     /// [`set_filament_weight`](PrinterClient::set_filament_weight) applies.
     #[must_use]
     pub fn filament_weight_edit_support(&self, rfid_spool: bool) -> Support {
         let cache = &self.state.cache;
-        match cache.last_support_filament_remain_edit {
-            None => Support::Assumed(false),
-            Some(false) => Support::Reported(false),
-            Some(true) if !rfid_spool => Support::Reported(true),
-            Some(true) => match cache.last_support_filament_remain_edit_rfid {
-                Some(rfid) => Support::Reported(rfid),
-                None => Support::Assumed(false),
-            },
+        let resolve = |reported: Option<bool>, rfid: bool| {
+            reported.map_or_else(
+                || Support::Inferred(self.quirks().supports_filament_weight_edit(rfid)),
+                Support::Reported,
+            )
+        };
+        let any_tray = resolve(cache.last_support_filament_remain_edit, false);
+        if any_tray.is_supported() && rfid_spool {
+            resolve(cache.last_support_filament_remain_edit_rfid, true)
+        } else {
+            any_tray
         }
     }
 

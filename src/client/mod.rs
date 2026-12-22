@@ -100,6 +100,7 @@ use crate::identity::PrinterIdentity;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
 use crate::mqtt::{MqttClient, MqttMessage};
+use crate::types::telemetry::bits;
 
 /// Lowest `sequence_id` this client mints, above every range another party on the shared report topic is known to use.
 ///
@@ -261,6 +262,26 @@ impl MqttState {
             .with_support_flow_calibration(self.cache.last_support_flow_calibration)
             .with_cali_version(self.cache.last_cali_version)
             .with_reported_lights(self.cache.reported_lights, self.cache.lights_list_complete)
+    }
+
+    /// Refuses a remote resume of a job that may only be resumed at the printer, such as a laser job.
+    ///
+    /// BambuStudio's `MachineObject::check_resume_condition` (`DeviceManager.cpp`): a `job_attr`
+    /// job state above `1` blocks every command that resumes, and an unreported one allows it.
+    /// Every method that publishes a resuming command calls this first. Stopping and pausing
+    /// never do.
+    pub(crate) fn check_remote_resume(&self, method: &str) -> Result<(), Error> {
+        let state = self.cache.last_job_attr.map_or(0, bits::job_state);
+        if state > bits::JOB_STATE_MAX_REMOTE_RESUME {
+            return Err(Error::InvalidState(
+                format!(
+                    "{method}: this job (job_attr state {state}) can only be resumed at the \
+                     printer, for safety; BambuStudio refuses it too, for jobs such as laser"
+                )
+                .into(),
+            ));
+        }
+        Ok(())
     }
 
     /// Returns the `home_flag` trusted for capability bits, if observed on the current MQTT connection.

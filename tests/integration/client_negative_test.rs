@@ -2437,15 +2437,14 @@ fn weight_gate_frame(plain: Option<bool>, rfid: Option<bool>) -> String {
 
 /// Connects a client that has polled one `weight_gate_frame`, then expects `published` commands.
 async fn weight_gate_client(
+    model: PrinterModel,
     plain: Option<bool>,
     rfid: Option<bool>,
     published: usize,
 ) -> (TestClient<TokioIo<DuplexStream>>, JoinHandle<()>) {
     let frame = weight_gate_frame(plain, rfid);
-    let (mut client, broker_task) = with_broker(
-        SERIAL,
-        PrinterModel::P1S,
-        move |mut server_stream| async move {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, model, move |mut server_stream| async move {
             let mut reports = ReportPublisher::new(SERIAL);
             handle_mqtt_handshake(&mut server_stream).await;
             reports.publish(&mut server_stream, frame.as_bytes()).await;
@@ -2453,9 +2452,8 @@ async fn weight_gate_client(
                 let json = read_publish_payload(&mut server_stream).await;
                 assert_eq!(json["print"]["command"], "set_filament_weight");
             }
-        },
-    )
-    .await;
+        })
+        .await;
     client
         .poll_telemetry()
         .await
@@ -2465,29 +2463,35 @@ async fn weight_gate_client(
 
 /// Each branch of BambuStudio's `can_edit_filament_weight`: the plain flag is always needed, and
 /// a Bambu RFID spool (non-zero `tag_uid`) needs the `_rfid` flag as well. A flag the printer
-/// has not reported reads as false.
+/// has not reported takes the model's value, true on the H3C and P3C only; a reported one wins.
 #[tokio::test]
-async fn test_set_filament_weight_is_gated_on_the_reported_flags() {
-    // (plain, rfid, slot 0 = RFID spool allowed, slot 1 = untagged spool allowed)
+async fn test_set_filament_weight_is_gated_on_the_model_and_the_reported_flags() {
+    use PrinterModel::{H3C, P1S, P3C};
+    // (model, plain, rfid, slot 0 = RFID spool allowed, slot 1 = untagged spool allowed)
     let cases = [
-        (None, None, false, false),
-        (None, Some(true), false, false),
-        (Some(false), Some(true), false, false),
-        (Some(true), None, false, true),
-        (Some(true), Some(false), false, true),
-        (Some(true), Some(true), true, true),
+        (P1S, None, None, false, false),
+        (P1S, None, Some(true), false, false),
+        (P1S, Some(false), Some(true), false, false),
+        (P1S, Some(true), None, false, true),
+        (P1S, Some(true), Some(false), false, true),
+        (P1S, Some(true), Some(true), true, true),
+        (H3C, None, None, true, true),
+        (P3C, None, None, true, true),
+        (H3C, Some(false), None, false, false),
+        (H3C, None, Some(false), false, true),
     ];
-    for (plain, rfid, rfid_spool_ok, plain_spool_ok) in cases {
+    for (model, plain, rfid, rfid_spool_ok, plain_spool_ok) in cases {
         let published = usize::from(rfid_spool_ok) + usize::from(plain_spool_ok);
-        let (mut client, broker_task) = weight_gate_client(plain, rfid, published).await;
+        let (mut client, broker_task) = weight_gate_client(model, plain, rfid, published).await;
         for (slot, ok) in [(0, rfid_spool_ok), (1, plain_spool_ok)] {
             let result = client.set_filament_weight(0, slot, 1000, 500).await;
             if ok {
-                result.unwrap_or_else(|e| panic!("{plain:?}/{rfid:?} slot {slot}: {e:?}"));
+                result
+                    .unwrap_or_else(|e| panic!("{model:?} {plain:?}/{rfid:?} slot {slot}: {e:?}"));
             } else {
                 assert!(
                     matches!(result, Err(Error::ModelMismatch(_))),
-                    "{plain:?}/{rfid:?} slot {slot} must be refused: {result:?}"
+                    "{model:?} {plain:?}/{rfid:?} slot {slot} must be refused: {result:?}"
                 );
             }
         }
@@ -2495,21 +2499,45 @@ async fn test_set_filament_weight_is_gated_on_the_reported_flags() {
     }
 }
 
-/// The gate reports whether a flag was reported or only assumed, and an invalid weight pair
+/// The H3C and P3C need no telemetry for `set_filament_weight`: the support is a model fact.
+#[tokio::test]
+async fn test_set_filament_weight_needs_no_report_on_a_supporting_model() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "set_filament_weight");
+        })
+        .await;
+    for rfid_spool in [false, true] {
+        assert_eq!(
+            client.telemetry().filament_weight_edit_support(rfid_spool),
+            Support::Inferred(true)
+        );
+    }
+    client
+        .set_filament_weight(0, 0, 1000, 500)
+        .await
+        .expect("set_filament_weight");
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// The refusal says whether the printer or the model denied it, and an invalid weight pair
 /// is refused as `InvalidArgument` before the gate is asked.
 #[tokio::test]
 async fn test_set_filament_weight_gate_message_and_order() {
-    let (mut client, broker_task) = weight_gate_client(None, None, 0).await;
+    let (mut client, broker_task) = weight_gate_client(PrinterModel::P1S, None, None, 0).await;
     let Err(Error::ModelMismatch(message)) = client.set_filament_weight(0, 1, 1000, 500).await
     else {
         panic!("an unreported flag must be refused");
     };
-    assert!(message.contains("not reported"), "{message}");
+    assert!(message.contains("hasn't reported"), "{message}");
     let result = client.set_filament_weight(0, 1, 1000, 2000).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
     broker_task.await.expect("Broker task panicked");
 
-    let (mut client, broker_task) = weight_gate_client(Some(false), None, 0).await;
+    let (mut client, broker_task) =
+        weight_gate_client(PrinterModel::P1S, Some(false), None, 0).await;
     let Err(Error::ModelMismatch(message)) = client.set_filament_weight(0, 1, 1000, 500).await
     else {
         panic!("a false flag must be refused");
@@ -3109,8 +3137,9 @@ async fn test_skip_objects_rejects_empty_object_ids() {
     broker_task.await.expect("Broker task panicked");
 }
 
-/// `pause`/`resume`/`stop` are deliberately **not** state-gated, and this guards that against a
-/// well-meaning future "fix" that generalizes `skip_objects`' gate across the lifecycle calls.
+/// `pause`/`resume`/`stop` are deliberately **not** gated on `gcode_state`, and this guards that
+/// against a well-meaning future "fix" that generalizes `skip_objects`' gate across the lifecycle
+/// calls. (`resume` has a separate `job_attr` gate, tested below.)
 ///
 /// Three independent reasons, all load-bearing: no upstream gates these on `gcode_state`; the
 /// gate would read a *cached* value, so a stale `IDLE` would refuse a real abort; and the CLI's
@@ -3152,6 +3181,127 @@ async fn test_lifecycle_commands_are_not_state_gated() {
         .await
         .expect("stop_print must remain ungated");
 
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A `job_attr` job state (bits 4-7) above 1, as for a laser job, refuses every command that
+/// resumes, on the client and on the MQTT view, and keeps doing so across a frame without
+/// `job_attr`. Pausing, stopping and the non-resuming answers are still sent: the broker's first
+/// packets are those, so no refused command was published.
+///
+/// **Synthetic report:** no capture shows a laser job.
+#[tokio::test]
+async fn test_resume_is_refused_for_a_job_only_resumable_at_the_printer() {
+    const CODE: u32 = 0x0500_C010;
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            for report in [
+                br#"{"print":{"gcode_state":"PAUSE","job_attr":33}}"#.as_slice(),
+                br#"{"print":{"mc_percent":5}}"#.as_slice(),
+            ] {
+                reports.publish(&mut server_stream, report).await;
+            }
+            for expected in ["pause", "stop", "stop", "ams_control", "ams_control"] {
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], expected);
+                assert_ne!(json["print"]["param"], "resume");
+            }
+        })
+        .await;
+    for _ in 0..2 {
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed");
+    }
+
+    let mut refused = vec![
+        ("resume_print", client.resume_print().await),
+        (
+            "resume_print_after_error",
+            client.resume_print_after_error(CODE).await,
+        ),
+        (
+            "ignore_error_and_resume",
+            client.ignore_error_and_resume(CODE).await,
+        ),
+        (
+            "dismiss_error",
+            client
+                .dismiss_error(CODE, bambino::client::IdleIgnoreScope::Once)
+                .await,
+        ),
+        ("retry_filament_load", client.retry_filament_load().await),
+    ];
+    {
+        let mut channels = client.channels();
+        refused.push(("resume_print", channels.mqtt.resume_print().await));
+        refused.push((
+            "resume_print_after_error",
+            channels.mqtt.resume_print_after_error(CODE).await,
+        ));
+        refused.push((
+            "ignore_error_and_resume",
+            channels.mqtt.ignore_error_and_resume(CODE).await,
+        ));
+    }
+    for (method, result) in refused {
+        let Err(Error::InvalidState(message)) = result else {
+            panic!("{method} must be refused: {result:?}");
+        };
+        assert!(message.contains(method), "{message}");
+    }
+
+    client.pause_print().await.expect("pause_print");
+    client.stop_print().await.expect("stop_print");
+    client
+        .stop_print_after_error(CODE)
+        .await
+        .expect("stop_print_after_error");
+    client
+        .confirm_filament_loaded()
+        .await
+        .expect("confirm_filament_loaded");
+    client
+        .abort_filament_change()
+        .await
+        .expect("abort_filament_change");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// The `job_attr` values real printers report (job state 0 or 1) allow the resume, and a new
+/// value replaces a refusing one.
+#[tokio::test]
+async fn test_resume_is_allowed_for_ordinary_job_attr_values() {
+    const VALUES: [u32; 5] = [0, 3, 33, 17, 18];
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            for value in VALUES {
+                let report = format!(r#"{{"print":{{"job_attr":{value}}}}}"#);
+                reports.publish(&mut server_stream, report.as_bytes()).await;
+                if value != 33 {
+                    let json = read_publish_payload(&mut server_stream).await;
+                    assert_eq!(json["print"]["command"], "resume");
+                }
+            }
+        })
+        .await;
+    for value in VALUES {
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed");
+        assert_eq!(
+            client.resume_print().await.is_ok(),
+            value != 33,
+            "job_attr {value}"
+        );
+    }
     broker_task.await.expect("Broker task panicked");
 }
 

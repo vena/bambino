@@ -710,6 +710,30 @@ fn test_batch_accessors_decode_wire_spellings() {
 }
 
 #[test]
+fn test_job_attr_parses_and_decodes_the_job_state() {
+    // The values ha-bambulab's captures carry, then states above 1. Bits outside 4-7 are ignored.
+    for (raw, state) in [
+        (0, 0),
+        (3, 0),
+        (17, 1),
+        (18, 1),
+        (0x20, 2),
+        (0xF3, 15),
+        (0x103, 0),
+    ] {
+        let print = parse_print(&format!(r#"{{"print":{{"job_attr":{raw}}}}}"#));
+        assert_eq!(
+            print.job_attr.map(super::super::bits::job_state),
+            Some(state)
+        );
+    }
+    // A value of no integer shape degrades the one field, not the frame.
+    let loose = parse_print(r#"{"print":{"job_attr":{"x":1},"gcode_state":"IDLE"}}"#);
+    assert_eq!(loose.job_attr, None);
+    assert_eq!(loose.gcode_state.as_deref(), Some("IDLE"));
+}
+
+#[test]
 fn test_filament_remain_edit_support_flags_parse() {
     let print = parse_print(
         r#"{"print":{"support_filament_remain_edit":true,"support_filament_remain_edit_rfid":false}}"#,

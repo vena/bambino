@@ -244,7 +244,17 @@ where
 
     /// Resumes a paused print job [REF-MQTT-LIFECYCLE].
     ///
-    /// Not state-gated, on the same terms as [`pause_print`](Self::pause_print).
+    /// Not gated on `gcode_state`, on the same terms as [`pause_print`](Self::pause_print), but a
+    /// job that may only be resumed at the printer, such as a laser job, is refused, as
+    /// BambuStudio does (`MachineObject::check_resume_condition`). The printer says so in
+    /// `print.job_attr` ([`PrinterTelemetry::job_attr`](crate::types::PrinterTelemetry::job_attr)),
+    /// read from the telemetry cache. **Poll telemetry first:** until a report carries
+    /// `job_attr` the resume is sent, and whether the firmware refuses it itself is unrecorded.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the job may only be resumed at the printer. Nothing is
+    /// published.
     pub async fn resume_print(&mut self) -> Result<CommandHandle, Error> {
         self.mqtt_view().resume_print().await
     }
@@ -281,6 +291,11 @@ where
     /// [`DecodedPrintError`](crate::diagnostics::DecodedPrintError) from
     /// [`active_fault()`](crate::client::Telemetry::active_fault), or its raw `code`. The cached `job_id` is echoed
     /// back, or an empty string before any telemetry carried one. [REF-MQTT-LIFECYCLE]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the job may only be resumed at the printer, as for
+    /// [`resume_print`](Self::resume_print). Nothing is published.
     pub async fn ignore_error_and_resume(
         &mut self,
         error_code: impl Into<u32>,
@@ -294,6 +309,11 @@ where
     /// bambuddy sends the plain shape from its own error dialog and has it confirmed on H2D/H2S.
     /// Takes the same `error_code` and cached `job_id` as
     /// [`ignore_error_and_resume`](Self::ignore_error_and_resume). [REF-MQTT-LIFECYCLE]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the job may only be resumed at the printer, as for
+    /// [`resume_print`](Self::resume_print). Nothing is published.
     pub async fn resume_print_after_error(
         &mut self,
         error_code: impl Into<u32>,
@@ -316,11 +336,18 @@ where
     ///
     /// `scope` dismisses this occurrence or suppresses the warning permanently.
     /// [REF-MQTT-LIFECYCLE]
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the job may only be resumed at the printer, as for
+    /// [`resume_print`](Self::resume_print): BambuStudio applies the same check to this command.
+    /// Nothing is published.
     pub async fn dismiss_error(
         &mut self,
         error_code: impl Into<u32>,
         scope: IdleIgnoreScope,
     ) -> Result<CommandHandle, Error> {
+        self.core.mqtt.check_remote_resume("dismiss_error")?;
         let error_code = error_code.into();
         self.dispatch(|seq| crate::mqtt::IdleIgnoreRequest::new(error_code, scope, seq))
             .await
@@ -1103,6 +1130,7 @@ where
 
     /// Same as [`PrinterClient::resume_print`](super::PrinterClient::resume_print).
     pub async fn resume_print(&mut self) -> Result<CommandHandle, Error> {
+        self.state.check_remote_resume("resume_print")?;
         self.dispatch(StandardControlRequest::resume).await
     }
 
@@ -1116,6 +1144,7 @@ where
         &mut self,
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
+        self.state.check_remote_resume("ignore_error_and_resume")?;
         let error_code = error_code.into();
         let job_id = self.state.cache.last_job_id.clone();
         self.dispatch(|seq| {
@@ -1129,6 +1158,7 @@ where
         &mut self,
         error_code: impl Into<u32>,
     ) -> Result<CommandHandle, Error> {
+        self.state.check_remote_resume("resume_print_after_error")?;
         let error_code = error_code.into();
         let job_id = self.state.cache.last_job_id.clone();
         self.dispatch(|seq| {

@@ -524,6 +524,8 @@ pub struct ModelQuirks {
     buzzer: bool,
     pa_calibration_bits_trusted: bool,
     auto_flow_calibration: bool,
+    filament_weight_edit: bool,
+    filament_weight_edit_rfid: bool,
     sliced_for: &'static [&'static str],
     slicer_models: &'static [SlicerModel],
     card_mount_path: Option<&'static str>,
@@ -574,6 +576,8 @@ impl ModelQuirks {
             buzzer: false,
             pa_calibration_bits_trusted: true,
             auto_flow_calibration: false,
+            filament_weight_edit: false,
+            filament_weight_edit_rfid: false,
             sliced_for: &[],
             slicer_models: &[],
             card_mount_path: None,
@@ -1176,6 +1180,20 @@ impl ModelQuirks {
         self.store_sent_files
     }
 
+    /// Returns true if a tray's spool weight can be edited on this model: H3C, P3C.
+    ///
+    /// `rfid_spool` asks about a tray holding a Bambu RFID spool, which BambuStudio's per-model
+    /// profile flags separately: `support_filament_remain_edit` and
+    /// `support_filament_remain_edit_rfid` (`resources/printers/*.json`), both `true` in
+    /// `N10.json` and `N11.json` and absent elsewhere. bambuddy keeps the same model list
+    /// (`FILAMENT_REMAIN_EDIT_MODELS`, `FILAMENT_REMAIN_EDIT_RFID_MODELS`).
+    /// [`Telemetry::filament_weight_edit_support`](crate::client::Telemetry::filament_weight_edit_support)
+    /// also honors a flag the printer reports.
+    #[must_use]
+    pub fn supports_filament_weight_edit(&self, rfid_spool: bool) -> bool {
+        self.filament_weight_edit && (!rfid_spool || self.filament_weight_edit_rfid)
+    }
+
     /// Returns whether the printer runs one camera detector that `xcam_control_set` can switch, with its provenance.
     ///
     /// Per module, following BambuStudio (`DevPrintOptions.cpp` `ParseDetectionV1_0`, per-model
@@ -1230,9 +1248,10 @@ impl ModelQuirks {
     /// without it (`SelectMachine.cpp`, `update_option_opts`). Resolved as BambuStudio's
     /// `is_support_pa_calibration` (`DeviceManager.cpp`):
     ///
-    /// * `print.support_flow_calibration`, a plain boolean, wins when present. BambuStudio lets
-    ///   whichever source arrived last overwrite the others; bambino ranks the explicit boolean
-    ///   first, since it is the one source BambuStudio never overrides per model.
+    /// * `print.support_flow_calibration`, a plain boolean, wins when the printer sends it. No
+    ///   capture shows one doing so: in BambuStudio the value comes from its printer profile
+    ///   (`resources/printers/<type>.json`), and the bits below overwrite it whenever they are
+    ///   reported, so the profile value is not used as a model rule here.
     /// * Otherwise `fun` bit 7, else `home_flag` bit 16. **P1P and P1S ignore both bits**:
     ///   BambuStudio forces the result false on `series_p1p` because those printers push the
     ///   bit set without supporting the calibration (the P1S fixture's `home_flag` has bit 16
@@ -3228,6 +3247,20 @@ mod tests {
         let q = PrinterModel::A1.quirks();
         assert!(q.validate_gcode("G28 Z", None).is_ok());
         assert!(q.validate_gcode("G28", None).is_ok());
+    }
+
+    #[test]
+    fn test_filament_weight_edit_models() {
+        for model in crate::models::supported_models() {
+            let expected = matches!(model, PrinterModel::H3C | PrinterModel::P3C);
+            for rfid_spool in [false, true] {
+                assert_eq!(
+                    model.quirks().supports_filament_weight_edit(rfid_spool),
+                    expected,
+                    "{model:?}, rfid_spool {rfid_spool}"
+                );
+            }
+        }
     }
 
     #[test]

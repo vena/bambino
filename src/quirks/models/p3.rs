@@ -77,6 +77,8 @@ pub(crate) const P3C: ModelQuirks = ModelQuirks {
     auxiliary2_fan: true,
     chamber_exhaust_fan: true,
     auto_flow_calibration: true,
+    filament_weight_edit: true,
+    filament_weight_edit_rfid: true,
     buzzer: false,
     ..ModelQuirks::new(
         SafetyLimits {

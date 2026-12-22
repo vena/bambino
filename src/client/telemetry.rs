@@ -59,6 +59,9 @@ pub(crate) struct TelemetryCache {
     // Echoed back by the error-dialog commands (`ignore`, error-aware `resume`/`stop`), as
     // BambuStudio's `command_hms_*` do; `job_id` is sparse in telemetry, so it is cached.
     pub(crate) last_job_id: Option<String>,
+    // `print.job_attr`, cached because partial frames omit it. Gates every remote resume, see
+    // `MqttState::check_remote_resume`.
+    pub(crate) last_job_attr: Option<u32>,
     pub(crate) last_subtask_name: Option<String>,
     pub(crate) last_nozzle_diameter: Option<String>,
     pub(crate) last_nozzle_type: Option<String>,
@@ -133,8 +136,8 @@ pub(crate) struct TelemetryCache {
     // `quirk_context()`: neither is on every incremental frame.
     pub(crate) last_support_flow_calibration: Option<bool>,
     pub(crate) last_cali_version: Option<i32>,
-    // `print.support_filament_remain_edit` and `..._rfid`, cached like the two above: they are
-    // not on every incremental frame. Read by `filament_weight_edit_support()`.
+    // `print.support_filament_remain_edit` and `..._rfid`, should a printer send them; the
+    // model's quirks answer otherwise. Read by `filament_weight_edit_support()`.
     pub(crate) last_support_filament_remain_edit: Option<bool>,
     pub(crate) last_support_filament_remain_edit_rfid: Option<bool>,
     // The running job's identity for `job_plate()` (`client/job.rs`): `gcode_file`, the
@@ -1109,6 +1112,7 @@ where
         }
         keep_new(&mut self.state.cache.last_print_error, &print.print_error);
         keep_new(&mut self.state.cache.last_job_id, &print.job_id);
+        keep_new(&mut self.state.cache.last_job_attr, &print.job_attr);
         keep_new(&mut self.state.cache.last_subtask_name, &print.subtask_name);
         keep_new(
             &mut self.state.cache.last_nozzle_diameter,

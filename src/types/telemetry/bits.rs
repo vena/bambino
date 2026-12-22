@@ -24,6 +24,12 @@ pub(crate) const HOME_FLAG_POWER_220V: u32 = 1 << 3;
 pub(crate) const HOME_FLAG_SDCARD_SHIFT: u32 = 8;
 /// Width mask of the SD-card state field once shifted down.
 pub(crate) const HOME_FLAG_SDCARD_MASK: u32 = 0x3;
+/// Shift to `job_attr`'s four-bit job state field (bits 4-7).
+pub(crate) const JOB_ATTR_STATE_SHIFT: u32 = 4;
+/// Width mask of the job state field once shifted down.
+pub(crate) const JOB_ATTR_STATE_MASK: u32 = 0xF;
+/// The highest job state that may be resumed remotely (BambuStudio `MachineObject::check_resume_condition`).
+pub(crate) const JOB_STATE_MAX_REMOTE_RESUME: u32 = 1;
 /// Bit 23 of `home_flag` (X1) and of the hex `stat` field (H2/P2/X2): door open [REF-NET-DOOR].
 pub(crate) const DOOR_OPEN: u64 = 1 << 23;
 /// Bit 24 of the hex `stat` field: top cover open [REF-NET-DOOR]. Not `home_flag` bit 24, which is nozzle blob detection.
@@ -55,6 +61,11 @@ pub(crate) fn is_220v(home_flag: u32) -> bool {
 /// `home_flag`'s two-bit SD-card state field (bits 8-9), shifted down.
 pub(crate) fn sdcard_state_bits(home_flag: u32) -> u32 {
     (home_flag >> HOME_FLAG_SDCARD_SHIFT) & HOME_FLAG_SDCARD_MASK
+}
+
+/// `print.job_attr`'s job state (bits 4-7), shifted down: BambuStudio's `jobState_` (`DeviceManager.cpp`, `parse_json`).
+pub(crate) fn job_state(job_attr: u32) -> u32 {
+    (job_attr >> JOB_ATTR_STATE_SHIFT) & JOB_ATTR_STATE_MASK
 }
 
 /// Whether the top-cover bit is set in a decoded `stat` value.

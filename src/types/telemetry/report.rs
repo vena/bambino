@@ -438,6 +438,16 @@ pub struct PrinterTelemetry {
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub job_id: Option<String>,
 
+    /// Job attribute bitmask; bits 4-7 are the job state that decides whether a remote resume is allowed.
+    ///
+    /// BambuStudio reads only those bits (`jobState_`, `DeviceManager.cpp`) and refuses to resume
+    /// a job whose state is above `1`, such as a laser job (`check_resume_condition`). The
+    /// resuming methods of `PrinterClient` refuse it too, for instance
+    /// [`resume_print`](crate::client::PrinterClient::resume_print). The other bits are
+    /// unrecorded.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_flags")]
+    pub job_attr: Option<u32>,
+
     /// Alternative remaining time field (minutes).
     ///
     /// Prefer [`mc_remaining_time`](Self::mc_remaining_time): it is the field BambuStudio reads
@@ -523,28 +533,32 @@ pub struct PrinterTelemetry {
 
     /// Whether the printer runs flow dynamics calibration as part of a print job.
     ///
-    /// BambuStudio reads it from any `print` message into the same `is_support_pa_calibration`
-    /// the `fun` and `home_flag` bits set (`DeviceManager.cpp`) — see
+    /// BambuStudio reads it into the same `is_support_pa_calibration` the `fun` and `home_flag`
+    /// bits set (`DeviceManager.cpp`) — see
     /// [`ModelQuirks::pa_calibration_support`](crate::quirks::ModelQuirks::pa_calibration_support).
-    /// No capture in this repo carries it.
+    /// Its value there comes from the printer profile (`resources/printers/<type>.json`), which
+    /// BambuStudio merges under each full message. No capture shows a printer sending it.
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub support_flow_calibration: Option<bool>,
 
     /// Whether the printer lets a tray's spool weight be edited (`set_filament_weight`).
     ///
-    /// BambuStudio reads it from any `print` message into `m_support_filament_remain_edit`
-    /// (`DevConfig::ParsePrintOptionsConfig`), defaulting to `false`, and shows its weight
-    /// fields only when it is set; a Bambu RFID spool also needs
-    /// [`support_filament_remain_edit_rfid`](Self::support_filament_remain_edit_rfid). Read it
-    /// with [`Telemetry::filament_weight_edit_support`](crate::client::Telemetry::filament_weight_edit_support).
+    /// Normally `None`: BambuStudio takes the value from its printer profile
+    /// (`resources/printers/<type>.json`, `true` for the H3C and P3C only), which it merges under
+    /// each full message, and no capture shows a printer sending it. A message that did carry it
+    /// would override the profile. BambuStudio shows its weight fields only when it is set
+    /// (`DevConfig::ParsePrintOptionsConfig`); a Bambu RFID spool also needs
+    /// [`support_filament_remain_edit_rfid`](Self::support_filament_remain_edit_rfid). Read
+    /// [`Telemetry::filament_weight_edit_support`](crate::client::Telemetry::filament_weight_edit_support),
+    /// which applies the model rule, instead of this field.
     /// BambuStudio's getter takes a JSON boolean only; this crate also reads an integer or a
-    /// string, like every other boolean here. No capture in this repo carries it.
+    /// string, like every other boolean here.
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub support_filament_remain_edit: Option<bool>,
 
     /// Whether the printer also lets the weight of a Bambu RFID spool be edited.
     ///
-    /// BambuStudio's `m_support_filament_remain_edit_rfid`, default `false`, read next to
+    /// BambuStudio's `m_support_filament_remain_edit_rfid`, from the same printer profiles as
     /// [`support_filament_remain_edit`](Self::support_filament_remain_edit); it is the extra
     /// capability an RFID spool needs on top of that one (`can_edit_filament_weight`).
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
