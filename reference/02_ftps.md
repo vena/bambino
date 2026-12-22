@@ -30,6 +30,10 @@ Certain printer models require specific configuration of the SSL context or comm
     The first is byte-for-byte what the field reports. So `WRONG_VERSION_NUMBER` means **the peer's first bytes were not a TLS record at all**; a version mismatch reports itself differently, and reaching a TLS-1.2-only peer needs no cap. The leading hypothesis is an FTP-level refusal sent in the clear — such as `421 Too many connections` from a printer out of connection slots.
 
     **The cap is kept.** The original reporter (`@vasmarfas`, bambuddy issue #1638) saw the symptom clear, and a cap costs nothing on a printer that never offers TLS 1.3. What was wrong is the recorded reasoning and the confidence it implied. Treat this as **confirmed-by-symptom with no confirmed mechanism**; bambuddy marked their own X2D entry RE-TEST WANTED for the same reason. **Resolving it needs X2D hardware**, or a packet capture of a port-990 connect showing whether the printer's first bytes are a TLS record or a cleartext FTP reply — if it is a cleartext `421`, this cap is unrelated to the fix and should be reconsidered.
+
+    **An H2D shows the cleartext `421` producing this error.** On firmware `01.04.20.00` every connection failed with `WRONG_VERSION_NUMBER`; ha-bambulab then read the first cleartext line on port 990 and got `421 There are too many connections from your internet address.` It answered that on every attempt until a power cycle, after which FTPS listed normally (ha-bambulab #2417, its PR #2419). So on that printer the cause was stale sessions, not a TLS version. A P2S (`01.02.00.00`) did the same: its file service hung, and after 36 timed-out handshakes over 5.5 hours it answered `421` for five days with no client socket open, until a power cycle (bambuddy #3790).
+
+    **An X2D's file service can hang under bursts of sessions.** Two X2Ds hung seven times in a week, six of them while a client was listing the timelapse directories with one FTPS session per directory. Every TLS handshake on 990 then times out, for every host. Some hangs cleared by themselves after hours; the seven in that week each lasted until a power cycle. One earlier hang came with no FTPS traffic from that client, so bursts are a likely trigger, not the only one (bambuddy #4008). List several directories over one session, and don't retry a timed-out handshake in a loop.
 3.  **A1 Series Plaintext Data Channel Constraint**: The A1 series does not support TLS on the passive data channel due to embedded hardware limitations. To handle this, the standard `PROT P` (Private) command must not be transmitted over the secure control socket (Port 990) during connection initialization. This leaves the passive data channel in the default `PROT C` (Clear/plaintext) state while the primary command channel remains fully encrypted.
 
 #### Leaf Certificate Identity Fields [REF-FTPS-TLS-CERT]
@@ -53,7 +57,7 @@ The physical storage architecture utilizes a flat folder structure under the roo
 **Where a running job's file is.** Measured on a P1S (2026-10-15):
 
 *   **Sent from Bambu Studio over LAN:** the file lands at the card root, and the start command says so (`url: "ftp://<name>"`, `file: "<name>"`). Telemetry's `gcode_file` is the bare name: `benchy-multiobject-test.gcode.3mf`, `632-multiplate-test_plate_2.gcode.3mf`. In `/cache` the printer keeps only its own extracts for the job (`<name>_plate_N.gcode`, `1_<name>.gcode.bbl`), not a `.3mf`.
-*   **Started from the printer's screen:** no `project_file` frame appears on the report topic. On this P1S, `gcode_file` and `subtask_name` are both the file's bare name, extension included, **with no folder** (X2D and H2C report differently; see `03_mqtt_telemetry.md` on `subtask_name`): a file at `/test632/deeper/level/multi2.gcode.3mf` reported `gcode_file: "multi2.gcode.3mf"`. The screen's file list shows every folder except `cache` flattened into one list, so the folder is gone there too.
+*   **Started from the printer's screen:** no `project_file` frame appears on the report topic. On this P1S, `gcode_file` and `subtask_name` are both the file's bare name, extension included, **with no folder** (X2D, H2C and P2S report differently; see `03_mqtt_telemetry.md` on `subtask_name`): a file at `/test632/deeper/level/multi2.gcode.3mf` reported `gcode_file: "multi2.gcode.3mf"`. The screen's file list shows every folder except `cache` flattened into one list, so the folder is gone there too.
 *   The screen's file list also persisted a deleted file for minutes, across leaving and re-entering the list, until a power cycle.
 
 **Starting a file already on the card.** Measured on a P1S (firmware `01.10.00.00`, 2026-12-09, #765), with a two-plate file in `/cache` and plate 2 started each time. The printer acks every form below with `result: "success"`; a failure shows only seconds later as `print_error`:
@@ -181,6 +185,8 @@ Captured on a P1S (FTP banner `220 BBL-P003 FTP Server`, 2026-10-07, GitHub issu
 
 #### Upload Pipeline Schema
 To initiate a file upload, the client negotiates a passive data port, transmits the standard ASCII `STOR` command over the control socket, and then writes the binary payload stream over the newly established passive data channel socket.
+
+**With no SD card, `STOR` is refused:** `550` on a P1S (`01.10.00.00`, telemetry `sdcard: false`) and `553` on an H2D (bambuddy #3993). The code doesn't name the cause, so check the reported `sdcard` state before blaming the path. A P2S also answered `553` just after a power cycle, before its storage was ready (bambuddy #3790).
 
 ##### Control Channel Command Sequence
 The command socket transmits standard ASCII lines terminated with `\r\n`:

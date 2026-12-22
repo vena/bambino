@@ -529,6 +529,10 @@ impl<'a> Telemetry<'a> {
     /// Returns the print progress snapshot as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
     /// Each field independently tracks its own "last observed" value — see [`PrintProgress`]'s doc
     /// comment.
+    ///
+    /// The printer keeps reporting the previous print's percentage while the next one prepares, so
+    /// a new print can show 100 until it starts running. Treat the percentage as 0 while
+    /// `gcode_state` is `PREPARE` or `SLICING`.
     pub fn print_progress(&self) -> PrintProgress {
         self.state.cache.last_progress
     }
@@ -643,6 +647,10 @@ impl<'a> Telemetry<'a> {
     /// nozzle. Same decode as
     /// [`TelemetryReport::nozzle_temperatures()`](crate::types::TelemetryReport::nozzle_temperatures),
     /// including the undocumented IDEX flat-field routing quirk.
+    ///
+    /// On rack printers (P3C, H3C) this can be the temperature of the tool just parked, for 20–40 s
+    /// after a tool change and sometimes for minutes. The mounted tool's own entry in
+    /// `device.nozzle.info` stays right. Reported on a P3C; not confirmed on an H3C.
     pub fn nozzle_temperatures(&self) -> Vec<NozzleTemps> {
         decode_nozzle_temperatures(
             self.state.cache.last_device.as_ref(),

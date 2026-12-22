@@ -407,6 +407,9 @@ pub struct PrinterTelemetry {
     pub hw_switch_state: Option<i32>,
 
     /// Skipped object IDs during selective printing.
+    ///
+    /// A P1S sends this only in full status reports, so `None` means "not in this frame", not
+    /// "nothing skipped". Keep the last list seen until the job changes.
     #[serde(default)]
     pub s_obj: Option<Vec<i32>>,
 

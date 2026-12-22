@@ -119,7 +119,7 @@ Studio reads `reply.storage`, an array of storage labels. **(OBN only)**: a P2S 
 
 **Storage labels** seen in `storage` fields: `emmc`, `internal`, `udisk`, `sdcard`, `usb`, `external`, and an absent or empty value. Studio's file browser sends `storage` only when its panel has one selected (`m_file_storage`). **(OBN only)**: none for the External tab, `"internal"` for the Internal tab.
 
-**The labels don't select the storage their names suggest.** **(OBN only)**: on an X2D, `LIST_INFO` `type:model` lists the USB stick only for an absent, `""` or `"external"` label; `"internal"`, `"emmc"`, **`"udisk"`** and **`"sdcard"`** all list internal storage (`/userdata/model/history/…`, `/userdata/model/bbl/<model>/…`). With the stick removed, the external labels answer `17` (`STORAGE_UNAVAILABLE`) while the internal ones keep listing. An H2C on `01.02.00.00` also lists internal storage for `"udisk"`, but without a stick it answers `17` for every label, internal ones included. For `type:timelapse` the X2D differs again: `""` lists `/media/usb0/timelapse/…`, `"internal"` returns an empty list, and `"emmc"`/`"udisk"` answer `17`. An earlier version of this section classed `udisk` and `sdcard` as external. bambino sends no label for the card and `"emmc"` for internal storage, which these results support.
+**The labels don't select the storage their names suggest.** **(OBN only)**: on an X2D, `LIST_INFO` `type:model` lists the USB stick only for an absent, `""` or `"external"` label; `"internal"`, `"emmc"`, **`"udisk"`** and **`"sdcard"`** all list internal storage (`/userdata/model/history/…`, `/userdata/model/bbl/<model>/…`). With the stick removed, the external labels answer `17` (`STORAGE_UNAVAILABLE`) while the internal ones keep listing. An H2C on `01.02.00.00` also lists internal storage for `"udisk"`, but without a stick it answers `17` for every label, internal ones included. An H2D on `01.04.20.00` answers `17` for every label (`emmc`, `internal`, `udisk`, `sdcard`, `usb`) even with a stick inserted; only a request with no `storage` lists, and it lists the stick alone. Jobs sent from Studio stay on its internal storage, so no listing shows them (ha-bambulab #2417, field report). For `type:timelapse` the X2D differs again: `""` lists `/media/usb0/timelapse/…`, `"internal"` returns an empty list, and `"emmc"`/`"udisk"` answer `17`. An earlier version of this section classed `udisk` and `sdcard` as external. bambino sends no label for the card and `"emmc"` for internal storage, which these results support.
 
 **Naming storages to a user.** No upstream tells a user whether external storage is a microSD card or a USB stick, and none exposes it to a client: there is no per-model field and no field in the reply above that reliably says so. Checked 2026-12-08:
 
@@ -185,6 +185,7 @@ Each reply frame's `reply` carries `path`, `size`, an optional `mimetype` and `t
 | Printer, firmware | `fun2` | Bit 17 | `allow_internal_model_download` | Reads of `/userdata/model/…` |
 |---|---|---|---|---|
 | X2D `01.02.00.00` | `B7B77` | set | `true` | served (`SUB_FILE`, `FILE_DOWNLOAD`) |
+| X2D `01.03.00.00` | `10000B7B77` | set | `true` | `SUB_FILE` of `history/…#Metadata/plate_1.png` served, raw and zipped |
 | P2S `01.02.00.00` | `3973` | clear | not recorded | `FILE_DOWNLOAD` and `FILE_DEL` answer `2` |
 | H2C `01.02.00.00` | `2011FF` | clear | key absent | `SUB_FILE` and `FILE_DOWNLOAD` answer `2`, with or without Developer Mode |
 | H2D `01.03.00.00` | — | clear | — | `SUB_FILE` and `FILE_DOWNLOAD` answer `2` (third-party report OBN cites) |
@@ -200,6 +201,16 @@ This needs the file's `path`, so reaching the running job means first finding it
 ```
 
 or `{"file":"<name>","offset":0}` when `LIST_INFO` gave no `path`. Each reply frame carries `reply.offset` (where this fragment starts), `reply.total`, `reply.size` (fragment length) and the fragment after `\n\n`. The last frame adds `reply.file_md5`, the hex MD5 of the whole file, compared case-insensitively. Studio checks both `total` and the MD5.
+
+**The running job's `/data/Metadata/` isn't served**, although telemetry's `gcode_file` can name a path in it (`/data/Metadata/plate_1.gcode`). Every probe answered `2`:
+
+| Printer, state | Paths | Source |
+|---|---|---|
+| X2D `01.03.00.00`, LAN, `FINISH` | `/data/Metadata/{plate_1.png, slice_info.config, plate_1.gcode}`, a non-existent file there, `/data` (no `reply` on any) | **(OBN only)**, `research/06.04-port-6000.md` |
+| H2C, cloud mode, printing | `/data/Metadata/{slice_info.config, plate_4.png, plate_4.gcode.md5, project_settings.config}`, `/mnt/data/Metadata/slice_info.config`, relative `Metadata/slice_info.config`, and `mem:` followed by such a path | ha-bambulab #1520 |
+| H2D `01.04.20.00`, at print start | `/data/Metadata/plate_1.png` | ha-bambulab #2417 |
+
+A missing file on the X2D's stick answers `15` with `reply.file` instead, so `2` rejects the path itself. No X2D probe ran during a print. To read the running job's members, use `mem:/16` with `get_project_file` (next).
 
 **`mem:/<index>`: in-memory files.** The same command with `path: "mem:/<index>"` reads a file the printer holds in memory, parameterised by a JSON blob after `\n\n`:
 

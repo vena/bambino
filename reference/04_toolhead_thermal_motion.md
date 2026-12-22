@@ -153,6 +153,8 @@ Carriage structural parameters are parsed from `device.nozzle.info` (refer to `[
 
 A directly connected rack (`IsDirectConnectedRack`) is any type above AB.
 
+**After a tool change the nozzle temperature can be the parked tool's.** On a P3C (`01.01.00.00`), the value ha-bambulab read from `device.extruder.info[id 0].temp`, or from `nozzle_temper` in a message with no extruder block, followed the tool just parked as it cooled to its 80 °C standby. That lasted 20–40 s after most changes and once about 5 minutes; the target was sometimes wrong too. The mounted tool's own `device.nozzle.info[]` entry, matched by `addr_id`, stayed right. ha-bambulab now reads that entry on the P3C and H3C, and the reporter confirmed the fix on the P3C (its #2490, PR #2498). There is no raw MQTT capture, so which of the two fields is stale is unknown, and the H3C is untested. bambino still reads the extruder block.
+
 **Extruder, `device.extruder.info[].info` bits 11–12** (`decode_extrusion_direction`): `0` idle, `1` extruding, `2` retracting, `3` unknown.
 
 #### Rack Control Commands (H2C, H3C, P3C)
