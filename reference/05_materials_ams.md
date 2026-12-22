@@ -476,7 +476,7 @@ Where it deviates from BambuStudio (the module doc of `src/ams/auto_map.rs` is t
 Deviations: the flat channel of external inputs 247..=253 differs from BambuStudio as on the other paths (#698), the sub-AMS loop does not check `ams_exist_bits`, and a rack print's `nozzle_mapping` is not derived (#699).
 
 #### Select Calibration Profile Command (`extrusion_cali_sel`)
-To bind a stored pressure advance (K-profile) to an AMS slot, `"ams_id"`, `"tray_id"` and `"slot_id"` must be transmitted. `"tray_id"` must be formatted as the absolute global tray ID; `"slot_id"` is the local slot — `tray_id - ams_id * 4` for a standard AMS, `tray_id - 24` for an AMS Lite on an A2L, and `0` for an AMS-HT or external spool. BambuStudio `commnad_select_pa_calibration` (`DeviceManager.cpp`) and bambuddy (`bambu_mqtt.py`) both send `slot_id` (#315). Furthermore, the `setting_id` field must be strictly omitted to prevent database mislinking.
+To bind a stored pressure advance (K-profile) to an AMS slot, `"ams_id"`, `"tray_id"` and `"slot_id"` must be transmitted. `"tray_id"` must be formatted as the absolute global tray ID; `"slot_id"` is the local slot — `tray_id - ams_id * 4` for a standard AMS, `tray_id - 24` for an AMS Lite on an A2L, and `0` for an AMS-HT or external spool. BambuStudio `commnad_select_pa_calibration` (`DeviceManager.cpp`) and bambuddy (`bambu_mqtt.py`) both send `slot_id` (#315). Furthermore, the `setting_id` field must be strictly omitted to prevent database mislinking. When the profile belongs to a specific nozzle, its `nozzle_pos` and `nozzle_sn` go at the top level of `print` too (`reference/07_diagnostics_hms.md` §7.2).
 
 ```json
 {

@@ -21,7 +21,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::Error;
 use crate::mqtt::commands::ClampedTaskId;
-use crate::types::telemetry::{deserialize_permissive_opt_string, deserialize_permissive_string};
+use crate::types::telemetry::{
+    deserialize_permissive_opt_int, deserialize_permissive_opt_string,
+    deserialize_permissive_string,
+};
 
 /// Reports whether a calibration profile `setting_id` is acceptable, which is any non-empty string.
 ///
@@ -149,6 +152,68 @@ pub struct KProfileEntry {
     pub tray_id: i32,
     /// Unit-local slot the profile is tied to (default 0). Always serialized.
     pub slot_id: i32,
+    /// Position of the nozzle the profile belongs to, or `None` when it names none.
+    ///
+    /// `16 +` the rack slot for a nozzle in a rack. A negative value on the wire means "no
+    /// position", as in BambuStudio (`DevCalib.cpp`), and reads as `None`. Keep it, with
+    /// [`nozzle_sn`](Self::nozzle_sn), when writing back a profile that was read: without the
+    /// pair the profile loses its nozzle.
+    #[serde(
+        deserialize_with = "deserialize_nozzle_pos",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nozzle_pos: Option<i32>,
+    /// Serial number of that nozzle, paired with [`nozzle_pos`](Self::nozzle_pos).
+    ///
+    /// [`ExtrusionCaliSetRequest::new`] drops it when there is no position.
+    #[serde(
+        deserialize_with = "deserialize_permissive_opt_string",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub nozzle_sn: Option<String>,
+}
+
+impl KProfileEntry {
+    /// Returns the physical nozzle this profile belongs to, or `None` when it names none.
+    ///
+    /// Pass it to `PrinterClient::select_k_profile()` when selecting this profile.
+    #[must_use]
+    pub fn rack_nozzle(&self) -> Option<RackNozzle<'_>> {
+        self.nozzle_pos
+            .filter(|pos| *pos >= 0)
+            .map(|position| RackNozzle {
+                position,
+                serial: self.nozzle_sn.as_deref(),
+            })
+    }
+}
+
+/// The physical nozzle a K-profile belongs to, on a machine that files profiles per nozzle.
+///
+/// Sent as `nozzle_pos` and `nozzle_sn`. Get one from [`KProfileEntry::rack_nozzle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RackNozzle<'a> {
+    /// Wire `nozzle_pos`: `16 +` the rack slot for a nozzle in a rack. Not sent when negative.
+    pub position: i32,
+    /// Wire `nozzle_sn`, or `None` when the printer reported no serial.
+    pub serial: Option<&'a str>,
+}
+
+/// `serde` helper: read a `nozzle_pos`, with a negative one as `None`.
+fn deserialize_nozzle_pos<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<i32>, D::Error> {
+    Ok(deserialize_permissive_opt_int::<D, i32>(deserializer)?.filter(|pos| *pos >= 0))
+}
+
+/// Clears a `nozzle_pos`/`nozzle_sn` pair that names no position, so neither is sent.
+///
+/// BambuStudio writes both keys only when the position is `>= 0`.
+fn clear_unpositioned_nozzle(nozzle_pos: &mut Option<i32>, nozzle_sn: &mut Option<String>) {
+    if !nozzle_pos.is_some_and(|pos| pos >= 0) {
+        *nozzle_pos = None;
+        *nozzle_sn = None;
+    }
 }
 
 /// `serde` helper: skip a `cali_idx` that is negative.
@@ -182,6 +247,8 @@ impl Default for KProfileEntry {
             ams_id: 0,
             tray_id: 0,
             slot_id: 0,
+            nozzle_pos: None,
+            nozzle_sn: None,
         }
     }
 }
@@ -408,13 +475,15 @@ impl ExtrusionCaliSetRequest {
     /// Builds a secure write-transaction payload targeting physical EEPROM slots.
     ///
     /// Refuses any profile with an empty `setting_id`. Supports multi-profile writes for IDEX
-    /// platforms. The print-level `nozzle_diameter` is the first entry's.
+    /// platforms. The print-level `nozzle_diameter` is the first entry's. Each entry's
+    /// `nozzle_pos`/`nozzle_sn` pair is sent when it names a position.
     pub fn new(
-        profiles: Vec<KProfileEntry>,
+        mut profiles: Vec<KProfileEntry>,
         sequence_id: impl Into<ClampedTaskId>,
     ) -> Result<Self, Error> {
-        for profile in &profiles {
+        for profile in &mut profiles {
             ensure_valid_setting_id(&profile.setting_id)?;
+            clear_unpositioned_nozzle(&mut profile.nozzle_pos, &mut profile.nozzle_sn);
         }
 
         let nozzle_diameter = profiles.first().and_then(|p| p.nozzle_diameter.clone());
@@ -452,6 +521,12 @@ pub struct ExtrusionCaliSelPayload {
     pub filament_id: String,
     /// Nozzle diameter this K-profile applies to (`KProfileEntry::nozzle_diameter`).
     pub nozzle_diameter: String,
+    /// Position of the nozzle this K-profile belongs to (`KProfileEntry::nozzle_pos`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_pos: Option<i32>,
+    /// Serial number of that nozzle (`KProfileEntry::nozzle_sn`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_sn: Option<String>,
     /// Request sequence ID, serialized as a string on the wire.
     pub sequence_id: ClampedTaskId,
 }
@@ -501,9 +576,22 @@ impl ExtrusionCaliSelRequest {
                 cali_idx,
                 filament_id: String::from(filament_id),
                 nozzle_diameter: String::from(nozzle_diameter),
+                nozzle_pos: None,
+                nozzle_sn: None,
                 sequence_id: sequence_id.into(),
             },
         }
+    }
+
+    /// Names the physical nozzle the profile belongs to ([`KProfileEntry::rack_nozzle`]).
+    ///
+    /// A negative position names none, so nothing is sent for it.
+    #[must_use]
+    pub fn with_rack_nozzle(mut self, nozzle: RackNozzle<'_>) -> Self {
+        self.print.nozzle_pos = Some(nozzle.position);
+        self.print.nozzle_sn = nozzle.serial.map(String::from);
+        clear_unpositioned_nozzle(&mut self.print.nozzle_pos, &mut self.print.nozzle_sn);
+        self
     }
 }
 
@@ -621,6 +709,12 @@ pub struct StandardCaliDelEntry {
     ///
     /// BambuStudio sends none on delete; bambuddy adds it on single-nozzle printers.
     pub setting_id: String,
+    /// Position of the nozzle the entry belongs to (`KProfileEntry::nozzle_pos`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_pos: Option<i32>,
+    /// Serial number of that nozzle (`KProfileEntry::nozzle_sn`), dropped without a position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_sn: Option<String>,
 }
 
 /// Deletion data fields utilized by dual-nozzle IDEX databases (Schema B).
@@ -639,6 +733,12 @@ pub struct IdexCaliDelEntry {
     pub nozzle_id: String,
     /// Carriage index of the entry being deleted (0 = Right/Primary, 1 = Left/Deputy).
     pub extruder_id: u8,
+    /// Position of the nozzle the entry belongs to (`KProfileEntry::nozzle_pos`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_pos: Option<i32>,
+    /// Serial number of that nozzle (`KProfileEntry::nozzle_sn`), dropped without a position.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nozzle_sn: Option<String>,
 }
 
 /// Inner payload for [`StandardCaliDelRequest`].
@@ -662,10 +762,11 @@ impl StandardCaliDelRequest {
 
     /// Builds a single-nozzle deletion transaction, refusing an empty `setting_id`.
     pub fn new(
-        target: StandardCaliDelEntry,
+        mut target: StandardCaliDelEntry,
         sequence_id: impl Into<ClampedTaskId>,
     ) -> Result<Self, Error> {
         ensure_valid_setting_id(&target.setting_id)?;
+        clear_unpositioned_nozzle(&mut target.nozzle_pos, &mut target.nozzle_sn);
 
         Ok(Self {
             print: StandardCaliDelPayload {
@@ -697,7 +798,8 @@ impl IdexCaliDelRequest {
     pub const COMMAND: &'static str = "extrusion_cali_del";
 
     /// Builds a dual-nozzle carriage deletion transaction keyed on physical coordinates.
-    pub fn new(target: IdexCaliDelEntry, sequence_id: impl Into<ClampedTaskId>) -> Self {
+    pub fn new(mut target: IdexCaliDelEntry, sequence_id: impl Into<ClampedTaskId>) -> Self {
+        clear_unpositioned_nozzle(&mut target.nozzle_pos, &mut target.nozzle_sn);
         Self {
             print: IdexCaliDelPayload {
                 command: Self::COMMAND,
@@ -838,6 +940,8 @@ mod tests {
             nozzle_diameter: "0.4".into(),
             nozzle_id: "HS00-0.4".into(),
             setting_id: "GFSA00".into(),
+            nozzle_pos: None,
+            nozzle_sn: None,
         };
         let req = StandardCaliDelRequest::new(entry, 50003).unwrap();
         let json: serde_json::Value = serde_json::to_value(&req).unwrap();
@@ -879,6 +983,8 @@ mod tests {
             nozzle_diameter: "0.4".into(),
             nozzle_id: "HS00-0.4".into(),
             setting_id: String::new(),
+            nozzle_pos: None,
+            nozzle_sn: None,
         };
         assert!(StandardCaliDelRequest::new(entry, 50003).is_err());
     }
@@ -891,6 +997,8 @@ mod tests {
             nozzle_diameter: "0.4".into(),
             nozzle_id: "HS00-0.4".into(),
             extruder_id: 1,
+            nozzle_pos: None,
+            nozzle_sn: None,
         };
         let req = IdexCaliDelRequest::new(entry, 50004);
         let json: serde_json::Value = serde_json::to_value(&req).unwrap();
@@ -907,6 +1015,84 @@ mod tests {
                 "sequence_id": "50004"
             }})
         );
+    }
+
+    /// Builds the four write payloads' `nozzle_pos`/`nozzle_sn` holders from one read entry.
+    fn writes_of(entry: &KProfileEntry) -> [serde_json::Value; 4] {
+        let set = ExtrusionCaliSetRequest::new(vec![entry.clone()], 1).unwrap();
+        let mut sel =
+            ExtrusionCaliSelRequest::new(CaliSelAddress::new(0, 1).unwrap(), 4, "GFA01", "0.4", 1);
+        if let Some(nozzle) = entry.rack_nozzle() {
+            sel = sel.with_rack_nozzle(nozzle);
+        }
+        let standard = StandardCaliDelEntry {
+            extruder_id: entry.extruder_id,
+            cali_idx: entry.cali_idx,
+            filament_id: entry.filament_id.clone(),
+            nozzle_diameter: "0.4".into(),
+            nozzle_id: entry.nozzle_id.clone(),
+            setting_id: entry.setting_id.clone(),
+            nozzle_pos: entry.nozzle_pos,
+            nozzle_sn: entry.nozzle_sn.clone(),
+        };
+        let idex = IdexCaliDelEntry {
+            cali_idx: entry.cali_idx,
+            filament_id: entry.filament_id.clone(),
+            nozzle_diameter: "0.4".into(),
+            nozzle_id: entry.nozzle_id.clone(),
+            extruder_id: entry.extruder_id,
+            nozzle_pos: entry.nozzle_pos,
+            nozzle_sn: entry.nozzle_sn.clone(),
+        };
+        let print = |value: serde_json::Value| value["print"].clone();
+        [
+            serde_json::to_value(&set).unwrap()["print"]["filaments"][0].clone(),
+            print(serde_json::to_value(&sel).unwrap()),
+            print(serde_json::to_value(StandardCaliDelRequest::new(standard, 1).unwrap()).unwrap()),
+            print(serde_json::to_value(IdexCaliDelRequest::new(idex, 1)).unwrap()),
+        ]
+    }
+
+    #[test]
+    fn test_rack_nozzle_survives_read_then_write() {
+        // Regression (#803): the pair was dropped on read and could not be written.
+        let entry: KProfileEntry = serde_json::from_str(
+            r#"{"cali_idx": 4, "filament_id": "GFA01", "setting_id": "GFSA00",
+                "nozzle_pos": 17, "nozzle_sn": "NOZZLE-A"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            entry.rack_nozzle(),
+            Some(RackNozzle {
+                position: 17,
+                serial: Some("NOZZLE-A")
+            })
+        );
+        for json in writes_of(&entry) {
+            assert_eq!(json["nozzle_pos"], 17, "{json}");
+            assert_eq!(json["nozzle_sn"], "NOZZLE-A", "{json}");
+        }
+    }
+
+    #[test]
+    fn test_no_nozzle_position_sends_neither_key() {
+        // BambuStudio writes the pair only for a position >= 0, and reads an absent one as -1.
+        let read: KProfileEntry = serde_json::from_str(
+            r#"{"setting_id": "GFSA00", "nozzle_pos": -1, "nozzle_sn": "NOZZLE-A"}"#,
+        )
+        .unwrap();
+        assert_eq!(read.nozzle_pos, None);
+        let built = KProfileEntry {
+            nozzle_pos: Some(-1),
+            ..read.clone()
+        };
+        for entry in [read, built] {
+            assert_eq!(entry.rack_nozzle(), None);
+            for json in writes_of(&entry) {
+                assert!(json.get("nozzle_pos").is_none(), "{json}");
+                assert!(json.get("nozzle_sn").is_none(), "{json}");
+            }
+        }
     }
 
     #[test]

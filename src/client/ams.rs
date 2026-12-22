@@ -815,6 +815,10 @@ where
     /// Takes the unit and its **local** slot; the global `tray_id` the wire carries is derived by
     /// [`CaliSelAddress`](crate::diagnostics::kprofile::CaliSelAddress). Taking the global id
     /// from the caller used to let `(2, 1)` bind unit 0's tray 1 while claiming unit 2 (#397).
+    ///
+    /// `rack_nozzle` is the physical nozzle the profile belongs to: pass the chosen entry's
+    /// [`KProfileEntry::rack_nozzle()`](crate::diagnostics::KProfileEntry::rack_nozzle), which is
+    /// `None` when the printer filed the profile under no nozzle.
     pub async fn select_k_profile(
         &mut self,
         ams_id: u8,
@@ -822,17 +826,22 @@ where
         cali_idx: i32,
         filament_id: &str,
         nozzle_diameter: &str,
+        rack_nozzle: Option<crate::diagnostics::RackNozzle<'_>>,
     ) -> Result<CommandHandle, Error> {
         let address =
             crate::diagnostics::kprofile::CaliSelAddress::new_for(self.quirks(), ams_id, slot_id)?;
         self.dispatch(|seq| {
-            crate::diagnostics::ExtrusionCaliSelRequest::new(
+            let request = crate::diagnostics::ExtrusionCaliSelRequest::new(
                 address,
                 cali_idx,
                 filament_id,
                 nozzle_diameter,
                 seq,
-            )
+            );
+            match rack_nozzle {
+                Some(nozzle) => request.with_rack_nozzle(nozzle),
+                None => request,
+            }
         })
         .await
     }

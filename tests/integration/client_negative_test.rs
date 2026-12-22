@@ -2054,7 +2054,7 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
             .await
             .unwrap_or_else(|e| panic!("stop_drying({id}) failed: {e:?}"));
         client
-            .select_k_profile(id, 1, 4, "GFA01", "0.4")
+            .select_k_profile(id, 1, 4, "GFA01", "0.4", None)
             .await
             .unwrap_or_else(|e| panic!("select_k_profile({id}) failed: {e:?}"));
         client
@@ -2551,22 +2551,29 @@ async fn test_select_k_profile_derives_tray_from_unit_and_slot() {
                 assert_eq!(json["print"]["ams_id"], ams_id);
                 assert_eq!(json["print"]["tray_id"], tray_id);
                 assert_eq!(json["print"]["slot_id"], slot_id);
+                // The profile's nozzle reaches the wire through the client (#803).
+                assert_eq!(json["print"]["nozzle_pos"], 16);
+                assert_eq!(json["print"]["nozzle_sn"], "NOZZLE-A");
             }
         })
         .await;
 
     for (ams_id, slot_id) in [(0, 4), (0, 15), (128, 1)] {
         let result = client
-            .select_k_profile(ams_id, slot_id, 4, "GFA01", "0.4")
+            .select_k_profile(ams_id, slot_id, 4, "GFA01", "0.4", None)
             .await;
         assert!(
             matches!(result, Err(Error::InvalidArgument(_))),
             "({ams_id}, {slot_id}) must be rejected"
         );
     }
+    let rack_nozzle = Some(bambino::diagnostics::RackNozzle {
+        position: 16,
+        serial: Some("NOZZLE-A"),
+    });
     for (ams_id, slot_id) in [(2, 1), (3, 3), (128, 0)] {
         client
-            .select_k_profile(ams_id, slot_id, 4, "GFA01", "0.4")
+            .select_k_profile(ams_id, slot_id, 4, "GFA01", "0.4", rack_nozzle)
             .await
             .expect("valid unit/slot pair must dispatch");
     }

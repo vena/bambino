@@ -17,7 +17,7 @@ pub use hms::{
 };
 pub use kprofile::{
     CaliSelAddress, ExtrusionCaliGetRequest, ExtrusionCaliGetResponse, ExtrusionCaliSelRequest,
-    ExtrusionCaliSetRequest, IdexCaliDelEntry, IdexCaliDelRequest, KProfileEntry,
+    ExtrusionCaliSetRequest, IdexCaliDelEntry, IdexCaliDelRequest, KProfileEntry, RackNozzle,
     StandardCaliDelEntry, StandardCaliDelRequest, is_setting_id_valid,
 };
 pub use kprofile_scope::KProfileScope;

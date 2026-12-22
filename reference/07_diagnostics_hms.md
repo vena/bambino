@@ -222,11 +222,13 @@ Single-nozzle firmware may omit the per-entry `"nozzle_diameter"` field inside e
 example). Parsers must fall back to the envelope's `"nozzle_diameter"` when the per-entry
 field is absent, rather than treating a filament entry without it as malformed.
 
-Two further per-entry fields are optional and absent from the example above:
+Four further per-entry fields are optional and absent from the example above:
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `ams_id` | int | `0` | Links the profile to an AMS unit. |
+| `nozzle_pos` | int | `-1` (BambuStudio `DevCalib.cpp`) | Position of the nozzle the profile belongs to; negative means none. `16 +` the rack position for a nozzle in a rack (bambuddy `kprofile_nozzle_fields`, H3C). |
+| `nozzle_sn` | string | none | Serial number of that nozzle. Write the pair back unchanged when saving, selecting or deleting the profile, or the profile loses its nozzle. |
 | `tray_id` | int | `0` (BambuStudio `PACalibResult`, `libslic3r/Calib.hpp`) | Links the profile to an AMS tray slot. **At least X1C firmware spuriously reports `result: "fail"` for an `extrusion_cali` write using `tray_id: -1` even though the write still applies** — do not treat that ack's `result` as authoritative for a `tray_id: -1` write without cross-checking that the profile actually landed. bambuddy measured the same on an X1C (`reason: "invalid tray_id"`) and found that sending `tray_id: 0` instead turns the ack into `success`, so it now always sends `0` for a profile not tied to a tray (`bambu_mqtt.py` `set_kprofile`, issue #2718). |
 
 *(Verification source: this crate's `KProfileEntry` doc comments in `src/diagnostics/kprofile.rs`; the `tray_id: -1` ack behaviour is a live-probe observation against an X1C, independently reproduced by bambuddy.)*
@@ -264,7 +266,7 @@ This is the shape BambuStudio's `MachineObject::command_set_pa_calibration` (`De
 *   `nozzle_diameter` is set at the `print` level as well as per entry.
 *   `cali_idx` is written **only when it is `>= 0`**. Leaving it out creates a new profile in the next free slot; sending an index that is not already in the table is rejected with `reason: "no matched cali_idx or filament_id"`, so an index cannot be chosen for a new profile. *(open-bamboo-networking `research/12.08-pa-calibration.md`, X2D; single source for the rejection.)*
 *   `tray_id`, `ams_id`, `slot_id`, `setting_id`, `filament_id`, `name`, `k_value` and `n_coef` are always written. `n_coef` is `"0.0"` for a manual save and the measured value after auto-calibration.
-*   `nozzle_pos` and `nozzle_sn` are added only when a rack position is known.
+*   `nozzle_pos` and `nozzle_sn` are added to an entry only when its position is `>= 0`.
 *   On an X2D, a frame that left out `tray_id`, `ams_id`, `slot_id` and `setting_id` stored `nozzle_pos` `0` on both extruders, while Studio's full frame stored `nozzle_pos` equal to `extruder_id`. *(open-bamboo-networking, firmware `02.08.04.57`, 2026-10-25; single source.)*
 *   Failure `reason` strings seen: `"no matched cali_idx or filament_id"` on `extrusion_cali_set`, and `"Not find"` on `extrusion_cali_get` for a filament with nothing stored (open-bamboo-networking).
 
@@ -284,6 +286,8 @@ The delete fields sit **flat in `print`** — there is no `filaments` array, unl
 
 The profile is identified by `cali_idx` + `filament_id` (plus `extruder_id`/`nozzle_id`/`nozzle_diameter`) on every model. BambuStudio sends no `setting_id`; bambuddy adds it on single-nozzle printers.
 
+When the profile belongs to a specific rack nozzle (H2C, H3C, P3C), `nozzle_pos` and `nozzle_sn` go beside these fields, in either schema. BambuStudio adds them whenever the position is `>= 0` (`command_delete_pa_calibration`), as it does at the top level of `extrusion_cali_sel` (`commnad_select_pa_calibration`); bambuddy sends them on set and delete on the H3C (`kprofile_nozzle_fields`, #3828).
+
 ##### Schema A: Standard Single-Nozzle Deletion (X1, P1, A1, P2S, H2S)
 
 ```json
@@ -302,7 +306,7 @@ The profile is identified by `cali_idx` + `filament_id` (plus `extruder_id`/`noz
 ```
 
 ##### Schema B: Dual-Nozzle IDEX Deletion (H2D, X2D, H2C)
-The same flat shape without `setting_id`, with `extruder_id` naming the carriage. BambuStudio also sends `nozzle_pos`/`nozzle_sn` when the profile belongs to a specific rack nozzle (H2C); bambino does not send them yet.
+The same flat shape without `setting_id`, with `extruder_id` naming the carriage.
 
 ```json
 {
