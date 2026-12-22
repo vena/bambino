@@ -114,7 +114,8 @@ site.
   `print.support_flow_calibration`, if the printer reported it.
   
   A plain boolean for the same flow-dynamics-calibration capability as `fun` bit 7 and
-  `home_flag` bit 16. BambuStudio applies no per-model override to it, unlike the bits.
+  `home_flag` bit 16. BambuStudio's value comes from its printer profile; no capture shows a
+  printer sending the key.
 
 - **`cali_version`**: `Option<i32>`
 

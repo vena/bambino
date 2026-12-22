@@ -1702,11 +1702,13 @@ return outlive it.
 
   Whether the printer lets this tray's weight be edited, as BambuStudio decides it.
 
-  BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs the printer's
-  `print.support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a
-  non-zero `tag_uid`) also `support_filament_remain_edit_rfid`. It reads an unreported
-  flag as `false`; that case is [`Support::Assumed`](../quirks/index.md#support)`(false)`, a reported `false` is
-  [`Support::Reported`](../quirks/index.md#support). Reads cached telemetry, so poll it first. This is the check
+  BambuStudio's `AMSMaterialsSetting::can_edit_filament_weight` needs
+  `support_filament_remain_edit`, and for a Bambu RFID spool (`rfid_spool`, a non-zero
+  `tag_uid`) also `support_filament_remain_edit_rfid`. Both come from BambuStudio's printer
+  profile, so the answer is normally the model rule
+  ([`ModelQuirks::supports_filament_weight_edit`](../quirks/index.md#modelquirks)),
+  as [`Support::Inferred`](../quirks/index.md#support), and needs no telemetry. A flag the printer did send overrides
+  the rule, as in BambuStudio, and is [`Support::Reported`](../quirks/index.md#support). This is the check
   [`set_filament_weight`](#printerclient) applies.
 
 - <span id="supertelemetry-job-plate"></span>`fn job_plate(&self) -> Option<JobPlate>` — [`JobPlate`](#jobplate)
@@ -2330,6 +2332,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Continue and "problem solved" retry buttons, so outside this prompt it resumes whatever AMS
   step is waiting.
 
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the job may only be resumed at the printer, as for
+  [`resume_print`](#printerclient). Nothing is published.
+
 - <span id="superprinterclient-abort-filament-change"></span>`async fn abort_filament_change(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Abandons the filament load or change in progress (`ams_control` `abort`).
@@ -2604,11 +2611,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   is not enforced here.
 
   **Gated as BambuStudio's dialog is** (`AMSMaterialsSetting::can_edit_filament_weight`); see
-  [`filament_weight_edit_support`](telemetry/index.md#telemetry). The printer must
-  report `print.support_filament_remain_edit`, and for a tray holding a Bambu RFID spool also
-  `support_filament_remain_edit_rfid`. BambuStudio reads an unreported flag as `false`, so a
-  printer that has not reported them is refused too: poll telemetry first. Whether the tray
-  holds a Bambu spool comes from its cached `tag_uid`; an uncached tray counts as not Bambu.
+  [`filament_weight_edit_support`](telemetry/index.md#telemetry). BambuStudio
+  offers it on the H3C and P3C only. Whether the tray holds a Bambu spool comes from its
+  cached `tag_uid`; an uncached tray counts as not Bambu.
   Read the result back from the tray's `remain_g` and `tray_weight` in the next AMS push;
   the ack is not tracked.
 
@@ -2630,8 +2635,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   * [`Error::InvalidArgument`](../error/index.md#error) for an address no unit answers to, or a weight pair that
     breaks a rule above.
-  * [`Error::ModelMismatch`](../error/index.md#error) when the printer reports the needed flag `false`, or has not
-    reported it.
+  * [`Error::ModelMismatch`](../error/index.md#error) when the model doesn't support it, or the printer reports the
+    needed flag `false`.
 
   Nothing is published in any of these cases.
 
@@ -4158,7 +4163,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Resumes a paused print job [REF-MQTT-LIFECYCLE].
 
-  Not state-gated, on the same terms as [`pause_print`](#printerclient).
+  Not gated on `gcode_state`, on the same terms as [`pause_print`](#printerclient), but a
+  job that may only be resumed at the printer, such as a laser job, is refused, as
+  BambuStudio does (`MachineObject::check_resume_condition`). The printer says so in
+  `print.job_attr` (`PrinterTelemetry::job_attr`),
+  read from the telemetry cache. **Poll telemetry first:** until a report carries
+  `job_attr` the resume is sent, and whether the firmware refuses it itself is unrecorded.
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the job may only be resumed at the printer. Nothing is
+  published.
 
 - <span id="superprinterclient-stop-print"></span>`async fn stop_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4192,6 +4207,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `active_fault()`, or its raw `code`. The cached `job_id` is echoed
   back, or an empty string before any telemetry carried one. [REF-MQTT-LIFECYCLE]
 
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the job may only be resumed at the printer, as for
+  [`resume_print`](#printerclient). Nothing is published.
+
 - <span id="superprinterclient-resume-print-after-error"></span>`async fn resume_print_after_error(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Resumes naming the fault being answered — BambuStudio's error-dialog form of `resume`.
@@ -4200,6 +4220,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   bambuddy sends the plain shape from its own error dialog and has it confirmed on H2D/H2S.
   Takes the same `error_code` and cached `job_id` as
   [`ignore_error_and_resume`](#printerclient). [REF-MQTT-LIFECYCLE]
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the job may only be resumed at the printer, as for
+  [`resume_print`](#printerclient). Nothing is published.
 
 - <span id="superprinterclient-stop-print-after-error"></span>`async fn stop_print_after_error(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4214,6 +4239,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   `scope` dismisses this occurrence or suppresses the warning permanently.
   [REF-MQTT-LIFECYCLE]
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the job may only be resumed at the printer, as for
+  [`resume_print`](#printerclient): BambuStudio applies the same check to this command.
+  Nothing is published.
 
 - <span id="superprinterclient-close-error-dialog"></span>`async fn close_error_dialog(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 

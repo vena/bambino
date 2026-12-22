@@ -132,7 +132,8 @@ site.
   `print.support_flow_calibration`, if the printer reported it.
   
   A plain boolean for the same flow-dynamics-calibration capability as `fun` bit 7 and
-  `home_flag` bit 16. BambuStudio applies no per-model override to it, unlike the bits.
+  `home_flag` bit 16. BambuStudio's value comes from its printer profile; no capture shows a
+  printer sending the key.
 
 - **`cali_version`**: `Option<i32>`
 
@@ -719,6 +720,18 @@ must adapt to.
   `support_save_remote_print_file_to_storage` (`resources/printers/*.json`) is true from
   each listed model's first firmware and absent elsewhere.
 
+- <span id="modelquirks-supports-filament-weight-edit"></span>`fn supports_filament_weight_edit(&self, rfid_spool: bool) -> bool`
+
+  Returns true if a tray's spool weight can be edited on this model: H3C, P3C.
+
+  `rfid_spool` asks about a tray holding a Bambu RFID spool, which BambuStudio's per-model
+  profile flags separately: `support_filament_remain_edit` and
+  `support_filament_remain_edit_rfid` (`resources/printers/*.json`), both `true` in
+  `N10.json` and `N11.json` and absent elsewhere. bambuddy keeps the same model list
+  (`FILAMENT_REMAIN_EDIT_MODELS`, `FILAMENT_REMAIN_EDIT_RFID_MODELS`).
+  `Telemetry::filament_weight_edit_support`
+  also honors a flag the printer reports.
+
 - <span id="modelquirks-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule, ctx: &QuirkContext<'_>) -> Support` — [`XcamModule`](../types/control/index.md#xcammodule), [`QuirkContext`](context/index.md#quirkcontext), [`Support`](#support)
 
   Returns whether the printer runs one camera detector that `xcam_control_set` can switch, with its provenance.
@@ -748,9 +761,10 @@ must adapt to.
   without it (`SelectMachine.cpp`, `update_option_opts`). Resolved as BambuStudio's
   `is_support_pa_calibration` (`DeviceManager.cpp`):
 
-  * `print.support_flow_calibration`, a plain boolean, wins when present. BambuStudio lets
-    whichever source arrived last overwrite the others; bambino ranks the explicit boolean
-    first, since it is the one source BambuStudio never overrides per model.
+  * `print.support_flow_calibration`, a plain boolean, wins when the printer sends it. No
+    capture shows one doing so: in BambuStudio the value comes from its printer profile
+    (`resources/printers/<type>.json`), and the bits below overwrite it whenever they are
+    reported, so the profile value is not used as a model rule here.
   * Otherwise `fun` bit 7, else `home_flag` bit 16. **P1P and P1S ignore both bits**:
     BambuStudio forces the result false on `series_p1p` because those printers push the
     bit set without supporting the calibration (the P1S fixture's `home_flag` has bit 16
