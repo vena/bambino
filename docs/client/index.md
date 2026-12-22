@@ -2306,6 +2306,42 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   (`slot_id` `255`) needs no `extruder_id`: neither BambuStudio nor bambuddy sends one,
   with or without a switch.
 
+- <span id="superprinterclient-confirm-filament-loaded"></span>`async fn confirm_filament_loaded(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Answers the filament-load prompt with "it came out of the nozzle, continue" (`ams_control` `done`).
+
+  After loading an external spool the printer stops and asks whether filament came out of the
+  nozzle: `print_error` `07FF_8007`, or `07FE_8007` for the left/deputy hotend (ha-bambulab
+  `FILAMENT_LOAD_CONFIRMATION_ERRORS`). It waits there for this or
+  [`retry_filament_load`](#printerclient). BambuStudio's error dialog
+  (`DeviceErrorDialog::on_button_click`, `FILAMENT_EXTRUDED` and `DBL_CHECK_DONE`), bambuddy
+  and ha-bambulab all send it.
+
+  Not gated on the prompt being up: what the printer does with it at another time is
+  unrecorded.
+
+- <span id="superprinterclient-retry-filament-load"></span>`async fn retry_filament_load(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Answers the filament-load prompt with "not extruded yet, retry" (`ams_control` `resume`).
+
+  The other answer to the prompt described on
+  [`confirm_filament_loaded`](#printerclient); push the filament forward
+  slightly first, as the prompt says. BambuStudio's dialog sends the same `resume` for its
+  Continue and "problem solved" retry buttons, so outside this prompt it resumes whatever AMS
+  step is waiting.
+
+- <span id="superprinterclient-abort-filament-change"></span>`async fn abort_filament_change(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Abandons the filament load or change in progress (`ams_control` `abort`).
+
+  BambuStudio sends it from its filament-change stop button, after asking "Exit the filament
+  loading process?" (`StatusBasePanel::on_fila_change_abort`), from its error dialog's abort
+  button, and to quit a stuck extruder switch (`DevExtderSystem::CtrlQuitSwitching`). bambuddy
+  sends it for the same error-dialog button. This method does not ask, and is not gated on a
+  change being in progress.
+
+  It is not [`stop_print`](#printerclient): what it does to a running print is unrecorded.
+
 - <span id="superprinterclient-unload-rack-ams-slot"></span>`async fn unload_rack_ams_slot(&mut self, ams_id: u8, slot_id: u8, curr_temp: i32, tar_temp: i32, extruder_id: Option<u8>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Retracts one slot of a rack AMS: the H3C's AMS 3H (unit `32`) or the P3C's AMS 3P (unit `33`).
@@ -2576,9 +2612,19 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Read the result back from the tray's `remain_g` and `tray_weight` in the next AMS push;
   the ack is not tracked.
 
-  Single-source (BambuStudio's `DevFilaSystem::CtrlSetFilamentWeight`), no ack evidence, wire
-  framing unverified on hardware. For an external spool BambuStudio's choice of `slot_id` is
-  not verified; `0` is sent as for `ams_filament_setting`.
+  **On a slot with no filament set, set the filament first.** Send
+  [`set_tray_filament`](#printerclient) and wait for `CommandOutcome::Accepted`
+  before this. BambuStudio does that for such a slot and drops the weight after any other
+  answer (`DevFilaSystem::CtrlSetFilamentWeightAfter`). This method does not check it.
+
+  **The printer may drop the weight when the spool is taken out**: bambuddy saw an untagged
+  tray come back as `remain: -1`.
+
+  BambuStudio and bambuddy send the same fields; bambino's own framing is unverified on
+  hardware. An external spool is accepted because BambuStudio's dialog edits one with this
+  command too, but its choice of `slot_id` is not verified; `0` is sent as for
+  `ams_filament_setting`. bambuddy doesn't send this command for an external spool, because
+  that addressing has not been captured.
 
   # Errors
 

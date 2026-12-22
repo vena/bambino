@@ -551,6 +551,9 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   `calibrate_remain_flag` setting is on (BambuStudio hides the value otherwise). The
   external spool's `0` is not an estimate either: BambuStudio never shows one there.
 
+  `Some(0)` can also mean "not measured yet": a newly inserted RFID spool reads `0` until
+  the AMS has measured it (bambuddy #4041, single-source).
+
 - <span id="amstray-state"></span>`fn state(&self) -> u32`
 
   Retrieves the raw status code of the spool, defaulting to `9` (Empty) if omitted.

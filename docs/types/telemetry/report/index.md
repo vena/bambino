@@ -539,6 +539,10 @@ raw field and re-implementing the decode:
 - **`ams_mapping`**: `Vec<i32>`
 
   Slicer-mapped material assignment channels configured during print dispatch [REF-AMS-MAP].
+  
+  Raw wire values. A print started on the printer's screen names an AMS-HT tray here as
+  `ams_id * 4` (`512` for unit `128`), not the `128..=135` a dispatched flat mapping uses
+  (bambuddy `ams_ht_from_flat_mapping`, `tray_ids.py`; single-source).
 
 - **`vt_tray`**: `Option<Box<super::ams::VirtualTray>>`
 

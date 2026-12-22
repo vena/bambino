@@ -54,7 +54,7 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
 | Item | Kind | Description |
 |------|------|-------------|
 | [`AmsChangeFilamentPayload`](#amschangefilamentpayload) | struct | Triggers filament load or unload sequences on physical AMS units or virtual external spools [REF-AMS-MAP]. |
-| [`AmsControlPayload`](#amscontrolpayload) | struct | Commands standard AMS controllers to resume, pause, or reset physical material feeds. |
+| [`AmsControlPayload`](#amscontrolpayload) | struct | Payload of `ams_control`: one operation on a filament load or change. |
 | [`AmsFilamentDryingPayload`](#amsfilamentdryingpayload) | struct | Initiates or terminates dry-chamber heating cycles on AMS 2 Pro and AMS-HT units [REF-AMS-DRYER]. |
 | [`AmsFilamentSettingPayload`](#amsfilamentsettingpayload) | struct | Overwrites physical attributes or custom slicer presets assigned to a specific tray. |
 | [`AmsGetRfidPayload`](#amsgetrfidpayload) | struct | Triggers physical filament feeder movement to scan proprietary RFID tag properties. |
@@ -82,7 +82,7 @@ AMS-related MQTT command payloads (filament change, drying, RFID scan, settings)
 | [`FILAMENT_WEIGHT_MAX_GRAMS`](#filament-weight-max-grams) | const | Largest weight in grams `set_filament_weight` accepts, for `total` and for `remain`. |
 | [`FILAMENT_WEIGHT_MIN_GRAMS`](#filament-weight-min-grams) | const | Smallest weight in grams `set_filament_weight` accepts, for `total` and for `remain`. |
 | [`AmsChangeFilamentRequest`](#amschangefilamentrequest) | type | Loads or unloads filament from an AMS slot or external spool to the toolhead. |
-| [`AmsControlRequest`](#amscontrolrequest) | type | Sends a resume, pause, or reset command to the AMS feed mechanism. |
+| [`AmsControlRequest`](#amscontrolrequest) | type | Sends an [`AmsControlOp`](#amscontrolop) to the AMS feed mechanism. |
 | [`AmsFilamentDryingRequest`](#amsfilamentdryingrequest) | type | Starts or stops a filament drying cycle on an AMS unit with a built-in heater. |
 | [`AmsFilamentSettingRequest`](#amsfilamentsettingrequest) | type | Sets filament properties (type, color, temperature range) on an AMS tray or external spool. |
 | [`AmsGetRfidRequest`](#amsgetrfidrequest) | type | Requests an RFID tag scan on a specific AMS slot. |
@@ -193,7 +193,7 @@ struct AmsControlPayload {
 }
 ```
 
-Commands standard AMS controllers to resume, pause, or reset physical material feeds.
+Payload of `ams_control`: one operation on a filament load or change.
 
 #### Fields
 
@@ -1355,6 +1355,8 @@ enum AmsControlOp {
     Resume,
     Pause,
     Reset,
+    Done,
+    Abort,
 }
 ```
 
@@ -1373,6 +1375,14 @@ An `ams_control` operation on the AMS feed mechanism.
 - **`Reset`**
 
   Reset the feed state (`reset`).
+
+- **`Done`**
+
+  Confirm that the filament came out of the nozzle (`done`).
+
+- **`Abort`**
+
+  Abandon the filament change in progress (`abort`).
 
 #### Implementations
 
@@ -1817,7 +1827,7 @@ Loads or unloads filament from an AMS slot or external spool to the toolhead.
 type AmsControlRequest = super::Print<AmsControlPayload>;
 ```
 
-Sends a resume, pause, or reset command to the AMS feed mechanism.
+Sends an [`AmsControlOp`](#amscontrolop) to the AMS feed mechanism.
 
 ### `AmsFilamentDryingRequest`
 
@@ -1900,10 +1910,11 @@ type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
 
 Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
 
-Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
-neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
-`ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
-hardware.
+BambuStudio (`DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`) and
+bambuddy (`ams_set_filament_weight`, `bambu_mqtt.py`) send the same fields. The printer answers
+with a `set_filament_weight` report carrying `result` and `reason`, which bambuddy logs. Neither
+matches that answer by `sequence_id`, so the command is not in `ACK_CORRELATED_COMMANDS` and its
+handle settles on publish. bambino's own framing is unverified on hardware.
 
 
 ---

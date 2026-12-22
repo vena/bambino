@@ -1400,7 +1400,7 @@ Loads or unloads filament from an AMS slot or external spool to the toolhead.
 type AmsControlRequest = super::Print<AmsControlPayload>;
 ```
 
-Sends a resume, pause, or reset command to the AMS feed mechanism.
+Sends an [`AmsControlOp`](commands/ams/index.md#amscontrolop) to the AMS feed mechanism.
 
 ### `AmsFilamentDryingRequest`
 

@@ -567,6 +567,9 @@ standard P1/A1 firmware, removing a spool truncates the JSON to only the ID key.
   `calibrate_remain_flag` setting is on (BambuStudio hides the value otherwise). The
   external spool's `0` is not an estimate either: BambuStudio never shows one there.
 
+  `Some(0)` can also mean "not measured yet": a newly inserted RFID spool reads `0` until
+  the AMS has measured it (bambuddy #4041, single-source).
+
 - <span id="amstray-state"></span>`fn state(&self) -> u32`
 
   Retrieves the raw status code of the spool, defaulting to `9` (Empty) if omitted.
@@ -3529,6 +3532,10 @@ raw field and re-implementing the decode:
 - **`ams_mapping`**: `Vec<i32>`
 
   Slicer-mapped material assignment channels configured during print dispatch [REF-AMS-MAP].
+  
+  Raw wire values. A print started on the printer's screen names an AMS-HT tray here as
+  `ams_id * 4` (`512` for unit `128`), not the `128..=135` a dispatched flat mapping uses
+  (bambuddy `ams_ht_from_flat_mapping`, `tray_ids.py`; single-source).
 
 - **`vt_tray`**: `Option<Box<super::ams::VirtualTray>>`
 

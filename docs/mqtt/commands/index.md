@@ -2629,6 +2629,8 @@ enum AmsControlOp {
     Resume,
     Pause,
     Reset,
+    Done,
+    Abort,
 }
 ```
 
@@ -2647,6 +2649,14 @@ An `ams_control` operation on the AMS feed mechanism.
 - **`Reset`**
 
   Reset the feed state (`reset`).
+
+- **`Done`**
+
+  Confirm that the filament came out of the nozzle (`done`).
+
+- **`Abort`**
+
+  Abandon the filament change in progress (`abort`).
 
 #### Implementations
 
@@ -3922,7 +3932,7 @@ Loads or unloads filament from an AMS slot or external spool to the toolhead.
 type AmsControlRequest = super::Print<AmsControlPayload>;
 ```
 
-Sends a resume, pause, or reset command to the AMS feed mechanism.
+Sends an [`AmsControlOp`](ams/index.md#amscontrolop) to the AMS feed mechanism.
 
 ### `AmsFilamentDryingRequest`
 
@@ -4005,10 +4015,11 @@ type SetFilamentWeightRequest = super::Print<SetFilamentWeightPayload>;
 
 Sets a tray's spool weight and remaining weight, as BambuStudio's AMS material dialog does.
 
-Single-source (BambuStudio `DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`);
-neither bambuddy nor ha-bambulab sends it. No echo evidence, so it is not in
-`ACK_CORRELATED_COMMANDS` and its handle settles on publish. Wire framing is unverified on
-hardware.
+BambuStudio (`DevFilaSystem::CtrlSetFilamentWeight`, `DeviceCore/DevFilaSystemCtrl.cpp`) and
+bambuddy (`ams_set_filament_weight`, `bambu_mqtt.py`) send the same fields. The printer answers
+with a `set_filament_weight` report carrying `result` and `reason`, which bambuddy logs. Neither
+matches that answer by `sequence_id`, so the command is not in `ACK_CORRELATED_COMMANDS` and its
+handle settles on publish. bambino's own framing is unverified on hardware.
 
 ### `CameraRecordRequest`
 
