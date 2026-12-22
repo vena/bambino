@@ -7,12 +7,12 @@ use alloc::vec::Vec;
 
 use crate::ams::ids::{
     AMS_3H_SLOTS, AMS_3H_UNIT_ID, AMS_3P_SLOTS, AMS_3P_UNIT_ID, AMS_EXTERNAL_SPOOL_DEPUTY_ID,
-    AMS_SLOTS_PER_UNIT, SLOT_UNLOAD, VALID_AMS_IDS_TEXT, is_ams_3p_id, is_bus_unit_id,
-    is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id, normalize_ams_unit_id,
-    wire_ams_id,
+    AMS_EXTERNAL_SPOOL_MAIN_ID, AMS_SLOTS_PER_UNIT, SLOT_UNLOAD, VALID_AMS_IDS_TEXT, is_ams_3p_id,
+    is_bus_unit_id, is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id,
+    normalize_ams_unit_id, wire_ams_id,
 };
 use crate::ams::{LoadExtruderRequirement, load_extruder_requirement};
-use crate::diagnostics::ExtrusionCaliGetResponse;
+use crate::diagnostics::{ExtrusionCaliGetResponse, KProfileEntry};
 use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::commands::{
@@ -23,7 +23,7 @@ use crate::types::VersionInfo;
 use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
 use super::MqttView;
-use super::{CommandHandle, PrinterClient, Telemetry};
+use super::{CommandHandle, CommandOutcome, PrinterClient, Telemetry};
 
 use crate::quirks::Support;
 use crate::types::telemetry::{AmsTray, AmsUnitModel, NozzleInfo};
@@ -62,6 +62,23 @@ fn is_bambu_spool(tray: &AmsTray) -> bool {
     tray.tag_uid
         .as_deref()
         .is_some_and(|tag| tag.chars().any(|c| c != '0'))
+}
+
+/// `cali_idx` that selects no stored K-profile, so the slot uses the default K.
+///
+/// BambuStudio's `AMSMaterialsSetting::save_pa_profile_selection` and `reset_calibration` send it.
+const CALI_IDX_DEFAULT_K: i32 = -1;
+
+/// What [`PrinterClient::set_tray_filament_with_k_profile`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TrayFilamentWithKProfile {
+    /// The printer's answer to the filament setting.
+    pub setting: CommandOutcome,
+    /// The K-profile selection, sent only when `setting` is `CommandOutcome::Accepted`.
+    ///
+    /// Its own outcome is still to come, from [`poll_telemetry`](PrinterClient::poll_telemetry)
+    /// or [`await_ack`](PrinterClient::await_ack).
+    pub selection: Option<CommandHandle>,
 }
 
 /// `ams.tray_now` value meaning no filament is loaded to the toolhead.
@@ -622,6 +639,12 @@ where
     /// ([`physical_nozzle_count`](crate::quirks::ModelQuirks::physical_nozzle_count)). A
     /// single-nozzle model has only the main external spool, so `254` is refused there.
     ///
+    /// **This does not change the slot's K-profile**, so the slot keeps the K value selected for
+    /// the previous filament. Use
+    /// [`set_tray_filament_with_k_profile`](Self::set_tray_filament_with_k_profile) to send both
+    /// and wait for the first, or follow this command's ack with
+    /// [`select_k_profile`](Self::select_k_profile), passing `cali_idx` `-1` for the default K.
+    ///
     /// **The ack does not say the change took effect.** Read the tray back in the next AMS push:
     /// `tray_type`, `tray_color`, `tray_info_idx` and `nozzle_temp_min`/`nozzle_temp_max`. A P1S
     /// acks `success` while storing a corrupted colour (see
@@ -696,6 +719,86 @@ where
             request
         })
         .await
+    }
+
+    /// Sets a slot's filament, then selects the K-profile it prints with, as BambuStudio's AMS material dialog does.
+    ///
+    /// Sends [`set_tray_filament`](Self::set_tray_filament), waits for its ack as
+    /// [`await_ack`](Self::await_ack) does, and on `CommandOutcome::Accepted` sends
+    /// [`select_k_profile`](Self::select_k_profile). After any other outcome nothing more is sent
+    /// and [`selection`](TrayFilamentWithKProfile::selection) is `None`, because the slot may
+    /// still hold the old filament. That includes [`CommandOutcome::NoVerdict`]: P1S firmware
+    /// 01.10.00.00 answers `ams_filament_setting` that way while refusing it (bambuddy #2732).
+    /// BambuStudio sends the two back to back without waiting.
+    ///
+    /// * `ams_id`, `slot_id`, `filament`, `details`: as for
+    ///   [`set_tray_filament`](Self::set_tray_filament). A single-nozzle model's external spool is
+    ///   `255` here; the selection's different address (`254`) is derived.
+    /// * `nozzle_diameter`: the diameter of the nozzle the slot feeds, for example `"0.4"`.
+    /// * `profile`: an entry from [`get_k_profiles`](Self::get_k_profiles) stored for this
+    ///   filament and nozzle, or `None` for the default K. The selection carries the entry's own
+    ///   `filament_id`, which is not compared with `filament.preset`.
+    ///
+    /// **Blocks the caller's event loop for up to the command timeout.** An event loop that must
+    /// not block sends the two commands itself.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidArgument`] as for [`set_tray_filament`](Self::set_tray_filament), with
+    /// nothing published. A transport error can come from either command or the wait between them,
+    /// so after one, read the tray back to see whether the filament changed.
+    pub async fn set_tray_filament_with_k_profile(
+        &mut self,
+        ams_id: u8,
+        slot_id: u8,
+        filament: FilamentSpec<'_>,
+        details: TrayFilamentDetails<'_>,
+        nozzle_diameter: &str,
+        profile: Option<&KProfileEntry>,
+    ) -> Result<TrayFilamentWithKProfile, Error> {
+        // The two commands address a single-nozzle model's external spool differently; see the
+        // cheat-sheet on `select_k_profile`.
+        let selection_ams_id =
+            if ams_id == AMS_EXTERNAL_SPOOL_MAIN_ID && self.quirks().physical_nozzle_count() == 1 {
+                AMS_EXTERNAL_SPOOL_DEPUTY_ID
+            } else {
+                ams_id
+            };
+        // Checked here so a bad address is refused before the filament is changed.
+        crate::diagnostics::kprofile::CaliSelAddress::new_for(
+            self.quirks(),
+            selection_ams_id,
+            slot_id,
+        )?;
+
+        let handle = self
+            .set_tray_filament(ams_id, slot_id, filament, details)
+            .await?;
+        let setting = self.await_ack(&handle).await?;
+        let selection = if setting == CommandOutcome::Accepted {
+            let (cali_idx, filament_id, rack_nozzle) = match profile {
+                Some(entry) => (
+                    entry.cali_idx,
+                    entry.filament_id.as_str(),
+                    entry.rack_nozzle(),
+                ),
+                None => (CALI_IDX_DEFAULT_K, filament.preset, None),
+            };
+            Some(
+                self.select_k_profile(
+                    selection_ams_id,
+                    slot_id,
+                    cali_idx,
+                    filament_id,
+                    nozzle_diameter,
+                    rack_nozzle,
+                )
+                .await?,
+            )
+        } else {
+            None
+        };
+        Ok(TrayFilamentWithKProfile { setting, selection })
     }
 
     /// Sets a tray's spool weight and the weight left on it, as BambuStudio's AMS material dialog does.
@@ -866,7 +969,7 @@ where
     /// The reply arrives from [`poll_telemetry()`](Self::poll_telemetry) as
     /// [`TelemetryEvent::Command`](super::TelemetryEvent::Command) carrying this handle and the
     /// message. Decode the message with [`VersionInfo::from_reply`]. The event's
-    /// [`CommandOutcome`](super::CommandOutcome) is not the answer: a `get_version` reply carries
+    /// [`CommandOutcome`] is not the answer: a `get_version` reply carries
     /// no `result`, so it reads as [`NoVerdict`](super::CommandOutcome::NoVerdict).
     ///
     /// The firmware version cache is updated when the reply is read by `poll_telemetry()`.

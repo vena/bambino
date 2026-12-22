@@ -55,6 +55,7 @@ pub use crate::types::control::{
 pub use crate::types::telemetry::{HeaterTemps, NozzleTemps};
 #[doc(inline)]
 pub use crate::upload::UploadSource;
+pub use ams::TrayFilamentWithKProfile;
 pub use capabilities::Capabilities;
 pub use channels::Channels;
 pub use command::{

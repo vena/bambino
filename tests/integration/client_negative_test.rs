@@ -4,9 +4,10 @@
 
 use bambino::ams::LoadExtruderRequirement;
 use bambino::client::{
-    AckExpectation, CalibrationOption, PrintSpeed, PrintStatus, SEQUENCE_ID_FLOOR, TelemetryEvent,
+    AckExpectation, CalibrationOption, CommandOutcome, PrintSpeed, PrintStatus, SEQUENCE_ID_FLOOR,
+    TelemetryEvent,
 };
-use bambino::diagnostics::ExtrusionCaliGetResponse;
+use bambino::diagnostics::{ExtrusionCaliGetResponse, KProfileEntry};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{FilamentSpec, TrayFilamentDetails};
@@ -1920,6 +1921,168 @@ async fn test_set_tray_filament_color_list_follows_fun2_bit_23() {
     }
 }
 
+/// Reads an `ams_filament_setting` and answers it, with `verdict` appended to the echo's fields.
+async fn answer_filament_setting(
+    server: &mut DuplexStream,
+    reports: &mut ReportPublisher,
+    verdict: &str,
+) -> serde_json::Value {
+    let json = read_publish_payload(server).await;
+    assert_eq!(json["print"]["command"], "ams_filament_setting");
+    let seq = json["print"]["sequence_id"].as_str().expect("sequence_id");
+    let echo = format!(
+        r#"{{"print":{{"command":"ams_filament_setting","sequence_id":"{seq}"{verdict}}}}}"#
+    );
+    reports.publish(server, echo.as_bytes()).await;
+    json
+}
+
+const ACCEPTED: &str = r#","result":"success""#;
+
+/// The K-profile selection follows an accepted setting: the default K, or the given profile (#811).
+#[tokio::test]
+async fn test_set_tray_filament_with_k_profile_selects_after_accept() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            let mut reports = ReportPublisher::new(SERIAL);
+
+            answer_filament_setting(&mut server_stream, &mut reports, ACCEPTED).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "extrusion_cali_sel");
+            assert_eq!(json["print"]["ams_id"], 1);
+            assert_eq!(json["print"]["tray_id"], 6);
+            assert_eq!(json["print"]["slot_id"], 2);
+            assert_eq!(json["print"]["cali_idx"], -1);
+            assert_eq!(json["print"]["filament_id"], "GFA00");
+            assert_eq!(json["print"]["nozzle_diameter"], "0.4");
+            assert!(json["print"].get("nozzle_pos").is_none());
+
+            answer_filament_setting(&mut server_stream, &mut reports, ACCEPTED).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "extrusion_cali_sel");
+            assert_eq!(json["print"]["cali_idx"], 7);
+            assert_eq!(json["print"]["filament_id"], "GFA01");
+            assert_eq!(json["print"]["nozzle_pos"], 16);
+            assert_eq!(json["print"]["nozzle_sn"], "NOZZLE-A");
+        })
+        .await;
+
+    let profile = KProfileEntry {
+        cali_idx: 7,
+        filament_id: "GFA01".into(),
+        nozzle_pos: Some(16),
+        nozzle_sn: Some("NOZZLE-A".into()),
+        ..KProfileEntry::default()
+    };
+    for profile in [None, Some(&profile)] {
+        let done = client
+            .set_tray_filament_with_k_profile(
+                1,
+                2,
+                TEST_FILAMENT,
+                TrayFilamentDetails::default(),
+                "0.4",
+                profile,
+            )
+            .await
+            .expect("set_tray_filament_with_k_profile");
+        assert_eq!(done.setting, CommandOutcome::Accepted);
+        assert_eq!(
+            done.selection.expect("selection sent").command(),
+            "extrusion_cali_sel"
+        );
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// One external-spool address reaches each command in that command's own form.
+#[tokio::test]
+async fn test_set_tray_filament_with_k_profile_external_spool_addresses() {
+    for (model, ams_id, sel_id) in [
+        (PrinterModel::P1S, 255, 254),
+        (PrinterModel::H2D, 255, 255),
+        (PrinterModel::H2D, 254, 254),
+    ] {
+        let (mut client, broker_task) =
+            with_broker(SERIAL, model, move |mut server_stream| async move {
+                handle_mqtt_handshake(&mut server_stream).await;
+                let mut reports = ReportPublisher::new(SERIAL);
+                let json =
+                    answer_filament_setting(&mut server_stream, &mut reports, ACCEPTED).await;
+                assert_eq!(json["print"]["ams_id"], ams_id);
+                assert_eq!(json["print"]["tray_id"], 254);
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "extrusion_cali_sel");
+                assert_eq!(json["print"]["ams_id"], sel_id);
+                assert_eq!(json["print"]["tray_id"], sel_id);
+                assert_eq!(json["print"]["slot_id"], 0);
+            })
+            .await;
+        client
+            .set_tray_filament_with_k_profile(
+                ams_id,
+                0,
+                TEST_FILAMENT,
+                TrayFilamentDetails::default(),
+                "0.4",
+                None,
+            )
+            .await
+            .expect("external spool");
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
+/// A refused setting, or one answered with no verdict, is not followed by a selection.
+#[tokio::test]
+async fn test_set_tray_filament_with_k_profile_stops_without_accept() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            let mut reports = ReportPublisher::new(SERIAL);
+            for verdict in [r#","result":"fail""#, ""] {
+                answer_filament_setting(&mut server_stream, &mut reports, verdict).await;
+            }
+            // A leaked selection would be read here instead.
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["command"], "ams_get_rfid");
+        })
+        .await;
+
+    // A bad address publishes nothing at all.
+    let result = client
+        .set_tray_filament_with_k_profile(
+            0,
+            4,
+            TEST_FILAMENT,
+            TrayFilamentDetails::default(),
+            "0.4",
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(Error::InvalidArgument(_))));
+
+    for refused in [true, false] {
+        let done = client
+            .set_tray_filament_with_k_profile(
+                0,
+                1,
+                TEST_FILAMENT,
+                TrayFilamentDetails::default(),
+                "0.4",
+                None,
+            )
+            .await
+            .expect("an unaccepted setting is an outcome, not an error");
+        assert_eq!(matches!(done.setting, CommandOutcome::Refused(_)), refused);
+        assert_eq!(done.setting == CommandOutcome::NoVerdict, !refused);
+        assert_eq!(done.selection, None);
+    }
+    client.scan_rfid(0, 1).await.expect("scan_rfid failed");
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// Ext-L (`254`) is accepted only on a model with two nozzles.
 #[tokio::test]
 async fn test_set_tray_filament_deputy_spool_needs_two_nozzles() {
@@ -2021,6 +2184,15 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
                 assert_eq!(json["print"]["slot_id"], 1);
                 assert_eq!(json["print"]["tray_id"], 1);
 
+                let json =
+                    answer_filament_setting(&mut server_stream, &mut reports, ACCEPTED).await;
+                assert_eq!(json["print"]["ams_id"], 16);
+                assert_eq!(json["print"]["tray_id"], 1);
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "extrusion_cali_sel");
+                assert_eq!(json["print"]["ams_id"], 16);
+                assert_eq!(json["print"]["tray_id"], 25);
+
                 let json = read_publish_payload(&mut server_stream).await;
                 assert_eq!(json["print"]["command"], "set_filament_weight");
                 assert_eq!(json["print"]["ams_id"], 16);
@@ -2061,6 +2233,17 @@ async fn test_ams_commands_address_ams_lite_on_a2l() {
             .set_tray_filament(id, 1, TEST_FILAMENT, TrayFilamentDetails::default())
             .await
             .unwrap_or_else(|e| panic!("set_tray_filament({id}) failed: {e:?}"));
+        client
+            .set_tray_filament_with_k_profile(
+                id,
+                1,
+                TEST_FILAMENT,
+                TrayFilamentDetails::default(),
+                "0.4",
+                None,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("set_tray_filament_with_k_profile({id}) failed: {e:?}"));
         client
             .set_filament_weight(id, 1, 1000, 500)
             .await

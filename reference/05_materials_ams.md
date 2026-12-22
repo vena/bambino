@@ -493,6 +493,8 @@ To bind a stored pressure advance (K-profile) to an AMS slot, `"ams_id"`, `"tray
 }
 ```
 
+**Changing a slot's filament does not change its K-profile.** BambuStudio (`AMSMaterialsSetting::on_select_ok`, `save_pa_profile_selection`) follows `ams_filament_setting` with this command: the chosen profile's `cali_idx`, or `-1` (the default K) with the new filament's id when none is chosen. Clearing a slot (`on_select_reset`, `reset_calibration`) sends `-1` too. It does not wait for the first command's ack. bambino's `set_tray_filament_with_k_profile` does, and sends the selection only on `result: "success"`.
+
 ##### Polymorphic External Spool Parameter Rules
 When configuring an External Spool, parameter formatting depends on whether the command is for configuration or calibration profile binding:
 
