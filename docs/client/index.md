@@ -1924,8 +1924,9 @@ return outlive it.
   method (`ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`) — no
   `ams_extruder_map` inversion needed, since `snow` self-identifies both the AMS unit and
   slot directly. `None` when `device.extruder` telemetry hasn't been observed yet (common
-  on single-nozzle models, which may not populate this sub-object at all) or the active
-  extruder's `snow` is the unmapped sentinel.
+  on single-nozzle models, which may not populate this sub-object at all), the active
+  extruder's `snow` is the unmapped sentinel, or the printer is switching extruders. With
+  no extruder `state` reported, extruder 0 counts as active, as in BambuStudio.
 
 - <span id="telemetry-sanitized-ams"></span>`fn sanitized_ams(&self) -> Option<AmsStatusReport>` — [`AmsStatusReport`](../types/telemetry/ams/index.md#amsstatusreport)
 
@@ -3973,6 +3974,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::ModelMismatch`](../error/index.md#error) when an explicit `feedrate` exceeds the model's maximum, or when
   the nozzle is below 170 °C.
+
+  [`Error::InvalidState`](../error/index.md#error) while the last-known telemetry shows the printer switching
+  extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
+  too. Poll and retry.
 
   Nothing is published on any error.
 

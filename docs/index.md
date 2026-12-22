@@ -413,15 +413,17 @@ breaking change (#769).
 
 - **`InvalidState`**
 
-  Emitted when a command is refused because the printer's observed print state cannot
-  act on it (e.g. skipping objects with no job loaded).
+  Emitted when a command is refused because the printer's observed state cannot act on it.
+  
+  For example, skipping objects with no job loaded, or extruding while the printer switches
+  extruders.
   
   Distinct from [`Error::InvalidArgument`]: the caller's arguments are well-formed, the
   machine is simply in the wrong state. Distinct from [`Error::ModelMismatch`](error/index.md#error), which is a
   permanent capability gap rather than a transient one — retrying after the printer reaches
   the right state is the correct response to this error, and is not for `ModelMismatch`.
   
-  These gates read `PrinterClient`'s *cached* `gcode_state`, so they are only as fresh as
+  These gates read `PrinterClient`'s *cached* telemetry, so they are only as fresh as
   the last `poll_telemetry()`. A caller that has not polled recently can be refused on a
   stale reading; poll and retry rather than treating it as final.
 

@@ -579,13 +579,24 @@ IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder
 
 - **`state`**: `Option<u32>`
 
-  Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index.
+  Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
 
 #### Implementations
 
-- <span id="extrudercollection-active-extruder-index"></span>`fn active_extruder_index(&self) -> u8`
+- <span id="extrudercollection-active-extruder-index"></span>`fn active_extruder_index(&self) -> Option<u8>`
 
-  Returns the active extruder index extracted from the `state` bitmask.
+  The active extruder's index from the `state` bitmask, matching [`ExtruderInfo::id`](#extruderinfo).
+
+  `None` when `state` is absent, or while the printer is switching extruders.
+  [`is_switching_extruders`](#extrudercollection) tells the two apart. For an
+  absent `state`, BambuStudio keeps its default of extruder 0 (`m_current_extder_id`).
+
+- <span id="extrudercollection-is-switching-extruders"></span>`fn is_switching_extruders(&self) -> bool`
+
+  Whether the printer is switching extruders, so that none is active.
+
+  The active index then reads `0xF`. BambuStudio's `DevExtderSystem::GetExtderById`
+  returns no extruder for it and logs "the extruder maybe changing".
 
 - <span id="extrudercollection-extruder-count"></span>`fn extruder_count(&self) -> u8`
 
@@ -1033,6 +1044,10 @@ Wrap block holding nozzle characteristics.
   `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
   default of present; this accessor leaves that choice to the caller.
 
+  Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature
+  rating also describes a fitted hotend without a chip, such as the H2C's fixed left one
+  (id 1), and [`NozzleInfo::diameter`](#nozzleinfo) and [`stat`](https://docs.rs/libc/latest/libc/unix/bsd/apple/struct.stat.html) don't state it either.
+
 - <span id="nozzlecollection-is-tool-lost-in-holder"></span>`fn is_tool_lost_in_holder(&self, nozzle: &NozzleInfo) -> bool` — [`NozzleInfo`](#nozzleinfo)
 
   Whether `nozzle`'s tool is connected but its hotend is gone (`hc` bit set, `exist` bit clear).
@@ -1139,7 +1154,7 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   **Can be stale.** An empty hotend is still reported in `nozzle_info`, carrying the
   diameter of the nozzle it last held — measured on an idle H2C, where an unoccupied
   position read `diameter: 0.4` alongside `max_temp: 0` and serial `"N/A"`. Establish
-  presence with [`NozzleInfo::is_installed()`](#nozzleinfo) before trusting this.
+  presence with [`NozzleCollection::is_present()`](#nozzlecollection) before trusting this.
 
 - **`tm`**: `Option<u32>`
 
@@ -1200,7 +1215,7 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   Nozzle status bitmask.
   
   **Not a presence indicator.** It read `0` on every entry of an H2C's `nozzle_info`,
-  occupied and empty alike — use [`NozzleInfo::is_installed()`](#nozzleinfo) instead.
+  occupied and empty alike — use [`NozzleCollection::is_present()`](#nozzlecollection) instead.
 
 - **`p_t`**: `Option<u64>`
 
@@ -1332,29 +1347,6 @@ Integrates both legacy abbreviated keys (standard platforms) and descriptive key
   real hardware: H2C ("2 Slots, up to 7 active nozzles" per `MODEL_MATRIX.csv`) is a
   currently-modeled printer with existing rack-aware code elsewhere
   (`src/client/thermal.rs`'s H2C nozzle-ID validation, `src/quirks/mod.rs`).
-
-- <span id="nozzleinfo-is-installed"></span>`fn is_installed(&self) -> bool`
-
-  Returns whether a hotend is physically mounted in this position.
-
-  An empty hotend is **not** omitted from `nozzle_info` — it is still reported, keeping
-  the [`diameter`](#nozzleinfo) of whatever it last held. Measured on an idle H2C, an
-  unoccupied position read `diameter: 0.4`, `max_temp: 0`, serial `"N/A"`. So presence has
-  to be *stated*, and neither field states it alone:
-
-  * the serial must be the firmware's explicit `"N/A"` sentinel, **and**
-  * the temperature rating must be absent or zero.
-
-  Either check on its own gives a wrong answer on some model, because a firmware that
-  reports neither field normalizes to the same shape as an empty hotend. Requiring both
-  means a not-reported entry reads as installed, which is the safe direction: it defers to
-  whatever the caller does with a present-but-unknown hotend rather than silently hiding
-  one.
-
-  [`stat`](#nozzleinfo) is not usable for this — it read `0` on every entry, occupied and
-  empty alike. An empty **rack dock** is a different case: it is absent from the payload
-  entirely, so an id in `16..=21` already implies a nozzle is in it (see
-  [`is_rack_stored()`](#nozzleinfo)).
 
 - <span id="nozzleinfo-tool"></span>`fn tool(&self) -> Option<NozzleTool>` — [`NozzleTool`](#nozzletool)
 
