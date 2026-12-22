@@ -613,6 +613,9 @@ raw field and re-implementing the decode:
 - **`s_obj`**: `Option<Vec<i32>>`
 
   Skipped object IDs during selective printing.
+  
+  A P1S sends this only in full status reports, so `None` means "not in this frame", not
+  "nothing skipped". Keep the last list seen until the job changes.
 
 - **`nozzle_type`**: `Option<String>`
 

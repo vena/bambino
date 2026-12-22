@@ -1923,6 +1923,10 @@ return outlive it.
   Each field independently tracks its own "last observed" value — see [`PrintProgress`](types/index.md#printprogress)'s doc
   comment.
 
+  The printer keeps reporting the previous print's percentage while the next one prepares, so
+  a new print can show 100 until it starts running. Treat the percentage as 0 while
+  `gcode_state` is `PREPARE` or `SLICING`.
+
 - <span id="telemetry-bed-temperatures"></span>`fn bed_temperatures(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
 
   Returns the bed's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](#printerclient)); `None` before any telemetry carrying them.
@@ -2000,6 +2004,10 @@ return outlive it.
   nozzle. Same decode as
   `TelemetryReport::nozzle_temperatures()`,
   including the undocumented IDEX flat-field routing quirk.
+
+  On rack printers (P3C, H3C) this can be the temperature of the tool just parked, for 20–40 s
+  after a tool change and sometimes for minutes. The mounted tool's own entry in
+  `device.nozzle.info` stays right. Reported on a P3C; not confirmed on an H3C.
 
 - <span id="telemetry-chamber-temperature"></span>`fn chamber_temperature(&self) -> Option<HeaterTemps>` — [`HeaterTemps`](#heatertemps)
 
