@@ -528,7 +528,9 @@ defaults for calibration flags.
 
 - **`nozzle_offset_cali`**: `Option<CalibrationMode>`
 
-  `None` defers to the quirks engine default in `PrinterClient::start_print()`.
+  Nozzle-offset calibration before the print; `None` sends `Auto` where the model supports it.
+  
+  A model with one nozzle always gets `Off`, whatever is set here.
 
 - **`ams`**: `Option<AmsSource>`
 
@@ -576,8 +578,9 @@ defaults for calibration flags.
   Builds a job config for a file and plate, with the defaults below.
 
   Bed leveling and flow calibration are on, **timelapse recording and first-layer
-  inspection are on**, vibration compensation is off, there is no AMS mapping, and the
-  nozzle-offset calibration is the model's own default.
+  inspection are on**, vibration compensation is off, there is no AMS mapping, and
+  nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
+  runs it only if the offsets weren't calibrated recently) and off on the others.
 
   For a file already on the printer, the three values a job needs besides its name and
   plate default as follows (`reference/03_mqtt_telemetry.md`, "Defaults for a file already
@@ -859,6 +862,9 @@ defaults for calibration flags.
 - <span id="printjobconfig-nozzle-offset-calibration"></span>`fn nozzle_offset_calibration(self, mode: impl Into<CalibrationMode>) -> Self` — [`CalibrationMode`](commands/print_job/index.md#calibrationmode)
 
   Overrides the model's default nozzle-offset-calibration behavior for this job.
+
+  An H3C refuses a job that uses several hotends when this is `Off` (HMS `0502-4014`,
+  `reference/03_mqtt_telemetry.md`, "Nozzle Offset Calibration Flag").
 
 #### Trait Implementations
 

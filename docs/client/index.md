@@ -2514,7 +2514,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Nothing is published in any of these cases.
 
-- <span id="superprinterclient-select-k-profile"></span>`async fn select_k_profile(&mut self, ams_id: u8, slot_id: u8, cali_idx: i32, filament_id: &str, nozzle_diameter: &str) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+- <span id="superprinterclient-select-k-profile"></span>`async fn select_k_profile(&mut self, ams_id: u8, slot_id: u8, cali_idx: i32, filament_id: &str, nozzle_diameter: &str, rack_nozzle: Option<crate::diagnostics::RackNozzle<'_>>) -> Result<CommandHandle, Error>` — [`RackNozzle`](../diagnostics/kprofile/index.md#racknozzle), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Binds a stored K-profile calibration entry to an AMS material slot [REF-AMS-MAP].
 
@@ -2534,6 +2534,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Takes the unit and its **local** slot; the global `tray_id` the wire carries is derived by
   [`CaliSelAddress`](../diagnostics/kprofile/index.md#caliseladdress). Taking the global id
   from the caller used to let `(2, 1)` bind unit 0's tray 1 while claiming unit 2 (#397).
+
+  `rack_nozzle` is the physical nozzle the profile belongs to: pass the chosen entry's
+  `KProfileEntry::rack_nozzle()`, which is
+  `None` when the printer filed the profile under no nozzle.
 
 - <span id="superprinterclient-get-version"></span>`async fn get_version(&mut self) -> Result<VersionInfo, Error>` — [`VersionInfo`](../types/version/index.md#versioninfo), [`Error`](../error/index.md#error)
 

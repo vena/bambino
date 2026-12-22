@@ -263,6 +263,8 @@ struct IdexCaliDelEntry {
     pub nozzle_diameter: String,
     pub nozzle_id: String,
     pub extruder_id: u8,
+    pub nozzle_pos: Option<i32>,
+    pub nozzle_sn: Option<String>,
 }
 ```
 
@@ -292,6 +294,14 @@ what name the profile; the carriage fields alone name none (#313).
 - **`extruder_id`**: `u8`
 
   Carriage index of the entry being deleted (0 = Right/Primary, 1 = Left/Deputy).
+
+- **`nozzle_pos`**: `Option<i32>`
+
+  Position of the nozzle the entry belongs to (`KProfileEntry::nozzle_pos`).
+
+- **`nozzle_sn`**: `Option<String>`
+
+  Serial number of that nozzle (`KProfileEntry::nozzle_sn`), dropped without a position.
 
 #### Trait Implementations
 
@@ -333,6 +343,8 @@ struct KProfileEntry {
     pub ams_id: i32,
     pub tray_id: i32,
     pub slot_id: i32,
+    pub nozzle_pos: Option<i32>,
+    pub nozzle_sn: Option<String>,
 }
 ```
 
@@ -447,6 +459,29 @@ the whole `extrusion_cali_get` reply, which `get_k_profiles` would then wait out
 
   Unit-local slot the profile is tied to (default 0). Always serialized.
 
+- **`nozzle_pos`**: `Option<i32>`
+
+  Position of the nozzle the profile belongs to, or `None` when it names none.
+  
+  `16 +` the rack slot for a nozzle in a rack. A negative value on the wire means "no
+  position", as in BambuStudio (`DevCalib.cpp`), and reads as `None`. Keep it, with
+  [`nozzle_sn`](kprofile/index.md#kprofileentry), when writing back a profile that was read: without the
+  pair the profile loses its nozzle.
+
+- **`nozzle_sn`**: `Option<String>`
+
+  Serial number of that nozzle, paired with [`nozzle_pos`](kprofile/index.md#kprofileentry).
+  
+  [`ExtrusionCaliSetRequest::new`](kprofile/index.md#extrusioncalisetrequest) drops it when there is no position.
+
+#### Implementations
+
+- <span id="kprofileentry-rack-nozzle"></span>`fn rack_nozzle(&self) -> Option<RackNozzle<'_>>` — [`RackNozzle`](kprofile/index.md#racknozzle)
+
+  Returns the physical nozzle this profile belongs to, or `None` when it names none.
+
+  Pass it to `PrinterClient::select_k_profile()` when selecting this profile.
+
 #### Trait Implementations
 
 ##### `impl Clone for KProfileEntry`
@@ -479,6 +514,51 @@ the whole `extrusion_cali_get` reply, which `get_k_profiles` would then wait out
 
 - <span id="kprofileentry-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
 
+### `RackNozzle<'a>`
+
+```rust
+struct RackNozzle<'a> {
+    pub position: i32,
+    pub serial: Option<&'a str>,
+}
+```
+
+The physical nozzle a K-profile belongs to, on a machine that files profiles per nozzle.
+
+Sent as `nozzle_pos` and `nozzle_sn`. Get one from [`KProfileEntry::rack_nozzle`](kprofile/index.md#kprofileentry).
+
+#### Fields
+
+- **`position`**: `i32`
+
+  Wire `nozzle_pos`: `16 +` the rack slot for a nozzle in a rack. Not sent when negative.
+
+- **`serial`**: `Option<&'a str>`
+
+  Wire `nozzle_sn`, or `None` when the printer reported no serial.
+
+#### Trait Implementations
+
+##### `impl Clone for RackNozzle<'a>`
+
+- <span id="racknozzle-clone"></span>`fn clone(&self) -> RackNozzle<'a>` — [`RackNozzle`](kprofile/index.md#racknozzle)
+
+##### `impl Copy for RackNozzle<'a>`
+
+##### `impl Debug for RackNozzle<'a>`
+
+- <span id="racknozzle-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for RackNozzle<'a>`
+
+##### `impl Hash for RackNozzle<'a>`
+
+- <span id="racknozzle-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for RackNozzle<'a>`
+
+- <span id="racknozzle-partialeq-eq"></span>`fn eq(&self, other: &RackNozzle<'a>) -> bool` — [`RackNozzle`](kprofile/index.md#racknozzle)
+
 ### `StandardCaliDelEntry`
 
 ```rust
@@ -489,6 +569,8 @@ struct StandardCaliDelEntry {
     pub nozzle_diameter: String,
     pub nozzle_id: String,
     pub setting_id: String,
+    pub nozzle_pos: Option<i32>,
+    pub nozzle_sn: Option<String>,
 }
 ```
 
@@ -525,6 +607,14 @@ OrcaSlicer all send `extrusion_cali_del` that way (`reference/07_diagnostics_hms
   Setting ID of the entry being deleted, validated by [`is_setting_id_valid`](kprofile/index.md#is-setting-id-valid).
   
   BambuStudio sends none on delete; bambuddy adds it on single-nozzle printers.
+
+- **`nozzle_pos`**: `Option<i32>`
+
+  Position of the nozzle the entry belongs to (`KProfileEntry::nozzle_pos`).
+
+- **`nozzle_sn`**: `Option<String>`
+
+  Serial number of that nozzle (`KProfileEntry::nozzle_sn`), dropped without a position.
 
 #### Trait Implementations
 
