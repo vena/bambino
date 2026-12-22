@@ -19,7 +19,7 @@ pub use telemetry::{
     AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
     AmsDryFanStatus, AmsDrySetting, AmsDryStatus, AmsDrySubStatus, AmsFilamentStep,
     AmsStatusReport, AmsTaskRunStatus, AmsTray, AmsTrayPrintStatus, AmsUnit, AmsUnitModel, AmsZone,
-    BedInfo, BedTelemetry, CtcInfo, CtcTelemetry, DeviceTelemetry, ExtToolTelemetry,
+    BedInfo, BedTelemetry, CamTelemetry, CtcInfo, CtcTelemetry, DeviceTelemetry, ExtToolTelemetry,
     ExtruderCollection, ExtruderInfo, ExtrusionDirection, FilamentEngagement, HmsEntry,
     HolderTelemetry, HtDryerTelemetry, IpcamTelemetry, LightReport, NetInfo, NozzleCollection,
     NozzleFlow, NozzleInfo, NozzleTool, PrinterTelemetry, RackHotendTempState, RackStatus,

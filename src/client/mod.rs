@@ -257,6 +257,7 @@ impl MqttState {
             .with_fun2(self.cache.last_fun2.as_deref())
             .with_firmware(self.firmware_this_connection())
             .with_fun(self.cache.last_fun.as_deref())
+            .with_flag3(self.cache.last_flag3)
             .with_home_flag(self.settings_home_flag_this_connection())
             .with_xcam_cfg(self.cache.last_xcam.as_ref().and_then(|xcam| xcam.cfg))
             .with_support_flow_calibration(self.cache.last_support_flow_calibration)

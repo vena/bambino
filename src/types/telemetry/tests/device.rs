@@ -347,6 +347,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         aps: None,
         ht: None,
         holder: None,
+        cam: None,
     };
 
     let partial = DeviceTelemetry {
@@ -364,6 +365,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         aps: None,
         ht: None,
         holder: None,
+        cam: None,
     };
 
     cached.merge_from(&partial);
@@ -377,6 +379,65 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
         1
     );
     assert_eq!(cached.ctc.unwrap().state, Some(2), "new field applies");
+}
+
+/// Counters from ha-bambulab's `MOCK-X2D.json`; the partial push must keep the ones it omits.
+#[test]
+fn test_cam_timelapse_storage_counters_parse_merge_and_flag_low_space() {
+    let report = parse_report(
+        r#"{ "print": { "device": { "cam": { "laser": { "cond": 252, "state": 0 },
+            "timelapse_path": "", "tl_external_free_kb": 0, "tl_external_total_kb": 0,
+            "tl_internal_free_kb": 881996, "tl_internal_total_kb": 962560 } } } }"#,
+    );
+    let mut cached = report.device().unwrap().clone();
+    let cam = cached.cam.as_deref().unwrap();
+    assert_eq!(cam.is_internal_timelapse_storage_low(), Some(false));
+    assert_eq!(cam.is_external_timelapse_storage_low(), Some(true));
+
+    let partial =
+        parse_report(r#"{ "print": { "device": { "cam": { "tl_internal_free_kb": 20479 } } } }"#);
+    cached.merge_from(partial.device().unwrap());
+    let cam = cached.cam.as_deref().unwrap();
+    assert_eq!(cam.tl_internal_total_kb, Some(962_560));
+    assert_eq!(cam.is_internal_timelapse_storage_low(), Some(true));
+
+    let low = |free_kb| {
+        CamTelemetry {
+            tl_internal_free_kb: free_kb,
+            ..Default::default()
+        }
+        .is_internal_timelapse_storage_low()
+    };
+    assert_eq!(low(Some(20480)), Some(false));
+    assert_eq!(low(Some(-1)), None);
+    assert_eq!(low(None), None);
+}
+
+/// Fan values from ha-bambulab's `MOCK-X2D.json`, whose step strings and parts disagree.
+#[test]
+fn test_fan_percent_prefers_airduct_parts_when_modes_are_listed() {
+    let fans = |mode_list: &str, parts: &str| {
+        let report = parse_report(&format!(
+            r#"{{ "print": {{ "cooling_fan_speed": "10", "big_fan1_speed": "1", "big_fan2_speed": "11",
+                "device": {{ "airduct": {{ "modeCur": 0, "modeList": {mode_list}, "parts": {parts} }} }} }} }}"#
+        ));
+        FanTarget::ALL
+            .iter()
+            .map(|&fan| report.fan_percent(fan))
+            .collect::<Vec<_>>()
+    };
+    let modes = r#"[{ "modeId": 0, "ctrl": [16, 32, 48, 160], "off": [] }]"#;
+    let all =
+        r#"[{"id":16,"state":80},{"id":32,"state":10},{"id":160,"state":10},{"id":48,"state":70}]"#;
+
+    assert_eq!(fans(modes, all), [Some(80), Some(10), Some(70), Some(10)]);
+    // No modes: the strings, and only the second auxiliary fan from its part.
+    assert_eq!(fans("[]", all), [Some(67), Some(7), Some(73), Some(10)]);
+    // A missing or negative part falls back to its string.
+    assert_eq!(
+        fans(modes, r#"[{"id":16,"state":-1},{"id":32,"state":10}]"#),
+        [Some(67), Some(10), Some(73), None]
+    );
 }
 
 #[test]
@@ -448,6 +509,7 @@ fn test_ht_dryer_telemetry_merge_preserves_absent_fields() {
             ..Default::default()
         })),
         holder: None,
+        cam: None,
     };
     let partial: DeviceTelemetry =
         serde_json::from_str(r#"{ "ht": { "temp_cur": 55, "remain_time": 30 } }"#).unwrap();

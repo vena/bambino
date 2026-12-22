@@ -5,6 +5,7 @@
 //! the client. `crate::client` re-exports every one of them.
 
 use crate::error::Error;
+use crate::types::telemetry::device::AIRDUCT_PART_PORT_SHIFT;
 
 /// Generates `ALL`, `as_wire`, `Display` and a case-sensitive wire-name `FromStr` for a fieldless enum.
 macro_rules! wire_enum {
@@ -96,16 +97,14 @@ impl FanTarget {
         }
     }
 
-    /// The `device.airduct.parts[].id` this fan reports under, for the one fan read from there.
+    /// The `device.airduct.parts[].id` this fan reports under: 16, 32, 48 or 160.
     ///
-    /// A different address space from [`write_port`](Self::write_port): the three other fans
-    /// report through `print.*_fan_speed` strings instead and return `None`.
+    /// The fan's [`write_port`](Self::write_port) shifted left 4, the shift BambuStudio's
+    /// `DevFan::ParseV3_0` undoes. A printer that sends no airduct parts reports the first three
+    /// fans only through the `print.*_fan_speed` strings.
     #[must_use]
-    pub const fn airduct_part_id(self) -> Option<u32> {
-        match self {
-            FanTarget::Auxiliary2 => Some(160),
-            FanTarget::PartCooling | FanTarget::Auxiliary | FanTarget::ChamberExhaust => None,
-        }
+    pub const fn airduct_part_id(self) -> u32 {
+        (self.write_port() as u32) << AIRDUCT_PART_PORT_SHIFT
     }
 
     /// Whether `quirks` says this model has the fan.
@@ -677,7 +676,13 @@ mod tests {
         assert!(LedNode::from_str("chamber_ligt").is_err());
         assert_eq!(BuzzerMode::Chirp.code(), 2);
         assert_eq!(FanTarget::Auxiliary2.write_port(), 10);
-        assert_eq!(FanTarget::Auxiliary2.airduct_part_id(), Some(160));
+        assert_eq!(
+            FanTarget::ALL
+                .iter()
+                .map(|fan| fan.airduct_part_id())
+                .collect::<Vec<_>>(),
+            [16, 32, 48, 160]
+        );
     }
 
     #[test]

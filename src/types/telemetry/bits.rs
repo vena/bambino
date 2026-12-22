@@ -111,6 +111,10 @@ pub(crate) const AUX_AIR_PURIFIER_BIT: u32 = 37;
 pub(crate) const AUX_FILAMENT_SWITCH_BIT: u32 = 29;
 /// `flag3` bit 9, BambuStudio's `is_enable_ams_np`.
 pub(crate) const FLAG3_AMS_NEW_PROTOCOL: u32 = 1 << 9;
+/// `flag3` bit 20, BambuStudio's `is_support_timelapse_memory` on printers without `fun2`.
+pub(crate) const FLAG3_TIMELAPSE_MEMORY: u32 = 1 << 20;
+/// `fun2` bit 36, BambuStudio's `is_support_timelapse_memory` (`DeviceManager.cpp`, `parse_new_info`).
+pub(crate) const FUN2_TIMELAPSE_MEMORY_BIT: u32 = 36;
 
 // ---------------------------------------------------------------------------
 // `xcam.cfg`

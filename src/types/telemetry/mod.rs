@@ -41,9 +41,10 @@ pub use ams::{
 pub use bits::{FUN2_REMOTE_DRY_BIT, hex_bit};
 pub use device::{
     AirPurifierTelemetry, AirductCollection, AirductFanControl, AirductModeListEntry, AirductPart,
-    BedInfo, BedTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection, ExtruderInfo,
-    ExtrusionDirection, FilamentEngagement, HolderTelemetry, HtDryerTelemetry, NozzleCollection,
-    NozzleFlow, NozzleInfo, NozzleTool, RackHotendTempState, RackStatus, RackType,
+    BedInfo, BedTelemetry, CamTelemetry, DeviceTelemetry, ExtToolTelemetry, ExtruderCollection,
+    ExtruderInfo, ExtrusionDirection, FilamentEngagement, HolderTelemetry, HtDryerTelemetry,
+    NozzleCollection, NozzleFlow, NozzleInfo, NozzleTool, RackHotendTempState, RackStatus,
+    RackType,
 };
 pub use diagnostics::{CtcInfo, CtcTelemetry, HmsEntry, IpcamTelemetry};
 pub(crate) use loose::{
@@ -244,23 +245,29 @@ pub(crate) struct FanStrings<'a> {
 
 /// Shared fan decode behind [`TelemetryReport::fan_percent`] and `PrinterClient::fan_speed`.
 ///
-/// Three fans report a 0-15 step string in `print`; the second auxiliary fan reports a
-/// direct percentage in `device.airduct.parts` instead.
+/// On a printer that lists airduct modes, every fan is read from `device.airduct.parts`, which
+/// carries a percentage. Otherwise, or when the fan's part is missing or negative, the first three
+/// fall back to their 0-15 step string in `print`. BambuStudio picks its source the same way
+/// (`FanControlPopupNew::update_fan_data`), and the strings are coarser: an X2D reporting part
+/// cooling at 80 sends step `10`, which decodes to 67. The second auxiliary fan has no string.
 pub(crate) fn decode_fan_percent(
     fan: FanTarget,
     strings: FanStrings<'_>,
     device: Option<&DeviceTelemetry>,
 ) -> Option<u8> {
     use crate::quirks::decode_fan_percentage;
-    match fan {
-        FanTarget::PartCooling => decode_fan_percentage(strings.part_cooling),
-        FanTarget::Auxiliary => decode_fan_percentage(strings.aux),
-        FanTarget::ChamberExhaust => decode_fan_percentage(strings.chamber_exhaust),
-        FanTarget::Auxiliary2 => {
-            let id = fan.airduct_part_id()?;
-            device?.airduct.as_ref()?.part_percent(id)
-        }
-    }
+    let airduct = device.and_then(|d| d.airduct.as_ref());
+    let part = |airduct: &AirductCollection| airduct.part_percent(fan.airduct_part_id());
+    let step = match fan {
+        FanTarget::PartCooling => strings.part_cooling,
+        FanTarget::Auxiliary => strings.aux,
+        FanTarget::ChamberExhaust => strings.chamber_exhaust,
+        FanTarget::Auxiliary2 => return airduct.and_then(part),
+    };
+    airduct
+        .filter(|a| a.mode_list.as_ref().is_some_and(|modes| !modes.is_empty()))
+        .and_then(part)
+        .or_else(|| decode_fan_percentage(step))
 }
 
 /// Evaluates Developer LAN Mode from the `fun` hex string [REF-MQTT-ENV §3.2.1].

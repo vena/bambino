@@ -68,6 +68,11 @@ pub struct QuirkContext<'a> {
     /// matching `home_flag` bit.
     pub fun: Option<&'a str>,
 
+    /// The `flag3` capability bitfield, if the printer reported one.
+    ///
+    /// Sent by the P1 and A1 families, which send no `fun2`, and by the A2L.
+    pub flag3: Option<u32>,
+
     /// The `home_flag` bitfield, if one trusted for capability bits was observed on the current connection.
     ///
     /// The capability field every family sends, so it is the only reported support signal on P1
@@ -134,6 +139,13 @@ impl<'a> QuirkContext<'a> {
     #[must_use]
     pub fn with_fun(mut self, fun: Option<&'a str>) -> Self {
         self.fun = fun;
+        self
+    }
+
+    /// Sets the `flag3` capability bitfield.
+    #[must_use]
+    pub fn with_flag3(mut self, flag3: Option<u32>) -> Self {
+        self.flag3 = flag3;
         self
     }
 

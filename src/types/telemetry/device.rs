@@ -73,6 +73,89 @@ pub struct DeviceTelemetry {
     /// Boxed for stack size, see this directory's `CLAUDE.md`.
     #[serde(default)]
     pub holder: Option<Box<HolderTelemetry>>,
+
+    /// Timelapse storage counters (`device.cam`).
+    ///
+    /// Boxed for stack size, see this directory's `CLAUDE.md`.
+    #[serde(default)]
+    pub cam: Option<Box<CamTelemetry>>,
+}
+
+/// Free space below which BambuStudio warns that a timelapse may not save (`DevStorage::is_timelapse_storage_low`).
+const TIMELAPSE_STORAGE_LOW_KB: i64 = 20480;
+
+/// Timelapse storage counters from `device.cam`, per BambuStudio's `DevStorage::ParseV1_0`.
+///
+/// Captured on the X2D, H3C and P3C (ha-bambulab's mocks). Other printers send `device.cam`
+/// without the counters, or no `device.cam`, so every field is `None` there.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CamTelemetry {
+    /// Free internal storage for timelapses, in KB (`tl_internal_free_kb`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub tl_internal_free_kb: Option<i64>,
+    /// Total internal storage for timelapses, in KB (`tl_internal_total_kb`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub tl_internal_total_kb: Option<i64>,
+    /// Free external storage for timelapses, in KB (`tl_external_free_kb`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub tl_external_free_kb: Option<i64>,
+    /// Total external storage for timelapses, in KB (`tl_external_total_kb`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
+    pub tl_external_total_kb: Option<i64>,
+}
+
+impl CamTelemetry {
+    /// Whether internal storage has too little room for a timelapse (under 20480 KB free).
+    ///
+    /// `None` when the counter is absent or negative.
+    #[must_use]
+    pub fn is_internal_timelapse_storage_low(&self) -> Option<bool> {
+        timelapse_storage_low(self.tl_internal_free_kb)
+    }
+
+    /// Whether external storage has too little room for a timelapse (under 20480 KB free).
+    ///
+    /// `None` when the counter is absent or negative. A printer reporting 0 KB free of 0 KB total
+    /// (captured on an X2D) reads `Some(true)`, as in BambuStudio.
+    #[must_use]
+    pub fn is_external_timelapse_storage_low(&self) -> Option<bool> {
+        timelapse_storage_low(self.tl_external_free_kb)
+    }
+}
+
+/// Compares a free-space counter with BambuStudio's threshold; a negative one is its "not reported".
+fn timelapse_storage_low(free_kb: Option<i64>) -> Option<bool> {
+    free_kb
+        .filter(|&kb| kb >= 0)
+        .map(|kb| kb < TIMELAPSE_STORAGE_LOW_KB)
+}
+
+impl Mergeable for CamTelemetry {
+    /// Merges a freshly-parsed `CamTelemetry` into `self`, each field keeping its cached value when absent.
+    fn merge_from(&mut self, incoming: &Self) {
+        let Self {
+            tl_internal_free_kb,
+            tl_internal_total_kb,
+            tl_external_free_kb,
+            tl_external_total_kb,
+        } = incoming;
+        keep_new(&mut self.tl_internal_free_kb, tl_internal_free_kb);
+        keep_new(&mut self.tl_internal_total_kb, tl_internal_total_kb);
+        keep_new(&mut self.tl_external_free_kb, tl_external_free_kb);
+        keep_new(&mut self.tl_external_total_kb, tl_external_total_kb);
+    }
 }
 
 /// Bits 0-1 of `ht.state`: `1` means the power adapter is connected.
@@ -331,6 +414,7 @@ impl Mergeable for DeviceTelemetry {
             aps,
             ht,
             holder,
+            cam,
         } = incoming;
         merge_opt(&mut self.nozzle, nozzle.as_ref());
         merge_opt(&mut self.extruder, extruder.as_ref());
@@ -343,6 +427,7 @@ impl Mergeable for DeviceTelemetry {
         merge_opt(&mut self.aps, aps.as_ref());
         merge_opt(&mut self.ht, ht.as_ref());
         merge_opt(&mut self.holder, holder.as_ref());
+        merge_opt(&mut self.cam, cam.as_ref());
     }
 }
 
@@ -1647,7 +1732,7 @@ impl AirductCollection {
 }
 
 /// Right shift from an airduct part id to its fan port (BambuStudio `DevFan::ParseV3_0`).
-const AIRDUCT_PART_PORT_SHIFT: u32 = 4;
+pub(crate) const AIRDUCT_PART_PORT_SHIFT: u32 = 4;
 
 impl Mergeable for AirductCollection {
     /// Merges a freshly-parsed `AirductCollection` into `self` field-by-field.

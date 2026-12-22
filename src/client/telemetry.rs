@@ -136,6 +136,9 @@ pub(crate) struct TelemetryCache {
     // `quirk_context()`: neither is on every incremental frame.
     pub(crate) last_support_flow_calibration: Option<bool>,
     pub(crate) last_cali_version: Option<i32>,
+    // `print.flag3`, cached for `quirk_context()`: the only reported timelapse-memory bit on
+    // printers that send no `fun2`.
+    pub(crate) last_flag3: Option<u32>,
     // `print.support_filament_remain_edit` and `..._rfid`, should a printer send them; the
     // model's quirks answer otherwise. Read by `filament_weight_edit_support()`.
     pub(crate) last_support_filament_remain_edit: Option<bool>,
@@ -720,9 +723,9 @@ impl<'a> Telemetry<'a> {
 
     /// Returns `fan`'s speed as a percentage (0-100), decoded from the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)); `None` before any telemetry carrying it.
     ///
-    /// [`FanTarget::Auxiliary2`] (X2D/P2S, port 10; right on the X2D, left on the P2S)
-    /// reports at a different wire location than the other three — `device.airduct.parts[id=160].state`, already a percentage
-    /// [REF-CLIM-FANS] — which this handles.
+    /// Read from `device.airduct.parts`, already a percentage, on a printer that lists airduct
+    /// modes, else from the 0-15 step strings [REF-CLIM-FANS]. [`FanTarget::Auxiliary2`] (X2D/P2S,
+    /// port 10; right on the X2D, left on the P2S) is only ever reported as an airduct part.
     pub fn fan_speed(&self, fan: FanTarget) -> Option<u8> {
         let cache = &self.state.cache;
         let strings = FanStrings {
@@ -1109,6 +1112,7 @@ where
         keep_new(&mut self.state.cache.last_gcode_state, &print.gcode_state);
         keep_new(&mut self.state.cache.last_cfg, &print.cfg);
         keep_new(&mut self.state.cache.last_aux, &print.aux);
+        keep_new(&mut self.state.cache.last_flag3, &print.flag3);
         // A frame without the door field leaves the last observed state in place.
         if let Some(open) = print.door_state(self.quirks().door_sensor()) {
             self.state.cache.last_door_open = Some(open);

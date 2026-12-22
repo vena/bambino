@@ -195,6 +195,7 @@ percentage = round(S * 100 / 15)   # ≈ round(S * 6.67)
 ```
 
 *   **Secondary Auxiliary Fan (port 10; right side on X2D, left side on P2S and H3C, see [REF-CLIM-FANS] in chapter 3)**: Mapped to `device.airduct.parts` with `id: 160`. The `"state"` parameter of this part object represents the actual speed directly as an integer percentage value (`0` to `100`) and does not require step conversion.
+*   **Every fan, on a printer that lists airduct modes**: `device.airduct.parts` also carries part cooling (`16`), auxiliary (`32`) and chamber exhaust (`48`) as percentages, and is the better source; see [REF-CLIM-FANS] in chapter 3.
 
 ##### Fan Oscillation Telemetry Artifacts
 Due to discrete 0–15 PWM-step quantization within the physical fan controller, the reported fan speed value in telemetry may oscillate rapidly between adjacent integer steps when trying to maintain fractional target speeds. Downstream systems parsing this status stream must handle this oscillation to prevent interface flickering or false fan speed alert triggers.

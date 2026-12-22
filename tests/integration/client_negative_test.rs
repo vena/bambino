@@ -170,7 +170,8 @@ async fn test_start_print_wire_payload() {
             assert_eq!(json["print"]["bed_leveling"], true);
             // Defaults to false on every model, matching BambuStudio (#375).
             assert_eq!(json["print"]["vibration_cali"], false);
-            assert_eq!(json["print"]["timelapse"], true);
+            // Off unless the caller turns it on, on every model (#806).
+            assert_eq!(json["print"]["timelapse"], false);
             assert_eq!(json["print"]["layer_inspect"], true);
             // P1S: single nozzle → nozzle_offset_cali forced to 0
             assert_eq!(json["print"]["nozzle_offset_cali"], 0);

@@ -298,6 +298,20 @@ impl<'a> Capabilities<'a> {
         }
     }
 
+    /// Whether the printer supports what BambuStudio calls timelapse memory, with its provenance.
+    ///
+    /// Reported by `fun2` bit 36, else by `flag3` bit 20: BambuStudio reads both into
+    /// `is_support_timelapse_memory`, `fun2` last (`DeviceManager.cpp`). Its send dialog forces
+    /// timelapse off on a bed-slinger (A1, A1 mini, A2L) without this. Nothing reported means
+    /// `Assumed(false)`. Informational: `start_print` sends
+    /// [`PrintJobConfig::timelapse`](crate::mqtt::commands::PrintJobConfig::timelapse) as given.
+    #[must_use]
+    pub fn timelapse_memory_support(&self) -> Support {
+        self.fun2_bit(bits::FUN2_TIMELAPSE_MEMORY_BIT)
+            .or_else(|| Some(self.context.flag3? & bits::FLAG3_TIMELAPSE_MEMORY != 0))
+            .map_or(Support::Assumed(false), Support::Reported)
+    }
+
     /// One `fun2` bit, `None` while the printer has reported no `fun2`.
     fn fun2_bit(&self, bit: u32) -> Option<bool> {
         hex_bit(self.context.fun2?, bit)
@@ -376,6 +390,32 @@ mod tests {
                 caps(fun2).manual_multi_color_support(),
                 expected,
                 "{fun2:?}"
+            );
+        }
+    }
+
+    /// `fun2` bit 36 wins over `flag3` bit 20, which answers only when `fun2` is absent.
+    #[test]
+    fn test_timelapse_memory_support_reads_fun2_then_flag3() {
+        const FLAG3_BIT_20: u32 = 0x10_0000;
+        for (fun2, flag3, expected) in [
+            (None, None, Support::Assumed(false)),
+            // open-bamboo-networking's X2D on 01.03.00.00, then on 01.02.00.00.
+            (Some("10000B7B77"), None, Support::Reported(true)),
+            (Some("B7B77"), None, Support::Reported(false)),
+            (Some("B7B77"), Some(FLAG3_BIT_20), Support::Reported(false)),
+            (None, Some(FLAG3_BIT_20), Support::Reported(true)),
+            // `tests/mocks/P1S.json`.
+            (None, Some(90767), Support::Reported(false)),
+        ] {
+            let caps = Capabilities::new(
+                PrinterModel::X2D.quirks(),
+                QuirkContext::empty().with_fun2(fun2).with_flag3(flag3),
+            );
+            assert_eq!(
+                caps.timelapse_memory_support(),
+                expected,
+                "{fun2:?} {flag3:?}"
             );
         }
     }

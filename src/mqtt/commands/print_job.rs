@@ -504,6 +504,8 @@ pub struct PrintJobConfig {
     /// `as_wire_bool()`.
     pub run_vibration_compensation: CalibrationMode,
     /// Whether timelapse capture is enabled.
+    ///
+    /// Opt-in: `false` by default on every model, regardless of what BambuStudio does.
     pub timelapse: bool,
     /// Whether to run first-layer inspection during the print.
     pub layer_inspect: bool,
@@ -573,9 +575,9 @@ pub struct PrintJobConfig {
 impl PrintJobConfig {
     /// Builds a job config for a file and plate, with the defaults below.
     ///
-    /// Bed leveling and flow calibration are on, **timelapse recording and first-layer
-    /// inspection are on**, vibration compensation is off, there is no AMS mapping, and
-    /// nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
+    /// Bed leveling and flow calibration are on, first-layer inspection is on, **timelapse
+    /// recording is off** (opt in with [`timelapse`](Self::timelapse)), vibration compensation is
+    /// off, there is no AMS mapping, and nozzle-offset calibration is `Auto` on a model with more than one nozzle (the printer
     /// runs it only if the offsets weren't calibrated recently) and off on the others.
     ///
     /// For a file already on the printer, the three values a job needs besides its name and
@@ -609,7 +611,9 @@ impl PrintJobConfig {
             bed_leveling: CalibrationMode::On,
             run_flow_calibration: CalibrationMode::On,
             run_vibration_compensation: CalibrationMode::Off,
-            timelapse: true,
+            // Opt-in, deliberately: never on by default on any model, regardless of what
+            // BambuStudio does. Don't change this to follow it (owner decision, #806).
+            timelapse: false,
             layer_inspect: true,
             nozzle_offset_cali: None,
             ams: None,
@@ -874,6 +878,11 @@ impl PrintJobConfig {
     }
 
     /// Enables or disables timelapse capture for this job.
+    ///
+    /// Opt-in: off by default on every model, regardless of what BambuStudio does. Note that
+    /// BambuStudio forces it off on a bed-slinger (A1, A1 mini, A2L) unless the printer reports
+    /// [`Capabilities::timelapse_memory_support`](crate::client::Capabilities::timelapse_memory_support).
+    /// This doesn't check.
     #[must_use]
     pub fn timelapse(mut self, enabled: bool) -> Self {
         self.timelapse = enabled;
