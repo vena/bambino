@@ -9,7 +9,7 @@ use bambino::client::{
     XcamDetectorState, XcamHaltSensitivity, XcamModule,
 };
 use bambino::client::{PrintProgress, PrintSpeed, PrintStatus, PrinterClient, TelemetryEvent};
-use bambino::diagnostics::DecodedPrintError;
+use bambino::diagnostics::{DecodedPrintError, HmsWikiLanguage};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 use bambino::quirks::Support;
@@ -761,6 +761,11 @@ async fn test_hms_cache_and_active_alerts() {
     let active = client.telemetry().active_hms_alerts();
     assert_eq!(active.len(), 1);
     assert_eq!(active[0].short_code, "0500_400C");
+    // The alert carries the client's model, so its link has the P1S serial prefix.
+    assert_eq!(
+        active[0].wiki_url(HmsWikiLanguage::English),
+        "https://e.bambulab.com/index.php?e=050001000001400C&d=01P&s=device_hms&lang=en"
+    );
 
     broker_task.await.expect("Broker task panicked");
 }

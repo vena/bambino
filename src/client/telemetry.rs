@@ -716,7 +716,7 @@ impl<'a> Telemetry<'a> {
             .as_deref()
             .unwrap_or(&[])
             .iter()
-            .map(|entry| decode_hms_alert(entry.attr, entry.code))
+            .map(|entry| decode_hms_alert(self.config.identity.model, entry.attr, entry.code))
             .filter(|decoded| decoded.is_genuine_fault)
             .collect()
     }

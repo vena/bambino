@@ -121,6 +121,8 @@ impl HmsWikiLanguage {
 /// Fully decoded representation of an active diagnostic entry from the `hms` telemetry array.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecodedHmsAlert {
+    /// The printer model that reported the alert, which selects its [`wiki_url`](Self::wiki_url) page.
+    pub model: PrinterModel,
     /// The standard 16-character wiki troubleshooting key (`MMMM_MMMM_CCCC_CCCC`).
     pub wiki_key: String,
     /// The local 8-character short-code format displayed on the physical LCD panel (`MMMM_CCCC`).
@@ -140,27 +142,27 @@ impl DecodedHmsAlert {
     /// real path contains a model family that can't be derived from the code [REF-DIAG-HMS-WIKI].
     /// This only formats the URL; it makes no request.
     ///
-    /// `model` selects the page written for that printer. [`PrinterModel::Unknown`] leaves the
-    /// choice to the redirector. Only the model's serial prefix goes into the URL, never a full
-    /// serial number.
+    /// The alert's `model` selects the page written for that printer. [`PrinterModel::Unknown`]
+    /// leaves the choice to the redirector. Only the model's serial prefix goes into the URL,
+    /// never a full serial number.
     ///
-    /// A code with no page for `model` redirects to [`HMS_WIKI_HOME_URL`].
+    /// A code with no page for the model redirects to [`HMS_WIKI_HOME_URL`].
     ///
     /// ```
     /// use bambino::diagnostics::{HmsWikiLanguage, decode_hms_alert};
     /// use bambino::models::PrinterModel;
     ///
-    /// let alert = decode_hms_alert(0x0300_0100, 0x0001_0007);
+    /// let alert = decode_hms_alert(PrinterModel::H2D, 0x0300_0100, 0x0001_0007);
     /// assert_eq!(
-    ///     alert.wiki_url(PrinterModel::H2D, HmsWikiLanguage::English),
+    ///     alert.wiki_url(HmsWikiLanguage::English),
     ///     "https://e.bambulab.com/index.php?e=0300010000010007&d=094&s=device_hms&lang=en",
     /// );
     /// ```
-    pub fn wiki_url(&self, model: PrinterModel, language: HmsWikiLanguage) -> String {
+    pub fn wiki_url(&self, language: HmsWikiLanguage) -> String {
         // The redirector doesn't recognize a code that still has its underscores.
         let code = self.wiki_key.replace('_', "");
         let lang = language.as_query();
-        match model.serial_prefix() {
+        match self.model.serial_prefix() {
             Some(prefix) => {
                 format!("{HMS_WIKI_REDIRECT_URL}?e={code}&d={prefix}&s=device_hms&lang={lang}")
             }
@@ -174,7 +176,11 @@ impl DecodedHmsAlert {
 /// Unpacks the 32-bit `attr` and `code` parameters to reconstruct standard Wiki-slug
 /// tracking variables, extract severity ratings, isolate module indexes, and filter
 /// transient state updates.
-pub fn decode_hms_alert(attr: u32, code: u32) -> DecodedHmsAlert {
+///
+/// `model` is only recorded on the alert, for [`DecodedHmsAlert::wiki_url`]; it doesn't affect
+/// the decoding. Pass [`PrinterModel::Unknown`] when it isn't known. For a connected printer,
+/// [`Telemetry::active_hms_alerts`](crate::client::Telemetry::active_hms_alerts) supplies it.
+pub fn decode_hms_alert(model: PrinterModel, attr: u32, code: u32) -> DecodedHmsAlert {
     let attr_high = attr >> 16;
     let attr_low = attr & 0xFFFF;
     let code_high = code >> 16;
@@ -187,6 +193,7 @@ pub fn decode_hms_alert(attr: u32, code: u32) -> DecodedHmsAlert {
     let is_status_step = code < HMS_FAULT_THRESHOLD || HMS_STATUS_STEPS.contains(&(attr, code));
 
     DecodedHmsAlert {
+        model,
         // 16-character underscore-delimited format used on support channels.
         wiki_key: format!("{attr_high:04X}_{attr_low:04X}_{code_high:04X}_{code_low:04X}"),
         // Local LCD format: high word of attr with low word of code.
@@ -292,7 +299,7 @@ mod tests {
                 true,
             ),
         ] {
-            let decoded = decode_hms_alert(attr, code);
+            let decoded = decode_hms_alert(PrinterModel::Unknown, attr, code);
             assert_eq!(decoded.wiki_key, wiki_key, "{wiki_key}");
             assert_eq!(decoded.short_code, short_code, "{wiki_key}");
             assert_eq!(decoded.module_id, module_id, "{wiki_key}");
@@ -303,9 +310,9 @@ mod tests {
 
     #[test]
     fn test_wiki_url_omits_prefix_for_unknown_model() {
-        let alert = decode_hms_alert(0x0C00_0300, 0x0003_000B);
+        let alert = decode_hms_alert(PrinterModel::Unknown, 0x0C00_0300, 0x0003_000B);
         assert_eq!(
-            alert.wiki_url(PrinterModel::Unknown, HmsWikiLanguage::Chinese),
+            alert.wiki_url(HmsWikiLanguage::Chinese),
             "https://e.bambulab.com/index.php?e=0C0003000003000B&s=device_hms&lang=zh-cn"
         );
     }
@@ -318,7 +325,7 @@ mod tests {
         let attr: u32 = 0x05000100;
         let code: u32 = 0x0001400C;
 
-        let decoded = decode_hms_alert(attr, code);
+        let decoded = decode_hms_alert(PrinterModel::Unknown, attr, code);
         assert_eq!(decoded.short_code, "0500_400C");
         assert!(decoded.is_genuine_fault);
     }
@@ -332,7 +339,7 @@ mod tests {
             (
                 "hms alert, echo B",
                 {
-                    let d = decode_hms_alert(0x05000100, 0x0001400E);
+                    let d = decode_hms_alert(PrinterModel::Unknown, 0x05000100, 0x0001400E);
                     (d.short_code, d.is_genuine_fault)
                 },
                 "0500_400E",
@@ -342,7 +349,7 @@ mod tests {
             (
                 "hms alert, echo A",
                 {
-                    let d = decode_hms_alert(0x03000200, 0x0001400C);
+                    let d = decode_hms_alert(PrinterModel::Unknown, 0x03000200, 0x0001400C);
                     (d.short_code, d.is_genuine_fault)
                 },
                 "0300_400C",
@@ -417,7 +424,7 @@ mod tests {
             (0x0C00_0300, 0x0003_000B, "0C00_0300_0003_000B"),
             (0x12FF_2000, 0x0003_0007, "12FF_2000_0003_0007"),
         ] {
-            let decoded = decode_hms_alert(attr, code);
+            let decoded = decode_hms_alert(PrinterModel::Unknown, attr, code);
             assert_eq!(decoded.wiki_key, wiki_key);
             assert!(
                 code >= HMS_FAULT_THRESHOLD,
@@ -426,6 +433,6 @@ mod tests {
             assert!(!decoded.is_genuine_fault, "{wiki_key} is a progress step");
         }
         // The match is on the full pair: the same code under another attr is still a fault.
-        assert!(decode_hms_alert(0x0C00_0100, 0x0003_000B).is_genuine_fault);
+        assert!(decode_hms_alert(PrinterModel::Unknown, 0x0C00_0100, 0x0003_000B).is_genuine_fault);
     }
 }

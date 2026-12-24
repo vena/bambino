@@ -124,7 +124,7 @@ https://e.bambulab.com/index.php?e=<code>&d=<serial prefix>&s=device_hms&lang=<e
 *   `lang`: `zh` and `zh-cn` give the Chinese page. `en`, `de` and an invalid code all gave the English one.
 *   A code with no page for that model redirects to `https://wiki.bambulab.com/en/hms/home`. `0300010000010007` does this for H3C (`32X`), while every other known prefix gets a page.
 
-`DecodedHmsAlert::wiki_url` (`src/diagnostics/hms.rs`) builds this URL.
+`DecodedHmsAlert::wiki_url` (`src/diagnostics/hms.rs`) builds this URL for the model recorded on the alert.
 
 **`print_error` codes have no wiki pages to link to.** 59 codes sampled evenly from the 881 in the H2D `device_error` catalog all redirected to the home page, with `s=device_error` (with and without `d`) and with the bare `?e=<code>` form bambu-printer-manager generates (`bambutools.py`). Direct `hmscode/0700_8006`-style paths return 404. No upstream links them either: BambuStudio calls `get_hms_wiki_url` only for `hms[]` items (`HMSPanel.cpp`), ha-bambulab's `wiki_links.json.gz` holds only 16-character codes, and bambuddy links every error to the home page. Matching by description to an `hms[]` code isn't a workable substitute: only 29 of the 881 share their text with one, and some of those match many codes.
 
