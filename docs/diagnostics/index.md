@@ -35,6 +35,7 @@ request types for standard and IDEX platforms).
 
 ```rust
 struct DecodedHmsAlert {
+    pub model: crate::models::PrinterModel,
     pub wiki_key: String,
     pub short_code: String,
     pub severity: HmsSeverity,
@@ -46,6 +47,10 @@ struct DecodedHmsAlert {
 Fully decoded representation of an active diagnostic entry from the `hms` telemetry array.
 
 #### Fields
+
+- **`model`**: `crate::models::PrinterModel`
+
+  The printer model that reported the alert, which selects its [`wiki_url`](hms/index.md#decodedhmsalert) page.
 
 - **`wiki_key`**: `String`
 
@@ -66,6 +71,33 @@ Fully decoded representation of an active diagnostic entry from the `hms` teleme
 - **`is_genuine_fault`**: `bool`
 
   Flags whether this alert represents a genuine hardware fault rather than a progress or state step.
+
+#### Implementations
+
+- <span id="decodedhmsalert-wiki-url"></span>`fn wiki_url(&self, language: HmsWikiLanguage) -> String` — [`HmsWikiLanguage`](hms/index.md#hmswikilanguage)
+
+  Builds a link to this alert's troubleshooting page on Bambu Lab's wiki.
+
+  The link goes through Bambu Lab's redirector, as BambuStudio's does, because the page's
+  real path contains a model family that can't be derived from the code [REF-DIAG-HMS-WIKI].
+  This only formats the URL; it makes no request.
+
+  The alert's `model` selects the page written for that printer. [`PrinterModel::Unknown`](../models/index.md#printermodel)
+  leaves the choice to the redirector. Only the model's serial prefix goes into the URL,
+  never a full serial number.
+
+  A code with no page for the model redirects to [`HMS_WIKI_HOME_URL`](hms/index.md#hms-wiki-home-url).
+
+  ```rust
+  use bambino::diagnostics::{HmsWikiLanguage, decode_hms_alert};
+  use bambino::models::PrinterModel;
+
+  let alert = decode_hms_alert(PrinterModel::H2D, 0x0300_0100, 0x0001_0007);
+  assert_eq!(
+      alert.wiki_url(HmsWikiLanguage::English),
+      "https://e.bambulab.com/index.php?e=0300010000010007&d=094&s=device_hms&lang=en",
+  );
+  ```
 
 #### Trait Implementations
 
@@ -99,6 +131,9 @@ struct DecodedPrintError {
 ```
 
 Fully decoded representation of the primary system `print_error` register.
+
+Unlike `hms[]` alerts, these codes don't map to wiki pages; use [`HMS_WIKI_HOME_URL`](hms/index.md#hms-wiki-home-url) where
+a link is needed.
 
 #### Fields
 
@@ -776,6 +811,56 @@ Numerical classification of the severity level of an HMS diagnostic alert.
 
 - <span id="hmsseverity-partialeq-eq"></span>`fn eq(&self, other: &HmsSeverity) -> bool` — [`HmsSeverity`](hms/index.md#hmsseverity)
 
+### `HmsWikiLanguage`
+
+```rust
+enum HmsWikiLanguage {
+    English,
+    Chinese,
+}
+```
+
+Language of the wiki page [`DecodedHmsAlert::wiki_url`](hms/index.md#decodedhmsalert) links to.
+
+Bambu Lab's redirector was seen to serve only these two; it answered other language codes
+with the English page.
+
+#### Variants
+
+- **`English`**
+
+  English.
+
+- **`Chinese`**
+
+  Simplified Chinese.
+
+#### Trait Implementations
+
+##### `impl Clone for HmsWikiLanguage`
+
+- <span id="hmswikilanguage-clone"></span>`fn clone(&self) -> HmsWikiLanguage` — [`HmsWikiLanguage`](hms/index.md#hmswikilanguage)
+
+##### `impl Copy for HmsWikiLanguage`
+
+##### `impl Debug for HmsWikiLanguage`
+
+- <span id="hmswikilanguage-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for HmsWikiLanguage`
+
+- <span id="hmswikilanguage-default"></span>`fn default() -> HmsWikiLanguage` — [`HmsWikiLanguage`](hms/index.md#hmswikilanguage)
+
+##### `impl Eq for HmsWikiLanguage`
+
+##### `impl Hash for HmsWikiLanguage`
+
+- <span id="hmswikilanguage-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for HmsWikiLanguage`
+
+- <span id="hmswikilanguage-partialeq-eq"></span>`fn eq(&self, other: &HmsWikiLanguage) -> bool` — [`HmsWikiLanguage`](hms/index.md#hmswikilanguage)
+
 ### `ExtrusionCaliGetRequest`
 
 ```rust
@@ -835,16 +920,20 @@ JSON request wrapper targeting single-nozzle profile deletions (Schema A) [REF-D
 ### `decode_hms_alert`
 
 ```rust
-fn decode_hms_alert(attr: u32, code: u32) -> DecodedHmsAlert
+fn decode_hms_alert(model: crate::models::PrinterModel, attr: u32, code: u32) -> DecodedHmsAlert
 ```
 
-**Types:** [`DecodedHmsAlert`](hms/index.md#decodedhmsalert)
+**Types:** [`PrinterModel`](../models/index.md#printermodel), [`DecodedHmsAlert`](hms/index.md#decodedhmsalert)
 
 Decodes an active entry from the `hms` telemetry array [REF-DIAG-HMS].
 
 Unpacks the 32-bit `attr` and `code` parameters to reconstruct standard Wiki-slug
 tracking variables, extract severity ratings, isolate module indexes, and filter
 transient state updates.
+
+`model` is only recorded on the alert, for [`DecodedHmsAlert::wiki_url`](hms/index.md#decodedhmsalert); it doesn't affect
+the decoding. Pass [`PrinterModel::Unknown`](../models/index.md#printermodel) when it isn't known. For a connected printer,
+`Telemetry::active_hms_alerts` supplies it.
 
 ### `decode_print_error`
 
@@ -873,4 +962,19 @@ preset such as `"PFUS..."`. BambuStudio sends it unchanged from `filament_preset
 (`MachineObject::command_set_pa_calibration` in `DeviceManager.cpp`, fed by
 `cache_preset_info` in `CalibrationWizard.cpp`). No format rule is known, so only an empty id
 is refused [REF-DIAG-KPROF].
+
+
+---
+
+## Constants
+
+### `HMS_WIKI_HOME_URL`
+```rust
+const HMS_WIKI_HOME_URL: &str;
+```
+
+Bambu Lab's HMS index page, the fallback when a code has no page of its own.
+
+Also the only wiki link to offer for a [`DecodedPrintError`](hms/index.md#decodedprinterror): no `print_error` code tested
+had a page [REF-DIAG-HMS-WIKI].
 
