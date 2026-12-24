@@ -2,14 +2,20 @@
 
 CHIP ?= esp32c6
 
-# Fast pre-commit subset (measured 54s, vs check-fast's 492s). This is what the
+# Fast pre-commit subset (7s, vs check-fast's 28s). This is what the
 # pre-commit hook runs; scripts/hooks/pre-push runs the full check-fast before
 # anything reaches main, so nothing below is *dropped* -- it moves from
 # once-per-commit to once-per-push (#296).
 #
-# The split is measured, not guessed. Per-step timing of check-fast in the
-# realistic commit case (deps warm, bambino invalidated in every feature slot,
-# which is what any source edit does) totalled 492s, distributed as:
+# Those timings are from 2026-12-24, after `touch src/lib.rs` with everything else
+# warm, so they are a best case: a push after a real edit took ~90s for check-fast
+# plus check-docs. No step dominates (`cargo test` is the longest, ~10s).
+#
+# The gate used to be far slower. When the split was made, check-fast took 492s:
+# macOS spent ~31s validating each newly linked executable on its first run (#245).
+# That delay was gone on macOS 27.4; what removed it is unknown. If the gate gets
+# slow again, time a fresh binary's first run against its second before changing
+# anything here. The 492s was distributed as:
 #
 #   cargo test                     206s   (--lib 44s, --test integration 62s, --doc 60s)
 #   cargo test embassy-host --test  71s
@@ -24,7 +30,7 @@ CHIP ?= esp32c6
 #   cargo check embassy+std           9s
 #   fmt + the two scripts            <1s
 #
-# Two things that table settled, both contradicting the plausible guesses:
+# Two things that table settled at the time, both contradicting the plausible guesses:
 #   - The six-feature-set breadth is NOT the cost. The four cargo checks are 47s
 #     combined, under 10% of the gate. The four *test* legs are 366s, 74%. So
 #     narrowing feature coverage would have bought almost nothing while giving up
@@ -64,7 +70,7 @@ check-commit:
 # tests/, which a pass rooted at src/lib.rs cannot reach.
 #
 # Order matters: the three ~0s checks run first so a trivial failure fails fast
-# rather than after ~10min of cargo. The two scripts used to run last, behind the
+# rather than after all of the cargo steps. The two scripts used to run last, behind the
 # whole cargo sequence.
 #
 # The alloc gate is `cargo check`, not `cargo build`: it is a compile gate for
@@ -174,8 +180,7 @@ check-embassy-probe:
 #
 # Not part of check-fast; scripts/hooks/pre-push runs it after check-fast (or
 # after a stamp skip of check-fast), and .github/workflows/ci.yml runs it as its
-# own step. It is cheap (~9s warm after a src/ touch, ~30s after a larger change,
-# vs ~8min for check-fast). It used to run only in CI, since a broken link blocks
+# own step. It is cheap (~3s warm after a src/ touch). It used to run only in CI, since a broken link blocks
 # nothing at commit time, until a private-item link reached main and failed CI.
 # Keeping it a separate target means check-fast's stamp never covers it.
 #

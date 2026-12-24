@@ -2,7 +2,7 @@
 # Local commit gate: rejects the commit unless `make check-commit` passes.
 #
 # This runs the FAST SUBSET, not the full matrix. The full `make check-fast`
-# moved to scripts/hooks/pre-push (#296): it measured ~8min in the realistic
+# moved to scripts/hooks/pre-push (#296): it then measured ~8min in the realistic
 # commit case, which is a cost paid per commit and was discouraging the small,
 # frequent commits root CLAUDE.md asks for. Nothing was dropped -- pre-push
 # still gates the whole matrix before anything reaches main, so the guarantee
@@ -15,9 +15,8 @@
 # isn't tracked by git, so scripts/install-hooks.sh is what makes both gates
 # survive a fresh clone.
 #
-# Docs-only commits skip the cargo gate: it is a build/test/clippy run costing
-# tens of seconds, and it cannot say anything about a change no cargo target
-# reads.
+# Docs-only commits skip the cargo gate: it is a build/test/clippy run, and it
+# cannot say anything about a change no cargo target reads.
 #
 # The inert-path allowlist lives in scripts/check-inert-paths.sh, shared with
 # scripts/hooks/pre-push so the two gates cannot drift apart. It is an allowlist,

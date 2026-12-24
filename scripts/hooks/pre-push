@@ -2,15 +2,16 @@
 # Local push gate: rejects the push unless `make check-fast` passes.
 #
 # This is where the full six-feature-set matrix lives (#296). It used to run in
-# pre-commit, where it cost ~8min on EVERY commit and so discouraged the small,
+# pre-commit, where it then cost ~8min on EVERY commit and so discouraged the small,
 # frequent commits root CLAUDE.md asks for. Moving it here keeps the guarantee
 # that matters -- nothing broken reaches main, because the matrix still runs
 # locally before the push -- while changing the cadence from once-per-commit to
 # once-per-push. A five-commit branch now pays it once instead of five times.
-# pre-commit runs `make check-commit`, the ~55s subset; see the check-commit
-# comment in the Makefile for the measurements behind the split.
+# pre-commit runs `make check-commit`, the fast subset; see the check-commit
+# comment in the Makefile for the measurements behind the split and the current
+# timings, which are much lower.
 #
-# Then `make check-docs`, the intra-doc link gate (~30s), on every push that runs
+# Then `make check-docs`, the intra-doc link gate, on every push that runs
 # or stamp-skips check-fast. It used to live only in CI, on the reasoning that a
 # broken link blocks nothing at commit time; it still fails CI, and a push of a
 # private-item link to main proved the gap. It stays out of check-fast itself, so
@@ -142,7 +143,7 @@ if [ "$force_gate" -eq 0 ] && [ -n "$pushed_oids" ]; then
     fi
 fi
 
-echo "pre-push: running 'make check-fast' (full feature matrix, several minutes)…"
+echo "pre-push: running 'make check-fast' (full feature matrix)…"
 make check-fast
 echo "pre-push: running 'make check-docs'…"
 exec make check-docs

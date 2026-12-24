@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Records which tree last passed `make check-fast`, so scripts/hooks/pre-push can
-# skip re-running the ~8min gate on a tree that has just passed it (#694).
+# skip re-running the gate on a tree that has just passed it (#694).
 #
 #   begin       first step of check-fast: hash the working tree being checked into
 #               a pending file. Hashing at the start, not the end, means an edit
