@@ -152,6 +152,7 @@ To maintain spec-to-wire alignment across generations, any parsing library, inte
     *   Converting 32-bit packed integers to Unified HMS Keys, severity module IDs, and local 8-character short-code format
     *   Optional timestamp fields (`ts_boot`, `ts_unix`) on X2/H2/P2 models
     *   Real hardware faults vs. non-error status codes and user-action cancellation echoes
+    *   Linking a code to its wiki page [REF-DIAG-HMS-WIKI]
 *   **[REF-DIAG-KPROF] Section 7.2: Pressure Advance (K-Profile) Calibration**
     *   Onboard EEPROM querying, creation/edition/deletion transactions, and single vs IDEX command parameters
     *   K-Profile telemetry database schemas (read stream)

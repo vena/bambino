@@ -22,6 +22,16 @@ use alloc::format;
 #[cfg(not(feature = "std"))]
 use alloc::string::String;
 
+use crate::models::PrinterModel;
+
+/// Bambu Lab's HMS index page, the fallback when a code has no page of its own.
+///
+/// Also the only wiki link to offer for a [`DecodedPrintError`]: no `print_error` code tested
+/// had a page [REF-DIAG-HMS-WIKI].
+pub const HMS_WIKI_HOME_URL: &str = "https://wiki.bambulab.com/en/hms/home";
+/// Bambu Lab's redirector from an HMS code to its wiki page.
+const HMS_WIKI_REDIRECT_URL: &str = "https://e.bambulab.com/index.php";
+
 pub(crate) const HMS_FAULT_THRESHOLD: u32 = 0x4000;
 /// `(high word, low word)` of the two user-cancellation echoes, `0300_400C` and `0500_400E`.
 const HMS_CANCEL_ECHOES: [(u32, u32); 2] = [(0x0300, 0x400C), (0x0500, 0x400E)];
@@ -84,6 +94,30 @@ impl HmsSeverity {
     }
 }
 
+/// Language of the wiki page [`DecodedHmsAlert::wiki_url`] links to.
+///
+/// Bambu Lab's redirector was seen to serve only these two; it answered other language codes
+/// with the English page.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum HmsWikiLanguage {
+    /// English.
+    #[default]
+    English,
+    /// Simplified Chinese.
+    Chinese,
+}
+
+impl HmsWikiLanguage {
+    /// The redirector's `lang` value.
+    const fn as_query(self) -> &'static str {
+        match self {
+            HmsWikiLanguage::English => "en",
+            HmsWikiLanguage::Chinese => "zh-cn",
+        }
+    }
+}
+
 /// Fully decoded representation of an active diagnostic entry from the `hms` telemetry array.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecodedHmsAlert {
@@ -97,6 +131,42 @@ pub struct DecodedHmsAlert {
     pub module_id: u8,
     /// Flags whether this alert represents a genuine hardware fault rather than a progress or state step.
     pub is_genuine_fault: bool,
+}
+
+impl DecodedHmsAlert {
+    /// Builds a link to this alert's troubleshooting page on Bambu Lab's wiki.
+    ///
+    /// The link goes through Bambu Lab's redirector, as BambuStudio's does, because the page's
+    /// real path contains a model family that can't be derived from the code [REF-DIAG-HMS-WIKI].
+    /// This only formats the URL; it makes no request.
+    ///
+    /// `model` selects the page written for that printer. [`PrinterModel::Unknown`] leaves the
+    /// choice to the redirector. Only the model's serial prefix goes into the URL, never a full
+    /// serial number.
+    ///
+    /// A code with no page for `model` redirects to [`HMS_WIKI_HOME_URL`].
+    ///
+    /// ```
+    /// use bambino::diagnostics::{HmsWikiLanguage, decode_hms_alert};
+    /// use bambino::models::PrinterModel;
+    ///
+    /// let alert = decode_hms_alert(0x0300_0100, 0x0001_0007);
+    /// assert_eq!(
+    ///     alert.wiki_url(PrinterModel::H2D, HmsWikiLanguage::English),
+    ///     "https://e.bambulab.com/index.php?e=0300010000010007&d=094&s=device_hms&lang=en",
+    /// );
+    /// ```
+    pub fn wiki_url(&self, model: PrinterModel, language: HmsWikiLanguage) -> String {
+        // The redirector doesn't recognize a code that still has its underscores.
+        let code = self.wiki_key.replace('_', "");
+        let lang = language.as_query();
+        match model.serial_prefix() {
+            Some(prefix) => {
+                format!("{HMS_WIKI_REDIRECT_URL}?e={code}&d={prefix}&s=device_hms&lang={lang}")
+            }
+            None => format!("{HMS_WIKI_REDIRECT_URL}?e={code}&s=device_hms&lang={lang}"),
+        }
+    }
 }
 
 /// Decodes an active entry from the `hms` telemetry array [REF-DIAG-HMS].
@@ -128,6 +198,9 @@ pub fn decode_hms_alert(attr: u32, code: u32) -> DecodedHmsAlert {
 }
 
 /// Fully decoded representation of the primary system `print_error` register.
+///
+/// Unlike `hms[]` alerts, these codes don't map to wiki pages; use [`HMS_WIKI_HOME_URL`] where
+/// a link is needed.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DecodedPrintError {
     /// The raw `print_error` register value this was decoded from — what the error-dialog
@@ -226,6 +299,15 @@ mod tests {
             assert_eq!(decoded.severity, severity, "{wiki_key}");
             assert_eq!(decoded.is_genuine_fault, genuine, "{wiki_key}");
         }
+    }
+
+    #[test]
+    fn test_wiki_url_omits_prefix_for_unknown_model() {
+        let alert = decode_hms_alert(0x0C00_0300, 0x0003_000B);
+        assert_eq!(
+            alert.wiki_url(PrinterModel::Unknown, HmsWikiLanguage::Chinese),
+            "https://e.bambulab.com/index.php?e=0C0003000003000B&s=device_hms&lang=zh-cn"
+        );
     }
 
     #[test]

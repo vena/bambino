@@ -111,6 +111,27 @@ The 8-character LCD short code collapses it to `0500_0007`, which appears in no 
 
 *(Verification source: bambuddy, `backend/app/services/bambu_mqtt.py` — the constant, with the attr/code split explained in the comment above it — and their scheduler's `_mqtt_commands_rejected`, which acts on it. Source issue: bambuddy #2732. **The firmware version boundary is theirs and has not been independently checked here**; record it as reported, not established.)*
 
+#### Linking a Code to Its Wiki Page [REF-DIAG-HMS-WIKI]
+
+Wiki paths contain a model family (`/en/x1/troubleshooting/hmscode/0300_0100_0001_0007`, `/en/h2/...`, `/en/p2s/...`) that can't be derived from the code, and one printer's codes can live under several families. Use Bambu Lab's redirector, which picks the page:
+
+```
+https://e.bambulab.com/index.php?e=<code>&d=<serial prefix>&s=device_hms&lang=<en|zh-cn>
+```
+
+*   `e`: the 16-character wiki key **without underscores** (`0300010000010007`). With underscores it redirects to the HMS home page.
+*   `d`: selects the model's page. The 3-character serial prefix is enough. BambuStudio sends the full serial; don't, since it identifies the printer. Without `d`, the redirector picks a page itself (the X1 one in every case tested). An unrecognized prefix goes to the home page.
+*   `lang`: `zh` and `zh-cn` give the Chinese page. `en`, `de` and an invalid code all gave the English one.
+*   A code with no page for that model redirects to `https://wiki.bambulab.com/en/hms/home`. `0300010000010007` does this for H3C (`32X`), while every other known prefix gets a page.
+
+`DecodedHmsAlert::wiki_url` (`src/diagnostics/hms.rs`) builds this URL.
+
+**`print_error` codes have no wiki pages to link to.** 59 codes sampled evenly from the 881 in the H2D `device_error` catalog all redirected to the home page, with `s=device_error` (with and without `d`) and with the bare `?e=<code>` form bambu-printer-manager generates (`bambutools.py`). Direct `hmscode/0700_8006`-style paths return 404. No upstream links them either: BambuStudio calls `get_hms_wiki_url` only for `hms[]` items (`HMSPanel.cpp`), ha-bambulab's `wiki_links.json.gz` holds only 16-character codes, and bambuddy links every error to the home page. Matching by description to an `hms[]` code isn't a workable substitute: only 29 of the 881 share their text with one, and some of those match many codes.
+
+The description text does exist, in the same catalog BambuStudio downloads: `https://e.bambulab.com/query.php?lang=en&d=<serial prefix>` returns `data.device_error.<lang>[]` for `print_error` and `data.device_hms.<lang>[]` for `hms[]`, each entry an `ecode` (no underscores) and an `intro` (the text, sometimes empty).
+
+*(Verification source: BambuStudio `HMS.cpp` `get_hms_wiki_url` and `DevHMSQuery.cpp`; redirector, wiki and catalog responses checked live 2026-12-24.)*
+
 ---
 
 ### 7.2 Pressure Advance (K-Profile) Calibration [REF-DIAG-KPROF]

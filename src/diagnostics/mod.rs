@@ -13,7 +13,8 @@ pub mod kprofile;
 pub(crate) mod kprofile_scope;
 
 pub use hms::{
-    DecodedHmsAlert, DecodedPrintError, HmsSeverity, decode_hms_alert, decode_print_error,
+    DecodedHmsAlert, DecodedPrintError, HMS_WIKI_HOME_URL, HmsSeverity, HmsWikiLanguage,
+    decode_hms_alert, decode_print_error,
 };
 pub use kprofile::{
     CaliSelAddress, ExtrusionCaliGetRequest, ExtrusionCaliGetResponse, ExtrusionCaliSelRequest,
