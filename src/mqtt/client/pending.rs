@@ -1,5 +1,10 @@
 //! Pending-message buffer management for `MqttClient`.
 
+#[cfg(not(feature = "std"))]
+use alloc::collections::VecDeque;
+#[cfg(feature = "std")]
+use std::collections::VecDeque;
+
 use super::{MqttClient, MqttMessage};
 use crate::io::AsyncIo;
 
@@ -33,6 +38,26 @@ const _: () = assert!(
      enough to bring the buffer back under the cap"
 );
 
+/// One message waiting in the pending buffer.
+pub(crate) struct PendingMessage {
+    pub(crate) message: MqttMessage,
+    /// Whether the owning client's telemetry cache already reflects this message.
+    ///
+    /// Set when an inline wait claims a newer reply and applies the older messages first, so
+    /// delivering this one later must not apply it again over the reply.
+    pub(crate) cached: bool,
+}
+
+/// A message an inline wait claimed, and where it stood among the buffered ones.
+pub(crate) struct Claimed<T> {
+    /// What the matcher made of the message.
+    pub(crate) value: T,
+    /// How many messages at the front of the pending buffer arrived before it.
+    pub(crate) older: usize,
+    /// The claimed message's own [`PendingMessage::cached`].
+    pub(crate) cached: bool,
+}
+
 impl<IO: AsyncIo> MqttClient<IO> {
     /// Combined topic+payload byte size accounted for a single buffered message.
     /// Shared by `push_pending()` (accounting on insert/evict) and `poll_telemetry()`
@@ -60,7 +85,10 @@ impl<IO: AsyncIo> MqttClient<IO> {
         while !self.pending_messages.is_empty()
             && self.pending_bytes + incoming_size > MQTT_PENDING_BUFFER_MAX_BYTES
         {
-            if let Some(evicted) = self.pending_messages.pop_front() {
+            if let Some(PendingMessage {
+                message: evicted, ..
+            }) = self.pending_messages.pop_front()
+            {
                 let evicted_size = Self::message_size(&evicted);
                 self.pending_bytes = self.pending_bytes.saturating_sub(evicted_size);
                 log::warn!(
@@ -73,7 +101,10 @@ impl<IO: AsyncIo> MqttClient<IO> {
         }
 
         self.pending_bytes += incoming_size;
-        self.pending_messages.push_back(msg);
+        self.pending_messages.push_back(PendingMessage {
+            message: msg,
+            cached: false,
+        });
     }
 
     /// Scans the pending buffer (FIFO order) for the first message `matcher` accepts, removing and returning it.
@@ -82,22 +113,27 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// Used by `PrinterClient::poll_until()` to check previously-buffered messages
     /// (stashed by an earlier, unrelated `poll_until()` call) for a match before falling
     /// through to reading new packets off the wire.
-    pub(crate) fn take_pending_matching<F, T>(&mut self, mut matcher: F) -> Option<T>
+    pub(crate) fn take_pending_matching<F, T>(&mut self, mut matcher: F) -> Option<Claimed<T>>
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {
         self.settle_parked();
         // Scanned in place: rebuilding the deque allocated and moved every buffered message on
         // each call, even when nothing matched. `VecDeque::remove` keeps the rest in order.
-        let (index, result) = self
+        let (index, value) = self
             .pending_messages
             .iter()
             .enumerate()
-            .find_map(|(i, msg)| matcher(msg).map(|r| (i, r)))?;
-        if let Some(msg) = self.pending_messages.remove(index) {
-            self.pending_bytes = self.pending_bytes.saturating_sub(Self::message_size(&msg));
-        }
-        Some(result)
+            .find_map(|(i, entry)| matcher(&entry.message).map(|r| (i, r)))?;
+        let entry = self.pending_messages.remove(index)?;
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(Self::message_size(&entry.message));
+        Some(Claimed {
+            value,
+            older: index,
+            cached: entry.cached,
+        })
     }
 
     /// Moves a message left in the `parked` slot by a cancelled PUBACK write to the back of the buffer.
@@ -112,11 +148,25 @@ impl<IO: AsyncIo> MqttClient<IO> {
     }
 
     /// Pops the oldest buffered message, keeping `pending_bytes` in sync.
-    pub(crate) fn take_pending(&mut self) -> Option<MqttMessage> {
+    pub(crate) fn take_pending(&mut self) -> Option<PendingMessage> {
         self.settle_parked();
-        let msg = self.pending_messages.pop_front()?;
-        self.pending_bytes = self.pending_bytes.saturating_sub(Self::message_size(&msg));
-        Some(msg)
+        let entry = self.pending_messages.pop_front()?;
+        self.pending_bytes = self
+            .pending_bytes
+            .saturating_sub(Self::message_size(&entry.message));
+        Some(entry)
+    }
+
+    /// Returns how many messages the buffer holds.
+    pub(crate) fn pending_len(&self) -> usize {
+        self.pending_messages.len()
+    }
+
+    /// The buffered messages, oldest first, for a caller that marks them [`cached`](PendingMessage::cached).
+    ///
+    /// Adding or removing a message through this would leave `pending_bytes` wrong.
+    pub(crate) fn pending_messages_mut(&mut self) -> &mut VecDeque<PendingMessage> {
+        &mut self.pending_messages
     }
 }
 
@@ -171,7 +221,7 @@ mod tests {
                 .back()
                 .expect("buffer should not be empty");
             assert_eq!(
-                newest.topic,
+                newest.message.topic,
                 format!("device/test/report/{}", total_messages - 1)
             );
 
@@ -180,7 +230,7 @@ mod tests {
                 !client
                     .pending_messages
                     .iter()
-                    .any(|m| m.topic == "device/test/report/0"),
+                    .any(|m| m.message.topic == "device/test/report/0"),
                 "oldest message should have been evicted first"
             );
         }
@@ -204,19 +254,22 @@ mod tests {
             });
             let bytes_before = client.pending_bytes;
 
-            let found = client.take_pending_matching(|m| {
-                if m.topic == "b" {
-                    Some(m.payload.clone())
-                } else {
-                    None
-                }
-            });
+            let found = client
+                .take_pending_matching(|m| {
+                    if m.topic == "b" {
+                        Some(m.payload.clone())
+                    } else {
+                        None
+                    }
+                })
+                .expect("the buffered match");
 
-            assert_eq!(found, Some(vec![2, 2]));
+            assert_eq!(found.value, vec![2, 2]);
+            assert_eq!(found.older, 1, "only \"a\" arrived before it");
             let topics: Vec<&str> = client
                 .pending_messages
                 .iter()
-                .map(|m| m.topic.as_str())
+                .map(|m| m.message.topic.as_str())
                 .collect();
             assert_eq!(
                 topics,
@@ -241,9 +294,9 @@ mod tests {
             });
             let bytes_before = client.pending_bytes;
 
-            let found: Option<()> = client.take_pending_matching(|_| None);
+            let found = client.take_pending_matching(|_| None::<()>);
 
-            assert_eq!(found, None);
+            assert!(found.is_none());
             assert_eq!(client.pending_messages.len(), 1);
             assert_eq!(client.pending_bytes, bytes_before);
         }

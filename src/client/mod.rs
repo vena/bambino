@@ -99,6 +99,7 @@ use crate::ftps::FtpsClient;
 use crate::identity::PrinterIdentity;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::models::PrinterModel;
+use crate::mqtt::client::Claimed;
 use crate::mqtt::{MqttClient, MqttMessage};
 use crate::types::telemetry::bits;
 
@@ -784,6 +785,9 @@ where
     /// for a match before reading from the wire — a leftover message from a prior
     /// request-response round-trip may already satisfy this call's `matcher`.
     ///
+    /// The returned [`Claimed`] says how many buffered messages arrived before the match, so a
+    /// reply's cache updates can be applied after theirs.
+    ///
     /// Returns `Error::Timeout` once `timeout` elapses (`None` disables it). Under a timer with
     /// no real clock the deadline can't be measured, so `POLL_UNTIL_MAX_MESSAGES` buffered
     /// messages end the wait instead; with a real clock that count is not applied, since a busy
@@ -802,34 +806,42 @@ where
         &mut self,
         timeout: Option<Duration>,
         mut matcher: F,
-    ) -> Result<T, Error>
+    ) -> Result<Claimed<T>, Error>
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {
         self.ensure_mqtt().await?;
 
-        if let Some(result) = self
+        if let Some(claimed) = self
             .client
             .as_mut()
             .unwrap()
             .take_pending_matching(&mut matcher)
         {
-            return Ok(result);
+            return Ok(claimed);
         }
 
         let mut wait = WaitBudget::start(self.timer, timeout);
         loop {
-            let msg = self.client.as_mut().unwrap().poll_wire(self.timer).await?;
-            if let Some(result) = matcher(&msg) {
-                return Ok(result);
+            let client = self.client.as_mut().unwrap();
+            let msg = client.poll_wire(self.timer).await?;
+            if let Some(value) = matcher(&msg) {
+                return Ok(Claimed {
+                    value,
+                    older: client.pending_len(),
+                    cached: false,
+                });
             }
-            self.client.as_mut().unwrap().push_pending(msg);
+            client.push_pending(msg);
             wait.after_message(self.timer)?;
         }
     }
 
     /// [`poll_until()`](Self::poll_until) bounded by the configured command timeout.
-    pub(crate) async fn poll_until_command_timeout<F, T>(&mut self, matcher: F) -> Result<T, Error>
+    pub(crate) async fn poll_until_command_timeout<F, T>(
+        &mut self,
+        matcher: F,
+    ) -> Result<Claimed<T>, Error>
     where
         F: FnMut(&MqttMessage) -> Option<T>,
     {

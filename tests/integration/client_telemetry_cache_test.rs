@@ -3,6 +3,7 @@
 //! Split from the "Command-response round-trip tests" section of the former
 //! `client_test.rs` (see issue #35).
 
+use bambino::client::CommandOutcome;
 use bambino::client::HeaterTemps;
 use bambino::client::{
     AirPurificationMode, DoorOpenCheck, IdleHeatingProtection, NozzleBlobDetectMode,
@@ -1423,6 +1424,99 @@ async fn test_await_ack_applies_print_option_reply_to_the_getter() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// An accepted `print_option` reply for auto-recovery, answering `seq`.
+fn auto_recovery_reply(seq: &str, enabled: bool) -> String {
+    format!(
+        r#"{{"print":{{"command":"print_option","sequence_id":"{seq}","option":{},"auto_recovery":{enabled},"result":"success","reason":"success"}}}}"#,
+        u8::from(enabled)
+    )
+}
+
+/// A status frame that arrived before the reply `await_ack` claims is older than it, so
+/// delivering that frame afterwards must not put the old value back (#865). A frame that
+/// arrives after the reply still replaces it.
+#[tokio::test]
+async fn test_await_ack_reply_outlasts_status_frames_buffered_before_it() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            let sent = read_publish_payload(&mut server_stream).await;
+            let seq = sent["print"]["sequence_id"].as_str().unwrap().to_owned();
+            // Filament Backup (bit 10) on, auto-recovery (bit 4) still off.
+            for frame in [
+                full_report(1 << 10),
+                auto_recovery_reply(&seq, true),
+                full_report(0),
+            ] {
+                reports.publish(&mut server_stream, frame.as_bytes()).await;
+            }
+        })
+        .await;
+
+    let handle = client
+        .set_auto_recovery(true)
+        .await
+        .expect("auto-recovery send");
+    client.await_ack(&handle).await.expect("ack");
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+
+    let event = client.poll_telemetry().await.expect("buffered report");
+    assert!(
+        matches!(event, TelemetryEvent::Report(..)),
+        "the buffered frame is still delivered, got {event:?}"
+    );
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+    assert_eq!(client.telemetry().filament_backup_enabled(), Some(true));
+
+    client.poll_telemetry().await.expect("later report");
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// Awaiting the second of two commands buffers the first one's reply; collecting that older
+/// reply afterwards, by either route, must not put its value back (#865).
+#[tokio::test]
+async fn test_await_ack_reply_outlasts_an_older_reply_for_the_same_setting() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            let mut replies = Vec::new();
+            for enabled in [false, false, true] {
+                let sent = read_publish_payload(&mut server_stream).await;
+                let seq = sent["print"]["sequence_id"].as_str().unwrap();
+                replies.push(auto_recovery_reply(seq, enabled));
+            }
+            for reply in replies {
+                reports.publish(&mut server_stream, reply.as_bytes()).await;
+            }
+        })
+        .await;
+
+    let awaited_late = client.set_auto_recovery(false).await.expect("first send");
+    let polled_late = client.set_auto_recovery(false).await.expect("second send");
+    let newest = client.set_auto_recovery(true).await.expect("third send");
+    client.await_ack(&newest).await.expect("newest ack");
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+
+    assert_eq!(
+        client.await_ack(&awaited_late).await.expect("older ack"),
+        CommandOutcome::Accepted
+    );
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+
+    match client.poll_telemetry().await.expect("older reply") {
+        TelemetryEvent::Command(resolution, _) => {
+            assert_eq!(resolution.handle, polled_late);
+            assert_eq!(resolution.outcome, CommandOutcome::Accepted);
+        }
+        other => panic!("expected the second command's outcome, got {other:?}"),
+    }
+    assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// Door-open check, idle heating protection and stored sent files read back from `cfg`, and
 /// their setters reach the wire under their own wrappers.
 #[tokio::test]
@@ -1891,6 +1985,16 @@ async fn test_non_visual_air_print_detect_setter_getter_and_capability() {
             assert_eq!(set["print"]["command"], "print_option");
             assert_eq!(set["print"]["air_printing_detection"], false);
             assert!(set["print"].get("air_print_detect").is_none());
+            let seq = set["print"]["sequence_id"].as_str().unwrap();
+            reports
+                .publish(
+                    &mut server_stream,
+                    format!(
+                        r#"{{"print":{{"command":"print_option","sequence_id":"{seq}","air_printing_detection":false,"result":"success"}}}}"#
+                    )
+                    .as_bytes(),
+                )
+                .await;
         })
         .await;
 
@@ -1937,6 +2041,14 @@ async fn test_non_visual_air_print_detect_setter_getter_and_capability() {
         .set_non_visual_air_print_detect(false)
         .await
         .expect("reported support lifts the gate");
+
+    // An accepted reply reaches the getter before the next `cfg` does (#867).
+    client.poll_telemetry().await.expect("reply");
+    assert_eq!(
+        client.telemetry().non_visual_air_print_detect_enabled(),
+        Some(false)
+    );
+    assert_eq!(client.telemetry().air_print_detect_enabled(), None);
     broker_task.await.expect("Broker task panicked");
 }
 

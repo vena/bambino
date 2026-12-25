@@ -44,6 +44,7 @@ use frame::{
 };
 
 mod pending;
+pub(crate) use pending::{Claimed, PendingMessage};
 
 /// Monotonic counter for generating unique MQTT client IDs across connections.
 /// Each `connect()` call increments this to avoid stale QoS 1 queue conflicts
@@ -135,7 +136,7 @@ pub struct MqttClient<IO: AsyncIo> {
     /// `MQTT_IN_FLIGHT_TTL_SECS` so a broker dropping acks cannot wedge the queue permanently.
     in_flight: BTreeMap<u16, u32>,
     /// Messages buffered by request-response round-trips (e.g. `poll_until`), drained first by `poll_telemetry()` before reading from the wire.
-    pending_messages: VecDeque<MqttMessage>,
+    pending_messages: VecDeque<PendingMessage>,
     /// Combined topic+payload byte size of every message currently in `pending_messages`.
     /// Kept in sync by `push_pending()` (adds/evicts) and `poll_telemetry()` (drains) so
     /// eviction in `push_pending()` never has to walk the whole deque to size it.
@@ -785,7 +786,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
         timer: &T,
     ) -> Result<MqttMessage, Error> {
         if let Some(buffered) = self.take_pending() {
-            return Ok(buffered);
+            return Ok(buffered.message);
         }
         // The keepalive lives in `poll_wire` itself, so every read-loop consumer gets it —
         // `PrinterClient::poll_until()` used to miss out because "remember to ping before you
@@ -1425,7 +1426,7 @@ mod tests {
             client.drain_available(&timer).await.unwrap();
 
             let payloads: Vec<Vec<u8>> = core::iter::from_fn(|| client.take_pending())
-                .map(|m| m.payload)
+                .map(|m| m.message.payload)
                 .collect();
             assert_eq!(
                 payloads,
@@ -1472,7 +1473,7 @@ mod tests {
 
             server.write_all(&frame[split..]).await.unwrap();
             client.drain_available(&timer).await.unwrap();
-            let message = client.take_pending().expect("the completed frame");
+            let message = client.take_pending().expect("the completed frame").message;
             assert_eq!(message.payload, b"{\"print\":{}}");
         }
 
@@ -1509,7 +1510,7 @@ mod tests {
 
             // The new frame stays in the socket for `poll_telemetry` to read later.
             assert_eq!(client.pending_messages.len(), 1);
-            assert_eq!(client.pending_messages[0].topic, "old");
+            assert_eq!(client.pending_messages[0].message.topic, "old");
         }
 
         #[tokio::test]

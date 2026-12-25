@@ -7,7 +7,9 @@
 //! [`CommandOutcome`] and delivers it as
 //! [`TelemetryEvent::Command`](super::TelemetryEvent::Command); when no echo arrives it
 //! reports the command as timed out or lost to a disconnect instead, so every echoing command
-//! ends in exactly one outcome.
+//! ends in exactly one outcome, as long as the caller polls. A caller that never does has only
+//! the 200 newest undelivered timeouts and disconnects held for it; an older one is dropped
+//! with a warning, and its command gets no outcome.
 //! [`await_ack()`](super::PrinterClient::await_ack) waits for one command's outcome inline.
 //!
 //! **An accepted command is a received command, not an executed one.** On a P1S,
@@ -34,6 +36,13 @@ use crate::mqtt::client::MQTT_IN_FLIGHT_LIMIT;
 /// Reaching it resolves the oldest entry as [`CommandOutcome::TimedOut`] rather than growing
 /// without limit on a link where echoes never arrive and the caller never polls.
 pub(crate) const PENDING_COMMAND_LIMIT: usize = MQTT_IN_FLIGHT_LIMIT;
+
+/// Upper bound on outcomes produced without a message and not yet delivered.
+///
+/// Reaching it drops the oldest, so a caller that sends commands but never polls can't grow the
+/// queue without limit. Not below [`PENDING_COMMAND_LIMIT`]: one disconnect resolves that many
+/// commands at once.
+pub(crate) const READY_OUTCOME_LIMIT: usize = PENDING_COMMAND_LIMIT;
 
 /// How many already-delivered outcomes [`await_ack()`](super::PrinterClient::await_ack) can still answer from.
 pub(crate) const RESOLVED_OUTCOME_LIMIT: usize = 32;
@@ -307,11 +316,12 @@ struct PendingCommand {
     deadline_ms: Option<u64>,
 }
 
-/// Bookkeeping that gives every echoing command exactly one [`CommandOutcome`].
+/// Bookkeeping that gives every echoing command at most one [`CommandOutcome`].
 ///
 /// Commands wait in `pending` (publish order) until an echo matches, their deadline passes, or
 /// the connection ends. Outcomes produced without a message — timeouts, disconnects, evictions
-/// — queue in `ready` for `poll_telemetry()` to hand out. Every delivered outcome is also kept
+/// — queue in `ready` for `poll_telemetry()` to hand out, where the oldest is dropped past
+/// [`READY_OUTCOME_LIMIT`]. Every delivered outcome is also kept
 /// briefly in `resolved`, so `await_ack()` can answer for a command whose outcome the caller's
 /// event loop already consumed.
 #[derive(Default)]
@@ -336,10 +346,7 @@ impl CommandTracker {
                 oldest.handle.command,
                 oldest.handle.sequence_id
             );
-            self.ready.push_back(CommandResolution {
-                handle: oldest.handle,
-                outcome: CommandOutcome::TimedOut,
-            });
+            self.queue_ready(oldest.handle, CommandOutcome::TimedOut);
         }
         self.pending.push_back(PendingCommand {
             handle: handle.clone(),
@@ -374,11 +381,25 @@ impl CommandTracker {
 
     /// Resolves every pending command as [`CommandOutcome::ConnectionLost`].
     pub(crate) fn connection_ended(&mut self) {
-        self.ready
-            .extend(self.pending.drain(..).map(|p| CommandResolution {
-                handle: p.handle,
-                outcome: CommandOutcome::ConnectionLost,
-            }));
+        for lost in core::mem::take(&mut self.pending) {
+            self.queue_ready(lost.handle, CommandOutcome::ConnectionLost);
+        }
+    }
+
+    /// Queues an outcome for `poll_telemetry()`, dropping the oldest at [`READY_OUTCOME_LIMIT`].
+    fn queue_ready(&mut self, handle: CommandHandle, outcome: CommandOutcome) {
+        if self.ready.len() >= READY_OUTCOME_LIMIT
+            && let Some(dropped) = self.ready.pop_front()
+        {
+            log::warn!(
+                "{} command outcomes undelivered; dropping the oldest ({} seq {}: {:?})",
+                READY_OUTCOME_LIMIT,
+                dropped.handle.command,
+                dropped.handle.sequence_id,
+                dropped.outcome
+            );
+        }
+        self.ready.push_back(CommandResolution { handle, outcome });
     }
 
     /// Records an outcome that has been handed to the caller.
@@ -583,6 +604,29 @@ mod tests {
         assert_eq!(evicted.handle, handle("gcode_line", 30_000));
         assert_eq!(evicted.outcome, CommandOutcome::TimedOut);
         assert!(tracker.is_pending(&handle("gcode_line", 30_000 + PENDING_COMMAND_LIMIT as u32)));
+    }
+
+    /// A caller that sends commands but never polls must not grow the undelivered queue without
+    /// limit, through evictions or disconnects; the newest outcomes are the ones kept (#866).
+    #[test]
+    fn test_tracker_drops_oldest_undelivered_outcomes_at_the_limit() {
+        let mut tracker = CommandTracker::default();
+        let limit = READY_OUTCOME_LIMIT as u32;
+        let sent = PENDING_COMMAND_LIMIT as u32 + limit + 10;
+        for seq in 0..sent {
+            tracker.track(&handle("gcode_line", 30_000 + seq), None);
+        }
+        assert_eq!(tracker.ready.len(), READY_OUTCOME_LIMIT);
+        assert_eq!(tracker.ready[0].handle, handle("gcode_line", 30_010));
+
+        tracker.connection_ended();
+        assert_eq!(tracker.ready.len(), READY_OUTCOME_LIMIT);
+        let newest = handle("gcode_line", 30_000 + sent - 1);
+        assert_eq!(
+            tracker.take_known(&newest),
+            Some(CommandOutcome::ConnectionLost)
+        );
+        assert_eq!(tracker.take_known(&handle("gcode_line", 30_010)), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Persistent printer settings: a gated setter and a cached getter for each.
 //!
-//! Covers the eight `print_option` settings plus the door-open check (`set_door_stat`), idle
+//! Covers the nine `print_option` settings plus the door-open check (`set_door_stat`), idle
 //! heating protection (`set_against_continued_heating_mode`) and storing sent files
 //! (`print_cache_set`), which share the same `print.cfg` read-back.
 //!
@@ -472,7 +472,11 @@ impl<'a> Telemetry<'a> {
     /// `cfg`, always on P1 and A1 (which send none).
     #[must_use]
     pub fn non_visual_air_print_detect_enabled(&self) -> Option<bool> {
-        self.setting(bits::NON_VISUAL_AIR_PRINT_DETECT)
+        self.state
+            .cache
+            .reply_settings
+            .non_visual_air_print_detect
+            .or_else(|| self.setting(bits::NON_VISUAL_AIR_PRINT_DETECT))
     }
 
     /// The smart nozzle blob detection mode, as last reported (`print.cfg` bits 43-44).
@@ -656,6 +660,7 @@ pub(crate) struct ReplySettings {
     nozzle_blob_detect: Option<bool>,
     smart_nozzle_blob_detect: Option<NozzleBlobDetectMode>,
     air_print_detect: Option<bool>,
+    non_visual_air_print_detect: Option<bool>,
     air_purification: Option<AirPurificationMode>,
 }
 
@@ -671,6 +676,9 @@ impl ReplySettings {
             .smart_nozzle_blob_detect
             .or(self.smart_nozzle_blob_detect);
         self.air_print_detect = newer.air_print_detect.or(self.air_print_detect);
+        self.non_visual_air_print_detect = newer
+            .non_visual_air_print_detect
+            .or(self.non_visual_air_print_detect);
         self.air_purification = newer.air_purification.or(self.air_purification);
     }
 }
@@ -694,6 +702,8 @@ struct PrintOptionReplyFields {
     nozzle_blob_detect_v2: Option<u32>,
     #[serde(default, deserialize_with = "deserialize_permissive_opt_bool")]
     air_print_detect: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_permissive_opt_bool")]
+    air_printing_detection: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     air_purification: Option<u32>,
 }
@@ -758,6 +768,10 @@ where
             air_print_detect: if_supported(
                 caps.air_print_detect_support(),
                 fields.air_print_detect,
+            ),
+            non_visual_air_print_detect: if_supported(
+                caps.non_visual_air_print_detect_support(),
+                fields.air_printing_detection,
             ),
             air_purification: if_supported(
                 caps.air_purification_support(),

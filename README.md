@@ -183,7 +183,7 @@ loop {
 
 ### Command outcomes
 
-Every command method returns a `CommandHandle` carrying the `sequence_id` the printer echoes back. Each echoing command ends in exactly one `CommandOutcome` — `Accepted`, `Refused` (with the printer's `reason`/`err_code`/`errno`), `NoVerdict`, `TimedOut`, or `ConnectionLost` — delivered through `poll_telemetry()` as `TelemetryEvent::Command`. A script can wait for one instead:
+Every command method returns a `CommandHandle` carrying the `sequence_id` the printer echoes back. Each echoing command ends in exactly one `CommandOutcome` — `Accepted`, `Refused` (with the printer's `reason`/`err_code`/`errno`), `NoVerdict`, `TimedOut`, or `ConnectionLost` — delivered through `poll_telemetry()` as `TelemetryEvent::Command`. Keep polling: past 200 undelivered timeouts and disconnects, the oldest are dropped. A script can wait for one instead:
 
 ```rust
 use bambino::client::CommandOutcome;

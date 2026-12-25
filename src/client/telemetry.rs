@@ -12,6 +12,7 @@ use crate::diagnostics::{
 use crate::error::Error;
 use crate::io::{AsyncIo, Raced, RawStreamFactory, TimerProvider, TlsConnector, race};
 use crate::mqtt::MqttMessage;
+use crate::mqtt::client::{Claimed, PendingMessage};
 use crate::quirks::DoorSensor;
 use crate::quirks::context::light_bit;
 use crate::types::control::FanTarget;
@@ -36,6 +37,35 @@ use super::{ClientConfig, MqttState, MqttView, PrinterClient};
 use crate::mqtt::commands::{GetVersionRequest, ProjectFileRequest, PromptSoundRequest};
 use crate::types::VersionInfo;
 use crate::types::control::{PrintSpeed, PrintStatus};
+
+/// What one wire message holds, decided once for both the cache and the event it becomes.
+enum ParsedMessage {
+    /// A command echo with its decoded verdict.
+    Echo(Box<CommandEcho>, CommandOutcome),
+    Report(Box<TelemetryReport>),
+    /// Neither, including non-JSON.
+    Other,
+}
+
+impl ParsedMessage {
+    fn parse(payload: &[u8]) -> Self {
+        let report = serde_json::from_slice::<TelemetryReport>(payload).ok();
+        // The bulk of traffic is telemetry pushes, which say so in `print.command`; only other
+        // frames pay for the second, echo-shaped read.
+        let is_push = report.as_ref().is_some_and(|report| {
+            report
+                .print
+                .as_ref()
+                .and_then(|print| print.command.as_deref())
+                .is_some_and(is_telemetry_command)
+        });
+        if !is_push && let Some(echo) = parse_command_echo(payload) {
+            let verdict = decode_verdict(&echo);
+            return Self::Echo(Box::new(echo), verdict);
+        }
+        report.map_or(Self::Other, |report| Self::Report(Box::new(report)))
+    }
+}
 
 /// Cached "last-observed" telemetry values, updated by `PrinterClient::poll_telemetry()`.
 /// Each field independently keeps its most recently observed value — a telemetry message
@@ -295,7 +325,8 @@ where
     /// # Errors
     ///
     /// [`Error::InvalidArgument`] for a handle whose outcome this client no longer holds — it
-    /// was delivered more than 32 outcomes ago, or already returned by an earlier `await_ack`.
+    /// was delivered more than 32 outcomes ago, already returned by an earlier `await_ack`, or
+    /// dropped undelivered because the caller let more than 200 pile up without polling.
     /// Transport errors from reading the wire are returned as-is; the command then resolves as
     /// [`CommandOutcome::ConnectionLost`] once the session is re-established. If the session is
     /// redialed by this call (the old one was poisoned), the wait ends at once with
@@ -834,8 +865,8 @@ where
         // Messages a command-response wait already read come first: one may be the echo of a
         // command whose deadline has since passed, and expiring that command before its buffered
         // echo is seen would report a command the printer answered in time as TimedOut (#350).
-        if let Some(msg) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
-            return Ok(Some(self.classify_message(msg)));
+        if let Some(entry) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
+            return Ok(Some(self.classify_message(entry)));
         }
         if let Some(event) = self.next_unanswered_outcome() {
             return Ok(Some(event));
@@ -852,8 +883,11 @@ where
         let Some(mqtt) = self.client.as_mut() else {
             return Err(Error::Network(crate::io::SocketError::NotConnected));
         };
-        let msg = mqtt.poll_telemetry(self.timer).await?;
-        Ok(self.classify_message(msg))
+        let message = mqtt.poll_telemetry(self.timer).await?;
+        Ok(self.classify_message(PendingMessage {
+            message,
+            cached: false,
+        }))
     }
 
     /// Same as [`PrinterClient::await_ack`](super::PrinterClient::await_ack).
@@ -888,10 +922,10 @@ where
             })
             .await;
         match result {
-            Ok((echo, payload)) => {
-                // The wait consumed the message, so `classify_message` never sees it.
-                let outcome = decode_verdict(&echo);
-                self.apply_echo_side_effects(&echo, &outcome, &payload);
+            Ok(claimed) => {
+                let (echo, payload) = &claimed.value;
+                let outcome = decode_verdict(echo);
+                self.apply_claimed_reply(&claimed, echo, &outcome, payload);
                 self.state.commands.forget(handle);
                 Ok(outcome)
             }
@@ -955,12 +989,11 @@ where
             })
             .await;
         match result {
-            Ok((echo, msg)) => {
-                // The wait consumed the message, so `classify_message` never sees it.
-                let outcome = decode_verdict(&echo);
-                self.apply_echo_side_effects(&echo, &outcome, &msg.payload);
+            Ok(claimed) => {
+                let (echo, msg) = &claimed.value;
+                self.apply_claimed_reply(&claimed, echo, &decode_verdict(echo), &msg.payload);
                 self.state.commands.forget(handle);
-                Ok(msg)
+                Ok(claimed.value.1)
             }
             Err(e) => {
                 if let Some(outcome) = self.state.commands.take_known(handle) {
@@ -993,10 +1026,51 @@ where
         Some(TelemetryEvent::Command(resolution, None))
     }
 
+    /// Applies the cache updates of a reply an inline wait claimed, in the order the wire delivered them.
+    ///
+    /// The wait consumed the reply, so `classify_message` never sees it. Messages that arrived
+    /// before it may still be buffered, and delivering one later would put its older values
+    /// back over the reply's (#865). So before a reply that sets values those messages also
+    /// set, they are applied here and marked, and `classify_message` then only turns them into
+    /// events. Other replies skip that, which saves parsing each message twice.
+    fn apply_claimed_reply<T>(
+        &mut self,
+        claimed: &Claimed<T>,
+        echo: &CommandEcho,
+        verdict: &CommandOutcome,
+        payload: &[u8],
+    ) {
+        if claimed.cached {
+            return;
+        }
+        let ordered = matches!(
+            echo.command(),
+            PromptSoundRequest::COMMAND | ProjectFileRequest::COMMAND
+        ) && matches!(verdict, CommandOutcome::Accepted);
+        if ordered {
+            // Taken out so the cache methods can borrow `self`; nothing below awaits.
+            let mut buffered = self
+                .client
+                .as_mut()
+                .map(|mqtt| core::mem::take(mqtt.pending_messages_mut()))
+                .unwrap_or_default();
+            for entry in buffered.iter_mut().take(claimed.older) {
+                if !entry.cached {
+                    let parsed = ParsedMessage::parse(&entry.message.payload);
+                    self.cache_message(&parsed, &entry.message.payload);
+                    entry.cached = true;
+                }
+            }
+            if let Some(mqtt) = self.client.as_mut() {
+                *mqtt.pending_messages_mut() = buffered;
+            }
+        }
+        self.apply_echo_side_effects(echo, verdict, payload);
+    }
+
     /// Applies the cache updates one command echo carries, whichever path read it.
     ///
-    /// Shared by `classify_message` and the inline waits (`await_ack`, `await_reply`), which
-    /// consume the message before `classify_message` can see it. `print_option` and the job
+    /// Shared by `cache_message` and `apply_claimed_reply`. `print_option` and the job
     /// start apply only on [`CommandOutcome::Accepted`]; a `get_version` reply applies whenever
     /// it parses.
     fn apply_echo_side_effects(
@@ -1021,85 +1095,77 @@ where
     }
 
     /// Turns one wire message into the event it represents — see [`poll_telemetry()`](Self::poll_telemetry).
-    fn classify_message(&mut self, msg: MqttMessage) -> TelemetryEvent {
-        let report = serde_json::from_slice::<TelemetryReport>(&msg.payload).ok();
-        // The bulk of traffic is telemetry pushes, which say so in `print.command`; only other
-        // frames pay for the second, echo-shaped read.
-        let is_push = report.as_ref().is_some_and(|report| {
-            report
-                .print
-                .as_ref()
-                .and_then(|print| print.command.as_deref())
-                .is_some_and(is_telemetry_command)
-        });
-        if !is_push && let Some(echo) = parse_command_echo(&msg.payload) {
-            let verdict = decode_verdict(&echo);
-            self.apply_echo_side_effects(&echo, &verdict, &msg.payload);
-            return match self.state.commands.take_answered(&echo) {
+    ///
+    /// Updates the cache first, unless `apply_claimed_reply` already did for this message.
+    fn classify_message(&mut self, entry: PendingMessage) -> TelemetryEvent {
+        let PendingMessage {
+            message: msg,
+            cached,
+        } = entry;
+        let parsed = ParsedMessage::parse(&msg.payload);
+        if !cached {
+            self.cache_message(&parsed, &msg.payload);
+        }
+        match parsed {
+            ParsedMessage::Echo(echo, outcome) => match self.state.commands.take_answered(&echo) {
                 Some(handle) => {
-                    let resolution = CommandResolution {
-                        handle,
-                        outcome: verdict,
-                    };
+                    let resolution = CommandResolution { handle, outcome };
                     self.state.commands.remember(&resolution);
                     TelemetryEvent::Command(resolution, Some(msg))
                 }
                 None => TelemetryEvent::Unknown(msg),
-            };
+            },
+            ParsedMessage::Report(report) => TelemetryEvent::Report(report, msg),
+            ParsedMessage::Other => TelemetryEvent::Unknown(msg),
         }
-        match report {
-            Some(report) => {
-                let generation = Some(self.state.connection_generation);
-                if self.state.cache.last_full_report_generation != generation
-                    && print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
-                {
-                    self.state.cache.last_full_report_generation = generation;
-                }
-                // See `last_settings_home_flag`: a printer that sends `cfg` needs a full
-                // report, one that doesn't (P1, A1) doesn't.
-                let settings_home_flag = report
-                    .print
-                    .as_ref()
-                    .and_then(|print| print.home_flag)
-                    .filter(|_| {
-                        self.state.cache.last_cfg.is_none()
-                            || print_key_count(&msg.payload)
-                                .is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
-                    });
-                let carries_settings = settings_home_flag.is_some()
-                    || report
-                        .print
-                        .as_ref()
-                        .is_some_and(|print| print.cfg.is_some());
-                if carries_settings {
-                    self.state.cache.reply_settings = ReplySettings::default();
-                }
-                if let Some(flag) = settings_home_flag {
-                    self.state.cache.last_settings_home_flag = Some(flag);
-                    self.state.cache.last_settings_home_flag_generation =
-                        Some(self.state.connection_generation);
-                }
-                if let Some(lights) = report
-                    .print
-                    .as_ref()
-                    .and_then(|print| print.lights_report.as_ref())
-                {
-                    for node in lights
-                        .iter()
-                        .filter_map(crate::types::telemetry::LightReport::led_node)
-                    {
-                        self.state.cache.reported_lights |= light_bit(node);
-                    }
-                    if print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
-                    {
-                        self.state.cache.lights_list_complete = true;
-                    }
-                }
-                self.update_telemetry_cache(&report);
-                TelemetryEvent::Report(Box::new(report), msg)
+    }
+
+    /// Applies every cache update one wire message carries.
+    fn cache_message(&mut self, parsed: &ParsedMessage, payload: &[u8]) {
+        match parsed {
+            ParsedMessage::Echo(echo, verdict) => {
+                self.apply_echo_side_effects(echo, verdict, payload);
             }
-            None => TelemetryEvent::Unknown(msg),
+            ParsedMessage::Report(report) => self.cache_report(report, payload),
+            ParsedMessage::Other => {}
         }
+    }
+
+    /// Applies the cache updates of one telemetry report, `payload` being its raw bytes.
+    fn cache_report(&mut self, report: &TelemetryReport, payload: &[u8]) {
+        // Counted only where it matters: it reads the payload a second time.
+        let is_full = || print_key_count(payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS);
+        let generation = Some(self.state.connection_generation);
+        if self.state.cache.last_full_report_generation != generation && is_full() {
+            self.state.cache.last_full_report_generation = generation;
+        }
+        let print = report.print.as_ref();
+        // See `last_settings_home_flag`: a printer that sends `cfg` needs a full
+        // report, one that doesn't (P1, A1) doesn't.
+        let settings_home_flag = print
+            .and_then(|print| print.home_flag)
+            .filter(|_| self.state.cache.last_cfg.is_none() || is_full());
+        let carries_settings =
+            settings_home_flag.is_some() || print.is_some_and(|print| print.cfg.is_some());
+        if carries_settings {
+            self.state.cache.reply_settings = ReplySettings::default();
+        }
+        if let Some(flag) = settings_home_flag {
+            self.state.cache.last_settings_home_flag = Some(flag);
+            self.state.cache.last_settings_home_flag_generation = generation;
+        }
+        if let Some(lights) = print.and_then(|print| print.lights_report.as_ref()) {
+            for node in lights
+                .iter()
+                .filter_map(crate::types::telemetry::LightReport::led_node)
+            {
+                self.state.cache.reported_lights |= light_bit(node);
+            }
+            if is_full() {
+                self.state.cache.lights_list_complete = true;
+            }
+        }
+        self.update_telemetry_cache(report);
     }
 
     /// Updates every `last_*` telemetry cache from a freshly-parsed report.
