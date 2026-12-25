@@ -1744,7 +1744,7 @@ fn hotend_is_normal(collection: &NozzleCollection, info: &NozzleInfo) -> bool {
     // `IsExist`: the entry's raw `id` is a set bit of `exist`, and every entry exists when
     // `exist` is absent.
     let exists = collection
-        .exist
+        .exist_bits()
         .is_none_or(|bits| info.id < NOZZLE_EXIST_BITS && (bits >> info.id) & 1 == 1);
     let fault = (info.stat.unwrap_or_default() >> NOZZLE_STAT_FAULT_SHIFT) & NOZZLE_STAT_FAULT_MASK;
     exists && fault == 0

@@ -4,20 +4,28 @@
 //! (to `None`, or to the documented default for a required field) and never fails the frame. A
 //! telemetry push carries dozens of fields; losing all of them because one arrived as `"2"` instead
 //! of `2`, or as an object nobody expected, costs far more than the one value this crate couldn't
-//! read. The exceptions are [`deserialize_permissive_string`], whose field has no "not
-//! reported" state to degrade to, and the structural members: an `AmsUnit`/`AmsTray` `id`, and
-//! a nested object or array (`ams.ams`, `tray`, `zone_info`, `dry_setting`) of the wrong shape.
-//! Those still fail the frame. A string parsed as hex or used as an encoded id (the `*_bits`
-//! masks, `info`, `tray_color`, `tag_uid`, and `aux`/`fun`/`fun2`/`cfg`/`stat` on `print`)
-//! reads `None` from a bare number, through `refill::deserialize_string_only`, rather than as
-//! the number's decimal text. Scalar and list fields of `print.ams`, its units, zones and
-//! trays, and of `device.holder`, are covered; other `device` members are covered only where
-//! they use one of these readers.
+//! read. Every scalar field and list of scalars in a telemetry report is covered.
+//!
+//! The exceptions are [`deserialize_permissive_string`], whose field has no "not reported" state
+//! to degrade to, and the structural members, which still fail the frame: the ids of units, trays,
+//! nozzles, extruders, airduct parts and airduct modes, and a nested object or array of objects
+//! (`ams.ams`, `tray`, `hms`, `lights_report`, `device.nozzle.info`, ...) of the wrong shape.
+//!
+//! A string parsed as hex, used as an encoded id or matched against fixed words (the `*_bits`
+//! masks, `info`, `tray_color`, `tag_uid`, `setting_id`, `gcode_state`, ...) reads `None` from a
+//! bare number, through `refill::deserialize_string_only`, rather than as the number's decimal
+//! text. A list whose positions carry meaning (`mapping`, `ams_mapping`) is dropped whole on one
+//! bad entry.
+//!
+//! Where a client guard takes a missing value as permission, or falls back on another, an
+//! unreadable one must not look missing: `device.nozzle.state`, `nozzle.exist` and
+//! `extruder.state` are [`WireWord`]s, and a merge carries an extruder's `temp` and `hnow`, the
+//! bed's `temp` and an airduct part's `state` forward through an entry that lacks them.
 
 #[cfg(not(feature = "std"))]
 use alloc::string::{String, ToString};
 
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// Any JSON value, read without committing to a type.
 #[derive(Deserialize)]
@@ -83,6 +91,60 @@ impl Loose {
     }
 }
 
+/// A status word or bitmask that a safety check reads: an unreadable value is kept apart from a missing one.
+///
+/// An absent key or `null` is `None` on the field. Any other value that isn't a `u32`, as a number
+/// or a decimal string, is [`Unreadable`](Self::Unreadable), which the client's guards refuse on
+/// until a readable value replaces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WireWord {
+    /// The reported value.
+    Read(u32),
+    /// The key was sent with a value this crate can't read.
+    Unreadable,
+}
+
+/// What [`WireWord::Unreadable`] serializes as, which reads back as unreadable.
+const UNREADABLE_WORD: &str = "unreadable";
+
+impl WireWord {
+    /// The value, or `None` when it was unreadable.
+    #[must_use]
+    pub const fn value(self) -> Option<u32> {
+        match self {
+            Self::Read(value) => Some(value),
+            Self::Unreadable => None,
+        }
+    }
+}
+
+impl Serialize for WireWord {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Read(value) => serializer.serialize_u32(*value),
+            Self::Unreadable => serializer.serialize_str(UNREADABLE_WORD),
+        }
+    }
+}
+
+/// Reads a [`WireWord`].
+pub(crate) fn deserialize_opt_wire_word<'de, D>(
+    deserializer: D,
+) -> Result<Option<WireWord>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Loose::read(deserializer)? {
+        Loose::Null => None,
+        other => Some(
+            other
+                .into_i64()
+                .and_then(|i| u32::try_from(i).ok())
+                .map_or(WireWord::Unreadable, WireWord::Read),
+        ),
+    })
+}
+
 /// A bool sent as a JSON bool, an integer (non-zero is true) or a string (`"true"`, `"1"`, or the `sdcard` field's `"HAS_SDCARD_NORMAL"`).
 pub(crate) fn deserialize_permissive_opt_bool<'de, D>(
     deserializer: D,
@@ -96,9 +158,9 @@ where
 /// An integer sent as a JSON number or a decimal string; `None` when it doesn't fit `T`.
 ///
 /// Needed where BambuStudio itself branches on the wire type rather than assuming one, and
-/// applied to every numeric telemetry field rather than only the confirmed ones: it costs
-/// nothing on well-formed input, and a plain `Option<i32>` fails the whole frame on the quoted
-/// form.
+/// applied to every numeric telemetry field except the structural ids (see the module doc), not
+/// only the confirmed ones: it costs nothing on well-formed input, and a plain `Option<i32>`
+/// fails the whole frame on the quoted form.
 pub(crate) fn deserialize_permissive_opt_int<'de, D, T>(
     deserializer: D,
 ) -> Result<Option<T>, D::Error>

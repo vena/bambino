@@ -8,7 +8,7 @@ use crate::mqtt::GCodeRequest;
 use crate::quirks::{
     Axis, DEFAULT_EXTRUDE_FEEDRATE, DEFAULT_EXTRUDE_LENGTH_MM, MIN_EXTRUDE_NOZZLE_TEMP,
 };
-use crate::types::telemetry::bits;
+use crate::types::telemetry::{WireWord, bits, round_temp};
 
 use super::{CommandHandle, PrinterClient, Telemetry};
 
@@ -227,7 +227,9 @@ where
     ///
     /// Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
     /// `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
-    /// temperature seen yet it logs a warning and proceeds, as it does for unhomed axes. Wait for
+    /// temperature seen yet it logs a warning and proceeds, as it does for unhomed axes; once
+    /// extruder entries are reported, an active extruder with no readable temperature is refused
+    /// instead. Wait for
     /// [`has_full_report()`](crate::client::Telemetry::has_full_report) first so that every check
     /// here has something to read.
     /// `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
@@ -243,7 +245,8 @@ where
     ///
     /// [`Error::InvalidState`] while the last-known telemetry shows the printer switching
     /// extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
-    /// too. Poll and retry.
+    /// too. Also while `device.extruder.state` is unreadable, or the reported extruder entries give
+    /// no temperature for the active one. Poll and retry.
     ///
     /// Nothing is published on any error.
     pub async fn extrude(
@@ -282,6 +285,13 @@ where
             .last_device
             .as_ref()
             .and_then(|d| d.extruder.as_ref());
+        if extruder.is_some_and(|e| e.state == Some(WireWord::Unreadable)) {
+            return Err(Error::InvalidState(
+                "the extruder state (device.extruder.state) is unreadable, so the active extruder \
+                 is unknown; poll telemetry and retry"
+                    .into(),
+            ));
+        }
         if extruder.is_some_and(|e| e.is_switching_extruders()) {
             return Err(Error::InvalidState(
                 "the printer is switching extruders; extrude or retract once it has finished"
@@ -291,8 +301,13 @@ where
         let extruder_index = extruder
             .and_then(|e| e.active_extruder_index())
             .map_or(0, i32::from);
-        match self.telemetry().extruding_nozzle_temperature() {
-            Some(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
+        match self.telemetry().extruding_nozzle() {
+            ExtrudingNozzle::Unknown => {
+                return Err(Error::InvalidState(
+                    "the active extruder's temperature is unknown; poll telemetry and retry".into(),
+                ));
+            }
+            ExtrudingNozzle::At(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
                 return Err(Error::ModelMismatch(
                     format!(
                         "nozzle is at {actual} °C; heat it to at least {MIN_EXTRUDE_NOZZLE_TEMP} °C before extruding or retracting"
@@ -300,8 +315,8 @@ where
                     .into(),
                 ));
             }
-            Some(_) => {}
-            None => log::warn!(
+            ExtrudingNozzle::At(_) => {}
+            ExtrudingNozzle::Unreported => log::warn!(
                 "no nozzle temperature seen yet — extrude proceeding without the {MIN_EXTRUDE_NOZZLE_TEMP} °C check"
             ),
         }
@@ -431,28 +446,57 @@ impl<'a> Telemetry<'a> {
     ///
     /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
     /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
-    /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
-    /// fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
-    /// while they switch; [`extrude()`](PrinterClient::extrude) refuses that before asking.
+    /// when no temperature has been seen, when a dual-nozzle model has reported only the flat
+    /// fields, whose per-nozzle routing is not reliable enough to gate on, or when the reported
+    /// extruder entries give none for the active one. Another extruder's temperature never
+    /// stands in. No extruder is active while they switch;
+    /// [`extrude()`](PrinterClient::extrude) refuses that before asking.
     ///
-    /// This is the value `extrude()` judges its 170 °C minimum on. With `None` it sends, so
-    /// check for that first if a cold extrusion must not go out.
+    /// This is the value `extrude()` judges its 170 °C minimum on. With no extruder entries
+    /// and `None` here it sends, so check for that first if a cold extrusion must not go out.
     pub fn extruding_nozzle_temperature(&self) -> Option<u16> {
-        let temps = self.nozzle_temperatures();
+        match self.extruding_nozzle() {
+            ExtrudingNozzle::At(actual) => Some(actual),
+            ExtrudingNozzle::Unreported | ExtrudingNozzle::Unknown => None,
+        }
+    }
+
+    /// What the cache knows of the nozzle a manual extrusion would feed.
+    fn extruding_nozzle(&self) -> ExtrudingNozzle {
         let extruder = self.device().and_then(|d| d.extruder.as_ref());
-        let has_extruder_info = extruder
-            .and_then(|e| e.info.as_deref())
-            .is_some_and(|info| !info.is_empty());
-        if temps.len() > 1 && !has_extruder_info {
-            return None;
+        let info = extruder.and_then(|e| e.info.as_deref()).unwrap_or_default();
+        if info.is_empty() {
+            return match *self.nozzle_temperatures() {
+                [only] => ExtrudingNozzle::At(only.actual),
+                _ => ExtrudingNozzle::Unreported,
+            };
         }
         let active = extruder
             .and_then(|e| e.active_extruder_index())
             .unwrap_or(0);
-        temps
+        let reported = info
             .iter()
-            .find(|t| t.id == active)
-            .or_else(|| temps.first())
-            .map(|t| t.actual)
+            .find(|e| e.id == active)
+            .and_then(|e| e.temperatures());
+        if let Some(temps) = reported {
+            return ExtrudingNozzle::At(temps.actual);
+        }
+        // With one extruder the flat field is this nozzle's own reading.
+        match self.state.cache.last_nozzle_temper {
+            Some(flat) if info.len() == 1 && self.quirks().extruder_count() == 1 => {
+                ExtrudingNozzle::At(round_temp(flat))
+            }
+            _ => ExtrudingNozzle::Unknown,
+        }
     }
+}
+
+/// The temperature `extrude` judges, or why there is none.
+enum ExtrudingNozzle {
+    /// The nozzle's actual temperature, in °C.
+    At(u16),
+    /// No temperature has been reported that can be tied to a nozzle; `extrude` sends.
+    Unreported,
+    /// Extruder entries were reported without a temperature for the active one; `extrude` refuses.
+    Unknown,
 }

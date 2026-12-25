@@ -331,7 +331,7 @@ fn test_device_telemetry_merge_from_preserves_absent_sub_objects() {
                 temp: None,
                 c_t: None,
             }]),
-            exist: Some(1),
+            exist: Some(WireWord::Read(1)),
             state: None,
             src_id: None,
             tar_id: None,
@@ -552,7 +552,7 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
             temp: None,
             c_t: None,
         }]),
-        exist: Some(1),
+        exist: Some(WireWord::Read(1)),
         state: None,
         src_id: None,
         tar_id: None,
@@ -561,7 +561,7 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
 
     let partial = NozzleCollection {
         info: None,
-        exist: Some(3),
+        exist: Some(WireWord::Read(3)),
         state: None,
         src_id: None,
         tar_id: None,
@@ -575,7 +575,7 @@ fn test_nozzle_collection_merge_from_preserves_info_on_absence() {
         1,
         "info array must survive an absent-key push"
     );
-    assert_eq!(cached.exist, Some(3), "new field applies");
+    assert_eq!(cached.exist, Some(WireWord::Read(3)), "new field applies");
 }
 
 #[test]
@@ -607,7 +607,7 @@ fn test_nozzle_collection_merge_from_clears_info_on_present_empty() {
             temp: None,
             c_t: None,
         }]),
-        exist: Some(1),
+        exist: Some(WireWord::Read(1)),
         state: None,
         src_id: None,
         tar_id: None,
@@ -649,12 +649,12 @@ fn test_extruder_collection_merge_from_preserves_info_on_absence() {
             filam_bak: vec![],
             z_bias: None,
         }]),
-        state: Some(2),
+        state: Some(WireWord::Read(2)),
     };
 
     let partial = ExtruderCollection {
         info: None,
-        state: Some(3),
+        state: Some(WireWord::Read(3)),
     };
 
     cached.merge_from(&partial);
@@ -664,7 +664,7 @@ fn test_extruder_collection_merge_from_preserves_info_on_absence() {
         1,
         "info array must survive an absent-key push"
     );
-    assert_eq!(cached.state, Some(3), "new field applies");
+    assert_eq!(cached.state, Some(WireWord::Read(3)), "new field applies");
 }
 
 #[test]

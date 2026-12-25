@@ -14,7 +14,7 @@ pub struct CtcTelemetry {
     pub info: Option<CtcInfo>,
 
     /// CTC controller state (0 = idle, 2 = heating).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub state: Option<u32>,
 }
 
@@ -40,10 +40,11 @@ impl Mergeable for CtcTelemetry {
 pub struct CtcInfo {
     /// Composite-packed integer temperature value [REF-THER-DECODE]; decode with
     /// [`temperatures()`](Self::temperatures).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub temp: Option<u32>,
 
     /// Explicit CTC target temperature (authoritative on new-gen models).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub target: Option<u32>,
 }
 
@@ -88,53 +89,72 @@ pub struct IpcamTelemetry {
     /// BambuStudio (`DevCamera::ParseIpcam`) reads `"1"` as ready, `"2"` as released (the
     /// printer freed the camera for lack of resources; try again later) and anything else as
     /// not present. See `reference/06_cameras.md` §6.2.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub ipcam_dev: Option<String>,
 
     /// Camera live feed recording status (`"enable"` or `"disable"`); see
     /// [`recording`](Self::recording).
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub ipcam_record: Option<String>,
 
     /// Frame-by-layer timelapse recording status (`"enable"` or `"disable"`); see
     /// [`timelapse_enabled`](Self::timelapse_enabled).
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub timelapse: Option<String>,
 
     /// Camera mode bitmask.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub mode_bits: Option<u32>,
 
     /// Camera resolution setting.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub resolution: Option<String>,
 
     /// TUTK server status (`"enable"` or `"disable"`).
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub tutk_server: Option<String>,
 
     /// RTSP streaming URL (e.g. `"rtsps://192.168.1.64/streaming/live/1"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub rtsp_url: Option<String>,
 
     /// The camera the live view currently shows, an integer id (4 and 5 on printers with a
     /// birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
     ///
-    /// BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
-    #[serde(default)]
+    /// BambuStudio (`MachineObject::parse_json`) reads it only when it is a number; this crate
+    /// also reads a decimal string.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub current_liveview: Option<i32>,
 
     /// Ids of the cameras the live view can show (`support_liveview_cams`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub support_liveview_cams: Option<Vec<i32>>,
 
     /// Ids of the cameras that can record (`support_record_cams`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub support_record_cams: Option<Vec<i32>>,
 
     /// Ids of the cameras currently recording (`enable_record_cams`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub enable_record_cams: Option<Vec<i32>>,
 
     /// Ids of the cameras the printer reports as fitted (`cam_present`), kept as the raw list.
     ///
     /// ha-bambulab's H3C capture shows an id list (`[1, 4]`), not a bitmask or a count.
     /// BambuStudio never reads this field, so its meaning is unverified.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub cam_present: Option<Vec<i32>>,
 }
 
@@ -217,13 +237,17 @@ pub struct HmsEntry {
     #[serde(default, deserialize_with = "super::deserialize_permissive_hms_u32")]
     pub code: u32,
     /// Seconds since boot when the alert was raised (confirmed present on X2 only; unverified on H2/P2).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub ts_boot: Option<u64>,
     /// When the alert was raised, as the calendar string `YYYYMMDDHHmmss` (e.g.
     /// `"20260426002648"`) — **not** Unix epoch seconds, despite the wire key `ts_unix`.
     ///
     /// Read from the printer's own clock, which LAN-mode printers don't keep synced, so it is
     /// neither guaranteed UTC nor comparable with host time.
-    #[serde(default, rename = "ts_unix")]
+    #[serde(
+        default,
+        rename = "ts_unix",
+        deserialize_with = "super::deserialize_permissive_opt_string"
+    )]
     pub ts_local: Option<String>,
 }

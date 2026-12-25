@@ -409,6 +409,101 @@ async fn test_rack_motion_refused_while_reading() {
     broker.await.expect("broker task panicked");
 }
 
+/// A rack report with `nozzle.state`, `nozzle.exist` and `extruder.state` given as raw JSON.
+fn raw_rack_report(nozzle_state: &str, exist: &str, extruder_state: &str) -> Vec<u8> {
+    format!(
+        r#"{{"print":{{"gcode_state":"IDLE","ams":{{"ams":[]}},"device":{{
+            "holder":{{"info":1,"info2":{DIRECT_INFO2},"stat":0}},
+            "extruder":{{"state":{extruder_state}}},
+            "nozzle":{{"exist":{exist},"state":{nozzle_state},"info":[
+                {{"id":16,"addr_id":0,"type":"HS01"}}]}}}}}}}}"#
+    )
+    .into_bytes()
+}
+
+/// A reading count that is present but unreadable refuses, until a readable one arrives (#829).
+#[tokio::test]
+async fn test_rack_refuses_an_unreadable_reading_count_until_a_readable_one() {
+    for unreadable in [r#""x""#, "-1", "[]"] {
+        let (mut client, broker) = polled_h3c(
+            raw_rack_report(unreadable, "65536", "0"),
+            |mut s| async move {
+                let mut reports = ReportPublisher::new(SERIAL);
+                reports
+                    .publish(&mut s, br#"{"device":{"nozzle":{"state":0}}}"#)
+                    .await;
+                let json = read_publish_payload(&mut s).await;
+                assert_eq!(json["print"]["command"], "nozzle_exchange");
+            },
+        )
+        .await;
+        let refused = [
+            client
+                .exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0))
+                .await
+                .map(drop),
+            client.refresh_all_rack_hotends().await.map(drop),
+            client.start_print(&print_job()).await.map(drop),
+        ];
+        for result in refused {
+            assert!(
+                matches!(result, Err(Error::InvalidState(_))),
+                "{unreadable}: {result:?}"
+            );
+        }
+        client.poll_telemetry().await.expect("readable count");
+        client
+            .exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0))
+            .await
+            .expect("a readable count clears the refusal");
+        broker.await.expect("broker task panicked");
+    }
+}
+
+/// An explicit `null` is no reading count, as an absent one is.
+#[tokio::test]
+async fn test_exchange_hotend_sent_with_a_null_reading_count() {
+    let (mut client, broker) = polled_h3c(
+        raw_rack_report("null", "65536", "null"),
+        |mut s| async move {
+            let json = read_publish_payload(&mut s).await;
+            assert_eq!(json["print"]["command"], "nozzle_exchange");
+        },
+    )
+    .await;
+    client
+        .exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0))
+        .await
+        .expect("a null count passes");
+    broker.await.expect("broker task panicked");
+}
+
+/// An unreadable busy-loading word or `exist` mask can't pass for a missing one (#829).
+#[tokio::test]
+async fn test_rack_refresh_refuses_unreadable_extruder_state_and_exist() {
+    let (mut client, broker) = polled_h3c(
+        raw_rack_report("0", "65536", r#""x""#),
+        |mut s| async move { assert_nothing_published(&mut s).await },
+    )
+    .await;
+    let result = client.refresh_all_rack_hotends().await;
+    assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+    broker.await.expect("broker task panicked");
+
+    let (mut client, broker) =
+        polled_h3c(raw_rack_report("0", r#""x""#, "0"), |mut s| async move {
+            assert_nothing_published(&mut s).await
+        })
+        .await;
+    for result in [
+        client.refresh_rack_hotend(0).await.map(drop),
+        client.refresh_all_rack_hotends().await.map(drop),
+    ] {
+        assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+    }
+    broker.await.expect("broker task panicked");
+}
+
 /// A report without `nozzle.state` has no reading count, which counts as no read.
 #[tokio::test]
 async fn test_exchange_hotend_sent_without_a_reading_count() {

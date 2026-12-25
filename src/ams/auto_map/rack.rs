@@ -141,7 +141,7 @@ impl<'a> HotendTable<'a> {
         Self {
             ext,
             rack,
-            exist: collection.exist,
+            exist: collection.exist_bits(),
         }
     }
 

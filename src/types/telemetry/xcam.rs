@@ -92,6 +92,7 @@ pub struct XcamTelemetry {
     ///
     /// Its presence is also what BambuStudio uses to decide the printer supports AI monitoring
     /// at all — see [`supports_ai_monitoring`](Self::supports_ai_monitoring).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_int")]
     pub cfg: Option<u32>,
 
     /// Mid-generation AI-monitoring master switch.
@@ -100,12 +101,15 @@ pub struct XcamTelemetry {
     /// reports it in the top-level `print.cfg` (bit 15) instead. Read it through
     /// [`Telemetry::xcam_detector_state`](crate::client::Telemetry::xcam_detector_state),
     /// which sees both containers.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub printing_monitor: Option<bool>,
 
     /// Oldest-generation AI-monitoring master switch, superseded by `printing_monitor`.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub spaghetti_detector: Option<bool>,
 
     /// Whether a detected failure halts the print rather than only warning.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub print_halt: Option<bool>,
 
     /// AI-monitoring sensitivity as a bare string (`"low"`/`"medium"`/`"high"`).
@@ -114,12 +118,15 @@ pub struct XcamTelemetry {
     /// detector stands in for it; the top-level `print.cfg` bits 13-14 do, and
     /// [`Telemetry::xcam_detector_state`](crate::client::Telemetry::xcam_detector_state)
     /// prefers them.
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub halt_print_sensitivity: Option<String>,
 
     /// Whether first-layer inspection is enabled.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub first_layer_inspector: Option<bool>,
 
     /// Whether buildplate-marker detection is enabled.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub buildplate_marker_detector: Option<bool>,
 
     /// Per-job or runtime flag whose exact semantics are **not settled** — do not gate anything
@@ -130,6 +137,7 @@ pub struct XcamTelemetry {
     /// user setting (no such setting exists in Bambu Studio or on the printer). Gating
     /// [`crate::client::PrinterClient::skip_objects`] on it would break skip-objects outright on
     /// hardware that supports the feature.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_bool")]
     pub allow_skip_parts: Option<bool>,
 
     /// Every `xcam` key this struct does not model, preserved verbatim.

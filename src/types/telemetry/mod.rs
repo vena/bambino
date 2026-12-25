@@ -47,6 +47,7 @@ pub use device::{
     RackType,
 };
 pub use diagnostics::{CtcInfo, CtcTelemetry, HmsEntry, IpcamTelemetry};
+pub use loose::WireWord;
 pub(crate) use loose::{
     deserialize_permissive_hms_u32, deserialize_permissive_opt_bool,
     deserialize_permissive_opt_f64, deserialize_permissive_opt_flags,
@@ -61,7 +62,7 @@ pub use report::{
 };
 pub use stage::PrintStage;
 pub use temps::{HeaterTemps, NozzleTemps, unpack_temperature};
-pub(crate) use temps::{decode_bed_temperatures, decode_nozzle_temperatures};
+pub(crate) use temps::{decode_bed_temperatures, decode_nozzle_temperatures, round_temp};
 pub use xcam::{XcamDetector, XcamSensitivity, XcamTelemetry};
 
 use crate::types::control::{FanTarget, PrintStatus};

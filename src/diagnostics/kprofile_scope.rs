@@ -163,7 +163,12 @@ pub(crate) fn resolve(inputs: &ScopeInputs<'_>) -> Result<KProfileScope, Error> 
         layout => inputs
             .device
             .and_then(|device| device.extruder.as_ref())
-            .and_then(|extruders| extruders.state.map(|_| extruders.extruder_count() > 1))
+            .and_then(|extruders| {
+                extruders
+                    .state?
+                    .value()
+                    .map(|_| extruders.extruder_count() > 1)
+            })
             .unwrap_or(layout == NozzleLayout::Dual),
     };
 
@@ -356,12 +361,12 @@ fn direct_rack_nozzle<'a>(
 
 /// Refuses a hotend `exist` reports absent, as BambuStudio's `DevNozzle::IsEmpty` does.
 fn require_present(inputs: &ScopeInputs<'_>, nozzle: &NozzleInfo) -> Result<(), Error> {
+    // `DevNozzle::m_is_exist` defaults to present when the push omits `exist`. An unreadable one
+    // is refused: it says nothing either way.
     let present = inputs
         .device
         .and_then(|device| device.nozzle.as_ref())
-        .and_then(|collection| collection.is_present(nozzle))
-        // `DevNozzle::m_is_exist` defaults to present when the push omits `exist`.
-        .unwrap_or(true);
+        .is_none_or(|collection| collection.may_be_present(nozzle));
     if present {
         Ok(())
     } else {

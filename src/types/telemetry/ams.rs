@@ -1004,7 +1004,11 @@ pub struct AmsTray {
     /// BambuStudio's `DevFilaSystem.cpp` (`filament_setting_id`) and `DevMapping.cpp`
     /// (commit `d1f121d26`, 2026-06-09), which prefers this field over the coarser
     /// `filament_id` when auto-matching a spool to a slicer preset.
-    #[serde(rename = "setting_id")]
+    #[serde(
+        default,
+        rename = "setting_id",
+        deserialize_with = "deserialize_string_only"
+    )]
     pub filament_setting_id: Option<String>,
 
     /// What the AMS is doing with this tray, on firmware that reports it; `None` on older firmware.

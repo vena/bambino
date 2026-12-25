@@ -27,6 +27,197 @@ fn test_unpack_temperature() {
 }
 
 #[test]
+fn test_wrong_typed_print_and_device_values_degrade_the_field_not_the_frame() {
+    let report = parse_report(
+        r#"{
+        "print": {
+            "gcode_state": 2, "command": [1], "gcode_file": 7, "subtask_name": {},
+            "wifi_signal": -52, "cooling_fan_speed": 15, "big_fan1_speed": 1,
+            "big_fan2_speed": 2, "heatbreak_fan_speed": 3, "ams_mapping": null,
+            "print_type": false, "gcode_file_prepare_percent": 40, "s_obj": [1, "x", 2],
+            "nozzle_type": 1, "nozzle_diameter": 0.4, "stg": "x", "mapping": [0, "x", 2],
+            "gcode_start_time": 1681479206, "err": 5, "fail_reason": 0,
+            "lights_report": [{"node": 1, "mode": true}],
+            "xcam": {
+                "cfg": "5", "printing_monitor": "true", "spaghetti_detector": 1,
+                "print_halt": [], "halt_print_sensitivity": {}, "first_layer_inspector": 0,
+                "buildplate_marker_detector": "1", "allow_skip_parts": 1.5
+            },
+            "ipcam": {
+                "ipcam_dev": 1, "ipcam_record": 1, "timelapse": false, "mode_bits": "3",
+                "resolution": 1080, "tutk_server": [], "rtsp_url": {}, "current_liveview": "4",
+                "support_liveview_cams": 4, "support_record_cams": [4, null],
+                "enable_record_cams": null, "cam_present": "x"
+            },
+            "hms": [{"attr": 1, "code": 2, "ts_boot": "12", "ts_unix": 20260426002648}]
+        },
+        "device": {
+            "bed_temp": "60",
+            "bed": {"state": "2", "info": {"temp": "35"}},
+            "ctc": {"state": "2", "info": {"temp": "40", "target": []}},
+            "ext_tool": {
+                "mount": "1", "type": 4, "calib": [], "low_prec": 1, "th_temp": "25",
+                "mount_3d": {}
+            },
+            "nozzle": {
+                "exist": "3", "state": [], "src_id": "1", "tar_id": -1, "hc": "x",
+                "info": [{
+                    "id": 0, "tm": "300", "max_temp": [], "type": 1, "wear": "0.5",
+                    "serial_number": 1, "sn": 2, "filament_colour": 3, "color_m": 4,
+                    "filament_id": 5, "fila_id": 6, "stat": "0", "p_t": "10", "snow": [],
+                    "addr_id": "2", "temp": "25", "c_t": {}
+                }]
+            },
+            "extruder": {
+                "state": "2",
+                "info": [{
+                    "id": 0, "temp": "30", "snow": [], "spre": "1", "star": {}, "hnow": "1",
+                    "hpre": 999, "htar": [], "stat": "x", "info": "2", "z_bias": "0.1"
+                }]
+            },
+            "airduct": {
+                "modeCur": "1", "modeList": [{"modeId": 1, "ctrl": "x", "off": [16, "x"]}],
+                "parts": [{"id": 16, "state": "50"}]
+            }
+        }
+    }"#,
+    );
+    let print = report.print.as_ref().unwrap();
+    // Words and encoded ids read None from another type.
+    assert_eq!(print.gcode_state, None);
+    assert_eq!(print.command, None);
+    assert_eq!(print.print_type, None);
+    assert_eq!(print.nozzle_type, None);
+    let light = &print.lights_report.as_ref().unwrap()[0];
+    assert_eq!((&light.node, &light.mode), (&None, &None));
+    // Other text keeps a number as its decimal text.
+    assert_eq!(print.gcode_file.as_deref(), Some("7"));
+    assert_eq!(print.subtask_name, None);
+    assert_eq!(print.wifi_signal.as_deref(), Some("-52"));
+    assert_eq!(print.cooling_fan_speed.as_deref(), Some("15"));
+    assert_eq!(print.big_fan1_speed.as_deref(), Some("1"));
+    assert_eq!(print.big_fan2_speed.as_deref(), Some("2"));
+    assert_eq!(print.heatbreak_fan_speed.as_deref(), Some("3"));
+    assert_eq!(print.gcode_file_prepare_percent.as_deref(), Some("40"));
+    assert_eq!(print.nozzle_diameter.as_deref(), Some("0.4"));
+    assert_eq!(print.gcode_start_time_secs(), Some(1_681_479_206));
+    assert_eq!(print.err.as_deref(), Some("5"));
+    assert_eq!(print.fail_reason.as_deref(), Some("0"));
+    // A positional list can't drop an entry without shifting the rest.
+    assert!(print.ams_mapping.is_empty());
+    assert_eq!(print.mapping, None);
+    assert_eq!(print.s_obj, Some(vec![1, 2]));
+    assert_eq!(print.stg, None);
+
+    let xcam = print.xcam.as_ref().unwrap();
+    assert_eq!(xcam.cfg, Some(5));
+    assert_eq!(xcam.printing_monitor, Some(true));
+    assert_eq!(xcam.spaghetti_detector, Some(true));
+    assert_eq!(xcam.print_halt, None);
+    assert_eq!(xcam.halt_print_sensitivity, None);
+    assert_eq!(xcam.first_layer_inspector, Some(false));
+    assert_eq!(xcam.buildplate_marker_detector, Some(true));
+    assert_eq!(xcam.allow_skip_parts, None);
+
+    let ipcam = print.ipcam.as_ref().unwrap();
+    assert_eq!(ipcam.ipcam_dev.as_deref(), Some("1"));
+    assert_eq!((&ipcam.ipcam_record, &ipcam.timelapse), (&None, &None));
+    assert_eq!(ipcam.tutk_server, None);
+    assert_eq!(ipcam.mode_bits, Some(3));
+    assert_eq!(ipcam.resolution.as_deref(), Some("1080"));
+    assert_eq!(ipcam.rtsp_url, None);
+    assert_eq!(ipcam.current_liveview, Some(4));
+    assert_eq!(ipcam.support_liveview_cams, None);
+    assert_eq!(ipcam.support_record_cams, Some(vec![4]));
+    assert_eq!(ipcam.enable_record_cams, None);
+    assert_eq!(ipcam.cam_present, None);
+
+    let hms = &print.hms.as_ref().unwrap()[0];
+    assert_eq!(hms.ts_boot, Some(12));
+    assert_eq!(hms.ts_local.as_deref(), Some("20260426002648"));
+
+    let device = report.device().unwrap();
+    assert_eq!(device.bed_temp, Some(60));
+    let bed = device.bed.as_ref().unwrap();
+    assert_eq!(bed.state, Some(2));
+    assert_eq!(bed.info.as_ref().unwrap().temp, Some(35));
+    let ctc = device.ctc.as_ref().unwrap();
+    assert_eq!(ctc.state, Some(2));
+    let ctc_info = ctc.info.as_ref().unwrap();
+    assert_eq!((ctc_info.temp, ctc_info.target), (Some(40), None));
+    let tool = device.ext_tool.as_ref().unwrap();
+    assert_eq!((tool.mount, tool.calib), (Some(1), None));
+    assert_eq!(tool.tool_type, None);
+    assert_eq!(tool.low_prec, Some(true));
+    assert_eq!((tool.th_temp, tool.mount_3d), (Some(25), None));
+
+    let nozzles = device.nozzle.as_ref().unwrap();
+    assert_eq!(
+        (nozzles.exist, nozzles.state),
+        (Some(WireWord::Read(3)), Some(WireWord::Unreadable))
+    );
+    assert_eq!((nozzles.src_id, nozzles.tar_id), (Some(1), None));
+    assert_eq!(nozzles.hc, None);
+    let nozzle = &nozzles.info.as_ref().unwrap()[0];
+    assert_eq!((nozzle.tm, nozzle.max_temp), (Some(300), None));
+    assert_eq!(nozzle.nozzle_type, None);
+    assert_eq!(nozzle.wear, Some(0.5));
+    assert_eq!(nozzle.serial(), None);
+    assert_eq!(nozzle.filament_colour(), None);
+    assert_eq!(nozzle.filament_id(), None);
+    assert_eq!((nozzle.stat, nozzle.p_t), (Some(0), Some(10)));
+    assert_eq!((nozzle.snow, nozzle.addr_id), (None, Some(2)));
+    assert_eq!((nozzle.temp, nozzle.c_t), (Some(25), None));
+
+    let extruders = device.extruder.as_ref().unwrap();
+    assert_eq!(extruders.state, Some(WireWord::Read(2)));
+    let extruder = &extruders.info.as_ref().unwrap()[0];
+    assert_eq!((extruder.temp, extruder.snow), (Some(30), None));
+    assert_eq!((extruder.spre, extruder.star), (Some(1), None));
+    assert_eq!(
+        (extruder.hnow, extruder.hpre, extruder.htar),
+        (Some(1), None, None)
+    );
+    assert_eq!((extruder.stat, extruder.info), (None, Some(2)));
+    assert_eq!(extruder.z_bias, Some(0.1));
+
+    let airduct = device.airduct.as_ref().unwrap();
+    assert_eq!(airduct.mode_cur, Some(1));
+    let mode = &airduct.mode_list.as_ref().unwrap()[0];
+    assert_eq!(mode.ctrl, None);
+    assert_eq!(mode.off, Some(vec![16]));
+    assert_eq!(airduct.parts.as_ref().unwrap()[0].state, Some(50));
+}
+
+#[test]
+fn test_merge_keeps_cached_readings_through_unreadable_ones() {
+    let device = |json: &str| *parse_report(json).device.expect("fixture has a device");
+    let mut cached = device(
+        r#"{"device": {
+            "extruder": {"info": [{"id": 0, "temp": 25, "hnow": 1}, {"id": 1, "temp": 220}]},
+            "bed": {"info": {"temp": 60}},
+            "airduct": {"parts": [{"id": 16, "state": 50}]}
+        }}"#,
+    );
+    cached.merge_from(&device(
+        r#"{"device": {
+            "extruder": {"info": [{"id": 1, "temp": 210}, {"id": 0, "temp": "x", "hnow": []}]},
+            "bed": {"info": {"temp": "x"}},
+            "airduct": {"parts": [{"id": 16, "state": "x"}]}
+        }}"#,
+    ));
+    let extruders = cached.extruder.unwrap().info.unwrap();
+    assert_eq!((extruders[0].id, extruders[0].temp), (1, Some(210)));
+    assert_eq!(
+        (extruders[1].temp, extruders[1].hnow),
+        (Some(25), Some(1)),
+        "carried forward by id"
+    );
+    assert_eq!(cached.bed.unwrap().info.unwrap().temp, Some(60));
+    assert_eq!(cached.airduct.unwrap().parts.unwrap()[0].state, Some(50));
+}
+
+#[test]
 fn test_hms_entry_tolerates_hex_string_attr_and_code() {
     // A hex-string attr/code (or any other malformed shape) must default to 0
     // instead of failing the whole telemetry message's deserialize.

@@ -313,8 +313,19 @@ where
     deserialize_lenient_opt(deserializer)
 }
 
+/// Reads a `T`, or its default for any other shape.
+///
+/// For a list whose positions carry meaning, where dropping one bad element would shift the rest.
+pub(crate) fn deserialize_lenient_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(deserialize_lenient_opt::<D, T>(deserializer)?.unwrap_or_default())
+}
+
 /// Reads a `T`, or `None` for any other shape.
-fn deserialize_lenient_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+pub(crate) fn deserialize_lenient_opt<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

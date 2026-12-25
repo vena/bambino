@@ -62,10 +62,6 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
     )
     .await;
 
-    // P1S has no chamber sensor, so this accessor is None for the whole replay; the chamber
-    // decode is covered by the X1C test below.
-    assert!(client.telemetry().chamber_temperature().is_none());
-
     let mut reports_parsed = 0usize;
     let mut statuses: Vec<PrintStatus> = Vec::new();
 
@@ -87,6 +83,13 @@ async fn test_p1s_print_sequence_full_replay_accessors_stay_sane() {
         if matches!(event, TelemetryEvent::Report(..)) {
             reports_parsed += 1;
         }
+
+        // P1S has no chamber sensor, though the capture carries `chamber_temper`; the chamber
+        // decode is covered by the X1C test below.
+        assert!(
+            client.telemetry().chamber_temperature().is_none(),
+            "chamber_temperature exposed on a P1S at message {i}"
+        );
 
         if let Some(status) = client.telemetry().print_status()
             && statuses.last() != Some(&status)

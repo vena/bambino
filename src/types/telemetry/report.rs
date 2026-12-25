@@ -12,7 +12,10 @@ use serde::{Deserialize, Serialize};
 use super::ams::{AmsStatusReport, VirtualTray};
 use super::device::DeviceTelemetry;
 use super::diagnostics::{HmsEntry, IpcamTelemetry};
-use super::refill::{RefillInfo, deserialize_string_only};
+use super::refill::{
+    RefillInfo, deserialize_lenient_nullable_vec, deserialize_lenient_opt,
+    deserialize_lenient_or_default, deserialize_string_only,
+};
 use super::stage::PrintStage;
 use super::xcam::XcamTelemetry;
 use super::{HeaterTemps, bits, unpack_temperature};
@@ -22,8 +25,10 @@ use crate::types::control::{LedNode, LightMode, PrintStatus};
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LightReport {
     /// Light identifier (e.g. "chamber_light", "work_light").
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub node: Option<String>,
     /// Current state (e.g. "on", "off", "flashing"); see [`is_on`](Self::is_on).
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub mode: Option<String>,
 }
 
@@ -153,19 +158,22 @@ impl PrintPauseList {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PrinterTelemetry {
     /// High-level execution status of the G-code processor (e.g., "IDLE", "RUNNING", "PAUSE").
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub gcode_state: Option<String>,
 
     /// Wire command name this frame arrived under (`"push_status"`/`"pushall"` for genuine
     /// telemetry pushes; a command-echo response — e.g. `"extrusion_cali_get"` — shares this
     /// same `print` envelope and can otherwise deserialize as an emptyish telemetry report
     /// [see poll_telemetry's command-echo filter].
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub command: Option<String>,
 
     /// Path or parent project file currently loaded for execution.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub gcode_file: Option<String>,
 
     /// User-assigned name of the active print queue task.
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub subtask_name: Option<String>,
 
     /// Hardware-enforced unique 32-bit transaction identifier tracking active jobs.
@@ -270,6 +278,7 @@ pub struct PrinterTelemetry {
     pub sdcard: Option<bool>,
 
     /// Raw wireless network reception scale returned as a formatted string (e.g. "-52dBm").
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub wifi_signal: Option<String>,
 
     /// Network interface state, nested as `print.net` on the wire.
@@ -277,15 +286,19 @@ pub struct PrinterTelemetry {
     pub net: Option<NetInfo>,
 
     /// On-board part cooling fan speed (represented as discrete steps 0 to 15) [REF-CLIM-FANS].
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub cooling_fan_speed: Option<String>,
 
     /// On-board auxiliary fan speed (represented as discrete steps 0 to 15).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub big_fan1_speed: Option<String>,
 
     /// On-board filtration or chamber exhaust fan speed (represented as discrete steps 0 to 15).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub big_fan2_speed: Option<String>,
 
     /// On-board toolhead heatbreak fan speed (represented as discrete steps 0 to 15).
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub heatbreak_fan_speed: Option<String>,
 
     /// Hotend target temperature register.
@@ -340,7 +353,7 @@ pub struct PrinterTelemetry {
     /// Raw wire values. A print started on the printer's screen names an AMS-HT tray here as
     /// `ams_id * 4` (`512` for unit `128`), not the `128..=135` a dispatched flat mapping uses
     /// (bambuddy `ams_ht_from_flat_mapping`, `tray_ids.py`; single-source).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_or_default")]
     pub ams_mapping: Vec<i32>,
 
     /// Virtual/external spool holder state on single-nozzle platforms (P1S, P1P, A1, X1C, H2S).
@@ -377,7 +390,7 @@ pub struct PrinterTelemetry {
     pub fun2: Option<String>,
 
     /// Print source identifier (e.g. `"cloud"`, `"local"`, `"idle"`).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub print_type: Option<String>,
 
     /// Chamber/work/heatbed light states array.
@@ -385,7 +398,7 @@ pub struct PrinterTelemetry {
     pub lights_report: Option<Vec<LightReport>>,
 
     /// File download progress percentage (sent as string).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub gcode_file_prepare_percent: Option<String>,
 
     /// Legacy main-extruder filament sensor state -- **not** a boolean, and not
@@ -410,15 +423,15 @@ pub struct PrinterTelemetry {
     ///
     /// A P1S sends this only in full status reports, so `None` means "not in this frame", not
     /// "nothing skipped". Keep the last list seen until the job changes.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub s_obj: Option<Vec<i32>>,
 
     /// Legacy single-nozzle type string (pre-IDEX models).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_only")]
     pub nozzle_type: Option<String>,
 
     /// Legacy single-nozzle diameter string (pre-IDEX models).
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub nozzle_diameter: Option<String>,
 
     /// Fan gear composite bitmask.
@@ -509,7 +522,7 @@ pub struct PrinterTelemetry {
     /// Reflects what the firmware actually accepted: unsupported option bits are dropped from
     /// the queue without an error or a failed ack. [`start_calibration()`](crate::client::PrinterClient::start_calibration)
     /// masks those bits up front so a caller does not have to diff this against the request.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_nullable_vec")]
     pub stg: Option<Vec<i32>>,
 
     /// Per-filament AMS tray mapping of the running print.
@@ -517,7 +530,7 @@ pub struct PrinterTelemetry {
     /// Each entry is `ams_id * 256 + slot_id`, and `65535` means unmapped (BambuStudio
     /// `DeviceManager.cpp`). It is task-level state: an idle H2 keeps reporting the
     /// previous print's mapping, so it is meaningful only while a print runs.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_lenient_opt")]
     pub mapping: Option<Vec<i32>>,
 
     /// Print start time as Unix epoch seconds in a decimal string (e.g. `"1681479206"`); see
@@ -525,7 +538,7 @@ pub struct PrinterTelemetry {
     ///
     /// Read from the printer's own clock, which LAN-mode printers don't keep synced. Not seen in
     /// local-print captures; see `reference/03_mqtt_telemetry.md`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub gcode_start_time: Option<String>,
 
     /// Version of the printer's stored PA (K-value) profiles; `-1` means not initialized.
@@ -570,11 +583,11 @@ pub struct PrinterTelemetry {
     pub support_filament_remain_edit_rfid: Option<bool>,
 
     /// Error string field.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub err: Option<String>,
 
     /// Failure reason description.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_string")]
     pub fail_reason: Option<String>,
 
     /// Cloud canvas project ID.

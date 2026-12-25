@@ -691,7 +691,9 @@ impl<'a> Telemetry<'a> {
     /// no extruder `state` reported, extruder 0 counts as active, as in BambuStudio.
     pub fn printing_tray_global_id(&self) -> Option<u8> {
         let extruder = self.state.cache.last_device.as_ref()?.extruder.as_ref()?;
-        if extruder.is_switching_extruders() {
+        if extruder.is_switching_extruders()
+            || extruder.state == Some(crate::types::telemetry::WireWord::Unreadable)
+        {
             return None;
         }
         let active_idx = extruder.active_extruder_index().unwrap_or(0);
@@ -1225,7 +1227,7 @@ where
                 self.state.cache.last_rack_stat_generation = generation;
             }
             let nozzle = device.nozzle.as_ref();
-            if nozzle.is_some_and(|n| n.rack_reading_count().is_some()) {
+            if nozzle.is_some_and(|n| n.state.is_some()) {
                 self.state.cache.last_rack_reading_generation = generation;
             }
             if nozzle.is_some_and(|n| n.info.is_some()) {

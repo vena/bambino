@@ -39,7 +39,7 @@ use crate::mqtt::commands::{
 };
 use crate::quirks::RACK_NOZZLE_ID_BASE;
 use crate::types::control::PrintStatus;
-use crate::types::telemetry::{NozzleCollection, NozzleInfo, NozzleTool, RackStatus};
+use crate::types::telemetry::{NozzleCollection, NozzleInfo, NozzleTool, RackStatus, WireWord};
 
 use super::hardware::require;
 use super::{CommandHandle, PrinterClient};
@@ -113,7 +113,7 @@ where
     /// [`Error::InvalidState`] also while the print state this connection reported is busy
     /// (preparing, slicing, running or paused) or missing, unless the rack status it reported is
     /// idle, or while the rack is reading hotends (`device.nozzle.state` reading count above 0; a
-    /// missing count passes). Only polling updates these. Stricter than BambuStudio, which sends
+    /// missing count passes, an unreadable one doesn't). Only polling updates these. Stricter than BambuStudio, which sends
     /// on an unknown rack status: a rack that never reports `device.holder` can't be moved
     /// here. Whether the printer is upgrading is not modelled, so that guard of BambuStudio's is
     /// not applied.
@@ -241,10 +241,7 @@ where
                     .as_deref()?
                     .iter()
                     .find(|info| rack_dock_of(info) == Some(dock))?;
-                Some(
-                    nozzles.is_present(info) != Some(false)
-                        && info.tool() == Some(NozzleTool::Hotend),
-                )
+                Some(nozzles.may_be_present(info) && info.tool() == Some(NozzleTool::Hotend))
             })
             .unwrap_or(false);
         if !is_hotend {
@@ -275,7 +272,7 @@ where
     /// (id 0; the H2C's fixed left hotend, id 1, doesn't count), while the extruder is busy loading
     /// (`device.extruder.state` bit 19), or while the rack is already reading
     /// (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
-    /// passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
+    /// passes, as BambuStudio defaults them; one that was sent but can't be read is refused. Not applied: whether the printer is upgrading is not
     /// modelled, and nor is BambuStudio's `ams_status` main state of filament change, which the
     /// client does not cache.
     pub async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error> {
@@ -297,7 +294,7 @@ where
                 .iter()
                 .any(|info| {
                     (info.is_rack_stored() || info.id == MAIN_EXTRUDER_NOZZLE_ID)
-                        && nozzles.is_present(info) != Some(false)
+                        && nozzles.may_be_present(info)
                 })
         });
         if !has_hotend {
@@ -313,17 +310,30 @@ where
             // A state left from an earlier connection is a missing one, which passes.
             .filter(|_| {
                 telemetry.on_live_session(self.core.mqtt.cache.last_extruder_state_generation)
-            })
-            .is_some_and(|state| (state >> EXTRUDER_STATE_BUSY_LOADING_BIT) & 1 != 0);
-        if busy_loading {
-            return Err(Error::InvalidState(
-                "a filament change is in progress; refusing to read every hotend".into(),
-            ));
+            });
+        match busy_loading {
+            Some(WireWord::Unreadable) => {
+                return Err(Error::InvalidState(
+                    "the extruder state (device.extruder.state) is unreadable, so a filament \
+                     change can't be ruled out; refusing to read every hotend"
+                        .into(),
+                ));
+            }
+            Some(WireWord::Read(state)) if (state >> EXTRUDER_STATE_BUSY_LOADING_BIT) & 1 != 0 => {
+                return Err(Error::InvalidState(
+                    "a filament change is in progress; refusing to read every hotend".into(),
+                ));
+            }
+            _ => {}
         }
-        if self.rack_is_reading() {
-            return Err(Error::InvalidState(
-                "the rack is already reading hotends".into(),
-            ));
+        match self.rack_reading() {
+            Some(WireWord::Read(0)) | None => {}
+            Some(WireWord::Read(_)) => {
+                return Err(Error::InvalidState(
+                    "the rack is already reading hotends".into(),
+                ));
+            }
+            Some(WireWord::Unreadable) => return Err(unreadable_reading_count()),
         }
         self.dispatch(HolderNozzleRefreshRequest::all).await
     }
@@ -374,7 +384,8 @@ where
     /// A command that passes is sent on that same session: `dispatch` redials only without one or
     /// on a poisoned one, and both refuse here (#886). Waiting for the full report also makes a
     /// missing reading count or extruder state mean that the printer doesn't send one, not that it
-    /// hasn't yet.
+    /// hasn't yet. One that was sent but can't be read is [`WireWord::Unreadable`], which the
+    /// guards refuse on.
     fn check_state_is_current(&self) -> Result<(), Error> {
         if self.telemetry().has_full_report() {
             return Ok(());
@@ -431,12 +442,13 @@ where
                 format!("rack status is {status:?}, not Idle; refusing to move it").into(),
             ));
         }
-        if self.rack_is_reading() {
-            return Err(Error::InvalidState(
+        match self.rack_reading() {
+            Some(WireWord::Read(0)) | None => Ok(()),
+            Some(WireWord::Read(_)) => Err(Error::InvalidState(
                 "the rack is reading hotends; refusing to move it".into(),
-            ));
+            )),
+            Some(WireWord::Unreadable) => Err(unreadable_reading_count()),
         }
-        Ok(())
     }
 
     /// Refuses a print start while the hotend rack is reading hotends or moving.
@@ -450,11 +462,15 @@ where
         if !self.quirks().has_nozzle_rack() {
             return Ok(());
         }
-        if self.rack_is_reading() {
-            return Err(Error::InvalidState(
-                "the rack is reading hotends; refusing to start a print until it has finished"
-                    .into(),
-            ));
+        match self.rack_reading() {
+            Some(WireWord::Read(0)) | None => {}
+            Some(WireWord::Read(_)) => {
+                return Err(Error::InvalidState(
+                    "the rack is reading hotends; refusing to start a print until it has finished"
+                        .into(),
+                ));
+            }
+            Some(WireWord::Unreadable) => return Err(unreadable_reading_count()),
         }
         let status = self.rack_status();
         if !matches!(status, RackStatus::Idle | RackStatus::Unknown) {
@@ -475,19 +491,21 @@ where
         telemetry.device().and_then(|device| device.nozzle.as_ref())
     }
 
-    /// Whether the rack has reported, on the live session, a hotend read in progress.
+    /// The rack's reading count as reported on the live session, `Unreadable` if it can't be read.
     ///
     /// A missing reading count is no read, as BambuStudio defaults it to 0.
-    fn rack_is_reading(&self) -> bool {
+    fn rack_reading(&self) -> Option<WireWord> {
         let telemetry = self.telemetry();
         if !telemetry.on_live_session(self.core.mqtt.cache.last_rack_reading_generation) {
-            return false;
+            return None;
         }
-        telemetry
-            .device()
-            .and_then(|device| device.nozzle.as_ref())
-            .and_then(|nozzles| nozzles.rack_reading_count())
-            .is_some_and(|count| count > 0)
+        let nozzles = telemetry.device()?.nozzle.as_ref()?;
+        match nozzles.state? {
+            WireWord::Read(_) => nozzles
+                .rack_reading_count()
+                .map(|count| WireWord::Read(count.into())),
+            WireWord::Unreadable => Some(WireWord::Unreadable),
+        }
     }
 
     /// The rack status; [`RackStatus::Unknown`] when none was reported on the live session.
@@ -527,6 +545,15 @@ where
         }
         Ok(())
     }
+}
+
+/// The refusal for a reading count that was sent but can't be read.
+fn unreadable_reading_count() -> Error {
+    Error::InvalidState(
+        "the rack's reading count (device.nozzle.state) is unreadable, so a hotend read can't be \
+         ruled out"
+            .into(),
+    )
 }
 
 /// The rack dock a nozzle entry belongs to: its `addr_id`, else the low nibble of a rack-stored `id`.

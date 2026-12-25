@@ -44,7 +44,10 @@ macro_rules! print_stages {
                 }
             }
 
-            /// Human-readable label, matching BambuStudio's own wording.
+            /// Human-readable label, following BambuStudio's wording with small fixes.
+            ///
+            /// Four differ from `get_stage_string`: ids `40`, `47` and `48` have their spelling
+            /// and spacing tidied, and id `18` carries the same label as `12`.
             ///
             /// Returns `None` for [`PrintStage::Unknown`] — the caller decides how to render an id
             /// no upstream table covers, rather than getting a fabricated label.
@@ -82,10 +85,10 @@ print_stages! {
     /// # Verification
     ///
     /// Ids `0`–`77` come from BambuStudio's own `get_stage_string` (`DeviceManager.cpp`), the vendor
-    /// client's table. bambuddy's independent `STAGE_NAMES` corroborates 69 of the 78 and contradicts
-    /// none of them except id `74`, where bambuddy carries a self-described guess ("Preparing", noted
-    /// upstream as seen on H2D) and BambuStudio is taken as authoritative. Ids `67`–`73`, `75` and
-    /// `76` appear in BambuStudio alone.
+    /// client's table. bambuddy's independent `STAGE_NAMES` names 69 of the 78 and contradicts none
+    /// of them except id `50`, which it calls "Cooling heatbed", and id `74`, where it carries a
+    /// self-described guess ("Preparing", noted upstream as seen on H2D). BambuStudio is taken as
+    /// authoritative for both. Ids `67`–`73`, `75` and `76` appear in BambuStudio alone.
     ///
     /// Directly observed on hardware here (P1S, firmware `01.10.00.00`): `0`, `1`, `3`, `14`, `25`
     /// and the `255` idle encoding. Everything else is upstream-sourced, not locally captured.

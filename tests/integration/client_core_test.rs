@@ -808,6 +808,107 @@ async fn test_extrude_refuses_cold_nozzle() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// A wrong-typed `temp` keeps that extruder's cached reading (#829), rather than leaving the
+/// other extruder's to judge the 170 °C minimum on.
+#[tokio::test]
+async fn test_extrude_keeps_a_cold_reading_through_an_unreadable_temp() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // `state` 2: two extruders, extruder 0 active.
+            for report in [
+                br#"{"device":{"extruder":{"state":2,"info":[{"id":0,"temp":25},{"id":1,"temp":220}]}}}"#.as_slice(),
+                br#"{"device":{"extruder":{"info":[{"id":0,"temp":-1},{"id":1,"temp":220}]}}}"#,
+                br#"{"device":{"extruder":{"info":[{"id":0,"temp":"x"},{"id":1,"temp":220}]}}}"#,
+                br#"{"device":{"extruder":{"info":[{"id":0,"temp":220},{"id":1,"temp":220}]}}}"#,
+            ] {
+                reports.publish(&mut server_stream, report).await;
+            }
+            // The first publish is the hot call: the refused ones sent nothing.
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E2.00 F900\n"
+            );
+        })
+        .await;
+
+    for push in ["cold", "temp -1", "temp x"] {
+        client.poll_telemetry().await.expect(push);
+        let result = client.extrude(Some(2.0), None).await;
+        assert!(
+            matches!(result, Err(Error::ModelMismatch(_))),
+            "{push}: {result:?}"
+        );
+    }
+    client.poll_telemetry().await.expect("hot report");
+    client.extrude(Some(2.0), None).await.expect("hot nozzle");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With nothing cached to carry forward, an unreadable active temperature or active-extruder
+/// word refuses (#829).
+#[tokio::test]
+async fn test_extrude_refuses_an_unknown_active_nozzle_temperature() {
+    for first in [
+        br#"{"print":{"nozzle_temper":220,"device":{"extruder":{"state":2,"info":[{"id":0,"temp":"x"},{"id":1,"temp":220}]}}}}"#.as_slice(),
+        br#"{"device":{"extruder":{"state":"x","info":[{"id":0,"temp":220},{"id":1,"temp":25}]}}}"#,
+    ] {
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::H2D, move |mut server_stream| async move {
+                let mut reports = ReportPublisher::new(SERIAL);
+                handle_mqtt_handshake(&mut server_stream).await;
+                reports.publish(&mut server_stream, first).await;
+                reports
+                    .publish(
+                        &mut server_stream,
+                        br#"{"device":{"extruder":{"state":2,"info":[{"id":0,"temp":220},{"id":1,"temp":25}]}}}"#,
+                    )
+                    .await;
+                assert_eq!(
+                    read_gcode_param(&mut server_stream).await,
+                    "M83\nG0 E2.00 F900\n"
+                );
+            })
+            .await;
+
+        client.poll_telemetry().await.expect("unreadable report");
+        let result = client.extrude(Some(2.0), None).await;
+        assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+        client.poll_telemetry().await.expect("readable report");
+        client.extrude(Some(2.0), None).await.expect("hot nozzle");
+
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
+/// One extruder's flat `nozzle_temper` is its own reading, so it stands in for a missing `temp`.
+#[tokio::test]
+async fn test_extrude_uses_the_flat_temperature_on_a_single_extruder() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    br#"{"print":{"nozzle_temper":220,"device":{"extruder":{"state":1,"info":[{"id":0}]}}}}"#,
+                )
+                .await;
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E2.00 F900\n"
+            );
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("report");
+    client.extrude(Some(2.0), None).await.expect("hot nozzle");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 // ============================================================================
 // extrude on "np" firmware: set_extrusion_length selected by `is_enable_np` alone
 // ============================================================================

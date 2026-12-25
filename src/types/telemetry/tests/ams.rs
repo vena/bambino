@@ -1259,7 +1259,7 @@ fn test_wrong_typed_ams_and_holder_values_degrade_the_field_not_the_frame() {
                     "tray": [{
                         "id": "0", "remain": "50", "state": -1, "k": "0.02", "n": "x",
                         "tray_type": 7, "total_len": -5, "cols": "x", "ctype": 1.0,
-                        "tray_color": "FF0000FF", "tag_uid": 123
+                        "tray_color": "FF0000FF", "tag_uid": 123, "setting_id": 0
                     }]
                 }]
             }
@@ -1314,6 +1314,10 @@ fn test_wrong_typed_ams_and_holder_values_degrade_the_field_not_the_frame() {
     assert_eq!(tray.ctype, Some(1));
     assert_eq!(tray.tray_color.as_deref(), Some("FF0000FF"));
     assert_eq!(tray.tag_uid, None);
+    assert_eq!(
+        tray.filament_setting_id, None,
+        "a preset id sent as a number reads None, like tray_info_idx"
+    );
 
     let device = report.device().unwrap();
     let holder = device.holder.as_deref().unwrap();

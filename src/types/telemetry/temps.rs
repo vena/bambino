@@ -130,10 +130,9 @@ pub(crate) fn decode_nozzle_temperatures(
         return Vec::new();
     }
 
-    // Exclude rack-stored spare nozzles before counting — BambuStudio appends them
-    // to the same `nozzle.info` array as installed ones, distinguished only by
-    // `NozzleInfo::is_rack_stored()`. Without this, an H2C (single hotend + spare-nozzle
-    // rack) misclassifies as IDEX.
+    // Count only mounted hotends: BambuStudio appends rack-stored spares to the same
+    // `nozzle.info` array, distinguished only by `NozzleInfo::is_rack_stored()`, so without
+    // the filter a spare would be counted as a second mounted hotend.
     let is_idex = device
         .and_then(|d| d.nozzle.as_ref())
         .map(|n| {

@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use super::ams::{AmsDryStatus, AmsDrySubStatus, DryBlockReason};
 use super::diagnostics::CtcTelemetry;
+use super::loose::WireWord;
 use super::temps::{HeaterTemps, unpack_temperature};
 use crate::mqtt::commands::PurifierGear;
 
@@ -52,7 +53,10 @@ pub struct DeviceTelemetry {
     /// pybambu (`models.py`, reads only `device.bed.info.temp`) and bambuddy independently
     /// never consult this field either. Parsed for wire-format completeness only —
     /// The bed-temperature decode deliberately does not read it.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub bed_temp: Option<u32>,
 
     /// Air purifier (APS) state; present only while the accessory reports.
@@ -533,7 +537,8 @@ pub struct HolderTelemetry {
     pub info: Option<i32>,
     /// Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
     ///
-    /// BambuStudio reads it as an int; a string or negative value reads `None` here.
+    /// BambuStudio reads it as an int. A decimal string is accepted here too; a negative or
+    /// non-numeric value reads `None`.
     #[serde(
         default,
         deserialize_with = "super::loose::deserialize_permissive_opt_int"
@@ -639,7 +644,10 @@ pub struct BedTelemetry {
     #[serde(default)]
     pub info: Option<BedInfo>,
     /// Bed heating state (2 = heating).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub state: Option<u32>,
 }
 
@@ -663,7 +671,7 @@ impl Mergeable for BedTelemetry {
     /// consumes it.
     fn merge_from(&mut self, incoming: &Self) {
         let Self { info, state } = incoming;
-        keep_new(&mut self.info, info);
+        merge_opt(&mut self.info, info.as_ref());
         keep_new(&mut self.state, state);
     }
 }
@@ -672,8 +680,19 @@ impl Mergeable for BedTelemetry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BedInfo {
     /// Composite-packed bed temperature [REF-THER-DECODE].
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub temp: Option<u32>,
+}
+
+impl Mergeable for BedInfo {
+    /// Keeps the cached `temp` when `incoming` carries none that can be read.
+    fn merge_from(&mut self, incoming: &Self) {
+        let Self { temp } = incoming;
+        keep_new(&mut self.temp, temp);
+    }
 }
 
 impl BedInfo {
@@ -688,22 +707,41 @@ impl BedInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtToolTelemetry {
     /// Mount state (0 = not mounted, 1 = mounted).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub mount: Option<i32>,
     /// Tool type code (e.g. `"LB00"` = 10W laser, `"LB01"` = 40W laser, `"CP00"` = cutter).
-    #[serde(default, rename = "type")]
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "super::refill::deserialize_string_only"
+    )]
     pub tool_type: Option<String>,
     /// Calibration state.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub calib: Option<i32>,
     /// Low-precision mode flag.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_bool"
+    )]
     pub low_prec: Option<bool>,
     /// Thermal head temperature.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub th_temp: Option<i32>,
     /// 3D mount state.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub mount_3d: Option<i32>,
 }
 
@@ -755,33 +793,42 @@ pub struct NozzleCollection {
     pub info: Option<Vec<NozzleInfo>>,
 
     /// Bitmask of physically present nozzle IDs (HotendRack).
-    #[serde(default)]
-    pub exist: Option<u32>,
+    #[serde(default, deserialize_with = "super::loose::deserialize_opt_wire_word")]
+    pub exist: Option<WireWord>,
 
     /// Nozzle state bitmask.
-    #[serde(default)]
-    pub state: Option<u32>,
+    #[serde(default, deserialize_with = "super::loose::deserialize_opt_wire_word")]
+    pub state: Option<WireWord>,
 
     /// Tool-change source nozzle ID.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub src_id: Option<u32>,
 
     /// Tool-change target nozzle ID.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub tar_id: Option<u32>,
 
     /// Bitmask of hotends whose tool is connected, indexed by [`NozzleInfo::addr_id`] (`hc`).
     ///
     /// BambuStudio reads it into `DevNozzle::m_hc_state` (`DevNozzleSystemParser::ParseV2_0`).
     /// Read it through [`is_tool_lost_in_holder`](Self::is_tool_lost_in_holder).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub hc: Option<u32>,
 }
 
 impl NozzleCollection {
     /// Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`].
     ///
-    /// `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+    /// `None` when `exist` is absent or unreadable. BambuStudio's `DevNozzle::m_is_exist` then keeps its
     /// default of present; this accessor leaves that choice to the caller.
     ///
     /// Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature
@@ -789,7 +836,18 @@ impl NozzleCollection {
     /// (id 1), and [`NozzleInfo::diameter`] and [`NozzleInfo::stat`] don't state it either.
     #[must_use]
     pub fn is_present(&self, nozzle: &NozzleInfo) -> Option<bool> {
-        Some(bit_set(self.exist?, u32::from(nozzle.id)))
+        Some(bit_set(self.exist?.value()?, u32::from(nozzle.id)))
+    }
+
+    /// `exist` for code that acts on it: `None` when absent, and no bit set when unreadable.
+    pub(crate) fn exist_bits(&self) -> Option<u32> {
+        self.exist.map(|word| word.value().unwrap_or(0))
+    }
+
+    /// Whether a guard may act on `nozzle`: `exist` is absent or has its bit.
+    pub(crate) fn may_be_present(&self, nozzle: &NozzleInfo) -> bool {
+        self.exist_bits()
+            .is_none_or(|bits| bit_set(bits, u32::from(nozzle.id)))
     }
 
     /// Whether `nozzle`'s tool is connected but its hotend is gone (`hc` bit set, `exist` bit clear).
@@ -862,7 +920,7 @@ impl NozzleCollection {
     }
 
     fn state_field(&self, shift: u32, mask: u32) -> Option<u8> {
-        Some(((self.state? >> shift) & mask) as u8)
+        Some(((self.state?.value()? >> shift) & mask) as u8)
     }
 }
 
@@ -927,9 +985,17 @@ pub struct NozzleInfo {
     /// four values below has two wire spellings; read them through [`max_temp_c`](Self::max_temp_c),
     /// [`serial`](Self::serial), [`filament_colour`](Self::filament_colour) and
     /// [`filament_id`](Self::filament_id), which fall back from one to the other.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub tm: Option<u32>,
 
     /// Target maximum temperature (IDEX Platform verbose representation).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub max_temp: Option<u32>,
 
     /// Core physical nozzle composition or tool type designation.
@@ -941,38 +1007,55 @@ pub struct NozzleInfo {
     /// `"HH01"`. Do not assume one and parse the other. The related but distinct
     /// `nozzle_id` on a K-profile entry uses the flow-code vocabulary only — see
     /// [`crate::diagnostics::KProfileEntry::nozzle_id`].
-    #[serde(rename = "type")]
+    #[serde(
+        default,
+        rename = "type",
+        deserialize_with = "super::refill::deserialize_string_only"
+    )]
     pub nozzle_type: Option<String>,
 
     /// Normalized physical wear tracker value.
     ///
     /// A float: H2C, P2S and X2D send `0.0`, and BambuStudio stores it as `float m_wear`
     /// (`DevNozzleSystem.h`).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_f32"
+    )]
     pub wear: Option<f32>,
 
     /// Hotend manufacturer serial number (verbose IDEX platform representation).
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub serial_number: Option<String>,
 
     /// Hotend manufacturer serial number (standard platform abbreviated representation).
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub sn: Option<String>,
 
     /// Physical filament color hex code loaded into the extruder.
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub filament_colour: Option<String>,
 
     /// Abbreviated filament color hex code.
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub color_m: Option<String>,
 
     /// Filament preset calibration index.
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub filament_id: Option<String>,
 
     /// Abbreviated filament preset calibration index.
+    #[serde(default, deserialize_with = "super::refill::deserialize_string_only")]
     pub fila_id: Option<String>,
 
     /// Nozzle status bitmask.
     ///
     /// **Not a presence indicator.** It read `0` on every entry of an H2C's `nozzle_info`,
     /// occupied and empty alike — use [`NozzleCollection::is_present()`] instead.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub stat: Option<u32>,
 
     /// Cumulative print time for this individual hotend.
@@ -989,7 +1072,10 @@ pub struct NozzleInfo {
     /// under an hour and displaying `"0 h"` below a minute
     /// (`wgtDeviceNozzleRackUpdate.cpp`). ha-bambulab agrees independently, dividing by
     /// 3600 for an hours sensor (`definitions.py`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub p_t: Option<u64>,
 
     /// Packed AMS routing for this nozzle: low byte = slot, next byte = `ams_id`, low byte `0xFF`
@@ -1001,7 +1087,10 @@ pub struct NozzleInfo {
     /// signal that an AMS 3P slot's filament is in a hotend: bambuddy's `rack_slot_in_hotend`
     /// (`utils/tray_ids.py`, P3C issue #3737, tested on a P3C) compares it with
     /// `(33 << 8) | slot`, because the AMS 3P's tray `state` does not change with loading.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub snow: Option<u32>,
 
     /// The rack dock address of this hotend (`0..=8` on the H3C's `MOCK-H3C.json`).
@@ -1012,7 +1101,10 @@ pub struct NozzleInfo {
     /// own rack AMS slot and external input (`255 - addr_id`), which the rack's automatic mapping
     /// follows: see [`crate::ams::MappingNozzles`]. BambuStudio reads it as an integer
     /// (`DevNozzleSystemParser::ParseV2_0`).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub addr_id: Option<u32>,
 
     /// AMS ids bound to this nozzle (raw list).
@@ -1033,11 +1125,17 @@ pub struct NozzleInfo {
     ///
     /// Rack hotends send it always packed, never as a plain actual. Read it through
     /// [`temperatures`](Self::temperatures).
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub temp: Option<u32>,
 
     /// Hotend switch count (`c_t`): how many times this hotend has been swapped in.
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub c_t: Option<u32>,
 }
 
@@ -1416,7 +1514,8 @@ pub struct ExtruderCollection {
     pub info: Option<Vec<ExtruderInfo>>,
 
     /// Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
-    pub state: Option<u32>,
+    #[serde(default, deserialize_with = "super::loose::deserialize_opt_wire_word")]
+    pub state: Option<WireWord>,
 }
 
 impl ExtruderCollection {
@@ -1442,12 +1541,14 @@ impl ExtruderCollection {
 
     /// Bits 4–7 of `state`, undecoded.
     fn raw_active_index(&self) -> Option<u8> {
-        self.state.map(|s| ((s >> 4) & 0xF) as u8)
+        Some(((self.state?.value()? >> 4) & 0xF) as u8)
     }
 
     /// Returns the extruder count extracted from the `state` bitmask.
     pub fn extruder_count(&self) -> u8 {
-        self.state.map_or(0, |s| (s & 0xF) as u8)
+        self.state
+            .and_then(WireWord::value)
+            .map_or(0, |s| (s & 0xF) as u8)
     }
 }
 
@@ -1462,7 +1563,18 @@ impl Mergeable for ExtruderCollection {
     /// (`system->m_extders.clear()` + full rebuild).
     fn merge_from(&mut self, incoming: &Self) {
         let Self { info, state } = incoming;
-        keep_new(&mut self.info, info);
+        if let Some(info) = info {
+            let mut info = info.clone();
+            // The array replaces the cache, but a reading it lacks is not a reading gone: the
+            // cold-extrusion check must not turn to another extruder's temperature.
+            for entry in &mut info {
+                if let Some(cached) = self.info.iter().flatten().find(|e| e.id == entry.id) {
+                    entry.temp = entry.temp.or(cached.temp);
+                    entry.hnow = entry.hnow.or(cached.hnow);
+                }
+            }
+            self.info = Some(info);
+        }
         keep_new(&mut self.state, state);
     }
 }
@@ -1477,27 +1589,59 @@ pub struct ExtruderInfo {
     pub id: u8,
 
     /// Composite-packed temperature; decode with [`temperatures()`](Self::temperatures).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub temp: Option<u32>,
 
     /// Current AMS slot routing (confirmed against BambuStudio's `ExtderSystemParser::ParseV2_0`, `DevExtruderSystem.cpp`): low 8 bits (0–7) = slot_id, next 8 bits (8–15) = ams_id. A slot byte of `0xff` (including `0xFFFF`) means unmapped — see [`current_ams_slot()`](Self::current_ams_slot).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub snow: Option<u32>,
 
     /// Previous AMS slot routing. Same 8/8 (slot_id/ams_id) bit split as `snow`.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub spre: Option<u32>,
 
     /// Target AMS slot routing. Same 8/8 (slot_id/ams_id) bit split as `snow`.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub star: Option<u32>,
 
     /// Current head routing index.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub hnow: Option<u8>,
 
     /// Previous head routing index.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub hpre: Option<u8>,
 
     /// Target head routing index.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub htar: Option<u8>,
 
     /// Status bitmask.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub stat: Option<u32>,
 
     /// Info bitmask.
@@ -1515,6 +1659,10 @@ pub struct ExtruderInfo {
     /// Read out of BambuStudio's parser rather than from a wire capture; bit 1 is independently
     /// corroborated by bambuddy's `ExtruderSlot`, which computes `has_filament` as
     /// `bool(flags & 0b10)`. Bits 0 and 4+ have no recorded meaning.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub info: Option<u32>,
 
     /// Filament backup groups, one bitmask per group — not slot indices.
@@ -1526,6 +1674,10 @@ pub struct ExtruderInfo {
     pub filam_bak: Vec<u32>,
 
     /// Z-axis offset compensation (X2D).
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_f64"
+    )]
     pub z_bias: Option<f64>,
 }
 
@@ -1656,7 +1808,11 @@ pub struct AirductCollection {
     pub parts: Option<Vec<AirductPart>>,
 
     /// Currently active airduct mode (0 cooling, 1 heating, 2 exhaust, 3 full cooling; see `AirductMode`).
-    #[serde(rename = "modeCur")]
+    #[serde(
+        default,
+        rename = "modeCur",
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub mode_cur: Option<i32>,
 
     /// List of airduct modes available on this model.
@@ -1763,7 +1919,11 @@ impl Mergeable for AirductCollection {
                 let existing = self.parts.get_or_insert_with(Vec::new);
                 for incoming_part in parts {
                     match existing.iter_mut().find(|p| p.id == incoming_part.id) {
-                        Some(existing_part) => *existing_part = incoming_part.clone(),
+                        Some(existing_part) => {
+                            let state = incoming_part.state.or(existing_part.state);
+                            *existing_part = incoming_part.clone();
+                            existing_part.state = state;
+                        }
                         None => existing.push(incoming_part.clone()),
                     }
                 }
@@ -1785,11 +1945,17 @@ pub struct AirductModeListEntry {
     ///
     /// A fan in neither this list nor [`off`](Self::off) runs under firmware control. Read
     /// through [`AirductCollection::fan_control`].
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub ctrl: Option<Vec<u32>>,
 
     /// Raw part ids whose fan this mode holds off. Read through [`AirductCollection::fan_control`].
-    #[serde(default)]
+    #[serde(
+        default,
+        deserialize_with = "super::refill::deserialize_lenient_nullable_vec"
+    )]
     pub off: Option<Vec<u32>>,
 }
 
@@ -1812,5 +1978,9 @@ pub struct AirductPart {
     pub id: u32,
 
     /// The active operating speed percentage (`0` to `100`) or damper direction flag.
+    #[serde(
+        default,
+        deserialize_with = "super::loose::deserialize_permissive_opt_int"
+    )]
     pub state: Option<i32>,
 }

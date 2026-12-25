@@ -136,7 +136,7 @@ fn test_active_extruder_index_while_switching_or_unreported() {
     let extruder = |state| ExtruderCollection { info: None, state };
 
     // 0x2F2: two extruders, active index 0xF, and a higher bit set that is not part of it.
-    let switching = extruder(Some(0x2F2));
+    let switching = extruder(Some(WireWord::Read(0x2F2)));
     assert_eq!(switching.active_extruder_index(), None);
     assert!(switching.is_switching_extruders());
     assert_eq!(switching.extruder_count(), 2);
@@ -145,7 +145,11 @@ fn test_active_extruder_index_while_switching_or_unreported() {
     assert_eq!(unreported.active_extruder_index(), None);
     assert!(!unreported.is_switching_extruders());
 
-    assert!(!extruder(Some(0x12)).is_switching_extruders());
+    assert!(!extruder(Some(WireWord::Read(0x12))).is_switching_extruders());
+
+    let unreadable = extruder(Some(WireWord::Unreadable));
+    assert_eq!(unreadable.active_extruder_index(), None);
+    assert_eq!(unreadable.extruder_count(), 0);
 }
 
 #[test]
@@ -305,10 +309,10 @@ fn test_decode_nozzle_temperatures_idex_swapped_fallback() {
 }
 
 #[test]
-fn test_decode_nozzle_temperatures_h2c_rack_nozzle_not_misclassified_as_idex() {
-    // A single installed nozzle (id 0) plus a rack-stored spare (id 16 — high
-    // nibble 1 flags rack storage per BambuStudio's get_hex_bits(id, 1) == 1) must not be
-    // misclassified as IDEX — H2C has one hotend and a spare-nozzle rack.
+fn test_decode_nozzle_temperatures_rack_spare_not_counted_as_mounted_hotend() {
+    // A single mounted hotend (id 0) plus a rack-stored spare (id 16 — high
+    // nibble 1 flags rack storage per BambuStudio's get_hex_bits(id, 1) == 1): the spare
+    // must not count towards the two mounted hotends that make a dual-nozzle machine.
     let json = r#"{
             "device": {
                 "nozzle": { "info": [{ "id": 0 }, { "id": 16 }] }
@@ -329,6 +333,29 @@ fn test_decode_nozzle_temperatures_h2c_rack_nozzle_not_misclassified_as_idex() {
         vec![(0, 210, 220)],
         "must resolve as single-nozzle, not IDEX"
     );
+}
+
+#[test]
+fn test_decode_nozzle_temperatures_h2c_two_mounted_hotends_and_a_spare() {
+    // The H2C mounts two hotends (ids 0 and 1) and keeps spares in its rack (id 16 up).
+    let report = parse_report(
+        r#"{
+            "device": {
+                "nozzle": { "info": [{ "id": 0 }, { "id": 1 }, { "id": 16 }] }
+            },
+            "print": {
+                "nozzle_temper": 210.0,
+                "nozzle_target_temper": 220.0
+            }
+        }"#,
+    );
+    let print = report.print.as_ref().unwrap();
+    let temps = decode_nozzle_temperatures(
+        report.device(),
+        print.nozzle_temper,
+        print.nozzle_target_temper,
+    );
+    assert_eq!(nozzle_tuples(&temps), vec![(0, 0, 220), (1, 210, 0)]);
 }
 
 #[test]
