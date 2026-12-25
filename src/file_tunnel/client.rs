@@ -992,6 +992,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         };
         // open-bamboo-networking: the MD5 of the entire file, on the last chunk only. A resumed
         // upload hashes the bytes before the offset too, which are read here and not sent.
+        // BambuStudio's `UploadFileTask` hashes only from the offset on, but nothing calls its
+        // entry point. Every observed offset was 0, where both agree, so which form a resumed
+        // upload needs is unverified (#852, `reference/08_file_service.md` §8.4 "Resume").
         let mut digest = md5::Context::new();
         let mut buf = vec![0u8; chunk_len];
         let mut hashed: u64 = 0;
