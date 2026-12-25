@@ -342,6 +342,7 @@ printer.stop_drying(128).await?;                // ams_id only—every other fie
 - **The printer can't dry remotely:** A1/A1 Mini, P1P/P1S and X1/X1C, and H2D/H2D Pro/H2S/H2C/P2S/X2D
   below their minimum firmware. That firmware acks the command and then silently discards it instead of
   driving the AMS heater. `printer.telemetry().supports_ams_remote_drying()` gives the same answer up front.
+  `.printer_model_unchecked()` sends the command anyway, for testing such a printer.
 - **The unit has no heater:** an external spool, an AMS Lite on an A2L (id `6`/`16`), or a unit
   whose reported type can't dry (the original AMS, AMS Lite).
 
@@ -816,7 +817,7 @@ Control actions:  home  move  extrude  fan  temp  led  speed  clear-error
                   airduct  calibrate  gcode  gcode-raw  pause  resume  stop
                   gcode-raw prompts for interactive confirmation unless --unsafe is
                   passed, and bypasses all model safety checks; see its --help.
-                  ams (dry | dry-stop)
+                  ams (dry | dry-stop | dry-test)
 Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete  space
                   clock-check  catalog (get | thumb | rm | dialog)  tunnel-upload  map
 Camera actions:   snapshot
@@ -839,6 +840,10 @@ loaded printer.
 `session-check` connects, waits for replies, reads telemetry and disconnects several times on one
 client, and prints how each step went and how long it took. It switches the chamber light and puts
 it back; nothing moves or heats.
+
+`control ... ams dry-test` heats an AMS 2 Pro or AMS-HT for a few minutes and reports whether the
+unit really dries, then stops the cycle. With `--override-printer-check` it also runs on a printer
+that bambino refuses remote drying on.
 
 `files ... tunnel-upload` uploads a file through the [file tunnel](#internal-storage-file-tunnel) and
 prints the exchange. `--stop-after` interrupts the upload, to test whether the printer resumes it.

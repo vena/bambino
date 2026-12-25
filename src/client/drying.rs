@@ -177,6 +177,7 @@ pub struct DryingCycle<
     rotate_tray: bool,
     close_power_conflict: bool,
     zone_id: u8,
+    printer_model_unchecked: bool,
 }
 
 impl<
@@ -250,6 +251,7 @@ where
             rotate_tray: false,
             close_power_conflict: false,
             zone_id: 0,
+            printer_model_unchecked: false,
         }
     }
 
@@ -349,6 +351,21 @@ where
         self
     }
 
+    /// Sends the cycle even when [`supports_ams_remote_drying()`](crate::client::Telemetry::supports_ams_remote_drying) says that this printer ignores the command.
+    ///
+    /// Skips that check and no other: the AMS unit's own heater, its temperature range, its zones
+    /// and [`material()`](Self::material)'s unit are checked as usual.
+    ///
+    /// **Don't add this casually.** It is for finding out whether a refused printer dries after
+    /// all (the X1C, #809). Such a printer answers `success` whether it dries or not, so watch the
+    /// unit's [`dry_status`](AmsUnit::dry_status) and whether `dry_time` counts down, and be ready
+    /// to call [`stop_drying`](PrinterClient::stop_drying). `bambino-cli control <IP> <SERIAL> ams
+    /// dry-test` does all of that.
+    pub fn printer_model_unchecked(mut self) -> Self {
+        self.printer_model_unchecked = true;
+        self
+    }
+
     /// Refuses a cycle on a zoned unit (AMS 3H, AMS 3P) whose zone cannot be shown to dry.
     ///
     /// Fails safe when the unit's `zone_info` has not been reported: a zone id cannot be checked
@@ -416,7 +433,8 @@ where
     /// A1/A1 Mini, P1P/P1S or X1/X1C, and below the minimum firmware on
     /// H2D/H2D Pro/H2S/H2C/P2S/X2D. Such
     /// firmware acks this command `result: success` and silently discards it rather than driving
-    /// the AMS heater.
+    /// the AMS heater. [`printer_model_unchecked()`](Self::printer_model_unchecked) skips this
+    /// check only.
     ///
     /// [`Error::ModelMismatch`] also when the addressed unit has no drying chamber — an
     /// external-spool sentinel (`254`/`255`), an AMS Lite on an A2L (`6`/`16`, an id only that
@@ -498,9 +516,14 @@ where
             .unwrap_or_default();
 
         if !self.client.telemetry().supports_ams_remote_drying() {
-            return Err(Error::ModelMismatch(
+            if !self.printer_model_unchecked {
+                return Err(Error::ModelMismatch(
                 "AMS drying is screen-only on this host printer — firmware acks this command but does not act on it".into(),
-            ));
+                ));
+            }
+            log::warn!(
+                "sending AMS drying to a printer known to ignore it (printer_model_unchecked)"
+            );
         }
         if !is_valid_ams_id(self.ams_id) {
             return Err(Error::InvalidArgument(

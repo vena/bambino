@@ -29,7 +29,7 @@ tokio = ["dep:tokio", "dep:tokio-rustls", "dep:rustls-pki-types", "dep:x509-pars
 # arguments. Not implied by `tokio` so library consumers depending on `bambino`
 # with default features don't pull in a terminal UI crate and a log sink they
 # never asked for.
-cli = ["dep:env_logger", "dep:crossterm", "dep:clap", "dep:time", "dep:unicode-width", "dep:thiserror", "tokio"]
+cli = ["dep:env_logger", "dep:crossterm", "dep:clap", "dep:time", "dep:unicode-width", "dep:thiserror", "tokio", "tokio/signal"]
 
 # ESP-IDF specific features for embedded platforms running FreeRTOS with std library support
 # `dep:embuild` is a build-dependency: `build.rs` needs it to re-emit the `esp_idf_*`

@@ -1877,6 +1877,79 @@ async fn test_start_drying_rejected_on_p1_screen_only_firmware() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// `printer_model_unchecked()` skips the printer rule, whether the model or `fun2` set it.
+#[tokio::test]
+async fn test_printer_model_unchecked_sends_the_cycle() {
+    for fun2 in [None, Some(r#"{"print":{"fun2":"1000"}}"#)] {
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::X1C, move |mut server| async move {
+                handle_mqtt_handshake(&mut server).await;
+                if let Some(report) = fun2 {
+                    let mut reports = ReportPublisher::new(SERIAL);
+                    reports.publish(&mut server, report.as_bytes()).await;
+                }
+                read_publish_payload(&mut server).await
+            })
+            .await;
+        if fun2.is_some() {
+            client.poll_telemetry().await.expect("fun2 report");
+        }
+        assert!(!client.telemetry().supports_ams_remote_drying());
+        client
+            .dry(0)
+            .temp(45)
+            .duration_hours(1)
+            .printer_model_unchecked()
+            .send()
+            .await
+            .expect("the override must publish");
+        let json = broker_task.await.expect("Broker task panicked");
+        assert_eq!(json["print"]["command"], "ams_filament_drying");
+        assert_eq!(json["print"]["temp"], 45);
+    }
+}
+
+/// It skips nothing else: on a refused printer with an original AMS at 0 and an AMS 2 Pro at 1.
+#[tokio::test]
+async fn test_printer_model_unchecked_keeps_every_other_check() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1C, |mut server| async move {
+            handle_mqtt_handshake(&mut server).await;
+            let report =
+                br#"{"print":{"ams":{"ams":[{"id":"0","info":"1"},{"id":"1","info":"3"}]}}}"#;
+            let mut reports = ReportPublisher::new(SERIAL);
+            reports.publish(&mut server, report).await;
+            server
+        })
+        .await;
+    client.poll_telemetry().await.expect("AMS report");
+
+    // No heater, external spool, zones not reported, AMS Lite on an A2L.
+    for id in [0, 254, 32, 33, 16] {
+        let cycle = client.dry(id).temp(45).duration_hours(1);
+        let err = cycle.printer_model_unchecked().send().await.unwrap_err();
+        assert!(matches!(err, Error::ModelMismatch(_)), "{id}: {err:?}");
+    }
+    // Below and above the unit's range, and no such address.
+    for (id, temp) in [(1, 44), (1, 66), (128, 86), (200, 45)] {
+        let cycle = client.dry(id).temp(temp).duration_hours(1);
+        let err = cycle.printer_model_unchecked().send().await.unwrap_err();
+        assert!(matches!(err, Error::InvalidArgument(_)), "{id}: {err:?}");
+    }
+    // Another unit's material, and no duration.
+    let cycle = client
+        .dry(1)
+        .material(DryingMaterial::Pa, AmsUnitModel::AmsHt);
+    let err = cycle.printer_model_unchecked().send().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    let cycle = client.dry(1).temp(45).printer_model_unchecked();
+    let err = cycle.send().await.unwrap_err();
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+
+    let mut server = broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut server).await;
+}
+
 #[tokio::test]
 async fn test_start_drying_rejects_invalid_ams_id() {
     let (mut client, broker_task) = connect_idle_client(PrinterModel::X1E).await;

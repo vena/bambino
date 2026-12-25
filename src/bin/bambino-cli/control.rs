@@ -58,6 +58,18 @@ pub enum AmsAction {
     Dry(DryArgs),
     /// Stop AMS drying cycle
     DryStop { id: u8 },
+    // The test run for issue #809.
+    /// Start a short drying cycle, report whether the unit really dries, then stop it
+    ///
+    /// HEATS the AMS unit and the filament in it. It asks first, and stops the cycle when the
+    /// watching is over, on an error and on Ctrl+C. The printer must be idle. It refuses a
+    /// temperature above what the loaded filament stands. A printer that bambino refuses drying
+    /// on (X1C, P1, A1) also needs --override-printer-check; every other check stays. It fails
+    /// if drying doesn't start, whatever the printer replied.
+    #[command(
+        override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] ams dry-test <ID> [--temp <C>] [--watch-minutes <N>] [--leave-running] [--override-printer-check]"
+    )]
+    DryTest(crate::dry_test::DryTestArgs),
 }
 
 #[derive(Subcommand, Debug)]
@@ -290,7 +302,7 @@ pub struct DryArgs {
 ///
 /// Generic over the MQTT side, like the functions below that take a client, so the tests can
 /// run them against a mock broker.
-async fn wait_for_full_report<Raw, Tls, Factory, Timer>(
+pub(crate) async fn wait_for_full_report<Raw, Tls, Factory, Timer>(
     client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
 ) -> Result<(), CliError>
 where
@@ -818,6 +830,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
         }
         ControlAction::Ams { action } => match action {
             AmsAction::Dry(args) => run_dry(&mut client, args).await?,
+            AmsAction::DryTest(args) => crate::dry_test::run(&mut client, &args).await?,
             AmsAction::DryStop { id } => {
                 dispatch(
                     &format!("Stopping AMS {} drying cycle...", id),
