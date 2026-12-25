@@ -335,10 +335,9 @@ serve every `PrinterClient` channel.
 
   `mbedtls-rs` exposes neither a peer-certificate accessor nor the raw
   `mbedtls_ssl_context` pointer that would let this crate call
-  `mbedtls_ssl_get_peer_cert` itself (confirmed by reading its source: the only
-  post-handshake inspectors on `Session` are `tls_verification_details` and `tls_alpn`).
-  The ESP-IDF backend can do this only because `esp_tls_get_ssl_context` hands out that
-  pointer. Return `None` honestly — a consumer pinning certificates cannot do so on this
+  `mbedtls_ssl_get_peer_cert` itself (confirmed by reading its 0.3.0 source: none of
+  `Session`'s public methods gives access to the peer certificate). The ESP-IDF backend
+  can do this only because `esp_tls_get_ssl_context` hands out that pointer. Return `None` honestly — a consumer pinning certificates cannot do so on this
   backend today, and must fail closed rather than be handed a fabricated empty chain.
 
 - <span id="embassytlsconnector-tlsconnector-raw-stream-mut"></span>`fn raw_stream_mut<'s>(&self, stream: &'s mut <Self as >::Stream) -> Option<&'s mut RawStream>` — [`TlsConnector`](../index.md#tlsconnector)

@@ -51,10 +51,16 @@ The FTPS operations: a [`FtpsClient`](client/index.md#ftpsclient) session paired
 Borrowed from a `PrinterClient` by [`PrinterClient::ftps`](../client/index.md#printerclient)
 for the length of one use, or built with [`new`](client/index.md#ftps) by a consumer that drives a
 [`FtpsClient`](client/index.md#ftpsclient) itself. The connector opens each data channel's TLS session and closes it,
-the factory dials the passive port, and the timer bounds every read and write against a
-per-call wall-clock deadline (see `FTPS_READ_TIMEOUT_SECS`/`FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS`
-in `protocol.rs`). Under `DummyTimer` nothing is bounded (this crate's `DummyTimer`
-convention). The session's poisoning rules are on [`FtpsClient`](client/index.md#ftpsclient).
+the factory dials the passive port, and the timer bounds every dial, handshake, read and
+write against a per-call wall-clock deadline (see `FTPS_READ_TIMEOUT_SECS`,
+`FTPS_DATA_CONNECT_TIMEOUT_SECS` and `FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS` in `protocol.rs`).
+Under `DummyTimer` nothing is bounded (this crate's `DummyTimer` convention). The session's
+poisoning rules are on [`FtpsClient`](client/index.md#ftpsclient).
+
+**Dropping an operation's future ends the session**, unless it was dropped between commands
+(`PASV` answered, data channel still being dialed): the printer still owes a reply, so the
+session is left poisoned and `PrinterClient::ftps()` reconnects. The printer may carry out the
+command anyway, and an upload dropped after `STOR` can leave a partial file at its path.
 
 #### Implementations
 
@@ -334,18 +340,18 @@ keeps one copy of its configuration and the session can be dropped and redialed 
 handing anything back. Connect with [`connect`](client/index.md#ftpsclient), run operations through
 [`Ftps::new`](client/index.md#ftps), and end it with [`disconnect`](client/index.md#ftpsclient).
 
-**Poisoning invariant:** the control channel is a single ordered stream — every command gets
-exactly one reply, and a `write_command`/`read_response` failure anywhere leaves no way to
-know whether the server's reply for that command is still coming. Reusing the session at that
-point risks a later, unrelated command silently reading the stale reply instead of its own.
-To make this safe, `poisoned` is set on every `write_command`/`read_response` failure in
-every [`Ftps`](client/index.md#ftps) method, including the single-reply metadata/filesystem commands; every
-operation checks the flag first and returns [`Error::ProtocolViolation`](../error/index.md#error) immediately if set.
-[`download_prefix`](client/index.md#ftps) and
-[`download_file_each`](client/index.md#ftps) also set it on purpose when they stop a
-transfer early, because the printer then closes the control connection. A poisoned session
-must be replaced: [`disconnect`](client/index.md#ftpsclient) it and [`connect`](client/index.md#ftpsclient) a new
-one, which `PrinterClient::ftps()` does by itself.
+**Poisoning invariant:** the control channel is a single ordered stream, and replies carry
+nothing that says which command they answer. If an operation ends while the printer still
+owes it a reply, a later, unrelated command would read that stale reply instead of its own.
+So the session records that a reply is owed before each command is written, and clears it only
+once the command's last reply is read (for a transfer, the one after the `150`). An operation
+that ends in between leaves the session poisoned, however it ended: a failed read or write, a
+failed data channel, a transfer [`download_prefix`](client/index.md#ftps) or
+[`download_file_each`](client/index.md#ftps) stopped early (the printer then closes the
+control connection), or **a future the caller dropped** (a timeout around the call, a losing
+`select!` branch). Every operation checks first and returns [`Error::ProtocolViolation`](../error/index.md#error) on a
+poisoned session. It must be replaced: [`disconnect`](client/index.md#ftpsclient) it and
+[`connect`](client/index.md#ftpsclient) a new one, which `PrinterClient::ftps()` does by itself.
 
 #### Implementations
 
@@ -361,7 +367,9 @@ one, which `PrinterClient::ftps()` does by itself.
   `raw_control` must already be dialed to the printer's [`FTPS_PORT`](#ftps-port).
   `tls_connector` and `timer` are only borrowed for the handshake; keep them to
   [`disconnect`](client/index.md#ftpsclient) through and to build an [`Ftps`](client/index.md#ftps) handle. `timer` bounds
-  each handshake read (a real clock is needed for that; `DummyTimer` leaves them unbounded).
+  each login read and write (a real clock is needed for that; `DummyTimer` leaves them
+  unbounded). It doesn't bound the TLS handshake, which a direct caller must race against
+  its own timeout; `PrinterClient`'s connect timeout covers it.
   `tls_version_check` is normally [`TlsVersionCheck::Enforce`](client/index.md#tlsversioncheck); see that type before
   choosing `Bypass`.
 
@@ -369,6 +377,7 @@ one, which `PrinterClient::ftps()` does by itself.
 
   Returns true once a control-channel desync is possible; every further operation on this session fails.
 
+  Dropping an operation's future before its last reply is read counts, as a failure does.
   `PrinterClient::ftps()` checks this and redials instead of handing a poisoned session back.
 
 - <span id="ftpsclient-disconnect"></span>`async fn disconnect<RawIO, Tls, T>(self, tls_connector: &Tls, timer: &T)`
@@ -530,7 +539,7 @@ Standardized representation of an entry retrieved from physical printer storage.
   `true` when `modified.year` was inferred from the [`CurrentDateTime`](parser/index.md#currentdatetime) reference (the wire's
   HH:MM-recent-file format, ambiguous by design; see `parse_unix_listing`'s doc comment),
   `false` when the wire reported an explicit `YYYY` directly. `year`'s rollover math always
-  lands in `{reference_year, reference_year - 1}` for an inferred entry by construction, so it
+  lands within one year of `reference_year` for an inferred entry by construction, so it
   can never itself look implausible even when the reference is wrong. This flag is the only
   honest signal available without an independent probe like `bambino-cli`'s
   `files clock-check`.
@@ -724,10 +733,11 @@ runs exactly, rather than re-tokenizing and rejoining with a single space.
 UNIX listing formats omit the modification year and provide a timestamp (HH:MM) for a file
 modified near the server's clock. That includes files *ahead* of it: a P1S lists entries up to
 42 hours later than its own clock this way. The year is rebuilt against `now`, which must carry
-the *printer's* clock and not the host's (see [`CurrentDateTime`](parser/index.md#currentdatetime)), as whichever of `now.year`
-and the year before puts the entry nearer `now`. So an entry rolls back a year only when
-`now.year` would put it more than half a year ahead (e.g., a December modification date read
-in January).
+the *printer's* clock and not the host's (see [`CurrentDateTime`](parser/index.md#currentdatetime)). The year is `now.year`,
+with two exceptions. It is the year before when `now.year` would put the entry more than half
+a year ahead (e.g., a December modification date read in January). It is the year after when
+that puts the entry no more than 3 days ahead (a January date listed before the printer's
+New Year).
 
 
 ---

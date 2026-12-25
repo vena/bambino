@@ -161,7 +161,7 @@ Standardized representation of an entry retrieved from physical printer storage.
   `true` when `modified.year` was inferred from the [`CurrentDateTime`](#currentdatetime) reference (the wire's
   HH:MM-recent-file format, ambiguous by design; see `parse_unix_listing`'s doc comment),
   `false` when the wire reported an explicit `YYYY` directly. `year`'s rollover math always
-  lands in `{reference_year, reference_year - 1}` for an inferred entry by construction, so it
+  lands within one year of `reference_year` for an inferred entry by construction, so it
   can never itself look implausible even when the reference is wrong. This flag is the only
   honest signal available without an independent probe like `bambino-cli`'s
   `files clock-check`.
@@ -303,10 +303,11 @@ runs exactly, rather than re-tokenizing and rejoining with a single space.
 UNIX listing formats omit the modification year and provide a timestamp (HH:MM) for a file
 modified near the server's clock. That includes files *ahead* of it: a P1S lists entries up to
 42 hours later than its own clock this way. The year is rebuilt against `now`, which must carry
-the *printer's* clock and not the host's (see [`CurrentDateTime`](#currentdatetime)), as whichever of `now.year`
-and the year before puts the entry nearer `now`. So an entry rolls back a year only when
-`now.year` would put it more than half a year ahead (e.g., a December modification date read
-in January).
+the *printer's* clock and not the host's (see [`CurrentDateTime`](#currentdatetime)). The year is `now.year`,
+with two exceptions. It is the year before when `now.year` would put the entry more than half
+a year ahead (e.g., a December modification date read in January). It is the year after when
+that puts the entry no more than 3 days ahead (a January date listed before the printer's
+New Year).
 
 
 ---

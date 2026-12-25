@@ -13,7 +13,9 @@ command except `pushall` with an echo carrying that id [REF-MQTT-ACK].
 [`CommandOutcome`](#commandoutcome) and delivers it as
 [`TelemetryEvent::Command`](../types/index.md#telemetryevent); when no echo arrives it
 reports the command as timed out or lost to a disconnect instead, so every echoing command
-ends in exactly one outcome.
+ends in exactly one outcome, as long as the caller polls. A caller that never does has only
+the 200 newest undelivered timeouts and disconnects held for it; an older one is dropped
+with a warning, and its command gets no outcome.
 [`await_ack()`](../index.md#printerclient) waits for one command's outcome inline.
 
 **An accepted command is a received command, not an executed one.** On a P1S,

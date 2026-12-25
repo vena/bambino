@@ -787,7 +787,7 @@ camera error is still visible instead of being swallowed or masking the success.
 
 #### Implementations
 
-- <span id="connectalloutcome-errors"></span>`fn errors(&self) -> impl Iterator<Item = (Channel, &Error)>` — [`Error`](../error/index.md#error)
+- <span id="connectalloutcome-errors"></span>`fn errors(&self) -> impl Iterator<Item = (Channel, &Error)>` — [`Channel`](#channel), [`Error`](../error/index.md#error)
 
   Every channel that was attempted and failed, with its error.
 
@@ -1191,11 +1191,12 @@ signal you have (an MQTT reconnect is one).
 It is the printer's clock, not real time: in LAN mode it runs months behind (see
 [`CurrentDateTime`](../ftps/parser/index.md#currentdatetime)).
 
-**Only for the client that read it.** `read_at_ms` is on that client's FTPS timer, whose
-epoch is its own: `TokioTimer`'s starts when it is built, so a reading handed to another
-client is advanced by the wrong amount. Giving the client a new FTPS timer
-([`with_ftps`](#printerclient), [`with_attached_ftps`](#printerclient)
-or [`attach_ftps`](#printerclient)) clears a supplied reading for the same reason.
+**Only for the client that read it.** `read_at_ms` is on that client's timer, whose epoch is
+its own: `TokioTimer`'s starts when it is built, so a reading handed to another client is
+advanced by the wrong amount. Giving the client a new timer
+([`with_timer`](#printerclient)) drops a supplied reading and an open session's
+probed one for the same reason.
+New FTPS connectors and sessions keep it.
 
 #### Fields
 
@@ -1205,7 +1206,7 @@ or [`attach_ftps`](#printerclient)) clears a supplied reading for the same reaso
 
 - **`read_at_ms`**: `u64`
 
-  The client's FTPS timer ([`TimerProvider::now_millis`](../io/index.md#timerprovider)) when `at` was read.
+  The client's timer ([`TimerProvider::now_millis`](../io/index.md#timerprovider)) when `at` was read.
 
 #### Trait Implementations
 
@@ -1604,7 +1605,8 @@ reads and a stop stays one `select!` branch away; get one with [`PrinterClient::
 
 [`ftps()`](storage/index.md#ftpsview) hands out the [`Ftps`](../ftps/client/index.md#ftps) operations, as [`ftps`](../ftps/index.md#ftps) does,
 rather than the view repeating each one: the session poisons itself after a failure that may
-have left it unusable, and the next `ftps()` redials it. The listings that rebuild a file's
+have left it unusable, or an operation dropped part-way (a losing `select!` branch), and the
+next `ftps()` redials it. The listings that rebuild a file's
 year or overlay the tunnel's times, [`PrinterClient::list_folder`](#printerclient) and its kin, stay on
 `PrinterClient`, since they read the printer clock or the tunnel.
 
@@ -1626,8 +1628,8 @@ year or overlay the tunnel's times, [`PrinterClient::list_folder`](#printerclien
 
   Same as [`ftps`](../ftps/index.md#ftps): the FTPS operations, connecting first if needed.
 
-  The handle borrows this view for one use. A session that a transport failure poisoned
-  is disconnected and redialed here rather than handed back.
+  The handle borrows this view for one use. A session poisoned by a transport failure or a
+  dropped operation is disconnected and redialed here rather than handed back.
 
 #### Trait Implementations
 
@@ -1746,6 +1748,19 @@ return outlive it.
   `None` means no telemetry carrying `home_flag` has been observed on the current MQTT
   connection — see [`is_axis_homed()`](telemetry/index.md#telemetry).
 
+- <span id="supertelemetry-extruding-nozzle-temperature"></span>`fn extruding_nozzle_temperature(&self) -> Option<u16>`
+
+  Returns the last-known actual temperature of the nozzle a manual extrusion would feed.
+
+  That is the active extruder's (`device.extruder.state`, as BambuStudio's
+  `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
+  when no temperature has been seen, or when a dual-nozzle model has reported only the flat
+  fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
+  while they switch; [`extrude()`](#printerclient) refuses that before asking.
+
+  This is the value `extrude()` judges its 170 °C minimum on. With `None` it sends, so
+  check for that first if a cold extrusion must not go out.
+
 - <span id="supertelemetry-prompt-sound-enabled"></span>`fn prompt_sound_enabled(&self) -> Option<bool>`
 
   Whether prompt sounds are on, as last reported (`print.cfg` bit 22, else `home_flag` bit 17).
@@ -1842,6 +1857,27 @@ return outlive it.
 
   Returns the printer's high-level activity classification as of the last-observed `gcode_state` telemetry (via [`poll_telemetry()`](#printerclient)).
   `None` means no telemetry carrying `gcode_state` has been observed yet.
+
+- <span id="telemetry-has-full-report"></span>`fn has_full_report(&self) -> bool`
+
+  Returns whether a full status report has arrived on the current MQTT connection.
+
+  Incremental reports carry only changed fields, so before a full one a `None` from another
+  getter may only mean "not sent yet". Poll until this holds before a command whose safety
+  check reads the cache, such as [`extrude()`](#printerclient) or
+  [`resume_print()`](#printerclient). A `pushall`
+  ([`request_pushall()`](#printerclient)) asks for one.
+
+  Judged by size, more than 30 `print` keys, as bambuddy does: captured full reports carry
+  63 to 108, and a P1S's incremental ones up to 13.
+
+- <span id="telemetry-job-attr"></span>`fn job_attr(&self) -> Option<u32>`
+
+  Returns the job attribute bitmask (`print.job_attr`) as of the last-observed telemetry that carried one.
+
+  Its job state is what [`resume_print()`](#printerclient) refuses on, see
+  [`PrinterTelemetry::job_attr`](../types/telemetry/report/index.md#printertelemetry). `None` before any telemetry carried it; captured P1 and A1
+  full reports don't.
 
 - <span id="telemetry-subtask-name"></span>`fn subtask_name(&self) -> Option<&'a str>`
 
@@ -2821,7 +2857,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   underneath it is shut down properly before the slot is cleared —
   [`TlsConnector::close`](../io/index.md#tlsconnector) sends `close_notify` so the
   printer sees an orderly teardown rather than a truncated stream (GitHub issue #293).
-  Failure there is logged and ignored: the connection is going away either way.
+  Failure there is logged and ignored: the connection is going away either way. With a real
+  clock ([`with_timer()`](#printerclient)) the close is given up after 30 s.
 
   Idempotent, and reconnectable like [`disconnect_ftps()`](#printerclient):
   `ensure_camera()` never consumes `camera_config` (nothing is moved out of it), so the
@@ -2949,9 +2986,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   TLS session underneath it is shut down properly before the slot is cleared —
   [`TlsConnector::close`](../io/index.md#tlsconnector) sends `close_notify` so the
   printer sees an orderly teardown rather than a truncated stream (GitHub issue #293).
-  Failure there is logged and ignored: the connection is going away either way. Dropping
-  the client is what releases the session's memory — on MbedTLS/embassy that is ~48 KB,
-  freed in `Drop`, not in `close()`. Without this, a dead stream (a
+  Failure there is logged and ignored: the connection is going away either way. With a real
+  clock ([`with_timer()`](#printerclient)) the close is given up after 30 s, and a
+  poisoned session is dropped without one. Dropping the client is what releases the
+  session's memory — on MbedTLS/embassy that is ~48 KB, freed in `Drop`, not in `close()`. Without this, a dead stream (a
   [`tick_zombie_check()`](../mqtt/index.md)-detected
   zombie) left `self.mqtt` stuck `Some(...)` forever, since `ensure_mqtt()` kept handing
   back the same broken connection. `ensure_mqtt()` now calls this itself for a poisoned
@@ -2972,9 +3010,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   a session (`from_mqtt()`), the sequence counter is reseeded from the new timer's clock,
   which `from_mqtt()` itself cannot do under its `DummyTimer`.
 
-  This timer also bounds every FTPS read and write; FTPS has no timer of its own. A kept
-  printer-clock reading ([`set_printer_clock_reading`](#printerclient)) is
-  on the old timer, so it is cleared.
+  This timer also bounds every FTPS dial, handshake, read and write; FTPS has no timer of its own.
+
+  A printer-clock reading is timed on the old timer, so both kinds are dropped: a supplied
+  one ([`set_printer_clock_reading`](#printerclient)) is cleared, and one an
+  open FTPS session probed
+  ([`with_printer_clock_probe`](#printerclient)) is forgotten, so with the
+  probe on, that session's next listing probes again, writing the throwaway file to the card
+  once more. A session whose probe failed isn't probed again.
 
 - <span id="superprinterclient-with-mqtt-port"></span>`fn with_mqtt_port(self, port: u16) -> Self`
 
@@ -3000,9 +3043,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   parameters. The FTPS [`TlsConnector`](../io/index.md#tlsconnector) is independent from MQTT's (some models
   require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`).
 
-  **FTPS reads and writes are bounded by this client's timer**, not one of their own, as
-  the other channels are: chain [`with_timer()`](#printerclient), or every FTPS read is
-  unbounded (`DummyTimer` never elapses).
+  **FTPS dials, handshakes, reads and writes are bounded by this client's timer**, not one
+  of their own, as the other channels are: chain [`with_timer()`](#printerclient), or
+  every one of them is unbounded (`DummyTimer` never elapses).
 
   Call [`disconnect_ftps()`](#printerclient) first on a client with a
   connected FTPS session: this builder is synchronous and cannot close it, so the session is
@@ -3069,7 +3112,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   (not attempted) rather than as an error:
 
   - **MQTT** — attempted unless already connected. A poisoned session counts as not
-    connected: it is disconnected and redialed.
+    connected: it is disconnected and redialed. A session that was already connected still
+    has its firmware version fetched if none is cached, as `connect_mqtt()` does.
   - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
     connected (a poisoned session is disconnected and redialed). A consumer that never configured FTPS simply gets `None`.
   - **Camera** — attempted only if `.with_camera()` supplied a config *and* the model's
@@ -3085,11 +3129,24 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   The connect timeout is applied **per channel**, matching the individual
   `ensure_*` methods, so a slow or unreachable camera can never cause an otherwise
-  healthy MQTT dial to be reported as timed out. Because the channels run concurrently
-  the worst-case wall clock for the whole call is still one timeout, not three. A
+  healthy MQTT dial to be reported as timed out. Because the dials run concurrently
+  they take at most one connect timeout between them, not three. A
   shared deadline around the joined future was rejected precisely because it cannot
   express partial success: it would discard an already-completed MQTT session when a
   hung camera pushed the *combined* future past the deadline.
+
+  The firmware version fetch runs after the dials, outside the connect timeout, on any
+  MQTT session with no cached version. If `get_version` goes unanswered:
+
+  - With a real clock it adds up to the command timeout
+    ([`set_command_timeout()`](#printerclient)); with `None`, it lasts until
+    a reply or a link failure.
+  - Without one, as on a `from_mqtt()` client by default, it lasts until 200 other
+    messages have been read, or indefinitely on a silent link that doesn't fail.
+
+  The failure is only logged at debug level and doesn't change the outcome, even if the
+  fetch found the link dead. It isn't remembered, so a later `connect_all()` tries, and
+  can wait, again.
 
   # Cost
 
@@ -3151,10 +3208,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   are fixed to placeholder types, so [`attach_camera()`](#printerclient) cannot take a
   real stream there, and [`with_camera()`](#printerclient) needs the ip/access code such
   a client lacks. `tls` is the connector that produced the stream; it is kept so
-  [`disconnect_camera()`](#printerclient) can send `close_notify`. There is no
-  dialer, so after a disconnect the next camera call returns
-  [`SocketError::NotConnected`](../io/index.md#socketerror) until a camera is
-  attached again.
+  [`disconnect_camera()`](#printerclient) can send `close_notify`.
+
+  There is no dialer, so after a disconnect camera calls fail until
+  [`attach_camera()`](#printerclient) supplies a new stream: with
+  [`Error::NotConfigured`](../error/index.md#error) on a client without an ip and access code, such as a
+  `from_mqtt()` one, and with [`SocketError::NotConnected`](../io/index.md#socketerror) on a client that has both.
 
   Call [`disconnect_camera()`](#printerclient) first on a client with a connected
   camera session, for the same reason as `.with_ftps()`.
@@ -3275,7 +3334,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Off by default because it writes to the card as a side effect of a listing: the file is
   briefly visible on the printer's screen, and every new FTPS session probes again, including
-  the one after a stopped download ends a session. It runs only inside those two listings,
+  the one after a stopped download ends a session, as does the first listing after
+  [`with_timer`](#printerclient) on an open one. It runs only inside those two listings,
   on the session the listing uses. To probe once and keep the reading
   across sessions, take it with [`printer_clock_reading`](#printerclient) and
   supply it with [`set_printer_clock_reading`](#printerclient), which takes
@@ -3705,10 +3765,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   rest of the download is cancelled with `TASK_CANCEL`, which leaves the session working.
   Nothing is kept.
 
-  **Stop a read this way, not by dropping its future.** A future dropped mid-transfer can
-  leave the FTPS session waiting for a reply it will misread, or the tunnel with frames
-  of the abandoned download in flight, and neither is recorded for the next call to
-  recover from.
+  **Stop a read this way, not by dropping its future.** Over FTPS a future dropped
+  mid-transfer ends the session, and the next FTPS call reconnects. Over the tunnel it can
+  leave frames of the abandoned download in flight, which isn't recorded for the next call
+  to recover from.
 
   # Errors
 
@@ -3817,7 +3877,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`with_printer_clock_probe`](#printerclient) on, and keep the result to
   hand back with [`set_printer_clock_reading`](#printerclient): the
   reading here ends with the session, and a stopped read ends one. `None` without an FTPS
-  session, on one that has ended, before the probe ran, when it failed, and when a supplied
+  session, on one that has ended, before the probe ran, when it failed, after
+  [`with_timer`](#printerclient) until the session probes again, and when a supplied
   reading made it unnecessary. See [`PrinterClockReading`](#printerclockreading) for when a kept one is valid.
 
 - <span id="superprinterclient-set-printer-clock-reading"></span>`fn set_printer_clock_reading(&mut self, reading: Option<PrinterClockReading>)` — [`PrinterClockReading`](#printerclockreading)
@@ -4111,7 +4172,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
   `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
-  temperature seen yet it logs a warning and proceeds, as it does for unhomed axes.
+  temperature seen yet it logs a warning and proceeds, as it does for unhomed axes. Wait for
+  `has_full_report()` first so that every check
+  here has something to read.
   `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
   does not.
 
@@ -4155,17 +4218,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Only resolves successfully after observing a not-all-homed `home_flag` reading
   followed by an all-homed reading: an already-homed printer at call time does not
   resolve instantly, and a call where nothing ever homes times out rather than
-  returning early.
+  returning early. A not-all-homed reading already cached from this connection counts.
 
-  Times out after [`HOMING_WAIT_TIMEOUT`](#homing-wait-timeout), independent of the command timeout. Like
-  `poll_until` (`src/client/mod.rs`), that deadline (or, without a real clock, the
-  message-count valve) is only checked *after* each `poll_telemetry().await` below
-  has already returned — neither protects against that single call stalling
-  forever on a connection that stops delivering bytes mid-homing (printer powered
-  off, network drop). That protection is a distinct, lower layer: the underlying
-  `MqttClient::poll_wire()` (`src/mqtt/client/mod.rs`) races each low-level read
-  step against `self.timer` internally, bounding a single call regardless of what
-  this loop does above it.
+  Returns [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) after [`HOMING_WAIT_TIMEOUT`](#homing-wait-timeout), independent of the command
+  timeout. It waits through [`poll_telemetry_until()`](#printerclient), so that
+  holds on a link that answers pings and publishes nothing. A link that delivers nothing at
+  all fails earlier, with [`Error::Network`](../error/index.md#error) (`TimedOut`) after about 30 s. Without a real
+  clock the wait ends after 200 messages instead of after a time.
 
 - <span id="superprinterclient-pause-print"></span>`async fn pause_print(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4185,7 +4244,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   job that may only be resumed at the printer, such as a laser job, is refused, as
   BambuStudio does (`MachineObject::check_resume_condition`). The printer says so in
   `print.job_attr` (`PrinterTelemetry::job_attr`),
-  read from the telemetry cache. **Poll telemetry first:** until a report carries
+  read from the telemetry cache. **Poll telemetry first**, until
+  `has_full_report()`: before a report carries
   `job_attr` the resume is sent, and whether the firmware refuses it itself is unrecorded.
 
   # Errors
@@ -4415,13 +4475,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   verified on hardware (#637).**
 
   **A printer without the tunnel (P1 and A1 series) reads the card file over FTPS**, from
-  `/` + `job_filename`: FTPS has no `REST` and the slicers write that member after the
-  G-code, so this streams the file from the front until the member has passed, which takes
-  about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
-  throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
-  [`read_project`](#printerclient)), so it suits an embedded caller, and the
-  transfer is stopped once the member is complete, which ends the FTPS session; the next
-  FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
+  `/` + `job_filename`: the model named at the front of the file answers when a supported
+  model carries that name. Otherwise, since FTPS has no `REST` and the slicers write
+  `slice_info.config` after the G-code, this streams the file from the front until that
+  member has passed, which takes about as long as downloading the file (nearly all of one
+  that is mostly G-code) at FTPS throughput. The MQTT session is kept alive meanwhile.
+  Only the wanted member is kept (see [`read_project`](#printerclient)), so it suits
+  an embedded caller, and stopping the transfer ends the FTPS session; the next FTPS call
+  reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
   [`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) to skip the read.** Its timing on a printer is
   not verified (#717).
 
@@ -4430,6 +4491,21 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::ModelMismatch`](../error/index.md#error) naming the cause and both ways forward
   ([`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) and
   [`model_unchecked`](../mqtt/commands/print_job/index.md#printjobconfig)), and nothing is published.
+
+  [`Error::InvalidState`](../error/index.md#error), before anything is read, on a printer with a hotend rack (H3C,
+  P3C, H2C) while the last report says the rack is reading its hotends
+  (`device.nozzle.state` reading count above 0) or its status (`device.holder.stat`) is
+  neither idle nor unknown. Nothing is published. BambuStudio disables Send in both states
+  (`SelectMachineDialog::CheckErrorRackStatus`). A rack that hasn't been reported doesn't
+  refuse the job, and neither does a status or reading count from before a reconnect, or
+  held by a poisoned session that the send is about to redial.
+
+  [`Error::InvalidArgument`](../error/index.md#error), before anything is read, for a
+  [`JobFileLocation::Card`](../mqtt/commands/print_job/index.md#jobfilelocation) job (what
+  [`PrintJobConfig::new`](../mqtt/commands/print_job/index.md#printjobconfig) builds) whose `job_filename` is in a folder: its url would be
+  `ftp://<path>`, which reaches only the card root (#765). Move the file to the root;
+  [`PrintJobConfig::for_file`](../mqtt/commands/print_job/index.md#printjobconfig) also starts a folder file listed through the file tunnel,
+  or over FTPS on a model whose card mount is known. Nothing is published.
 
   [`Error::ModelMismatch`](../error/index.md#error), before anything is read, for a
   [`for_file`](../mqtt/commands/print_job/index.md#printjobconfig) job in a card folder on a model whose
@@ -4789,13 +4865,16 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
 
-  [`Error::InvalidArgument`](../error/index.md#error) when a [`RackPosition::Dock`](../mqtt/commands/rack/index.md#rackposition) is not a dock of this model's rack.
+  [`Error::InvalidArgument`](../error/index.md#error) unless exactly one of `from` and `to` is
+  [`RackPosition::Toolhead`](../mqtt/commands/rack/index.md#rackposition) (BambuStudio sends no other move, and what the firmware does
+  with one is unknown), or when a [`RackPosition::Dock`](../mqtt/commands/rack/index.md#rackposition) is not a dock of this model's rack.
 
   [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy (preparing, slicing, running
-  or paused), when no print state has been observed, or unless the rack has reported status
-  idle. Stricter than BambuStudio, which sends on an unknown rack status: a rack that never
-  reports `device.holder` can't be moved here. Whether the printer is upgrading is not
-  modelled, so that guard of BambuStudio's is not applied.
+  or paused), when no print state has been observed, unless the rack has reported status
+  idle, or while it is reading hotends (`device.nozzle.state` reading count above 0; a
+  missing count passes). Stricter than BambuStudio, which sends on an unknown rack status: a
+  rack that never reports `device.holder` can't be moved here. Whether the printer is
+  upgrading is not modelled, so that guard of BambuStudio's is not applied.
 
 - <span id="superprinterclient-exchange-hotend-skipping-temper-check"></span>`async fn exchange_hotend_skipping_temper_check(&mut self, from: RackPosition, to: RackPosition) -> Result<CommandHandle, Error>` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4868,8 +4947,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidArgument`](../error/index.md#error) when `dock` is not a dock of this model's rack.
 
   [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack
-  has reported status idle (stricter than BambuStudio, which sends on unknown), or when no hotend is reported for that dock, or
-  the reported one is absent or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
+  has reported status idle (stricter than BambuStudio, which sends on unknown), while the
+  rack is already reading hotends (`device.nozzle.state` reading count above 0; a missing
+  count passes), or when no hotend is reported for that dock, or the reported one is absent
+  or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
 
 - <span id="superprinterclient-refresh-all-rack-hotends"></span>`async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4884,7 +4965,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack reports
   status idle (an absent or unknown status is refused here, as BambuStudio does), unless a
-  hotend is reported on the rack or toolhead, while the extruder is busy loading
+  hotend is reported on the rack or on the main extruder (id 0; the H2C's fixed left hotend,
+  id 1, doesn't count), while the extruder is busy loading
   (`device.extruder.state` bit 19), or while the rack is already reading
   (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
   passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
@@ -5052,10 +5134,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Returns the FTPS operations, connecting first if needed.
 
   Requires prior FTPS configuration via [`.with_ftps()`](#printerclient) or
-  [`.attach_ftps()`](#printerclient). A session that a transport failure poisoned is
-  disconnected and redialed here rather than handed back. The handle borrows this client
-  for one use; FTPS reads and writes are bounded by its timer
-  ([`with_timer()`](#printerclient)).
+  [`.attach_ftps()`](#printerclient). A session poisoned by a transport failure or a
+  dropped operation is disconnected and redialed here rather than handed back. The handle
+  borrows this client for one use; its FTPS dials, handshakes, reads and writes are bounded
+  by the client's timer ([`with_timer()`](#printerclient)).
 
   The handle borrows the whole client, so nothing else on it runs meanwhile. To read
   telemetry or send a stop while a transfer runs, use the views from
@@ -5093,7 +5175,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   reading from the wire. A timeout is noticed on the next call, so it is delivered late by
   however long this call blocks on the wire — at most `MQTT_READ_TIMEOUT_SECS` (30s) on a
   completely silent link, and in practice far sooner, since the printer pushes telemetry
-  continuously and this call sends a keepalive every 20s.
+  continuously. A link that answers this call's keepalives but publishes nothing holds the
+  call for as long as that lasts; use
+  [`poll_telemetry_until()`](#printerclient) for a bounded wait.
 
   Cancellation-safe in a `select!`: outcome bookkeeping happens only after the wire read
   has returned, never across an await.
@@ -5128,6 +5212,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `poll_telemetry()` calls, and the outcome returned here is not delivered again as an
   event.
 
+  An accepted `print_option` or `project_file` (print start) reply claimed here is applied
+  to the cache at once, after the messages buffered ahead of it. The
+  [`telemetry()`](#printerclient) getters can then be ahead of the
+  [`Report`](https://docs.rs/std/latest/std/error/struct.Report.html) events still waiting for `poll_telemetry()`.
+
   - A command that never echoes returns [`CommandOutcome::SettledOnPublish`](command/index.md#commandoutcome) at once.
   - A command whose outcome is already known returns it at once — including one the
     caller's event loop has already received, for the most recent 32 outcomes.
@@ -5142,7 +5231,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   [`Error::InvalidArgument`](../error/index.md#error) for a handle whose outcome this client no longer holds — it
-  was delivered more than 32 outcomes ago, or already returned by an earlier `await_ack`.
+  was delivered more than 32 outcomes ago, already returned by an earlier `await_ack`, or
+  dropped undelivered because the caller let more than 200 pile up without polling.
+  [`Error::TimerFailure`](../error/index.md#error) if the timer can't schedule the timeout.
   Transport errors from reading the wire are returned as-is; the command then resolves as
   [`CommandOutcome::ConnectionLost`](command/index.md#commandoutcome) once the session is re-established. If the session is
   redialed by this call (the old one was poisoned), the wait ends at once with
@@ -5159,8 +5250,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `poll_telemetry()` directly to see them.
 
   `timeout` is measured on this client's timer, and each read is raced against the time
-  left, so the wait ends at `timeout` even on a link that has gone silent. A read cut off
-  mid-frame resumes on the next poll, as for any cancelled
+  left, so the wait doesn't run past `timeout` on a link that has stopped publishing. A link
+  that delivers nothing at all, not even ping replies, fails the read with
+  [`Error::Network`](../error/index.md#error) (`TimedOut`) after about 30 s, even if `timeout` has not passed. A read
+  cut off mid-frame resumes on the next poll, as for any cancelled
   [`poll_telemetry()`](#printerclient). A connect this needs (a client not yet
   connected, or a poisoned session) is not raced: it runs to completion under the connect
   timeout ([`with_connect_timeout()`](#printerclient)), so a short `timeout`
@@ -5180,7 +5273,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   A `pushall` reply carries `gcode_state`, so this waits for the reply on a cold cache; on a
   cache that already holds one it returns at once without waiting for the new dump. For
   a field that only some frames carry (an AMS unit's type, say), follow this with
-  [`poll_telemetry_until()`](#printerclient) on that field.
+  [`poll_telemetry_until()`](#printerclient) on that field. Incremental reports
+  can carry `gcode_state` too, so this can return before the dump arrives; to wait for the
+  dump itself, poll until [`has_full_report()`](telemetry/index.md#telemetry).
 
 - <span id="superprinterclient-poll-raw"></span>`async fn poll_raw(&mut self) -> Result<MqttMessage, Error>` — [`MqttMessage`](../mqtt/client/index.md#mqttmessage), [`Error`](../error/index.md#error)
 
@@ -5289,10 +5384,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Use this when you have a pre-established MQTT session (tests, Embassy,
   or any context where the caller manages the connection). The resulting client uses
-  `PreConnected` for both the MQTT `Tls` and `Factory` slots. `ensure_mqtt()`
-  short-circuits on `self.mqtt.is_some()`, so `PreConnected`'s `RawStreamFactory::dial` is
-  reachable only after [`disconnect_mqtt()`](#printerclient): the next command then
-  returns [`SocketError::NotConnected`](../io/index.md#socketerror) until
+  `PreConnected` for both the MQTT `Tls` and `Factory` slots, which can't dial. Once the
+  session is gone, after [`disconnect_mqtt()`](#printerclient) or because a command
+  or [`connect_all()`](#printerclient) found it poisoned and dropped it, connecting
+  fails with [`SocketError::NotConnected`](../io/index.md#socketerror) until
   [`attach_mqtt()`](#printerclient) supplies a new session.
 
   Being synchronous, this skips the connect-time `pushall` a dialled session gets, so
@@ -5318,8 +5413,11 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`DEFAULT_COMMAND_TIMEOUT`](#default-command-timeout) (10 seconds), the same window write-zombie detection allows
   for an echo.
 
-  The timeout needs a real clock ([`with_timer()`](#printerclient)). Without one, and with
-  `None`, a wait is bounded only by the printer answering or the connection failing.
+  The timeout needs a real clock ([`with_timer()`](#printerclient)). Without one this
+  setting has no effect: a wait for a reply gives up once it has read 200 other messages,
+  so a link that delivers nothing, and doesn't fail, holds it indefinitely. With a real
+  clock, `None` leaves a wait bounded only by the printer answering or the connection
+  failing.
 
 - <span id="printerclient-with-command-timeout"></span>`fn with_command_timeout(self, timeout: Option<Duration>) -> Self`
 
@@ -5356,7 +5454,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   An `Err` from either step means the connection is unusable — a failed write poisons
   it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
   dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
-  [`disconnect_mqtt()`](#printerclient).
+  [`disconnect_mqtt()`](#printerclient). While a poisoned session still holds
+  messages already read, this leaves it for `poll_telemetry()` to deliver them first.
 
   It reads nothing and sends no `pushall`: to refresh a long session's state, see
   [`request_pushall()`](#printerclient).
@@ -6774,6 +6873,54 @@ The terminal outcome of one published command.
 ##### `impl PartialEq for CommandOutcome`
 
 - <span id="commandoutcome-partialeq-eq"></span>`fn eq(&self, other: &CommandOutcome) -> bool` — [`CommandOutcome`](command/index.md#commandoutcome)
+
+### `Channel`
+
+```rust
+enum Channel {
+    Mqtt,
+    Ftps,
+    Camera,
+}
+```
+
+One of [`PrinterClient`](#printerclient)'s connection channels.
+
+#### Variants
+
+- **`Mqtt`**
+
+  The MQTT command/telemetry session.
+
+- **`Ftps`**
+
+  The FTPS storage session.
+
+- **`Camera`**
+
+  The binary-JPEG camera stream.
+
+#### Trait Implementations
+
+##### `impl Clone for Channel`
+
+- <span id="channel-clone"></span>`fn clone(&self) -> Channel` — [`Channel`](#channel)
+
+##### `impl Copy for Channel`
+
+##### `impl Debug for Channel`
+
+- <span id="channel-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for Channel`
+
+##### `impl Hash for Channel`
+
+- <span id="channel-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for Channel`
+
+- <span id="channel-partialeq-eq"></span>`fn eq(&self, other: &Channel) -> bool` — [`Channel`](#channel)
 
 ### `FileTime`
 

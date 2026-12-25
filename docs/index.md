@@ -242,7 +242,6 @@ Address, serial number, and access code identifying one printer on the LAN.
 enum Error {
     Network(crate::io::SocketError),
     TimerFailure(crate::io::TimerError),
-    TlsHandshakeFailed,
     ProtocolViolation(std::borrow::Cow<'static, str>),
     Serialization(std::borrow::Cow<'static, str>),
     NotConfigured(std::borrow::Cow<'static, str>),
@@ -288,15 +287,14 @@ breaking change (#769).
 - **`Network`**
 
   Encapsulates direct socket-level failures on TCP, UDP, or TLS streams.
+  
+  A failed TLS handshake arrives here too. A rejected certificate is
+  [`SocketError::CertificateInvalid`](io/index.md#socketerror), which
+  says why; any other handshake failure is the `SocketError` kind that fits it best.
 
 - **`TimerFailure`**
 
   Encapsulates platform timer/sleep scheduling failures (e.g. ESP-IDF FreeRTOS timer resource exhaustion).
-
-- **`TlsHandshakeFailed`**
-
-  Emitted when local MQTTS, FTPS, or RTSPS TLS negotiations fail.
-  This frequently occurs during self-signed certificate verification or SNI mismatches.
 
 - **`ProtocolViolation`**
 

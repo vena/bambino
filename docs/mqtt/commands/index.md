@@ -1405,6 +1405,9 @@ defaults for calibration flags.
   [`ProjectRead::plate_filaments`](../../ftps/project/index.md). See
   `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
 
+  The job is for a file at the card root unless the location is changed:
+  `start_print` refuses a folder path here; see [`JobFileLocation::Card`](print_job/index.md#jobfilelocation).
+
 - <span id="printjobconfig-for-file"></span>`fn for_file(file: &PrinterFile, plate_gcode_path: &str) -> Result<Self, Error>` — [`PrinterFile`](../../client/index.md#printerfile), [`Error`](../../error/index.md#error)
 
   Builds a job config for a file the printer listed, deriving where the printer finds it from the listing.
@@ -1500,15 +1503,17 @@ defaults for calibration flags.
 
   Sends the job even when the file was sliced for another model, or records none.
 
-  Also what to call when the file's id can't be had: a `.3mf` already on a printer without
-  the file tunnel (P1 and A1 series), when no local copy is at hand for
-  [`read_project`](../../ftps/project/index.md).
+  A job that never calls [`sliced_for`](print_job/index.md#printjobconfig) doesn't need this:
+  [`start_print`](../../client/index.md#printerclient) reads the id from the printer
+  itself, through the file tunnel where the printer serves it and over FTPS on one without
+  (P1 and A1 series). Call this only when that read fails and no local copy is at hand for
+  [`read_project`](../../ftps/project/index.md), or for a model you know accepts
+  the file though BambuStudio doesn't list it.
 
   **Don't add this casually.** A file's start G-code is written for the model it was sliced
   for. An A1 file started on a P1S turned the soft endstops off and commanded X -48.2, 66 mm
   past anything the P1S's own start G-code commands, and the printer made loud grinding
-  noises (#657). Use it only when the printer's own model really accepts the file, such as a
-  model BambuStudio doesn't list as compatible but you know is.
+  noises (#657). Use it only when the printer's own model really accepts the file.
 
 - <span id="printjobconfig-from-internal-storage"></span>`fn from_internal_storage(self) -> Self`
 
@@ -3584,7 +3589,10 @@ Where the printer finds a job's `.3mf`, which decides the start command's `url` 
 
 - **`Card`**
 
-  On the SD card or USB stick, uploaded over FTPS: `ftp://<name>`.
+  At the root of the SD card or USB stick, uploaded over FTPS: `ftp://<name>`.
+  
+  `start_print` refuses a name in a folder. [`PrintJobConfig::for_file`](print_job/index.md#printjobconfig) starts a folder
+  file listed through the file tunnel, or over FTPS on a model whose card mount is known.
 
 - **`InternalStorage`**
 
@@ -3729,9 +3737,9 @@ from [`read_project`](../../ftps/project/index.md), or take
   through the file tunnel, and `start_print` does the same on a printer that serves the
   tunnel (needs `.with_file_tunnel()`): it lists the models on the file's storage, finds
   `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series)
-  streams the card file over FTPS instead (FTPS has no `REST`, so this reads the file
-  from the front until the member has passed: about a full download, though only the
-  member is kept). Any failure of either read is refused with [`Error::ModelMismatch`](../../error/index.md#error), and
+  streams the card file over FTPS instead: the model named at the front of the file
+  answers when a supported model carries that name, and otherwise, since FTPS has no
+  `REST`, the file is read until `slice_info.config` has passed, about a full download. Any failure of either read is refused with [`Error::ModelMismatch`](../../error/index.md#error), and
   the caller then supplies the id or overrides with [`PrintJobConfig::model_unchecked`](print_job/index.md#printjobconfig).
   Supplying the id skips the read. **The tunnel lookup is not verified on hardware
   (#637), nor is the FTPS read's timing (#717).**

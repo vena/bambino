@@ -103,6 +103,9 @@ Lightweight MQTT client session running over an established `AsyncIo` stream.
   **Authentication Note:** If the printer's physical broker rejects credentials due to
   an invalid access code, this function returns `Error::AccessDenied`.
 
+  A message the broker publishes before its SUBACK is acknowledged and buffered;
+  [`poll_telemetry`](#mqttclient) returns it first.
+
   **Unbounded by design — callers must supply their own deadline.** The CONNECT/CONNACK
   and SUBSCRIBE/SUBACK writes and reads inside this function have no internal timeout
   (`DummyTimer` is used throughout, so a stalled peer hangs this call forever). This is
@@ -169,12 +172,14 @@ Lightweight MQTT client session running over an established `AsyncIo` stream.
 
   Returns true once either side of the stream is permanently desynced.
 
-  The write side poisons when a write fails: it may have put a partial frame on the wire and,
+  The write side poisons when a write fails, times out or is cancelled part-way (its future
+  dropped, by a `select!` or a timeout): it may have put a partial frame on the wire and,
   unlike a read, has no resumable progress state, so every later `publish_command`,
   `send_ping` and automatic PUBACK returns `ConnectionAborted`. The read side poisons on a
   malformed length prefix or an oversized frame, after which every read returns
   `InvalidInput`. Either way the client can never recover; the correct response is to drop
-  the connection and reconnect (`PrinterClient::disconnect_mqtt()`), not to retry.
+  the connection and reconnect (`PrinterClient::disconnect_mqtt()`), not to retry. Messages
+  already buffered are still there to take with [`poll_telemetry`](#mqttclient).
 
 - <span id="mqttclient-tick-zombie-check"></span>`fn tick_zombie_check(&mut self, elapsed_secs: u32) -> Result<(), Liveness>` — [`Liveness`](#liveness)
 

@@ -775,6 +775,11 @@ without burning processor cycles on embedded platforms.
   (e.g. ESP-IDF's FreeRTOS timer/task resources). Infallible platforms
   (tokio, embassy) always return `Ok(())`.
 
+  `duration` can be as long as `Duration::MAX`, from a caller's timeout meant as "wait
+  forever", so an implementation must not overflow its clock. Ending so long a sleep early
+  is fine, as long as it is still far beyond any real wait: the built-in embedded timers
+  cap it at a year.
+
 - `fn now_millis(&self) -> u64`
 
   Returns the current monotonic clock value in milliseconds.

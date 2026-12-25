@@ -224,7 +224,9 @@ wasn't asked for is simply absent (`None`, or an error from the method that need
 
 - <span id="projectread-images"></span>`fn images(&self) -> impl Iterator<Item = (u32, ImageKind, &[u8])>` — [`ImageKind`](#imagekind)
 
-  Every image kept, as `(plate, kind, bytes)`, in the order the file holds them.
+  Every image kept, as `(plate, kind, bytes)`, in no specified order.
+
+  Use [`image`](read/index.md#projectread) to get a particular plate's image.
 
 #### Trait Implementations
 
