@@ -35,7 +35,7 @@ That same configuration is what makes embassy code *executable* on the host: `Em
 
 **Mock tests cannot verify wire-level write/read framing changes — see `.claude/rules/wire-framing-hardware-verification.md`.**
 
-Run cargo, gate and `git commit` commands through `ctx_shell`. `make check-fast`, `make check-all` and `git push` (its hook runs `check-fast`) can outlast `ctx_shell`'s ~90s foreground cap: run them as `ctx_shell` background jobs, as global CLAUDE.md requires.
+Run cargo, gate and `git commit` commands through `ctx_shell`. `make check-fast`, `make check-all` and `git push` (its hook runs `check-fast`) can outlast `ctx_shell`'s ~90s foreground cap: run them as `ctx_shell` background jobs from the main session. A subagent uses Bash `run_in_background` instead, because a `ctx_shell` job's completion notice goes to the main session.
 
 ## Architecture
 

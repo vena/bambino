@@ -64,7 +64,7 @@ At most 4 agents at once (2–3 for Opus): `Agent`, `subagent_type: general-purp
 Agent prompt — fill in the `<…>` parts:
 
 ```
-Use ctx_* tools instead of native ones throughout.
+Use ctx_* tools instead of native ones, with one exception: start any background process with Bash run_in_background, never a ctx_shell background job, whose completion notice goes to the main session.
 
 Review ONLY these bambino files for correctness; other agents cover the rest: <file list>
 
