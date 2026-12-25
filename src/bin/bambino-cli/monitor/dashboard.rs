@@ -3,7 +3,8 @@
 use std::io::{self, Write};
 
 use bambino::client::{FanTarget, PrintProgress, PrintSpeed, PrintStatus};
-use bambino::types::SdcardState;
+use bambino::types::telemetry::AmsUnit;
+use bambino::types::{SdcardState, VirtualTray};
 
 use crate::connection::Printer;
 
@@ -78,7 +79,11 @@ pub(super) fn draw_dashboard(printer: &Printer, warning: Option<&str>) {
     render_thermal(printer, &mut w);
     render_fans_and_system(printer, &mut w);
     render_ams(printer, &mut w);
-    render_external_spool(printer, &mut w);
+    render_external_spool(
+        printer.telemetry().vir_slot(),
+        printer.telemetry().vt_tray(),
+        &mut w,
+    );
 
     dwriteln!(
         w,
@@ -311,13 +316,7 @@ fn render_ams(printer: &Printer, w: &mut impl Write) {
     };
     for unit in ams.units() {
         let temp = unit.temp.as_deref().unwrap_or("--");
-        let humidity = unit
-            .humidity_raw
-            .as_deref()
-            .and_then(|h| h.trim().parse::<u64>().ok())
-            .map(|h| format!("{h}%"))
-            .or_else(|| unit.humidity.clone())
-            .unwrap_or_else(|| "--".to_string());
+        let humidity = humidity_label(unit);
         let dry_suffix = match unit.dry_time {
             Some(mins) if mins > 0 => {
                 let dry_temp = unit
@@ -334,7 +333,7 @@ fn render_ams(printer: &Printer, w: &mut impl Write) {
         };
 
         let header = format!(
-            "\n--- AMS #{} ({}°C, RH:{}){}",
+            "\n--- AMS #{} ({}°C, {}){}",
             unit.id, temp, humidity, dry_suffix
         );
         let pad = 71usize.saturating_sub(header.chars().count() - 1);
@@ -362,26 +361,58 @@ fn render_ams(printer: &Printer, w: &mut impl Write) {
     }
 }
 
-fn render_external_spool(printer: &Printer, w: &mut impl Write) {
-    let Some(vt) = printer.telemetry().vt_tray() else {
-        return;
+/// The unit's relative humidity, or its coarse level when it reports no percentage.
+fn humidity_label(unit: &AmsUnit) -> String {
+    if let Some(percent) = unit.humidity_percent() {
+        return format!("RH:{percent}%");
+    }
+    match unit.humidity_level() {
+        Some(level) => format!("humidity level {level}/5, 5 = driest"),
+        None => "RH:--".to_string(),
+    }
+}
+
+/// Lists the loaded external spools: `vir_slot`'s by id, else the single `vt_tray`.
+///
+/// `vir_slot` wins when both are reported, as in BambuStudio's
+/// `DevFilaSystem::ParseVirtualTrayInfos`.
+fn render_external_spool(
+    vir_slot: Option<&[VirtualTray]>,
+    vt_tray: Option<&VirtualTray>,
+    w: &mut impl Write,
+) {
+    let spools: Vec<(String, &VirtualTray)> = match vir_slot {
+        Some(slots) => slots
+            .iter()
+            .map(|slot| (format!("Spool {}", slot.id), slot))
+            .collect(),
+        None => vt_tray
+            .map(|vt| ("Material".to_string(), vt))
+            .into_iter()
+            .collect(),
     };
-    let Some(material) = vt.material() else {
-        return;
-    };
-    let color_swatch = format_color_swatch(vt.tray_color.as_deref().unwrap_or(""));
-    dwriteln!(
-        w,
-        "\n--- External Spool ----------------------------------------------------"
-    );
-    dwriteln!(
-        w,
-        "{:<20} : {} {} (max {}°C)",
-        "Material",
-        material,
-        color_swatch,
-        vt.nozzle_temp_max.as_deref().unwrap_or("--")
-    );
+    let mut header_written = false;
+    for (label, spool) in spools {
+        let Some(material) = spool.material() else {
+            continue;
+        };
+        if !header_written {
+            header_written = true;
+            dwriteln!(
+                w,
+                "\n--- External Spool ----------------------------------------------------"
+            );
+        }
+        let color_swatch = format_color_swatch(spool.tray_color.as_deref().unwrap_or(""));
+        dwriteln!(
+            w,
+            "{:<20} : {} {} (max {}°C)",
+            label,
+            material,
+            color_swatch,
+            spool.nozzle_temp_max.as_deref().unwrap_or("--")
+        );
+    }
 }
 
 fn render_diagnostics(printer: &Printer, w: &mut impl Write) {
@@ -453,6 +484,62 @@ mod format_color_swatch_tests {
         // bytes total; the old `&hex_color[0..2]` slice's end boundary (byte offset 2)
         // fell in the middle of 'é'.
         assert_eq!(format_color_swatch("a\u{e9}2345"), "");
+    }
+}
+
+#[cfg(test)]
+mod filament_tests {
+    use super::{AmsUnit, VirtualTray, humidity_label, render_external_spool};
+    use serde_json::{Value, json};
+
+    fn tray(fields: Value) -> VirtualTray {
+        serde_json::from_value(fields).expect("tray")
+    }
+
+    fn render(vir_slot: Option<&[VirtualTray]>, vt_tray: Option<&VirtualTray>) -> String {
+        let mut out: Vec<u8> = Vec::new();
+        render_external_spool(vir_slot, vt_tray, &mut out);
+        String::from_utf8(out).expect("utf8")
+    }
+
+    #[test]
+    fn external_spools_come_from_vir_slot_or_vt_tray() {
+        let slots = [
+            tray(json!({"id": "254", "tray_type": "PETG"})),
+            tray(json!({"id": "255", "tray_type": "PLA"})),
+        ];
+        let single = tray(json!({"id": "254", "tray_type": "ABS"}));
+
+        let dual = render(Some(&slots), Some(&single));
+        assert!(
+            dual.contains("Spool 254") && dual.contains("PETG"),
+            "{dual}"
+        );
+        assert!(dual.contains("Spool 255") && dual.contains("PLA"), "{dual}");
+        assert!(!dual.contains("ABS"), "{dual}");
+        assert_eq!(dual.matches("External Spool").count(), 1, "{dual}");
+
+        let one = render(None, Some(&single));
+        assert!(one.contains("Material") && one.contains("ABS"), "{one}");
+
+        let empty = [tray(json!({"id": "254", "tray_type": ""}))];
+        assert_eq!(render(Some(&empty), None), "");
+    }
+
+    #[test]
+    fn humidity_without_a_percentage_is_labelled_as_a_level() {
+        for (fields, label) in [
+            (json!({"humidity": "5", "humidity_raw": "23"}), "RH:23%"),
+            (json!({"humidity": "5"}), "humidity level 5/5, 5 = driest"),
+            (json!({}), "RH:--"),
+        ] {
+            let mut unit = json!({"id": "0"});
+            unit.as_object_mut()
+                .expect("object")
+                .extend(fields.as_object().expect("object").clone());
+            let unit: AmsUnit = serde_json::from_value(unit).expect("unit");
+            assert_eq!(humidity_label(&unit), label, "{fields}");
+        }
     }
 }
 

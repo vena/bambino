@@ -260,9 +260,34 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
 
 fn should_quit(key: &KeyEvent) -> bool {
     match key.code {
-        KeyCode::Char('q' | 'Q' | 'x' | 'X') if key.modifiers == KeyModifiers::NONE => true,
+        // crossterm reports an uppercase letter with `SHIFT` set.
+        KeyCode::Char('q' | 'Q' | 'x' | 'X') => !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT),
         KeyCode::Char('c') if key.modifiers == KeyModifiers::CONTROL => true,
         KeyCode::Esc => true,
         _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn q_and_x_quit_in_either_case() {
+        for (code, modifiers, quits) in [
+            ('q', KeyModifiers::NONE, true),
+            ('x', KeyModifiers::NONE, true),
+            ('Q', KeyModifiers::SHIFT, true),
+            ('X', KeyModifiers::SHIFT, true),
+            ('q', KeyModifiers::CONTROL, false),
+            ('x', KeyModifiers::ALT, false),
+            ('c', KeyModifiers::CONTROL, true),
+            ('c', KeyModifiers::NONE, false),
+        ] {
+            let key = KeyEvent::new(KeyCode::Char(code), modifiers);
+            assert_eq!(should_quit(&key), quits, "{key:?}");
+        }
     }
 }
