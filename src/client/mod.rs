@@ -249,6 +249,8 @@ pub(crate) struct ClientConfig {
     pub(crate) camera_port: u16,
     pub(crate) camera_max_frame_size: Option<usize>,
     pub(crate) file_tunnel_max_frame_size: Option<usize>,
+    /// Whether the caller primes K-profile queries itself; see `set_k_profile_primed`.
+    pub(crate) k_profile_caller_primes: bool,
 }
 
 /// The state the MQTT session writes: sequence ids, command tracking and the telemetry cache.
@@ -256,6 +258,7 @@ pub(crate) struct MqttState {
     pub(crate) sequence_counter: u64,
     /// Commands awaiting an echo and outcomes waiting to be delivered — see `command::CommandTracker`.
     pub(crate) commands: command::CommandTracker,
+    /// Whether this connection's priming `extrusion_cali_get` has been sent.
     pub(crate) k_profile_primed: bool,
     /// Monotonic counter bumped on every MQTT connection boundary (attach, lazy dial,
     /// disconnect). Telemetry that is only trustworthy on the connection it was observed
@@ -356,6 +359,7 @@ impl ClientCore {
                 camera_port: CameraProtocol::BinaryJpeg.default_port(),
                 camera_max_frame_size: None,
                 file_tunnel_max_frame_size: None,
+                k_profile_caller_primes: false,
             },
             mqtt: MqttState {
                 sequence_counter: SEQUENCE_ID_FLOOR,

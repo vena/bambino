@@ -375,6 +375,61 @@ async fn test_poisoned_mqtt_session_is_redialled_by_the_next_command() {
     broker_b.await.expect("second broker panicked");
 }
 
+/// The priming opt-out is the caller's setting, so neither the lazy dial nor a reconnect
+/// undoes it (#839); turning it off primes again.
+#[tokio::test]
+async fn test_k_profile_prime_opt_out_holds_across_connects() {
+    // `pause` marks the end of each query, so a prime shows up as a second get before it.
+    async fn expect_gets(server: &mut DuplexStream, gets: usize) {
+        handle_mqtt_handshake(server).await;
+        let pushall = read_publish_payload(server).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        for _ in 0..gets {
+            let get = read_publish_payload(server).await;
+            assert_eq!(get["print"]["command"], "extrusion_cali_get");
+        }
+        let pause = read_publish_payload(server).await;
+        assert_eq!(pause["print"]["command"], "pause");
+    }
+    let broker = |gets| {
+        spawn_broker(move |mut server| async move {
+            expect_gets(&mut server, gets).await;
+            server
+        })
+    };
+
+    macro_rules! query {
+        ($client:ident) => {
+            $client
+                .request_k_profiles(None, None)
+                .await
+                .expect("request_k_profiles");
+            $client.pause_print().await.expect("pause_print");
+        };
+    }
+
+    let (stream, task) = broker(1);
+    let (factory, container) = MockDataStreamFactory::with_stream(stream);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S));
+    client.set_k_profile_primed(true);
+    query!(client);
+    task.await.expect("first broker panicked");
+
+    let (stream, task) = broker(1);
+    client.disconnect_mqtt().await;
+    *container.lock().await = Some(stream);
+    query!(client);
+    task.await.expect("second broker panicked");
+
+    let (stream, task) = broker(2);
+    client.disconnect_mqtt().await;
+    *container.lock().await = Some(stream);
+    client.set_k_profile_primed(false);
+    query!(client);
+    task.await.expect("third broker panicked");
+}
+
 /// A rack state reported before the session was lost must not refuse a print, since the check
 /// runs before anything redials (#880).
 #[tokio::test]

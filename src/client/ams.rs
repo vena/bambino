@@ -1039,7 +1039,8 @@ where
     ///
     /// Automatically sends a priming request on the first call after connection, because the
     /// firmware silently ignores the initial `extrusion_cali_get` command. Use
-    /// `set_k_profile_primed(true)` to skip the automatic prime if you handle it yourself.
+    /// [`set_k_profile_primed(true)`](Self::set_k_profile_primed) to skip the automatic prime
+    /// if you handle it yourself.
     ///
     /// `nozzle_diameter` scopes the query to one diameter; that reply is the complete table for
     /// the diameter *requested*, not a reflection of installed hardware. Passing `None` sends the
@@ -1093,7 +1094,7 @@ where
         nozzle_diameter: Option<&str>,
     ) -> Result<CommandHandle, Error> {
         self.ensure_mqtt().await?;
-        if !self.core.mqtt.k_profile_primed {
+        if !self.core.config.k_profile_caller_primes && !self.core.mqtt.k_profile_primed {
             let prime_seq = self.next_sequence_id();
             let prime_req = crate::diagnostics::ExtrusionCaliGetRequest::new(
                 filament_id,
@@ -1154,12 +1155,19 @@ where
         )
     }
 
-    /// Controls whether `get_k_profiles()` sends an automatic priming request.
+    /// Controls whether `get_k_profiles()` and `request_k_profiles()` send an automatic priming request.
     ///
     /// Set to `true` to skip the firmware priming quirk — useful if you handle priming
-    /// yourself or target firmware that does not require it.
+    /// yourself or target firmware that does not require it. The setting holds across
+    /// reconnects and may be made before the first connect. The firmware ignores the first
+    /// `extrusion_cali_get` of every connection, so a caller that primes does so on each one.
+    ///
+    /// `false` (the default) restores automatic priming, and the next query primes again.
     pub fn set_k_profile_primed(&mut self, primed: bool) {
-        self.core.mqtt.k_profile_primed = primed;
+        self.core.config.k_profile_caller_primes = primed;
+        if !primed {
+            self.core.mqtt.k_profile_primed = false;
+        }
     }
 }
 
