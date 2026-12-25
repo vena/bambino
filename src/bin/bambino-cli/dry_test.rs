@@ -660,6 +660,11 @@ where
             "interrupted before the watching was over; the cycle was stopped".into(),
         )),
         Ok(Run::Refused) => Err(CliError::Other("the printer refused the command".into())),
+        Ok(_) if watch.last.is_none() => Err(CliError::Other(
+            "no full status report arrived, so whether drying started is unknown; the cycle was \
+             stopped"
+                .into(),
+        )),
         Ok(_) if !watch.drying() => Err(CliError::Other("drying did not start".into())),
         Ok(_) => Ok(()),
     }
