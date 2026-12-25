@@ -594,7 +594,7 @@ impl core::fmt::Display for DryingMaterial {
 mod tests {
     use super::*;
 
-    /// The four-position row layout is the whole contract of this module — a transposed
+    /// The column layout of a row is the whole contract of this module — a transposed
     /// idle/printing pair or a swapped 2Pro/HT column would publish a plausible wrong
     /// temperature. Pinned against materials whose columns all differ.
     #[test]
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn test_fully_dryable_follows_upstream_including_absent_key() {
-        // Explicit `["1", "0"]` — both units qualify.
+        // Explicit `["1", "0", "2", "3"]`: every unit qualifies, the AMS 2 Pro and AMS-HT included.
         for material in [
             DryingMaterial::Pla,
             DryingMaterial::Petg,

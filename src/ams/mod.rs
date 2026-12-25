@@ -19,7 +19,7 @@ pub use auto_map::{
 };
 pub use fila_switch::LoadExtruderRequirement;
 pub(crate) use fila_switch::load_extruder_requirement;
-pub use ids::normalize_ams_unit_id;
+pub use ids::{is_ams_ht_id, normalize_ams_unit_id};
 pub use mapping::{
     AmsEntryKind, AmsLiteSlot, AmsMapping2Entry, AmsPoolComposition, MaterialSource,
     build_ams_mapping, build_ams_mapping2, classify_mapping2_entry, is_ams_pool_composition_valid,

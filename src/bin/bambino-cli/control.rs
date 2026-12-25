@@ -11,6 +11,7 @@
 use std::time::Duration;
 
 use bambino::Error;
+use bambino::ams::is_ams_ht_id;
 use bambino::client::{
     AirductMode, Axis, CalibrationOption, FanTarget, LedNode, PrintSpeed, PrinterClient, Telemetry,
 };
@@ -383,7 +384,10 @@ where
 /// Reads the cache, so call it after [`wait_for_full_report`]: incremental reports carry only
 /// fields that changed [REF-MQTT-TELEMETRY], and often no `ams.ams` array at all.
 ///
-/// Falls back to the AMS 2 Pro column when the unit cannot be identified, matching bambuddy
+/// An unreported unit at an AMS-HT's id is an AMS-HT, since no other unit takes those ids and
+/// `DryingCycle::send` refuses any other column there.
+///
+/// Otherwise falls back to the AMS 2 Pro column when the unit cannot be identified, matching bambuddy
 /// (`print_scheduler.py`, `temp_key = module_type if module_type in ("n3f","n3s") else
 /// "n3f"`). That is also the lower of the two columns on every material where they differ, so an
 /// unidentified unit errs cool rather than hot — and the real ceiling is enforced by the drying
@@ -392,6 +396,9 @@ where
 fn resolve_dry_unit(telemetry: Telemetry<'_>, ams_id: u8, has_material: bool) -> AmsUnitModel {
     if let Some(model) = telemetry.ams_unit_model(ams_id) {
         return model;
+    }
+    if is_ams_ht_id(ams_id) {
+        return AmsUnitModel::AmsHt;
     }
     if has_material {
         eprintln!(

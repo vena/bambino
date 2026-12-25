@@ -313,8 +313,9 @@ printer.change_filament(0, 255, -1, -1, None).await?; // unload whatever AMS 0 h
 //   .close_power_conflict(b)  override the unit's power-conflict interlock
 //   .filament("PA-CF")        filament type string, for the unit's own display/logic
 //   .material(m, unit)        defaults temp/duration/cooling_temp/filament from the
-//                             material's row for that unit type (columns differ between AMS 2
-//                             Pro and AMS-HT); an explicit setter wins in any call order
+//                             material's row for that unit type (values differ per unit, so a
+//                             unit other than the addressed one is refused); an explicit
+//                             setter wins in any call order
 //   .printing()               take those defaults from the while-printing column
 printer
     .dry(0)
@@ -328,12 +329,12 @@ printer
 
 // Or let the material table choose:
 printer
-    .dry(0)
+    .dry(128)
     .material(DryingMaterial::Pa, AmsUnitModel::AmsHt)
     .send()
     .await?;
 
-printer.stop_drying(0).await?;                  // ams_id only—every other field is zeroed
+printer.stop_drying(128).await?;                // ams_id only—every other field is zeroed
 ```
 
 `DryingCycle::send()` returns `Error::ModelMismatch` in two cases:

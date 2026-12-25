@@ -267,6 +267,9 @@ where
     /// published parameters, so temperature and duration stay unset and [`send()`](Self::send)
     /// rejects rather than publishing a guess. The AMS 3P has published values, for the optional
     /// `ht` module that dries its spools, but `send()` refuses the unit.
+    ///
+    /// `unit` must be the addressed unit's type: `send()` refuses a cycle where it isn't (see
+    /// its errors).
     pub fn material(mut self, material: DryingMaterial, unit: AmsUnitModel) -> Self {
         self.material = Some((material, unit));
         self
@@ -380,6 +383,22 @@ where
         Ok(())
     }
 
+    /// Whether a unit of type `model` can sit at `ams_id`, going by the id blocks alone.
+    fn address_allows(ams_id: u8, model: AmsUnitModel) -> bool {
+        if is_ams_ht_id(ams_id) {
+            model == AmsUnitModel::AmsHt
+        } else if is_ams_3h_id(ams_id) {
+            model == AmsUnitModel::Ams3H
+        } else if is_ams_3p_id(ams_id) {
+            model == AmsUnitModel::Ams3P
+        } else {
+            matches!(
+                model,
+                AmsUnitModel::Ams | AmsUnitModel::AmsLite | AmsUnitModel::Ams2Pro
+            )
+        }
+    }
+
     /// Validates and publishes the cycle, returning the published command's [`CommandHandle`] [REF-AMS-DRYER].
     ///
     /// Every gate lives here — this is the only path that publishes `ams_filament_drying`, so it
@@ -409,6 +428,12 @@ where
     ///
     /// [`Error::InvalidArgument`] for an `ams_id` outside the documented address space.
     ///
+    /// [`Error::InvalidArgument`] when [`material()`](Self::material) named a unit other than the
+    /// one addressed, even if every value was also set explicitly: the published parameters
+    /// differ per unit, and one unit's can exceed another's heat-distortion temperature. The
+    /// cached unit's type decides; where none is reported, only what `ams_id` rules out is
+    /// refused (`0..=3` can't be an AMS-HT or a rack unit, `128..=135` is only an AMS-HT).
+    ///
     /// On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
     /// [`Error::ModelMismatch`] when its `zone_info` has not been reported yet (this includes an
     /// unobserved unit `32` or `33`), or when the [`with_zone()`](Self::with_zone) zone cannot dry;
@@ -435,8 +460,8 @@ where
     /// ([`DryingMaterial::heat_distortion_temp`], for a filament string
     /// [`DryingMaterial::from_filament_type`] recognizes) is sent as asked but logged with
     /// `log::warn!`. BambuStudio refuses such a cycle on a loaded tray; here an explicit
-    /// [`temp()`](Self::temp) is the caller's call, and [`material()`](Self::material) never
-    /// picks one.
+    /// [`temp()`](Self::temp) is the caller's call. [`material()`](Self::material) never picks
+    /// one for the unit it names, and a unit other than the addressed one is refused as above.
     pub async fn send(self) -> Result<CommandHandle, Error> {
         let material = self.material;
         let default = |pick: fn(DryingMaterial, AmsUnitModel, bool) -> Option<u32>| {
@@ -508,6 +533,18 @@ where
             .ams()
             .and_then(|ams| ams.unit(normalize_ams_unit_id(self.ams_id)));
         let unit_model = unit.and_then(AmsUnit::unit_model);
+        let named = self.material.map(|(_, named)| named);
+        if let (Some(named), Some(reported)) = (named, unit_model)
+            && named != reported
+        {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "drying cycle: material() names {named:?}, but unit {} is {reported:?}",
+                    self.ams_id
+                )
+                .into(),
+            ));
+        }
         // A zoned unit (AMS 3H, AMS 3P) dries per zone, so the type alone does not settle it:
         // the cached unit's own `supports_drying()` and its zones do. Their ids are as
         // unambiguous as the AMS Lite's, so an unobserved unit 32 or 33 is gated here too rather
@@ -523,6 +560,20 @@ where
             return Err(Error::ModelMismatch(
                 "attached AMS unit has no drying chamber — only the AMS 2 Pro and AMS-HT can dry"
                     .into(),
+            ));
+        }
+
+        // With no reported type, the address is all there is to hold `material()`'s unit against.
+        // After the zone gate, so an unobserved unit 32 or 33 is still told its zones are missing.
+        if let (Some(named), None) = (named, unit_model)
+            && !Self::address_allows(self.ams_id, named)
+        {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "drying cycle: material() names {named:?}, which ams_id {} can't be",
+                    self.ams_id
+                )
+                .into(),
             ));
         }
 

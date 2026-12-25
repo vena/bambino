@@ -1591,7 +1591,7 @@ async fn test_dry_builder_material_fills_four_fields() {
         .await;
 
     client
-        .dry(128)
+        .dry(0)
         .material(DryingMaterial::Petg, AmsUnitModel::Ams2Pro)
         .send()
         .await
@@ -1612,7 +1612,7 @@ async fn test_dry_builder_printing_column() {
         .await;
 
     client
-        .dry(128)
+        .dry(0)
         .printing()
         .material(DryingMaterial::Petg, AmsUnitModel::Ams2Pro)
         .send()
@@ -1638,13 +1638,95 @@ async fn test_dry_builder_explicit_values_beat_material_in_any_order() {
         .await;
 
     client
-        .dry(128)
+        .dry(0)
         .temp(60)
         .cooling_temp(40)
         .material(DryingMaterial::Petg, AmsUnitModel::Ams2Pro)
         .send()
         .await
         .expect("explicit temp and cooling_temp must survive a later material()");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A `material()` unit that isn't the reported one is refused, explicit values or not; the matching
+/// unit sends. The broker reads one publish, so a refused cycle must not have been sent.
+#[tokio::test]
+async fn test_dry_builder_refuses_a_material_unit_other_than_the_reported_one() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // `info` bits 0-3 = 4: an AMS-HT.
+            reports
+                .publish(&mut server_stream, &ams_snapshot("128", "4", None))
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["temp"], 45);
+            assert_eq!(json["print"]["cooling_temp"], 50);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+
+    for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::Ams3H] {
+        let err = client
+            .dry(128)
+            .material(DryingMaterial::Pla, unit)
+            .temp(45)
+            .duration_hours(8)
+            .send()
+            .await
+            .expect_err("another unit's material values must be refused");
+        assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+    }
+    client
+        .dry(128)
+        .material(DryingMaterial::Pla, AmsUnitModel::AmsHt)
+        .send()
+        .await
+        .expect("the reported unit's own values must send");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With no reported unit, only a `material()` unit the address rules out is refused.
+#[tokio::test]
+async fn test_dry_builder_checks_an_unobserved_material_unit_against_the_address() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["ams_id"], 128);
+        })
+        .await;
+
+    for (ams_id, unit) in [
+        (0, AmsUnitModel::Ams3H),
+        (0, AmsUnitModel::Ams3P),
+        (0, AmsUnitModel::AmsHt),
+        (128, AmsUnitModel::Ams2Pro),
+    ] {
+        let err = client
+            .dry(ams_id)
+            .material(DryingMaterial::Pla, unit)
+            .send()
+            .await
+            .expect_err("a unit the address rules out must be refused");
+        assert!(
+            matches!(err, Error::InvalidArgument(_)),
+            "{ams_id} {unit:?}: {err:?}"
+        );
+    }
+    client
+        .dry(128)
+        .material(DryingMaterial::Pla, AmsUnitModel::AmsHt)
+        .send()
+        .await
+        .expect("a unit the address allows must send");
 
     broker_task.await.expect("Broker task panicked");
 }

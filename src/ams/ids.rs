@@ -145,7 +145,7 @@ pub(crate) const fn is_standard_id(ams_id: u8) -> bool {
 
 /// Returns true for an AMS-HT unit id (`128..=135`), a single-slot unit.
 #[must_use]
-pub(crate) const fn is_ams_ht_id(ams_id: u8) -> bool {
+pub const fn is_ams_ht_id(ams_id: u8) -> bool {
     ams_id >= AMS_HT_ID_MIN && ams_id <= AMS_HT_ID_MAX
 }
 
