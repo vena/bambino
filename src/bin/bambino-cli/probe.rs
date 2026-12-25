@@ -92,9 +92,8 @@ impl ProbeTest {
     }
 
     /// Full registry of every test, in stable order.
-    /// Used for `-t` parsing and its help listing — includes manual-intervention tests,
-    /// which are otherwise excluded from the no-`-t` default run; see
-    /// [`default_set()`](Self::default_set).
+    /// Used for `-t` parsing and its help listing — includes the tests that the no-`-t` default
+    /// run leaves out; see [`default_set()`](Self::default_set).
     fn all_known() -> &'static [ProbeTest] {
         &[
             Self::MoveZUnhomed,
@@ -116,13 +115,40 @@ impl ProbeTest {
         ]
     }
 
-    /// Tests run when `-t`/`--tests` is omitted — every known test except those requiring manual intervention.
+    /// Tests run when `-t`/`--tests` is omitted — every known test except the manual one and the unhomed moves, which must be named.
     fn default_set() -> Vec<ProbeTest> {
         Self::all_known()
             .iter()
             .copied()
-            .filter(|t| !t.requires_manual_intervention())
+            .filter(|t| !t.requires_manual_intervention() && !t.moves_unhomed())
             .collect()
+    }
+
+    /// True for the relative moves sent whether or not the printer is homed — the printer executes them from an unknown position, so they run only when named with `-t`.
+    fn moves_unhomed(&self) -> bool {
+        matches!(self, Self::MoveZUnhomed | Self::MoveXUnhomed)
+    }
+
+    /// What the confirmation prompt says this test moves, or `None` for a test that sends no motion.
+    fn motion(&self) -> Option<&'static str> {
+        match self {
+            Self::MoveZUnhomed => Some("moves Z by +1mm, homed or not"),
+            Self::MoveXUnhomed => Some("moves X by +5mm, homed or not"),
+            Self::HomeAxes
+            | Self::HomeAxesRepeat
+            | Self::HomeAxesWait
+            | Self::HomeAxesRepeatWait => Some("homes all axes"),
+            Self::HomeAxesWithBusyCheck => Some("homes all axes if they are not homed"),
+            Self::PauseWhenIdle
+            | Self::ResumeWhenIdle
+            | Self::StopWhenIdle
+            | Self::ClearError
+            | Self::LedOn
+            | Self::LedOff
+            | Self::FanPartZero
+            | Self::TempNozzleZero
+            | Self::TempBedZero => None,
+        }
     }
 
     /// True for tests that need the operator to do something outside this process (e.g. trigger homing from the touchscreen) — excluded from the default set, selectable only explicitly via `-t`.
@@ -153,6 +179,11 @@ impl clap::ValueEnum for ProbeTest {
     fn to_possible_value(&self) -> Option<clap::builder::PossibleValue> {
         let help = if self.requires_manual_intervention() {
             format!("{} (manual — not run by default)", self.description())
+        } else if self.moves_unhomed() {
+            format!(
+                "{} (needs room to move — not run by default)",
+                self.description()
+            )
         } else {
             self.description().to_owned()
         };
@@ -405,25 +436,33 @@ where
     (responses, polled.err())
 }
 
-fn confirm_or_abort() -> Result<bool, CliError> {
-    crate::prompt::confirm(
-        "\
-╔══════════════════════════════════════════════════════════════╗
-║  PROBE: Command Response Capture                           ║
-║                                                            ║
-║  This will send commands to your printer to capture        ║
-║  firmware response patterns. By default it moves Z+1mm     ║
-║  and X+5mm, then homes all axes. The printer executes the  ║
-║  moves even when it is not homed.                          ║
-║                                                            ║
-║  Ensure the bed is at least 50mm from the nozzle, and      ║
-║  there is at least 1mm of room to move in +Z and 5mm       ║
-║  in +X.                                                    ║
-║                                                            ║
-║  Type 'yes' to continue.                                   ║
-╚══════════════════════════════════════════════════════════════╝
-",
-    )
+/// The confirmation prompt for `tests`: what they move, in the order they run, and the room that needs.
+fn confirmation_prompt(tests: &[ProbeTest]) -> String {
+    let mut motions: Vec<&str> = tests.iter().filter_map(ProbeTest::motion).collect();
+    // Consecutive repeats only, so the list stays in order when a motion comes back later.
+    motions.dedup();
+
+    let mut prompt = String::from(
+        "PROBE: Command Response Capture\n\n\
+         This will send commands to your printer to capture firmware response patterns.\n",
+    );
+    if motions.is_empty() {
+        prompt.push_str("None of the selected tests moves or homes an axis.\n");
+    } else {
+        prompt.push_str("\nWARNING: this run moves the printer. In this order, it:\n");
+        for motion in motions {
+            prompt.push_str(&format!("  - {motion}\n"));
+        }
+        prompt.push_str("\nEnsure the bed is at least 50mm from the nozzle.\n");
+        if tests.contains(&ProbeTest::MoveZUnhomed) {
+            prompt.push_str("Ensure there is at least 1mm of room to move in +Z.\n");
+        }
+        if tests.contains(&ProbeTest::MoveXUnhomed) {
+            prompt.push_str("Ensure there is at least 5mm of room to move in +X.\n");
+        }
+    }
+    prompt.push_str("\nType 'yes' to continue.\n");
+    prompt
 }
 
 async fn run_pushall_capture(client: &mut Printer) -> Option<serde_json::Value> {
@@ -456,22 +495,22 @@ async fn run_pushall_capture(client: &mut Printer) -> Option<serde_json::Value> 
     }
 }
 
-/// Refuses to run the default test sweep against a printer that is printing, preparing, or
-/// paused. Reuses the pushall already captured by [`run_pushall_capture`] rather than issuing a
+/// Refuses to run any test against a printer that is printing, preparing, or paused.
+///
+/// Reuses the pushall already captured by [`run_pushall_capture`] rather than issuing a
 /// second request. Bare `G28` mid-print can drive the toolhead into an in-progress part
 /// (see `client/motion.rs`), and `MoveZUnhomed`/`MoveXUnhomed` move fixed distances regardless
 /// of what's under the nozzle — mirrors `ack_probe.rs::refuse_if_busy`.
 fn refuse_if_busy(client: &Printer) -> Result<(), CliError> {
     match client.telemetry().print_status() {
         Some(status) if status.is_busy() => Err(CliError::Other(format!(
-            "printer is busy (gcode_state={status:?}) — probe refuses to run its default \
-                 test sweep during a print; HomeAxes/MoveZUnhomed/MoveXUnhomed and friends can \
-                 drive motion into an in-progress part"
+            "printer is busy (gcode_state={status:?}) — probe refuses to run during a \
+             print; its homing and move tests can drive motion into an in-progress part"
         ))),
         // An unrecognized state is not confirmed idle; see `printer_not_confirmed_idle`.
         Some(PrintStatus::Unknown) | None => Err(CliError::Other(
             "no recognized gcode_state received from the pushall capture — cannot confirm the \
-             printer is idle, refusing to run the default test sweep"
+             printer is idle, refusing to run"
                 .to_string(),
         )),
         Some(_) => Ok(()),
@@ -624,7 +663,7 @@ pub async fn run(
     let output_path = output;
     let tests = tests.unwrap_or_else(ProbeTest::default_set);
 
-    if !confirm_or_abort()? {
+    if !crate::prompt::confirm(&confirmation_prompt(&tests))? {
         return Ok(());
     }
 
@@ -660,6 +699,55 @@ mod tests {
     use crate::common::client::{SERIAL, with_broker};
     use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake};
     use bambino::models::PrinterModel;
+
+    #[test]
+    fn the_default_run_homes_but_leaves_out_the_unhomed_moves_and_the_manual_test() {
+        let default = ProbeTest::default_set();
+        let left_out: Vec<&str> = ProbeTest::all_known()
+            .iter()
+            .filter(|t| !default.contains(t))
+            .map(ProbeTest::name)
+            .collect();
+        assert_eq!(
+            left_out,
+            [
+                "move_z_unhomed",
+                "move_x_unhomed",
+                "home_axes_with_busy_check"
+            ]
+        );
+    }
+
+    #[test]
+    fn the_prompt_names_only_the_motion_that_was_selected() {
+        let default = confirmation_prompt(&ProbeTest::default_set());
+        assert_eq!(default.matches("homes all axes").count(), 1, "{default}");
+        assert!(default.contains("50mm"), "{default}");
+        assert!(!default.contains("moves Z"), "{default}");
+        assert!(!default.contains("moves X"), "{default}");
+        assert!(!default.contains("room to move"), "{default}");
+
+        let x_only = confirmation_prompt(&[ProbeTest::MoveXUnhomed]);
+        assert!(x_only.contains("moves X by +5mm"), "{x_only}");
+        assert!(x_only.contains("in +X"), "{x_only}");
+        assert!(!x_only.contains("+Z"), "{x_only}");
+        assert!(!x_only.contains("homes"), "{x_only}");
+
+        // In the order the tests run, not the order they are declared.
+        let home_first = confirmation_prompt(&[ProbeTest::HomeAxes, ProbeTest::MoveZUnhomed]);
+        assert!(
+            home_first.find("homes all axes") < home_first.find("moves Z"),
+            "{home_first}"
+        );
+
+        let still = confirmation_prompt(&[ProbeTest::LedOn, ProbeTest::StopWhenIdle]);
+        assert!(
+            still.contains("None of the selected tests moves"),
+            "{still}"
+        );
+        assert!(!still.contains("WARNING"), "{still}");
+        assert!(!still.contains("50mm"), "{still}");
+    }
 
     #[tokio::test]
     async fn capture_keeps_the_responses_received_before_a_poll_fails() {

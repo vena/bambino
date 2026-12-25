@@ -120,14 +120,14 @@ enum Commands {
         show_serials: bool,
     },
 
-    /// Run command response capture suite and write report; by default this moves and homes the printer
+    /// Run command response capture suite and write report; by default this homes the printer
     Probe {
         #[command(flatten)]
         target: Target,
         /// Output file path
         #[arg(short = 'o', long, default_value = "probe_report.json")]
         output: String,
-        /// Comma-separated test names to run (default: all non-manual tests)
+        /// Comma-separated test names to run (default: all but the unhomed moves and the manual test)
         #[arg(short = 't', long, value_delimiter = ',')]
         tests: Option<Vec<probe::ProbeTest>>,
     },
