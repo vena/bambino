@@ -151,9 +151,11 @@ pub struct FilamentMatch {
     pub source: Option<MaterialSource>,
     /// BambuStudio's distance for the pair, `None` when unmatched.
     ///
-    /// Under 1000 is a preset match and the colour distance; 10000 to 11000 a class match plus
-    /// colour; 20000 and above a same-material tray of another class. Read it to decide whether
-    /// a match is close enough to print.
+    /// It is the colour distance (0 to 1000), plus 2000 for a tray that reports a colour list or
+    /// a colour type, plus 0 for a preset match, 10000 for a class match or 20000 for a
+    /// same-material tray of another class. So a preset match is at most 3000, a class match
+    /// 10000 to 13000, and another class 20000 and above. Read it to decide whether a match is
+    /// close enough to print.
     pub distance: Option<f32>,
 }
 
