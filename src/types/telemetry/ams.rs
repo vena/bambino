@@ -1148,25 +1148,14 @@ impl AmsUnitModel {
     /// bambuddy (`print_scheduler.py`, `if module_type not in ("n3f", "n3s"): skip`).
     #[must_use]
     pub fn supports_drying(self) -> bool {
-        self.drying_column().is_some()
-    }
-
-    /// Which column of a material's drying profile applies to this unit: `0` for the AMS 2 Pro
-    /// (BambuStudio `N3F`), `1` for the AMS-HT (`N3S`), `None` without a drying chamber.
-    ///
-    /// The one exhaustive statement of which units dry; [`supports_drying`](Self::supports_drying)
-    /// and [`DryingMaterial`](crate::types::DryingMaterial)'s profile lookups derive from it, and a
-    /// test ties [`dry_temp_range`](Self::dry_temp_range) to it.
-    pub(crate) const fn drying_column(self) -> Option<usize> {
         match self {
-            Self::Ams2Pro => Some(0),
-            Self::AmsHt => Some(1),
+            Self::Ams2Pro | Self::AmsHt => true,
             Self::ExternalSpool
             | Self::Ams
             | Self::AmsLite
             | Self::AmsLiteMixed
             | Self::Ams3H
-            | Self::Ams3P => None,
+            | Self::Ams3P => false,
         }
     }
 

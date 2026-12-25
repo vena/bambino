@@ -960,6 +960,39 @@ async fn test_start_drying_on_ams_3h_accepts_a_two_slot_zone() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// `.material()` on an AMS 3H reads that unit's own columns: PLA is 55 °C there, with a 65 °C
+/// softening temperature as the wire `cooling_temp` (the AMS 2 Pro's are 45 and 50).
+#[tokio::test]
+async fn test_dry_builder_material_on_ams_3h() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(&mut server_stream, &ams_3h_snapshot(true))
+                .await;
+
+            let json = read_publish_payload(&mut server_stream).await;
+            assert_eq!(json["print"]["temp"], 55);
+            assert_eq!(json["print"]["duration"], 12);
+            assert_eq!(json["print"]["cooling_temp"], 65);
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+
+    client
+        .dry(32)
+        .material(DryingMaterial::Pla, AmsUnitModel::Ams3H)
+        .send()
+        .await
+        .expect("material() must supply the AMS 3H's values");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// A zone with seven slots cannot dry, and a zone id nothing reported is refused.
 #[tokio::test]
 async fn test_start_drying_on_ams_3h_refuses_non_drying_and_unknown_zones() {

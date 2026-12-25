@@ -22,11 +22,11 @@ use crate::types::telemetry::AmsUnitModel;
 
 /// A base filament material with vendor-published drying parameters.
 ///
-/// Each material's profile stores temperature and time as a 4-element array indexed
-/// `[N3F idle, N3S idle, N3F printing, N3S printing]` — the mapping is explicit in
-/// BambuStudio's `DevUtilBackend.cpp`, which reads exactly those four positions into
-/// `..._on_idle[N3F]`, `..._on_idle[N3S]`, `..._on_print[N3F]`, `..._on_print[N3S]`. Everything
-/// here is indexed the same way, via [`AmsUnitModel`] plus a `printing` flag.
+/// Each material's profile stores temperature and time as an 8-element array: AMS 2 Pro and
+/// AMS-HT idle, then the same two printing, then AMS 3H idle and printing, then AMS 3P idle and
+/// printing (`AMS_DRY_IDX_*` in BambuStudio's `DevUtilBackend.cpp`). Softening and
+/// heat-distortion temperatures are one value per unit. Lookups take an [`AmsUnitModel`], plus a
+/// `printing` flag where the value differs.
 ///
 /// **A convenience layer, not a replacement for the `&str` parameter.** The wire `dry_filament`
 /// field is free-form — BambuStudio sends the tray's own `filament_type` string — so
@@ -71,15 +71,50 @@ pub enum DryingMaterial {
     Pps,
 }
 
-/// Which drying units can dry a material *completely* (`filament_dev_ams_drying_ams_limitations`).
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum FullyDryableBy {
-    /// Any unit with a drying chamber.
-    AnyDryer,
-    /// Only the AMS-HT (`["1"]`, which a profile without the key inherits).
-    AmsHtOnly,
-    /// No unit (`["-1"]`).
-    Neither,
+/// Which drying units can dry a material *completely* (`filament_dev_ams_drying_ams_limitations`),
+/// indexed by [`ProfileColumns::unit`].
+const ANY_DRYER: [bool; 4] = [true, true, true, true];
+/// The list a profile without the key inherits from `fdm_filament_common.json`.
+const ALL_BUT_AMS_2_PRO: [bool; 4] = [false, true, true, true];
+const AMS_HT_AND_AMS_3H: [bool; 4] = [false, true, true, false];
+/// `["-1"]`.
+const NEITHER: [bool; 4] = [false, false, false, false];
+
+/// Where one unit's values sit in a profile's arrays (BambuStudio `DevUtilBackend.cpp`,
+/// `AMS_DRY_IDX_*` and `PER_TYPE_ORDER`).
+struct ProfileColumns {
+    /// Index into the temperature and time arrays while idle.
+    idle: usize,
+    /// Index into the temperature and time arrays while printing.
+    printing: usize,
+    /// Index into the per-unit arrays: softening, heat distortion and limitations.
+    unit: usize,
+}
+
+impl ProfileColumns {
+    /// `None` for a unit the profiles have no values for.
+    fn of(unit: AmsUnitModel) -> Option<Self> {
+        let (idle, printing, unit) = match unit {
+            AmsUnitModel::Ams2Pro => (0, 2, 0),
+            AmsUnitModel::AmsHt => (1, 3, 1),
+            AmsUnitModel::Ams3H => (4, 5, 2),
+            AmsUnitModel::Ams3P => (6, 7, 3),
+            AmsUnitModel::ExternalSpool
+            | AmsUnitModel::Ams
+            | AmsUnitModel::AmsLite
+            | AmsUnitModel::AmsLiteMixed => return None,
+        };
+        Some(Self {
+            idle,
+            printing,
+            unit,
+        })
+    }
+
+    /// The temperature and time index for an idle or printing cycle.
+    fn cycle(&self, printing: bool) -> usize {
+        if printing { self.printing } else { self.idle }
+    }
 }
 
 /// One material's row: everything this module knows about it, transcribed from its
@@ -87,16 +122,17 @@ enum FullyDryableBy {
 struct Spec {
     material: DryingMaterial,
     wire_name: &'static str,
-    /// `[N3F idle, N3S idle, N3F printing, N3S printing]` drying temperatures in °C.
-    temp: [u32; 4],
+    /// Drying temperatures in °C, in the profile's own order: AMS 2 Pro idle, AMS-HT idle,
+    /// AMS 2 Pro printing, AMS-HT printing, AMS 3H idle and printing, AMS 3P idle and printing.
+    temp: [u32; 8],
     /// Same layout, drying durations in whole hours. The profiles store decimal strings
     /// (`"8.0"`); every published value is integral, matching the whole-hour wire field.
-    hours: [u32; 4],
-    /// `filament_dev_drying_softening_temperature`.
-    softening: u32,
-    /// `filament_dev_ams_drying_heat_distortion_temperature`.
-    heat_distortion: u32,
-    fully_dryable_by: FullyDryableBy,
+    hours: [u32; 8],
+    /// `filament_dev_drying_softening_temperature`, for the AMS 2 Pro, AMS-HT, AMS 3H, AMS 3P.
+    softening: [u32; 4],
+    /// `filament_dev_ams_drying_heat_distortion_temperature`, in the same order.
+    heat_distortion: [u32; 4],
+    fully_dryable_by: [bool; 4],
 }
 
 /// The material table, in profile order and in [`DryingMaterial`] declaration order, so a
@@ -105,15 +141,14 @@ struct Spec {
 /// Seventeen rows — one per non-template, non-common `fdm_filament_*.json` profile.
 const SPECS: [Spec; 17] = {
     use DryingMaterial::*;
-    use FullyDryableBy::*;
     const fn row(
         material: DryingMaterial,
         wire_name: &'static str,
-        temp: [u32; 4],
-        hours: [u32; 4],
-        softening: u32,
-        heat_distortion: u32,
-        fully_dryable_by: FullyDryableBy,
+        temp: [u32; 8],
+        hours: [u32; 8],
+        softening: [u32; 4],
+        heat_distortion: [u32; 4],
+        fully_dryable_by: [bool; 4],
     ) -> Spec {
         Spec {
             material,
@@ -129,155 +164,155 @@ const SPECS: [Spec; 17] = {
         row(
             Pla,
             "PLA",
-            [45, 45, 45, 45],
-            [12, 12, 12, 12],
-            50,
-            45,
-            AnyDryer,
+            [45, 45, 45, 45, 55, 55, 55, 55],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [50, 50, 65, 65],
+            [45, 45, 60, 60],
+            ANY_DRYER,
         ),
         row(
             Petg,
             "PETG",
-            [65, 65, 55, 55],
-            [12, 12, 12, 12],
-            60,
-            75,
-            AnyDryer,
+            [65, 65, 55, 55, 65, 65, 65, 65],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [60, 60, 75, 75],
+            [75, 75, 70, 70],
+            ANY_DRYER,
         ),
         row(
             Pctg,
             "PCTG",
-            [65, 65, 55, 55],
-            [12, 12, 12, 12],
-            60,
-            75,
-            AnyDryer,
+            [65, 65, 55, 55, 65, 65, 65, 65],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [60, 60, 75, 75],
+            [75, 75, 70, 70],
+            ANY_DRYER,
         ),
         row(
             Abs,
             "ABS",
-            [65, 80, 65, 75],
-            [12, 8, 12, 8],
-            80,
-            90,
-            AmsHtOnly,
+            [65, 80, 65, 75, 80, 80, 75, 75],
+            [12, 8, 12, 8, 8, 8, 12, 12],
+            [80, 80, 95, 95],
+            [90, 90, 90, 90],
+            ALL_BUT_AMS_2_PRO,
         ),
         row(
             Asa,
             "ASA",
-            [65, 80, 65, 80],
-            [12, 12, 12, 12],
-            85,
-            100,
-            AmsHtOnly,
+            [65, 80, 65, 80, 80, 80, 75, 75],
+            [12, 8, 12, 8, 8, 8, 12, 12],
+            [85, 85, 95, 95],
+            [100, 100, 100, 100],
+            ALL_BUT_AMS_2_PRO,
         ),
         row(
             Hips,
             "HIPS",
-            [65, 80, 65, 75],
-            [12, 12, 12, 12],
-            80,
-            90,
-            AmsHtOnly,
+            [65, 80, 65, 75, 80, 75, 75, 75],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [80, 80, 95, 95],
+            [90, 90, 90, 90],
+            ALL_BUT_AMS_2_PRO,
         ),
         row(
             Pc,
             "PC",
-            [65, 80, 65, 80],
-            [12, 8, 12, 8],
-            90,
-            105,
-            AmsHtOnly,
+            [65, 80, 65, 80, 80, 80, 75, 75],
+            [12, 8, 12, 8, 8, 8, 12, 12],
+            [90, 90, 90, 90],
+            [105, 105, 105, 105],
+            ALL_BUT_AMS_2_PRO,
         ),
         row(
             Pa,
             "PA",
-            [65, 85, 65, 85],
-            [12, 12, 12, 12],
-            150,
-            165,
-            AmsHtOnly,
+            [65, 85, 65, 85, 85, 85, 75, 75],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [150, 150, 150, 150],
+            [165, 165, 165, 165],
+            AMS_HT_AND_AMS_3H,
         ),
         row(
             Pva,
             "PVA",
-            [65, 85, 65, 70],
-            [12, 18, 12, 18],
-            75,
-            75,
-            AmsHtOnly,
+            [65, 85, 65, 70, 85, 70, 75, 70],
+            [12, 18, 12, 18, 18, 18, 18, 18],
+            [75, 75, 75, 75],
+            [75, 75, 75, 75],
+            AMS_HT_AND_AMS_3H,
         ),
         row(
             Bvoh,
             "BVOH",
-            [60, 60, 45, 45],
-            [12, 12, 12, 12],
-            50,
-            65,
-            AnyDryer,
+            [60, 60, 45, 45, 60, 45, 60, 45],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [50, 50, 50, 50],
+            [65, 65, 65, 65],
+            ANY_DRYER,
         ),
         row(
             Tpu,
             "TPU",
-            [65, 75, 45, 45],
-            [12, 18, 12, 18],
-            50,
-            45,
-            AmsHtOnly,
+            [65, 75, 45, 45, 75, 65, 75, 65],
+            [12, 18, 12, 18, 18, 18, 18, 18],
+            [50, 50, 70, 70],
+            [45, 45, 70, 70],
+            ALL_BUT_AMS_2_PRO,
         ),
         row(
             Pp,
             "PP",
-            [60, 60, 50, 50],
-            [12, 12, 12, 12],
-            55,
-            60,
-            AnyDryer,
+            [60, 60, 50, 50, 60, 50, 60, 50],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [55, 55, 55, 55],
+            [60, 60, 60, 60],
+            ANY_DRYER,
         ),
         row(
             Pe,
             "PE",
+            [45, 45, 45, 45, 45, 45, 45, 45],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [50, 50, 50, 50],
             [45, 45, 45, 45],
-            [12, 12, 12, 12],
-            50,
-            45,
-            AnyDryer,
+            ANY_DRYER,
         ),
         row(
             Pha,
             "PHA",
+            [45, 45, 45, 45, 45, 45, 45, 45],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [50, 50, 50, 50],
             [45, 45, 45, 45],
-            [12, 12, 12, 12],
-            50,
-            45,
-            AnyDryer,
+            ANY_DRYER,
         ),
         row(
             Eva,
             "EVA",
+            [45, 45, 45, 45, 45, 45, 45, 45],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [50, 50, 50, 50],
             [45, 45, 45, 45],
-            [12, 12, 12, 12],
-            50,
-            45,
-            AnyDryer,
+            ANY_DRYER,
         ),
         row(
             Ppa,
             "PPA",
-            [65, 85, 65, 85],
-            [12, 12, 12, 12],
-            150,
-            165,
-            Neither,
+            [65, 85, 65, 85, 85, 85, 75, 75],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [150, 150, 150, 150],
+            [165, 165, 165, 165],
+            NEITHER,
         ),
         row(
             Pps,
             "PPS",
-            [65, 85, 65, 85],
-            [12, 12, 12, 12],
-            150,
-            165,
-            Neither,
+            [65, 85, 65, 85, 85, 85, 65, 65],
+            [12, 12, 12, 12, 12, 12, 12, 12],
+            [150, 150, 150, 150],
+            [165, 165, 165, 165],
+            NEITHER,
         ),
     ]
 };
@@ -343,54 +378,56 @@ impl DryingMaterial {
         self.spec().wire_name
     }
 
-    /// Index into a 4-element profile row, or `None` if this unit has no drying chamber.
-    fn row_index(unit: AmsUnitModel, printing: bool) -> Option<usize> {
-        let column = unit.drying_column()?;
-        Some(if printing { column + 2 } else { column })
-    }
-
     /// Vendor default drying temperature in °C for this material on this unit.
     ///
-    /// `printing` selects the lower while-printing column, which exists because the AMS sits in
-    /// the print's thermal envelope. `None` for a unit with no drying chamber.
+    /// `printing` selects the while-printing column, which exists because the AMS sits in the
+    /// print's thermal envelope. `None` for a unit BambuStudio publishes no values for.
+    /// [`Ams3H`](AmsUnitModel::Ams3H) reads the AMS 3H columns, and
+    /// [`Ams3P`](AmsUnitModel::Ams3P) those of the optional `ht` module that dries an AMS 3P's
+    /// spools. Values here don't mean a unit can dry: see
+    /// [`AmsUnit::supports_drying`](crate::types::telemetry::AmsUnit::supports_drying).
     ///
-    /// **This is a starting value, not a bound.** It always falls inside
-    /// [`AmsUnitModel::dry_temp_range`], but the range is the hardware limit and this is the
-    /// vendor's recommendation within it.
+    /// **This is a starting value, not a bound.** It falls inside
+    /// [`AmsUnitModel::dry_temp_range`] wherever the unit has one, but the range is the hardware
+    /// limit and this is the vendor's recommendation within it. The AMS 3P has no range of its
+    /// own; its values fall inside the `ht` module's 45 to 75 °C.
     ///
     /// **Capped at [`heat_distortion_temp`](Self::heat_distortion_temp) in both columns.**
     /// BambuStudio disables Start whenever the temperature exceeds the heat-distortion
-    /// temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet
-    /// three raw profile values break that rule (TPU idle on both units, PVA idle on the AMS-HT).
-    /// The value returned is the one BambuStudio would let a loaded tray start with. It also
-    /// caps the printing column at the softening temperature
+    /// temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet some raw
+    /// profile values break that rule (TPU idle on every unit, PVA idle on the AMS-HT and
+    /// AMS 3H). The value returned is the one BambuStudio would let a loaded tray start with. It
+    /// also caps the printing column at the softening temperature
     /// (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`);
     /// no published printing value exceeds [`softening_temp`](Self::softening_temp), so that
     /// cap changes nothing today. The idle column is not capped at softening: PETG's idle 65 °C
     /// on the AMS 2 Pro exceeds its 60 °C softening temperature.
     #[must_use]
     pub fn default_temp(self, unit: AmsUnitModel, printing: bool) -> Option<u32> {
-        Self::row_index(unit, printing).map(|i| {
-            let spec = self.spec();
-            let temp = spec.temp[i].min(self.heat_distortion_temp());
-            if printing {
-                temp.min(spec.softening)
-            } else {
-                temp
-            }
+        let columns = ProfileColumns::of(unit)?;
+        let spec = self.spec();
+        let temp = spec.temp[columns.cycle(printing)].min(spec.heat_distortion[columns.unit]);
+        Some(if printing {
+            temp.min(spec.softening[columns.unit])
+        } else {
+            temp
         })
     }
 
     /// Vendor default drying duration in whole hours for this material on this unit.
     ///
-    /// `None` for a unit with no drying chamber.
+    /// `None` for a unit BambuStudio publishes no values for, as
+    /// [`default_temp`](Self::default_temp) does.
     #[must_use]
     pub fn default_duration_hours(self, unit: AmsUnitModel, printing: bool) -> Option<u32> {
-        Self::row_index(unit, printing).map(|i| self.spec().hours[i])
+        ProfileColumns::of(unit).map(|columns| self.spec().hours[columns.cycle(printing)])
     }
 
-    /// Temperature (°C) at which this material begins to soften
+    /// Temperature (°C) at which this material begins to soften, as published for this unit
     /// (`filament_dev_drying_softening_temperature`).
+    ///
+    /// Several materials publish a higher value for the AMS 3H and AMS 3P than for the AMS 2 Pro
+    /// and AMS-HT. `None` for a unit BambuStudio publishes no values for.
     ///
     /// **Also what a drying cycle sends as its wire `cooling_temp`** — not the profile's
     /// similarly named `filament_dev_drying_cooling_temperature`. BambuStudio parses that second
@@ -398,47 +435,51 @@ impl DryingMaterial {
     /// the softening temperature (`AMSDryControl.cpp`). See [`DEFAULT_COMMAND_COOLING_TEMP`]
     /// for what BambuStudio sends when a tray's filament resolves to no preset at all.
     #[must_use]
-    pub fn softening_temp(self) -> u32 {
-        self.spec().softening
+    pub fn softening_temp(self, unit: AmsUnitModel) -> Option<u32> {
+        ProfileColumns::of(unit).map(|columns| self.spec().softening[columns.unit])
     }
 
-    /// Heat-distortion temperature (°C) (`filament_dev_ams_drying_heat_distortion_temperature`).
+    /// Heat-distortion temperature (°C) as published for this unit
+    /// (`filament_dev_ams_drying_heat_distortion_temperature`).
     ///
+    /// `None` for a unit BambuStudio publishes no values for.
     /// [`Pe`](Self::Pe) and [`Pha`](Self::Pha) publish no value of their own and inherit 45 °C
-    /// from `fdm_filament_common.json:108-110`; BambuStudio reads the merged parent+child config
+    /// from `fdm_filament_common.json`; BambuStudio reads the merged parent+child config
     /// (`PresetBundle.cpp`). BambuStudio refuses to start a cycle above this on a
     /// loaded tray (`AMSDryControl.cpp`), and it is one of the three inputs to the
     /// cap [`default_temp`](Self::default_temp) applies
     /// (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`).
     #[must_use]
-    pub fn heat_distortion_temp(self) -> u32 {
-        self.spec().heat_distortion
+    pub fn heat_distortion_temp(self, unit: AmsUnitModel) -> Option<u32> {
+        ProfileColumns::of(unit).map(|columns| self.spec().heat_distortion[columns.unit])
     }
 
     /// Returns true if this unit can dry this material *completely*.
     ///
     /// A `false` here does not mean "don't dry it" — BambuStudio still permits the cycle and
     /// shows "This filament may not be completely dried" (`AMSDryControl.cpp`). It means
-    /// the cycle will not fully remove the moisture.
+    /// the cycle will not fully remove the moisture. `false` too for a unit BambuStudio
+    /// publishes no values for.
+    ///
+    /// [`Ams3H`](AmsUnitModel::Ams3H) answers for the unit's drying zones, and
+    /// [`Ams3P`](AmsUnitModel::Ams3P) for the optional `ht` module that dries an AMS 3P's
+    /// spools; neither says a particular unit or zone can dry, which
+    /// [`AmsUnit::supports_drying`](crate::types::telemetry::AmsUnit::supports_drying) does.
     ///
     /// Read from `filament_dev_ams_drying_ams_limitations`, whose values do **not** use the
-    /// `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro
-    /// and `"1"` the AMS-HT (`s_ams_type_map`, `DevUtilBackend.cpp`), where `DevAmsType`
-    /// makes them `3` and `4`. `["-1"]` means neither unit qualifies.
+    /// `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro,
+    /// `"1"` the AMS-HT, `"2"` the AMS 3H and `"3"` the AMS 3P (`s_ams_type_map`,
+    /// `DevUtilBackend.cpp`), where `DevAmsType` makes them `3`, `4`, `6` and `7`. `["-1"]` means
+    /// no unit qualifies.
     ///
-    /// **A profile that omits the key inherits `["1"]` (AMS-HT only)** from
-    /// `fdm_filament_common.json:105-107`, which every material preset inherits; BambuStudio
-    /// reads the merged parent+child config (`PresetBundle.cpp`,
-    /// `DevUtilBackend.cpp`). So the seven materials with no key of their own — ABS, ASA,
-    /// HIPS, PC, PA, PVA, TPU — are fully dryable by the AMS-HT and not the AMS 2 Pro. PPA and
-    /// PPS name `["-1"]` explicitly.
+    /// **A profile that omits the key inherits `["1", "2", "3"]` (all but the AMS 2 Pro)** from
+    /// `fdm_filament_common.json`, which every material preset inherits; BambuStudio reads the
+    /// merged parent+child config (`PresetBundle.cpp`, `DevUtilBackend.cpp`). That covers ABS,
+    /// ASA, HIPS, PC and TPU. PA and PVA name `["1", "2"]`, so not the AMS 3P either. PPA and
+    /// PPS name `["-1"]`.
     #[must_use]
     pub fn fully_dryable_by(self, unit: AmsUnitModel) -> bool {
-        match self.spec().fully_dryable_by {
-            FullyDryableBy::AnyDryer => unit.supports_drying(),
-            FullyDryableBy::AmsHtOnly => unit == AmsUnitModel::AmsHt,
-            FullyDryableBy::Neither => false,
-        }
+        ProfileColumns::of(unit).is_some_and(|columns| self.spec().fully_dryable_by[columns.unit])
     }
 }
 
@@ -585,13 +626,23 @@ mod tests {
         );
     }
 
+    /// Every unit the profiles publish values for.
+    const PROFILE_UNITS: [AmsUnitModel; 4] = [
+        AmsUnitModel::Ams2Pro,
+        AmsUnitModel::AmsHt,
+        AmsUnitModel::Ams3H,
+        AmsUnitModel::Ams3P,
+    ];
+
     /// Every published default must sit inside the hardware range the client enforces,
     /// otherwise picking a vendor default would produce a command `DryingCycle::send` rejects.
     #[test]
     fn test_every_default_temp_is_inside_the_unit_range() {
         for material in DryingMaterial::all() {
-            for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::AmsHt] {
-                let (min, max) = unit.dry_temp_range().expect("drying unit has a range");
+            for unit in PROFILE_UNITS {
+                // The AMS 3P has no range of its own: its values drive the `ht` module, whose
+                // profile in BambuStudio's `DevDryer.cpp` allows 45 to 75.
+                let (min, max) = unit.dry_temp_range().unwrap_or((45, 75));
                 for printing in [false, true] {
                     let temp = material
                         .default_temp(unit, printing)
@@ -628,10 +679,10 @@ mod tests {
     #[test]
     fn test_printing_default_temp_never_exceeds_softening_temp() {
         for &material in DryingMaterial::all() {
-            for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::AmsHt] {
+            for unit in PROFILE_UNITS {
                 let temp = material.default_temp(unit, true).unwrap();
                 assert!(
-                    temp <= material.softening_temp(),
+                    temp <= material.softening_temp(unit).unwrap(),
                     "{material:?} on {unit:?} (printing) defaults to {temp}"
                 );
             }
@@ -651,11 +702,11 @@ mod tests {
             Some(45)
         );
         for &material in DryingMaterial::all() {
-            for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::AmsHt] {
+            for unit in PROFILE_UNITS {
                 for printing in [false, true] {
                     let temp = material.default_temp(unit, printing).unwrap();
                     assert!(
-                        temp <= material.heat_distortion_temp(),
+                        temp <= material.heat_distortion_temp(unit).unwrap(),
                         "{material:?} on {unit:?} (printing: {printing}) defaults to {temp}"
                     );
                 }
@@ -723,12 +774,13 @@ mod tests {
     /// `filament_dev_drying_cooling_temperature`, which is the value a cycle must *not* send.
     #[test]
     fn test_softening_temp_is_not_the_profile_cooling_temperature() {
+        let softening = |m: DryingMaterial| m.softening_temp(AmsUnitModel::Ams2Pro);
         // PLA: softening 50, profile cooling 45.
-        assert_eq!(DryingMaterial::Pla.softening_temp(), 50);
+        assert_eq!(softening(DryingMaterial::Pla), Some(50));
         // TPU: softening 50, profile cooling 40.
-        assert_eq!(DryingMaterial::Tpu.softening_temp(), 50);
+        assert_eq!(softening(DryingMaterial::Tpu), Some(50));
         // ASA: softening 85, profile cooling 85 — equal, so it can't pin the distinction.
-        assert_eq!(DryingMaterial::Asa.softening_temp(), 85);
+        assert_eq!(softening(DryingMaterial::Asa), Some(85));
     }
 
     #[test]
@@ -766,8 +818,8 @@ mod tests {
             );
         }
 
-        // Key absent from the profile: inherited `["1"]` from `fdm_filament_common` — the
-        // AMS-HT qualifies, the AMS 2 Pro does not (#335).
+        // The AMS-HT qualifies and the AMS 2 Pro does not: by the list inherited from
+        // `fdm_filament_common` where the key is absent, or by PA's and PVA's own (#335).
         for material in [
             DryingMaterial::Abs,
             DryingMaterial::Asa,
@@ -779,11 +831,11 @@ mod tests {
         ] {
             assert!(
                 !material.fully_dryable_by(AmsUnitModel::Ams2Pro),
-                "{material:?} inherits AMS-HT-only limitations"
+                "{material:?}"
             );
             assert!(
                 material.fully_dryable_by(AmsUnitModel::AmsHt),
-                "{material:?} inherits AMS-HT-only limitations"
+                "{material:?}"
             );
         }
     }
@@ -792,8 +844,10 @@ mod tests {
     fn test_heat_distortion_temp_inherited_where_profile_omits_it() {
         // `fdm_filament_pe.json` and `fdm_filament_pha.json` publish no HDT value and inherit
         // `fdm_filament_common`'s 45 (#336).
-        assert_eq!(DryingMaterial::Pe.heat_distortion_temp(), 45);
-        assert_eq!(DryingMaterial::Pha.heat_distortion_temp(), 45);
+        for unit in [AmsUnitModel::Ams2Pro, AmsUnitModel::Ams3H] {
+            assert_eq!(DryingMaterial::Pe.heat_distortion_temp(unit), Some(45));
+            assert_eq!(DryingMaterial::Pha.heat_distortion_temp(unit), Some(45));
+        }
     }
 
     #[test]
@@ -830,14 +884,51 @@ mod tests {
     }
 
     #[test]
-    fn test_drying_column_matches_dry_temp_range() {
+    fn test_drying_units_match_dry_temp_range() {
         use crate::types::telemetry::AmsUnitModel::*;
         for unit in [ExternalSpool, Ams, AmsLite, Ams2Pro, AmsHt, AmsLiteMixed] {
             assert_eq!(
-                unit.drying_column().is_some(),
+                unit.supports_drying(),
                 unit.dry_temp_range().is_some(),
                 "{unit:?}"
             );
+        }
+    }
+
+    /// The AMS 3H and AMS 3P columns, which differ from the AMS 2 Pro's and AMS-HT's.
+    #[test]
+    fn test_ams_3h_and_3p_columns() {
+        use AmsUnitModel::{Ams3H, Ams3P};
+        let values = |material: DryingMaterial, unit| {
+            [false, true].map(|printing| {
+                (
+                    material.default_temp(unit, printing).unwrap(),
+                    material.default_duration_hours(unit, printing).unwrap(),
+                )
+            })
+        };
+        assert_eq!(values(DryingMaterial::Pla, Ams3H), [(55, 12), (55, 12)]);
+        assert_eq!(values(DryingMaterial::Abs, Ams3H), [(80, 8), (80, 8)]);
+        assert_eq!(values(DryingMaterial::Abs, Ams3P), [(75, 12), (75, 12)]);
+        // Idle 75 is capped at the 70 heat-distortion temperature of the rack units.
+        assert_eq!(values(DryingMaterial::Tpu, Ams3H), [(70, 18), (65, 18)]);
+        assert_eq!(values(DryingMaterial::Tpu, Ams3P), [(70, 18), (65, 18)]);
+        assert_eq!(DryingMaterial::Pla.softening_temp(Ams3H), Some(65));
+        assert_eq!(DryingMaterial::Pla.heat_distortion_temp(Ams3P), Some(60));
+        assert!(DryingMaterial::Abs.fully_dryable_by(Ams3H));
+        assert!(DryingMaterial::Abs.fully_dryable_by(Ams3P));
+        assert!(DryingMaterial::Pa.fully_dryable_by(Ams3H));
+        assert!(!DryingMaterial::Pa.fully_dryable_by(Ams3P));
+        assert!(!DryingMaterial::Ppa.fully_dryable_by(Ams3H));
+    }
+
+    #[test]
+    fn test_asa_durations() {
+        // Regression (#831): the AMS-HT took the AMS 2 Pro's 12 h.
+        for printing in [false, true] {
+            let hours = |unit| DryingMaterial::Asa.default_duration_hours(unit, printing);
+            assert_eq!(hours(AmsUnitModel::Ams2Pro), Some(12));
+            assert_eq!(hours(AmsUnitModel::AmsHt), Some(8));
         }
     }
 

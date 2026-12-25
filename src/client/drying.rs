@@ -262,9 +262,11 @@ where
     /// of call order. Calling this again replaces the material.
     ///
     /// The cooling temperature sent is the material's
-    /// [`softening_temp`](DryingMaterial::softening_temp), which is what the wire field carries
-    /// (see its doc). A unit without a drying chamber has no published parameters, so temperature
-    /// and duration stay unset and [`send()`](Self::send) rejects rather than publishing a guess.
+    /// [`softening_temp`](DryingMaterial::softening_temp) on `unit`, which is what the wire field
+    /// carries (see its doc). The original AMS, the AMS Lite and the external spool have no
+    /// published parameters, so temperature and duration stay unset and [`send()`](Self::send)
+    /// rejects rather than publishing a guess. The AMS 3P has published values, for the optional
+    /// `ht` module that dries its spools, but `send()` refuses the unit.
     pub fn material(mut self, material: DryingMaterial, unit: AmsUnitModel) -> Self {
         self.material = Some((material, unit));
         self
@@ -315,7 +317,7 @@ where
 
     /// Sets the cooling temperature sent with the command.
     ///
-    /// Defaults to the [`material()`](Self::material)'s softening temperature, else
+    /// Defaults to the [`material()`](Self::material)'s softening temperature on its unit, else
     /// [`DEFAULT_COMMAND_COOLING_TEMP`], BambuStudio's own fallback.
     pub fn cooling_temp(mut self, cooling_temp: u32) -> Self {
         self.cooling_temp = Some(cooling_temp);
@@ -429,14 +431,14 @@ where
     /// to arm it. When the unit is unobserved the temperature range falls back to the
     /// `ams_id`-derived ceiling, the best guess the address alone supports.
     ///
-    /// A temperature above the filament's heat-distortion temperature
+    /// A temperature above the filament's heat-distortion temperature on the addressed unit
     /// ([`DryingMaterial::heat_distortion_temp`], for a filament string
     /// [`DryingMaterial::from_filament_type`] recognizes) is sent as asked but logged with
     /// `log::warn!`. BambuStudio refuses such a cycle on a loaded tray; here an explicit
     /// [`temp()`](Self::temp) is the caller's call, and [`material()`](Self::material) never
     /// picks one.
     pub async fn send(self) -> Result<CommandHandle, Error> {
-        let material = self.material.map(|(material, _)| material);
+        let material = self.material;
         let default = |pick: fn(DryingMaterial, AmsUnitModel, bool) -> Option<u32>| {
             self.material
                 .and_then(|(material, unit)| pick(material, unit, self.printing))
@@ -461,13 +463,13 @@ where
             })?;
         let cooling_temp = self
             .cooling_temp
-            .or(material.map(DryingMaterial::softening_temp))
+            .or_else(|| material.and_then(|(material, unit)| material.softening_temp(unit)))
             // BambuStudio's own fallback when a tray's filament resolves to no preset
             // (`AMSDryControl.cpp`), not a zero.
             .unwrap_or(DEFAULT_COMMAND_COOLING_TEMP);
         let filament = self
             .filament
-            .or_else(|| material.map(|m| m.wire_name().to_string()))
+            .or_else(|| material.map(|(m, _)| m.wire_name().to_string()))
             .unwrap_or_default();
 
         if !self.client.telemetry().supports_ams_remote_drying() {
@@ -553,8 +555,8 @@ where
                 .into(),
             ));
         }
-        if let Some(hdt) =
-            DryingMaterial::from_filament_type(&filament).map(DryingMaterial::heat_distortion_temp)
+        if let Some(hdt) = DryingMaterial::from_filament_type(&filament)
+            .and_then(|m| m.heat_distortion_temp(assumed_model))
             && temp > hdt
         {
             log::warn!(
