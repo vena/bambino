@@ -582,12 +582,50 @@ async fn test_ftps_directory_operations() {
         "a Feb 29 entry must survive the existence check: {refused:?}"
     );
 
+    let refused = client.ftps().remove_directory("/model/old").await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::FtpReply {
+                command: "RMD",
+                code: 550,
+                ..
+            })
+        ),
+        "a pre-2000 entry must survive the existence check: {refused:?}"
+    );
+
+    client
+        .ftps()
+        .delete_file("/-dir/gone.3mf")
+        .await
+        .expect("a missing file under a dash directory is already deleted");
+
+    let refused = client.ftps().delete_file("-dir/kept.3mf").await;
+    assert!(
+        matches!(
+            refused,
+            Err(Error::FtpReply {
+                command: "DELE",
+                code: 550,
+                ..
+            })
+        ),
+        "a relative dash directory must be listed, not read as options: {refused:?}"
+    );
+
+    client
+        .ftps()
+        .list_directory("-dir/sub", REF_NOW)
+        .await
+        .expect("a relative path under a dash directory is listed from the root");
+
     server_handle.await.expect("Mock server panicked");
 }
 
 /// There is no STAT fallback (it was removed as dead code: a P1S capture found `STAT`
 /// unimplemented, `502 Command not implemented`).
-/// `get_available_space()` must now surface `Err(ProtocolViolation)` directly off a failed
+/// `get_available_space()` must now surface `Err(Error::FtpReply)` directly off a failed
 /// `AVBL` reply, without ever attempting a STAT round-trip.
 #[tokio::test]
 async fn test_ftps_avbl_failure_returns_error_without_stat_fallback() {

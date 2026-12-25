@@ -551,13 +551,36 @@ pub async fn run_mock_server_dir_ops(
         b"drwxr-xr-x    2 1000     1000           0 Feb 29 12:14 leap\r\n",
     )
     .await;
+
+    // And for a target dated before 2000, which the listing parser drops (#844).
+    ctl.expect("RMD /model/old\r\n", b"550 \r\n").await;
+    ctl.serve_listing(
+        "/model",
+        b"drwxr-xr-x    2 1000     1000           0 Jan  1  1980 old\r\n",
+    )
+    .await;
+
+    // A missing file under a directory whose name starts with `-`: the parent is still listed (#843).
+    ctl.expect("DELE /-dir/gone.3mf\r\n", b"550 \r\n").await;
+    ctl.serve_listing("/-dir", b"").await;
+
+    // The same directory named relatively: `LIST -dir` could be read as options.
+    ctl.expect("DELE -dir/kept.3mf\r\n", b"550 \r\n").await;
+    ctl.serve_listing(
+        "/-dir",
+        b"-rw-r--r--    1 1000     1000           1 Jun 17 12:14 kept.3mf\r\n",
+    )
+    .await;
+
+    // A caller's own listing of a relative path under it is rooted the same way.
+    ctl.serve_listing("/-dir/sub", b"").await;
 }
 
 /// Mock server for `get_available_space()` when AVBL is unsupported.
 ///
 /// There is no STAT fallback: real Bambu firmware (P1S capture)
 /// responds to `STAT` with `502 Command not implemented`, so the fallback was dead code. The
-/// client must now surface `Err(ProtocolViolation)` directly off the failed `AVBL` reply,
+/// client must now surface `Err(Error::FtpReply)` directly off the failed `AVBL` reply,
 /// without ever sending `STAT`.
 pub async fn run_mock_server_avbl_unsupported(server_control: tokio::io::DuplexStream) {
     let mut ctl = Control::control_only(server_control);

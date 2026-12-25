@@ -482,6 +482,20 @@ pub(crate) fn validate_ftp_path_bytes(path: &str) -> Result<(), Error> {
     Ok(())
 }
 
+/// [`validate_ftp_path`] without the leading-dash rule, for the parent of a path that passed it.
+///
+/// A directory starting with `-` is allowed inside a path, so listing it as that path's parent
+/// (the existence check after a refused removal, #843) must be allowed too.
+pub(crate) fn validate_ftp_parent_path(path: &str) -> Result<(), Error> {
+    validate_ftp_path_bytes(path)?;
+    if path.split(['/', '\\']).any(|segment| segment == "..") {
+        return Err(Error::ProtocolViolation(
+            "FTP path contains a '..' path traversal segment".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Validates a caller-supplied FTP path argument before it is interpolated into a command line.
 ///
 /// Every path-taking method on `Ftps` sends `format!("CMD {}", path)` followed by a
@@ -491,12 +505,7 @@ pub(crate) fn validate_ftp_path_bytes(path: &str) -> Result<(), Error> {
 /// method. Also rejects NUL (`\0`), which some FTP daemons treat as a string terminator, for
 /// the same class of confusion.
 pub(crate) fn validate_ftp_path(path: &str) -> Result<(), Error> {
-    validate_ftp_path_bytes(path)?;
-    if path.split(['/', '\\']).any(|segment| segment == "..") {
-        return Err(Error::ProtocolViolation(
-            "FTP path contains a '..' path traversal segment".into(),
-        ));
-    }
+    validate_ftp_parent_path(path)?;
     // Some FTP daemons interpret a leading-dash filename as a flag argument. Only the final
     // segment matters here — a leading-dash directory component earlier in the path is not
     // the same hazard. `.next_back()` alone returns `""` for a trailing-slash path

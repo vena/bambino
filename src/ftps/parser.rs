@@ -43,12 +43,19 @@ pub struct FtpFile {
     /// `true` when `modified.year` was inferred from the [`CurrentDateTime`] reference (the wire's
     /// HH:MM-recent-file format, ambiguous by design; see `parse_unix_listing`'s doc comment),
     /// `false` when the wire reported an explicit `YYYY` directly. `year`'s rollover math always
-    /// lands in `{reference_year, reference_year - 1}` for an inferred entry by construction, so it
+    /// lands within one year of `reference_year` for an inferred entry by construction, so it
     /// can never itself look implausible even when the reference is wrong. This flag is the only
     /// honest signal available without an independent probe like `bambino-cli`'s
     /// `files clock-check`.
     pub year_is_inferred: bool,
 }
+
+/// How far ahead of the reference a listing entry may be and still be placed in the year after it.
+///
+/// A chosen margin that covers the 42 hours a P1S was seen listing files ahead of its clock
+/// (#643), not a measured limit of the server's window. It is kept short for a reference that
+/// runs ahead of the printer's clock: see the rollover in `parse_listing_line`.
+const MAX_NEXT_YEAR_AHEAD_MINUTES: i64 = 3 * 1440;
 
 /// Three-letter month abbreviations, in calendar order.
 const MONTH_ABBREVIATIONS: [&str; 12] = [
@@ -353,10 +360,11 @@ impl From<FtpTimestamp> for CurrentDateTime {
 /// UNIX listing formats omit the modification year and provide a timestamp (HH:MM) for a file
 /// modified near the server's clock. That includes files *ahead* of it: a P1S lists entries up to
 /// 42 hours later than its own clock this way. The year is rebuilt against `now`, which must carry
-/// the *printer's* clock and not the host's (see [`CurrentDateTime`]), as whichever of `now.year`
-/// and the year before puts the entry nearer `now`. So an entry rolls back a year only when
-/// `now.year` would put it more than half a year ahead (e.g., a December modification date read
-/// in January).
+/// the *printer's* clock and not the host's (see [`CurrentDateTime`]). The year is `now.year`,
+/// with two exceptions. It is the year before when `now.year` would put the entry more than half
+/// a year ahead (e.g., a December modification date read in January). It is the year after when
+/// that puts the entry no more than 3 days ahead (a January date listed before the printer's
+/// New Year).
 pub fn parse_unix_listing(payload: &str, now: CurrentDateTime) -> Vec<FtpFile> {
     let mut files = Vec::new();
     for line in payload.lines() {
@@ -375,6 +383,68 @@ pub fn parse_unix_listing(payload: &str, now: CurrentDateTime) -> Vec<FtpFile> {
     files
 }
 
+/// The columns of one `LIST` line that bambino reads, still unparsed.
+struct ListingColumns<'a> {
+    perms: &'a str,
+    size: &'a str,
+    month: &'a str,
+    day: &'a str,
+    time_or_year: &'a str,
+    name: &'a str,
+}
+
+/// Splits one `LIST` line, without its terminator, into its columns; `None` when it has no name column.
+fn split_listing_line(line: &str) -> Option<ListingColumns<'_>> {
+    // Only the column whitespace before the permissions and the line terminator go: a
+    // trailing space can belong to the filename (#319). The caller strips the terminator.
+    let mut rest = line.trim_start();
+
+    // Standard UNIX listings contain exactly 9 base columns:
+    // [0:Perms] [1:Links] [2:Owner] [3:Group] [4:Size] [5:Month] [6:Day] [7:TimeOrYear] [8+:Name]
+    let perms = take(&mut rest)?;
+    for _ in 0..3 {
+        take(&mut rest);
+    }
+    let size = take(&mut rest)?;
+    let month = take(&mut rest)?;
+    let day = take(&mut rest)?;
+    let time_or_year = take(&mut rest)?;
+
+    // Everything following the 8th whitespace-delimited block is the filename.
+    // `rest` is a real slice into `line` at this point (see `next_token`'s doc comment),
+    // so it's sliced out verbatim rather than re-tokenized and rejoined with `.join(" ")`
+    // — that used to collapse any run of multiple consecutive spaces in the real filename
+    // down to one, confirmed on real hardware (a P1S) to desync the reported name from the
+    // printer's actual on-disk name and make `delete_file`/`download_file` silently no-op
+    // (masked because `delete_file` reads a 550 for a name the listing doesn't show as
+    // "already gone") when called with the reported name. Exactly one separator character is
+    // stripped, not the whole whitespace run: vsftpd pads *inside* the fixed-width date column
+    // and emits a single space before the name (`reference/02_ftps.md`), so any further
+    // leading space — FAT keeps them — is part of the name (#319).
+    let name = rest
+        .strip_prefix(|c: char| c == ' ' || c == '\t')
+        .unwrap_or(rest);
+    if name.is_empty() {
+        return None;
+    }
+    Some(ListingColumns {
+        perms,
+        size,
+        month,
+        day,
+        time_or_year,
+        name,
+    })
+}
+
+/// The name column of one `LIST` line, whatever its size and date columns hold.
+///
+/// For asking whether an entry is there: [`parse_listing_line`] drops a line whose other
+/// columns it rejects.
+pub(crate) fn listing_line_name(line: &str) -> Option<&str> {
+    split_listing_line(line).map(|columns| columns.name)
+}
+
 /// Parses one `LIST` line, without its terminator, into an entry; `None` for a blank or malformed line.
 ///
 /// The per-line half of [`parse_unix_listing`], shared with
@@ -383,45 +453,17 @@ pub fn parse_unix_listing(payload: &str, now: CurrentDateTime) -> Vec<FtpFile> {
 pub(crate) fn parse_listing_line(line: &str, now: CurrentDateTime) -> Option<FtpFile> {
     let current_year = now.year;
     let now_ts = now.as_timestamp();
-    // Only the column whitespace before the permissions and the line terminator go: a
-    // trailing space can belong to the filename (#319). The caller strips the terminator.
-    let trimmed = line.trim_start();
-    if trimmed.trim_end().is_empty() {
-        return None;
-    }
-
-    let mut rest = trimmed;
-
-    // Standard UNIX listings contain exactly 9 base columns:
-    // [0:Perms] [1:Links] [2:Owner] [3:Group] [4:Size] [5:Month] [6:Day] [7:TimeOrYear] [8+:Name]
-    let perms = take(&mut rest)?;
-    for _ in 0..3 {
-        take(&mut rest);
-    }
-    let Some(Ok(size)) = take(&mut rest).map(str::parse::<u64>) else {
+    let ListingColumns {
+        perms,
+        size,
+        month: month_str,
+        day: day_str,
+        time_or_year,
+        name,
+    } = split_listing_line(line)?;
+    let Ok(size) = size.parse::<u64>() else {
         return None;
     };
-    let month_str = take(&mut rest)?;
-    let day_str = take(&mut rest)?;
-    let time_or_year = take(&mut rest)?;
-
-    // Everything following the 8th whitespace-delimited block is the filename.
-    // `rest` is a real slice into `trimmed` at this point (see `next_token`'s doc comment),
-    // so it's sliced out verbatim rather than re-tokenized and rejoined with `.join(" ")`
-    // — that used to collapse any run of multiple consecutive spaces in the real filename
-    // down to one, confirmed on real hardware (a P1S) to desync the reported name from the
-    // printer's actual on-disk name and make `delete_file`/`download_file` silently no-op
-    // (masked because `delete_file` reads a 550 for a name the listing doesn't show as
-    // "already gone") when called with the reported name. Exactly one separator character is stripped, not the
-    // whole whitespace run: vsftpd pads *inside* the fixed-width date column and emits a
-    // single space before the name (`reference/02_ftps.md`), so any further leading space
-    // — FAT keeps them — is part of the name (#319).
-    let name = rest
-        .strip_prefix(|c: char| c == ' ' || c == '\t')
-        .unwrap_or(rest);
-    if name.is_empty() {
-        return None;
-    }
     let name = name.to_string();
 
     // Defense in depth: reject filenames containing the same command-injection-capable
@@ -472,15 +514,24 @@ pub(crate) fn parse_listing_line(line: &str, now: CurrentDateTime) -> Option<Ftp
     let mut year = current_year;
     if year_is_inferred {
         // The server shows HH:MM for an entry near its clock on either side: a P1S lists files
-        // up to 42 h *ahead* of its clock this way (#643). So the entry belongs to whichever
-        // candidate year puts it nearer the reference, and rolls back only when `current_year`
-        // would put it more than half a year ahead (a December entry read in January). A tie
-        // keeps `current_year`.
+        // up to 42 h *ahead* of its clock this way (#643). An entry rolls back a year when
+        // the year before puts it nearer the reference, which is when `current_year` would
+        // put it more than half a year ahead (a December entry read in January). A tie keeps
+        // `current_year`. It rolls forward only within `MAX_NEXT_YEAR_AHEAD_MINUTES` (a
+        // January entry ahead of a December clock, #846), not merely when nearer: the default
+        // reference is the host's clock, which can be over half a year ahead of the printer's,
+        // and "nearer" would then date the printer's old files in the future. The bound only
+        // narrows that: with such a reference on Dec 29-31, an old entry dated in the first
+        // three days of January still lands in the next year.
         let reference = minutes_since_epoch(now_ts);
         let ahead = minutes_since_epoch(at(current_year)) - reference;
         let behind = reference - minutes_since_epoch(at(current_year - 1));
         if behind < ahead {
             year = current_year - 1;
+        } else if minutes_since_epoch(at(current_year + 1)) - reference
+            <= MAX_NEXT_YEAR_AHEAD_MINUTES
+        {
+            year = current_year + 1;
         }
     } else {
         // Field contains direct YYYY calendar year representation.
@@ -503,6 +554,8 @@ pub(crate) fn parse_listing_line(line: &str, now: CurrentDateTime) -> Option<Ftp
     // (a Feb 29 entry, #165). The other candidate is sound only when it is `current_year - 1`,
     // behind the reference. When it is `current_year`, being the farther candidate means lying
     // more than half a year ahead, outside the window the rollover above keeps (#249).
+    // `current_year + 1` never gets here with a Feb 29: from a clock in `current_year`, that
+    // day is further ahead than `MAX_NEXT_YEAR_AHEAD_MINUTES`.
     if day > days_in_month(month, year) {
         let earlier = current_year - 1;
         if year_is_inferred && year == current_year && day <= days_in_month(month, earlier) {
@@ -758,6 +811,32 @@ mod tests {
         assert_eq!(files.len(), 2);
         assert_eq!(files[0].modified.year, 2026);
         assert_eq!(files[1].modified.year, 2025);
+    }
+
+    #[test]
+    fn test_january_entry_ahead_of_a_december_clock_is_next_year() {
+        let line = "-rw-r--r--    1 1000     1000      1024 Jan  1 01:00 a.3mf";
+        let files = parse_unix_listing(line, CurrentDateTime::new(2026, 12, 31, 23, 0));
+        assert_eq!(files[0].modified.year, 2027);
+    }
+
+    #[test]
+    fn test_next_year_is_used_only_up_to_three_days_ahead() {
+        // From 2026-12-30 00:00, Jan 2 00:00 is 3 days ahead in 2027, and a minute more is not.
+        let payload = "-rw-r--r--    1 1000     1000      1024 Jan  2 00:00 edge.3mf\n\
+                       -rw-r--r--    1 1000     1000      1024 Jan  2 00:01 past.3mf\n";
+        let files = parse_unix_listing(payload, CurrentDateTime::new(2026, 12, 30, 0, 0));
+        assert_eq!(files[0].modified.year, 2027);
+        assert_eq!(files[1].modified.year, 2026);
+        // A host clock 203 days ahead of the printer's (`reference/02_ftps.md`): the file is old,
+        // not 162 days in the future.
+        let line = "-rw-r--r--    1 1000     1000      1024 Feb  2 08:57 old.3mf";
+        let files = parse_unix_listing(line, CurrentDateTime::new(2026, 8, 24, 20, 35));
+        assert_eq!(files[0].modified.year, 2026);
+        // The same lag read on Dec 24: last January's file is 17 days ahead in 2027.
+        let line = "-rw-r--r--    1 1000     1000      1024 Jan 10 08:57 old.3mf";
+        let files = parse_unix_listing(line, CurrentDateTime::new(2026, 12, 24, 0, 0));
+        assert_eq!(files[0].modified.year, 2026);
     }
 
     #[test]

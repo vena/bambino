@@ -21,8 +21,8 @@ use embedded_io_async::{Error as _, Write};
 use crate::client::transfer_keepalive::{NoHook, TransferHook};
 use crate::error::Error;
 use crate::ftps::parser::{
-    CurrentDateTime, FTP_MAX_LISTING_ENTRIES, FtpFile, FtpTimestamp, parse_listing_line,
-    parse_mdtm_timestamp,
+    CurrentDateTime, FTP_MAX_LISTING_ENTRIES, FtpFile, FtpTimestamp, listing_line_name,
+    parse_listing_line, parse_mdtm_timestamp,
 };
 use crate::ftps::project::{GcodeWalk, JobPrefix, Walk, walk_front, walk_gcode_plates};
 use crate::identity::PrinterIdentity;
@@ -224,15 +224,6 @@ fn split_parent(path: &str) -> Option<(&str, &str)> {
     };
     (!name.is_empty()).then_some((parent, name))
 }
-
-/// Printer clock passed to the existence-check listing in `finish_removal`, which reads only names, never dates.
-///
-/// The years it gives are thrown away, but the dates still decide which entries parse: a
-/// year-less entry goes into the reference year or the one before, and is dropped when neither
-/// has its day. From the last minute of a leap year, every entry goes into that year, so a
-/// Feb 29 one parses (#644). A live clock would not do: it drops them whenever neither candidate
-/// is a leap year, as with 2026 and 2025.
-const NAMES_ONLY_LISTING_CLOCK: CurrentDateTime = CurrentDateTime::new(2024, 12, 31, 23, 59);
 
 /// Bundles the args a login-step command shares across calls, so each call site only spells
 /// out what varies: the command, its log label, the expected reply code, and the rejection.
@@ -645,19 +636,32 @@ where
 
     /// Sends one control-channel command and reads its reply, validating `arg` as a path first.
     ///
-    /// Every command goes through here, so no path can reach a command line without
-    /// `validate_ftp_path` (CR/LF injection, `src/ftps/CLAUDE.md`). Write and read failures
-    /// poison the client; a reply with an unexpected code does not (`.claude/rules/ftps-poisoning.md`)
-    /// — that is the caller's [`expect_reply`] check.
+    /// [`command_checked`](Self::command_checked) with `validate_ftp_path`, which every path a
+    /// caller names goes through.
     async fn command(
         &mut self,
         verb: &'static str,
         arg: Option<&str>,
     ) -> Result<(u16, String), Error> {
+        self.command_checked(verb, arg, validate_ftp_path).await
+    }
+
+    /// Sends one control-channel command and reads its reply, running `check` on `arg` first.
+    ///
+    /// Every command goes through here, so no path can reach a command line unchecked
+    /// (CR/LF injection, `src/ftps/CLAUDE.md`). Write and read failures
+    /// poison the client; a reply with an unexpected code does not (`.claude/rules/ftps-poisoning.md`)
+    /// — that is the caller's [`expect_reply`] check.
+    async fn command_checked(
+        &mut self,
+        verb: &'static str,
+        arg: Option<&str>,
+        check: fn(&str) -> Result<(), Error>,
+    ) -> Result<(u16, String), Error> {
         self.check_poisoned()?;
         let line = match arg {
             Some(arg) => {
-                validate_ftp_path(arg)?;
+                check(arg)?;
                 format!("{verb} {arg}")
             }
             None => String::from(verb),
@@ -677,7 +681,8 @@ where
         verb: &'static str,
         path: &str,
     ) -> Result<DataChannel<RawIO, Tls::Stream>, Error> {
-        self.open_transfer_noting(verb, path, &mut false).await
+        self.open_transfer_noting(verb, path, validate_ftp_path, &mut false)
+            .await
     }
 
     /// [`open_transfer`](Self::open_transfer) that sets `accepted` once the server answered the command with `150`/`125`.
@@ -685,12 +690,13 @@ where
         &mut self,
         verb: &'static str,
         path: &str,
+        check: fn(&str) -> Result<(), Error>,
         accepted: &mut bool,
     ) -> Result<DataChannel<RawIO, Tls::Stream>, Error> {
         self.check_poisoned()?;
-        // Validated before PASV as well as inside `command`, so a bad path never opens a data
-        // connection.
-        validate_ftp_path(path)?;
+        // Validated before PASV as well as inside `command_checked`, so a bad path never opens a
+        // data connection.
+        check(path)?;
 
         let port = self.negotiate_passive_port().await?;
         // Nothing is owed here, so a failed, timed-out or dropped dial leaves the session usable.
@@ -699,7 +705,7 @@ where
             with_deadline(dial, self.timer, FTPS_DATA_CONNECT_TIMEOUT_SECS * 1000)
                 .await
                 .and_then(|r| r)?;
-        let reply = self.command(verb, Some(path)).await?;
+        let reply = self.command_checked(verb, Some(path), check).await?;
         expect_reply(verb, reply, &[FTP_TRANSFER_OPENING, FTP_TRANSFER_STARTING])?;
         *accepted = true;
 
@@ -825,20 +831,48 @@ where
         mut on_entry: impl FnMut(FtpFile),
     ) -> Result<(), Error> {
         let now = now.into();
+        self.list_lines(remote_path, validate_ftp_path, |line| {
+            if let Some(file) = parse_listing_line(line, now) {
+                on_entry(file);
+            }
+        })
+        .await
+    }
+
+    /// Runs `LIST` on `remote_path`, checked by `check`, handing each line to `on_line` without its terminator.
+    ///
+    /// A line over the line buffer or not UTF-8 is skipped. The errors, and what they mean for
+    /// lines already delivered, are [`list_directory_each`](Self::list_directory_each)'s.
+    async fn list_lines(
+        &mut self,
+        remote_path: &str,
+        check: fn(&str) -> Result<(), Error>,
+        mut on_line: impl FnMut(&str),
+    ) -> Result<(), Error> {
         // One undecodable filename (e.g. a Latin-1 name on a FAT microSD) must skip just that
         // entry, not fail the whole directory — the same per-line leniency as the parser's
         // drop-malformed-lines contract. Skipped here rather than loosening the parser to
         // lossy `&str` conversion, which would surface U+FFFD mojibake as a real name.
         let mut deliver = |line: &[u8]| {
-            if let Some(file) = core::str::from_utf8(line)
-                .ok()
-                .and_then(|line| parse_listing_line(line, now))
-            {
-                on_entry(file);
+            if let Ok(line) = core::str::from_utf8(line) {
+                on_line(line);
             }
         };
 
-        let mut data_channel = self.open_transfer("LIST", remote_path).await?;
+        // A server may read a `LIST` argument that starts with `-` as options and list `/`, and
+        // `check` only looks at the final segment's dash. The client never sends `CWD`, so the
+        // session stays in `/` and the prefixed path names the same directory.
+        let rooted;
+        let remote_path = if remote_path.starts_with('-') {
+            rooted = format!("/{remote_path}");
+            rooted.as_str()
+        } else {
+            remote_path
+        };
+
+        let mut data_channel = self
+            .open_transfer_noting("LIST", remote_path, check, &mut false)
+            .await?;
         // An error leaves the client poisoned: the final reply is still owed.
         let read = read_lines_to_eof(
             &mut data_channel,
@@ -1014,7 +1048,7 @@ where
             ));
         }
         let mut data_channel = self
-            .open_transfer_noting("STOR", remote_path, accepted)
+            .open_transfer_noting("STOR", remote_path, validate_ftp_path, accepted)
             .await?;
 
         // One `write_all` per chunk, each with its own fresh write deadline. Any error here
@@ -1362,12 +1396,15 @@ where
         let Some((parent, name)) = split_parent(path) else {
             return Err(refused);
         };
-        // Streamed, not `list_directory`: that one stops at `FTP_MAX_LISTING_ENTRIES`, so an
-        // entry past the cap would read as absent and a refused removal as already done.
+        // Each line's name column, not parsed entries: the parser drops a line whose date it
+        // rejects (a year before 2000, #844), and `list_directory` stops at
+        // `FTP_MAX_LISTING_ENTRIES`. Either would make a present entry read as absent, and a
+        // refused removal as already done. The parent may start with `-`, which only a path's
+        // final segment may not (#843).
         let mut listed = false;
         let result = self
-            .list_directory_each(parent, NAMES_ONLY_LISTING_CLOCK, |entry| {
-                listed |= entry.name == name;
+            .list_lines(parent, validate_ftp_parent_path, |line| {
+                listed |= listing_line_name(line) == Some(name);
             })
             .await;
         match result {

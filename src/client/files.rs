@@ -445,7 +445,8 @@ impl PrinterFile {
 /// **Only for the client that read it.** `read_at_ms` is on that client's timer, whose epoch is
 /// its own: `TokioTimer`'s starts when it is built, so a reading handed to another client is
 /// advanced by the wrong amount. Giving the client a new timer
-/// ([`with_timer`](PrinterClient::with_timer)) clears a supplied reading for the same reason.
+/// ([`with_timer`](PrinterClient::with_timer)) drops a supplied reading and an open session's
+/// probed one for the same reason.
 /// New FTPS connectors and sessions keep it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -747,7 +748,8 @@ where
     ///
     /// Off by default because it writes to the card as a side effect of a listing: the file is
     /// briefly visible on the printer's screen, and every new FTPS session probes again, including
-    /// the one after a stopped download ends a session. It runs only inside those two listings,
+    /// the one after a stopped download ends a session, as does the first listing after
+    /// [`with_timer`](Self::with_timer) on an open one. It runs only inside those two listings,
     /// on the session the listing uses. To probe once and keep the reading
     /// across sessions, take it with [`printer_clock_reading`](Self::printer_clock_reading) and
     /// supply it with [`set_printer_clock_reading`](Self::set_printer_clock_reading), which takes
@@ -1984,7 +1986,8 @@ where
     /// [`with_printer_clock_probe`](Self::with_printer_clock_probe) on, and keep the result to
     /// hand back with [`set_printer_clock_reading`](Self::set_printer_clock_reading): the
     /// reading here ends with the session, and a stopped read ends one. `None` without an FTPS
-    /// session, on one that has ended, before the probe ran, when it failed, and when a supplied
+    /// session, on one that has ended, before the probe ran, when it failed, after
+    /// [`with_timer`](Self::with_timer) until the session probes again, and when a supplied
     /// reading made it unnecessary. See [`PrinterClockReading`] for when a kept one is valid.
     #[must_use]
     pub fn printer_clock_reading(&self) -> Option<PrinterClockReading> {

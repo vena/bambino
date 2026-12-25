@@ -636,6 +636,37 @@ async fn test_new_timer_clears_the_reading() {
 }
 
 #[tokio::test]
+async fn test_new_timer_probes_an_open_session_again() {
+    let mut fx = Fixture::new();
+    fx.client = fx.client.with_printer_clock_probe(true);
+    let mut steps = probe("213 20260202085730");
+    steps.push(list("/", RECENT));
+    // The same session, after the new timer.
+    steps.extend(probe("213 20260402085730"));
+    steps.push(list("/", RECENT));
+    let server = fx.session(steps).await;
+    assert_eq!(recent_year(&mut fx).await, 2025);
+
+    fx.client = fx.client.with_timer(DummyTimer);
+    assert_eq!(fx.client.printer_clock_reading(), None);
+    assert_eq!(recent_year(&mut fx).await, 2026);
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
+async fn test_new_timer_does_not_retry_a_failed_probe() {
+    let mut fx = Fixture::new();
+    fx.client = fx.client.with_printer_clock_probe(true);
+    let mut steps = probe("502 Command not implemented.");
+    steps.extend([list("/", RECENT), list("/", RECENT)]);
+    let server = fx.session(steps).await;
+    recent_year(&mut fx).await;
+    fx.client = fx.client.with_timer(DummyTimer);
+    recent_year(&mut fx).await;
+    server.await.expect("FTPS mock panicked");
+}
+
+#[tokio::test]
 async fn test_new_ftps_config_keeps_the_reading() {
     // FTPS has no timer of its own, so reconfiguring it doesn't change the clock a kept reading
     // was taken on.

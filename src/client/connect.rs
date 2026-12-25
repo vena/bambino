@@ -9,6 +9,7 @@ use crate::camera::binary::BinaryCameraStream;
 use crate::error::Error;
 use crate::file_tunnel::{FILE_TUNNEL_PORT, FileTunnelClient};
 use crate::ftps::FtpsClient;
+use crate::ftps::client::PrinterClockProbe;
 use crate::identity::PrinterIdentity;
 use crate::io::{
     AsyncIo, Raced, RawStreamFactory, SocketError, TimerProvider, TlsConnector, join3, race,
@@ -328,9 +329,14 @@ where
     /// a session (`from_mqtt()`), the sequence counter is reseeded from the new timer's clock,
     /// which `from_mqtt()` itself cannot do under its `DummyTimer`.
     ///
-    /// This timer also bounds every FTPS dial, handshake, read and write; FTPS has no timer of its own. A kept
-    /// printer-clock reading ([`set_printer_clock_reading`](Self::set_printer_clock_reading)) is
-    /// on the old timer, so it is cleared.
+    /// This timer also bounds every FTPS dial, handshake, read and write; FTPS has no timer of its own.
+    ///
+    /// A printer-clock reading is timed on the old timer, so both kinds are dropped: a supplied
+    /// one ([`set_printer_clock_reading`](Self::set_printer_clock_reading)) is cleared, and one an
+    /// open FTPS session probed
+    /// ([`with_printer_clock_probe`](Self::with_printer_clock_probe)) is forgotten, so with the
+    /// probe on, that session's next listing probes again, writing the throwaway file to the card
+    /// once more. A session whose probe failed isn't probed again.
     #[must_use]
     pub fn with_timer<NewTimer: TimerProvider>(
         mut self,
@@ -348,6 +354,11 @@ where
         CameraFactory,
     > {
         self.core.ftps.clock_reading = None;
+        if let Some(ftps) = self.ftps.as_mut()
+            && matches!(ftps.printer_clock, PrinterClockProbe::Read { .. })
+        {
+            ftps.printer_clock = PrinterClockProbe::NotRun;
+        }
         let mut client = PrinterClient {
             mqtt: self.mqtt,
             ftps: self.ftps,
