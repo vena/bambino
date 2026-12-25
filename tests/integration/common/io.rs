@@ -137,6 +137,92 @@ impl<RawIO: AsyncIo> TlsConnector<RawIO> for FailingDataTlsConnector {
     }
 }
 
+/// A TLS connector that succeeds on the first `connect()` (the FTPS control channel) and never
+/// finishes a later one, like a printer that accepts TCP on the data port and never handshakes.
+pub struct StallingDataTlsConnector {
+    control_channel_connected: std::sync::atomic::AtomicBool,
+}
+
+impl StallingDataTlsConnector {
+    pub fn new() -> Self {
+        Self {
+            control_channel_connected: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+}
+
+impl<RawIO: AsyncIo> TlsConnector<RawIO> for StallingDataTlsConnector {
+    type Stream = RawIO;
+
+    async fn connect(&self, _host: &str, raw_stream: RawIO) -> Result<Self::Stream, SocketError> {
+        if !first_connect(&self.control_channel_connected) {
+            std::future::pending::<()>().await;
+        }
+        Ok(raw_stream)
+    }
+}
+
+/// A factory whose dial never completes, like a data port behind a firewall that drops packets.
+pub struct StallingFactory;
+
+impl<RawIO: AsyncIo> RawStreamFactory<RawIO> for StallingFactory {
+    async fn dial(&self, _host: &str, _port: u16) -> Result<RawIO, SocketError> {
+        std::future::pending().await
+    }
+}
+
+/// A stream, connector or factory that suspends once before each operation of the one it wraps.
+///
+/// In-memory I/O mostly completes on its first poll, which hides the points where a caller could
+/// drop the future. This makes every one of them a real suspension.
+pub struct Yielding<Inner>(pub Inner);
+
+impl<S: AsyncIo> embedded_io_async::ErrorType for Yielding<S> {
+    type Error = S::Error;
+}
+
+impl<S: AsyncIo> embedded_io_async::Read for Yielding<S> {
+    async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+        tokio::task::yield_now().await;
+        self.0.read(buf).await
+    }
+}
+
+impl<S: AsyncIo> embedded_io_async::Write for Yielding<S> {
+    async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+        tokio::task::yield_now().await;
+        self.0.write(buf).await
+    }
+
+    async fn flush(&mut self) -> Result<(), Self::Error> {
+        tokio::task::yield_now().await;
+        self.0.flush().await
+    }
+}
+
+impl<RawIO: AsyncIo, Tls: TlsConnector<RawIO>> TlsConnector<RawIO> for Yielding<Tls> {
+    type Stream = Yielding<Tls::Stream>;
+
+    async fn connect(&self, host: &str, raw_stream: RawIO) -> Result<Self::Stream, SocketError> {
+        tokio::task::yield_now().await;
+        self.0.connect(host, raw_stream).await.map(Yielding)
+    }
+
+    async fn close(&self, stream: &mut Self::Stream) -> Result<(), SocketError> {
+        tokio::task::yield_now().await;
+        self.0.close(&mut stream.0).await
+    }
+}
+
+impl<RawIO: AsyncIo, Factory: RawStreamFactory<RawIO>> RawStreamFactory<RawIO>
+    for Yielding<Factory>
+{
+    async fn dial(&self, host: &str, port: u16) -> Result<RawIO, SocketError> {
+        tokio::task::yield_now().await;
+        self.0.dial(host, port).await
+    }
+}
+
 /// A stream whose writes or flushes fail with a chosen `ErrorKind`; reads pass through.
 pub struct FaultyStream<RawIO> {
     inner: RawIO,

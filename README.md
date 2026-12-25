@@ -346,7 +346,7 @@ printer.stop_drying(0).await?;                  // ams_id only—every other fie
 
 ### File transfer
 
-Add FTPS to a `PrinterClient` with `.with_ftps(tls, factory)`. The FTPS TLS connector is independent from MQTT's—some models require different TLS settings (e.g. TLS 1.2 only for FTPS data channels). FTPS reads and writes are bounded by the client's own timer, so chain `.with_timer()` as well, or they are unbounded.
+Add FTPS to a `PrinterClient` with `.with_ftps(tls, factory)`. The FTPS TLS connector is independent from MQTT's—some models require different TLS settings (e.g. TLS 1.2 only for FTPS data channels). FTPS dials, handshakes, reads and writes are bounded by the client's own timer, so chain `.with_timer()` as well, or they are unbounded. Dropping an FTPS call part-way (a timeout around it, a losing `select!` branch) ends the session; the next FTPS call reconnects.
 
 ```rust
 use bambino::io::tokio::{TokioTlsConnector, TokioRawStreamFactory};

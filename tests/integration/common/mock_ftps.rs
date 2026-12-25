@@ -114,7 +114,11 @@ impl Control {
     async fn pasv(&mut self) -> DuplexStream {
         let cmd = self.read_cmd().await;
         assert_eq!(cmd, "PASV\r\n");
+        self.open_passive().await
+    }
 
+    /// Answers a `PASV` already read, handing the client end of a fresh data stream to the factory.
+    async fn open_passive(&mut self) -> DuplexStream {
         let (client_data, server_data) = tokio::io::duplex(4096);
         let data = self.data.as_ref().expect(
             "PASV on a control-only mock: build it with Control::new and the factory's container",
@@ -147,6 +151,64 @@ impl Control {
             b"226 Directory send OK.\r\n",
         )
         .await;
+    }
+}
+
+/// The file [`run_mock_server_any_order`] serves for every `RETR`; its length is every `SIZE` reply.
+pub const ANY_ORDER_FILE: &[u8] = b"MOCK_FILE_CONTENT_FOR_DOWNLOAD";
+
+/// Answers whatever commands arrive, in any order, until the client closes the control channel.
+///
+/// For tests that abandon an operation part-way and then send another command, where a script
+/// can't know what comes next. Paths ending in `gone.3mf` get a `550` for `DELE`, and ones ending
+/// in `refused.3mf` a `550` for `RNFR`. No two commands the tests send after an abandoned one
+/// share a reply with it, so a reply read by the wrong command shows. A data channel the client
+/// abandoned is not an error.
+pub async fn run_mock_server_any_order(
+    server_control: tokio::io::DuplexStream,
+    data_container: DataContainer,
+    expect_prot_p: bool,
+) {
+    let mut ctl = Control::new(server_control, data_container);
+    ctl.handshake(expect_prot_p).await;
+
+    let mut data = None;
+    loop {
+        let cmd = ctl.read_cmd().await;
+        let cmd = cmd.trim_end();
+        let (verb, path) = cmd.split_once(' ').unwrap_or((cmd, ""));
+        match verb {
+            "" => return,
+            "PASV" => data = Some(ctl.open_passive().await),
+            "LIST" | "RETR" | "STOR" => {
+                let mut channel = data.take().expect("PASV before a transfer");
+                ctl.respond(b"150 Opening data connection.\r\n").await;
+                // Lets the client read the 150 on its own, before the final reply is there.
+                tokio::task::yield_now().await;
+                let _ = match verb {
+                    "LIST" => {
+                        channel
+                            .write_all(b"-rw-r--r-- 1 1000 1000 30 Jun 17 12:14 job.3mf\r\n")
+                            .await
+                    }
+                    "RETR" => channel.write_all(ANY_ORDER_FILE).await,
+                    _ => channel.read_to_end(&mut Vec::new()).await.map(drop),
+                };
+                drop(channel);
+                ctl.respond(b"226 Transfer complete.\r\n").await;
+            }
+            "SIZE" => {
+                let reply = format!("213 {}\r\n", ANY_ORDER_FILE.len());
+                ctl.respond(reply.as_bytes()).await;
+            }
+            "MDTM" => ctl.respond(b"213 20260617121400\r\n").await,
+            "AVBL" => ctl.respond(b"213 107374182400\r\n").await,
+            "DELE" | "RMD" if path.ends_with("gone.3mf") => ctl.respond(b"550 \r\n").await,
+            "RNFR" if path.ends_with("refused.3mf") => ctl.respond(b"550 \r\n").await,
+            "RNFR" => ctl.respond(b"350 Ready for RNTO.\r\n").await,
+            "DELE" | "RMD" | "MKD" | "RNTO" => ctl.respond(b"250 Done.\r\n").await,
+            other => panic!("unexpected command {other:?}"),
+        }
     }
 }
 

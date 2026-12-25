@@ -13,7 +13,9 @@ use bambino::ftps::{CurrentDateTime, FtpTimestamp, Ftps, FtpsClient, TlsVersionC
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
 
-use bambino::io::{TlsConnector, TlsVersion};
+use bambino::io::{RawStreamFactory, TimerError, TimerProvider, TlsConnector, TlsVersion};
+use std::task::Poll;
+use std::time::Duration;
 
 /// The printer clock every listing test parses against.
 const REF_NOW: CurrentDateTime = CurrentDateTime::new(2026, 6, 17, 15, 0);
@@ -22,7 +24,8 @@ use crate::common::client::{SERIAL, test_identity};
 use crate::common::io::{
     CloseCountingTlsConnector, DataContainer, DummyTlsConnector, FailingDataTlsConnector,
     FaultyDataTlsConnector, HostCapturingTlsConnector, MockDataStreamFactory,
-    PerCallVersionReportingTlsConnector, VersionReportingTlsConnector,
+    PerCallVersionReportingTlsConnector, StallingDataTlsConnector, StallingFactory,
+    VersionReportingTlsConnector, Yielding,
 };
 use crate::common::mock_ftps;
 
@@ -1052,6 +1055,273 @@ async fn test_ftps_upload_data_failure_keeps_its_error_kind() {
         );
 
         server_handle.await.expect("Mock server panicked");
+    }
+}
+
+/// Every operation that sends commands, for [`run_op`].
+const OPS: &[&str] = &[
+    "list",
+    "size",
+    "mdtm",
+    "avbl",
+    "delete",
+    "delete_gone",
+    "mkdir",
+    "rmdir",
+    "rename",
+    "upload",
+    "download",
+    "download_each",
+    "download_prefix",
+];
+
+/// Runs one of [`OPS`] against [`mock_ftps::run_mock_server_any_order`], where each succeeds.
+async fn run_op<Tls, Factory, T>(
+    op: &str,
+    ftps: &mut Ftps<'_, Raw, Tls, Factory, T>,
+) -> Result<(), Error>
+where
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    T: TimerProvider,
+{
+    const PATH: &str = "/model/job.3mf";
+    match op {
+        "list" => ftps.list_directory("/model", REF_NOW).await.map(drop),
+        "size" => ftps.get_file_size(PATH).await.map(drop),
+        "mdtm" => ftps.modification_time(PATH).await.map(drop),
+        "avbl" => ftps.get_available_space().await.map(drop),
+        "delete" => ftps.delete_file(PATH).await,
+        "delete_gone" => ftps.delete_file("/model/gone.3mf").await,
+        "mkdir" => ftps.create_directory("/model/new").await,
+        "rmdir" => ftps.remove_directory("/model/new").await,
+        "rename" => ftps.rename_file(PATH, "/model/new.3mf").await,
+        "upload" => ftps.upload_file(PATH, mock_ftps::ANY_ORDER_FILE).await,
+        "download" => ftps.download_file(PATH).await.map(drop),
+        "download_each" => ftps.download_file_each(PATH, |_| Ok(())).await.map(drop),
+        "download_prefix" => ftps.download_prefix(PATH, &mut [0u8; 256]).await.map(drop),
+        other => panic!("unknown op {other}"),
+    }
+}
+
+/// Polls `fut` up to `polls` times, letting the mock server run after each, then drops it.
+async fn poll_then_drop<F: Future>(fut: F, polls: usize) -> Option<F::Output> {
+    let mut fut = std::pin::pin!(fut);
+    for _ in 0..polls {
+        let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;
+        if let Poll::Ready(output) = polled {
+            return Some(output);
+        }
+        tokio::task::yield_now().await;
+    }
+    None
+}
+
+/// Issue #841: wherever an operation's future is dropped, the next command either reads its own
+/// reply or is refused because the session is poisoned. It never reads the dropped one's.
+///
+/// Drops each operation after 0, 1, 2, ... polls until it completes, over I/O that suspends at
+/// every call, so each await is a drop point.
+#[tokio::test]
+async fn test_ftps_dropping_an_operation_never_desyncs_the_session() {
+    // The follow-up is `MDTM`, whose reply no other operation's can pass for.
+    let modified = FtpTimestamp {
+        year: 2026,
+        month: 6,
+        day: 17,
+        hour: 12,
+        minute: 14,
+        second: 0,
+    };
+    for (model, prot_p) in [(PrinterModel::P1S, true), (PrinterModel::A1, false)] {
+        for op in OPS {
+            let mut poisoned_drops = 0;
+            for polls in 0.. {
+                assert!(polls < 1000, "{model:?} {op} never completed");
+                let (client_control, server_control, data_container, factory) = setup();
+                let server = tokio::spawn(mock_ftps::run_mock_server_any_order(
+                    server_control,
+                    data_container,
+                    prot_p,
+                ));
+                let (tls, factory) = (Yielding(DummyTlsConnector), Yielding(factory));
+                let mut session = FtpsClient::connect(
+                    TokioIo::new(client_control),
+                    &tls,
+                    &test_identity(model),
+                    &DummyTimer,
+                    TlsVersionCheck::Enforce,
+                )
+                .await
+                .expect("FTPS handshake failed");
+
+                let mut ftps = Ftps::new(&mut session, &tls, &factory, &DummyTimer);
+                let outcome = poll_then_drop(run_op(op, &mut ftps), polls).await;
+                let poisoned = ftps.is_poisoned();
+                let next = ftps.modification_time("/model/job.3mf").await;
+                server.abort();
+
+                let at = format!("{model:?} {op} dropped after {polls} polls");
+                if poisoned {
+                    assert!(matches!(next, Err(Error::ProtocolViolation(_))), "{at}");
+                    poisoned_drops += 1;
+                } else {
+                    assert_eq!(next.expect(&at), Some(modified), "{at}");
+                }
+                if let Some(result) = outcome {
+                    result.expect(&at);
+                    assert!(!poisoned, "{op} completed, so nothing is owed");
+                    break;
+                }
+            }
+            assert!(poisoned_drops > 0, "{op}: no drop landed mid-command");
+        }
+    }
+}
+
+/// An operation the printer refused read every reply it was owed, so the session stays usable.
+#[tokio::test]
+async fn test_ftps_refused_operation_keeps_the_session() {
+    let (client_control, server_control, data_container, factory) = setup();
+    let server = tokio::spawn(mock_ftps::run_mock_server_any_order(
+        server_control,
+        data_container,
+        true,
+    ));
+    let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
+
+    let refused = client
+        .ftps()
+        .rename_file("/model/refused.3mf", "/model/new.3mf")
+        .await;
+    assert!(
+        matches!(refused, Err(Error::FtpReply { code: 550, .. })),
+        "{refused:?}"
+    );
+    assert!(!client.is_poisoned());
+    client
+        .ftps()
+        .get_available_space()
+        .await
+        .expect("AVBL after a refusal");
+    server.abort();
+}
+
+/// Issue #841: disconnecting a session whose operation was dropped sends no `QUIT` and no
+/// `close_notify`, as for any poisoned session; a `QUIT` would wait on the stale reply.
+#[tokio::test]
+async fn test_ftps_disconnect_after_a_dropped_operation_skips_quit() {
+    let (client_control, server_control, data_container, factory) = setup();
+    // Panics on a `QUIT`, which it doesn't serve.
+    let server = tokio::spawn(mock_ftps::run_mock_server_any_order(
+        server_control,
+        data_container,
+        true,
+    ));
+    let (tls, closes) = CloseCountingTlsConnector::new();
+    let mut client = connect_client_with(client_control, tls, factory, PrinterModel::P1S).await;
+
+    let dropped = poll_then_drop(client.ftps().delete_file("/model/job.3mf"), 1).await;
+    assert!(
+        dropped.is_none(),
+        "DELE must still be waiting for its reply"
+    );
+    assert!(client.is_poisoned());
+    client.disconnect().await;
+    assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
+    server.await.expect("no command may follow the dropped one");
+}
+
+/// A real-clock timer that runs 100 times fast, so a 30 s bound takes 300 ms.
+struct FastTimer;
+
+impl TimerProvider for FastTimer {
+    async fn sleep(&self, duration: Duration) -> Result<(), TimerError> {
+        tokio::time::sleep(duration / 100).await;
+        Ok(())
+    }
+
+    /// Stands still: each deadline is computed just before the sleep that enforces it.
+    fn now_millis(&self) -> u64 {
+        0
+    }
+}
+
+/// Runs `op` over `tls` and `factory` with [`FastTimer`], returning its result and the session's
+/// poisoning, or panicking if it hangs.
+async fn run_stalled<Tls, Factory>(op: &str, tls: Tls, stalled: Option<Factory>) -> (Error, bool)
+where
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+{
+    let (client_control, server_control, data_container, factory) = setup();
+    let server = tokio::spawn(mock_ftps::run_mock_server_any_order(
+        server_control,
+        data_container,
+        true,
+    ));
+    let mut session = FtpsClient::connect(
+        TokioIo::new(client_control),
+        &tls,
+        &test_identity(PrinterModel::P1S),
+        &FastTimer,
+        TlsVersionCheck::Enforce,
+    )
+    .await
+    .expect("FTPS handshake failed");
+
+    let bound = Duration::from_secs(10);
+    let result = match &stalled {
+        Some(stalled) => {
+            let mut ftps = Ftps::new(&mut session, &tls, stalled, &FastTimer);
+            tokio::time::timeout(bound, run_op(op, &mut ftps)).await
+        }
+        None => {
+            let mut ftps = Ftps::new(&mut session, &tls, &factory, &FastTimer);
+            tokio::time::timeout(bound, run_op(op, &mut ftps)).await
+        }
+    };
+    let error = result
+        .unwrap_or_else(|_| panic!("{op} hung on a stalled data channel"))
+        .expect_err("a stalled data channel can't succeed");
+    let poisoned = session.is_poisoned();
+    // Whatever the flag says must be true of the wire.
+    let mut ftps = Ftps::new(&mut session, &tls, &factory, &FastTimer);
+    assert_eq!(ftps.get_available_space().await.is_err(), poisoned, "{op}");
+    server.abort();
+    (error, poisoned)
+}
+
+/// Issue #842: a data port that never answers the dial, or accepts it and never handshakes, times
+/// out. The handshake follows the `150`, so its timeout poisons the session; the dial comes
+/// before the command, so its timeout doesn't.
+#[tokio::test]
+async fn test_ftps_stalled_data_channel_times_out() {
+    use bambino::io::SocketError;
+
+    for op in ["list", "upload", "download", "download_each"] {
+        let (error, poisoned) = run_stalled(op, DummyTlsConnector, Some(StallingFactory)).await;
+        assert!(
+            matches!(error, Error::Network(SocketError::TimedOut)),
+            "{op} dial: {error:?}"
+        );
+        assert!(
+            !poisoned,
+            "{op}: nothing is owed before the command is sent"
+        );
+
+        let (error, poisoned) =
+            run_stalled(op, StallingDataTlsConnector::new(), None::<StallingFactory>).await;
+        assert!(
+            matches!(error.upload_cause(), Error::Network(SocketError::TimedOut)),
+            "{op} handshake: {error:?}"
+        );
+        assert_eq!(
+            matches!(error, Error::UploadIncomplete { .. }),
+            op == "upload",
+            "the printer had already accepted the STOR"
+        );
+        assert!(poisoned, "{op}: the final reply is still owed");
     }
 }
 

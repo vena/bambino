@@ -88,12 +88,23 @@ pub(crate) const FTPS_READ_TIMEOUT_SECS: u64 = 30;
 /// them; a stalled write would hang forever.
 pub(crate) const FTPS_WRITE_TIMEOUT_SECS: u64 = 30;
 
+/// Wall-clock budget for each step of opening a data channel: the dial, then the TLS handshake.
+///
+/// Each step gets the whole budget. It matches `FTPS_READ_TIMEOUT_SECS`, so a printer slow to
+/// handshake is given as long as one slow to reply.
+pub(crate) const FTPS_DATA_CONNECT_TIMEOUT_SECS: u64 = 30;
+
 /// Wall-clock budget specifically for the post-transfer confirmation `read_response` call in `list_directory`/`upload_file`/`download_file` (the one waiting for `226`/`426` after the data channel closes).
 /// `upload_file`'s own doc comment already documents waiting "up to 300 seconds for the `226`
 /// transfer confirmation to print" due to microSD flush latency — that wait is a genuine, entirely
 /// silent gap (zero bytes at all, not slow-trickling data), so it needs a long flat deadline rather
 /// than benefiting from `read_to_eof`'s per-chunk reset.
 pub(crate) const FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS: u64 = 300;
+
+/// Whether `code` is a preliminary (`1xx`) reply, after which the server owes the same command another (RFC 959 §4.2.1).
+pub(crate) fn is_preliminary_reply(code: u16) -> bool {
+    (100..200).contains(&code)
+}
 
 /// Computes an absolute deadline (epoch-ms) `budget_secs` in the future, or `None` if `timer` has no real wall-clock (see `TimerProvider::has_real_clock`) — the same `has_real_clock()`-gated pattern used throughout this crate (`read_exact_packet`, `read_next_frame_with_timer`) so a `DummyTimer`-backed client sees zero behavior change (unbounded reads, exactly as before per-read deadlines existed).
 pub(crate) fn ftps_deadline_ms<T: TimerProvider>(timer: &T, budget_secs: u64) -> Option<u64> {

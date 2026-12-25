@@ -327,7 +327,7 @@ where
     /// a session (`from_mqtt()`), the sequence counter is reseeded from the new timer's clock,
     /// which `from_mqtt()` itself cannot do under its `DummyTimer`.
     ///
-    /// This timer also bounds every FTPS read and write; FTPS has no timer of its own. A kept
+    /// This timer also bounds every FTPS dial, handshake, read and write; FTPS has no timer of its own. A kept
     /// printer-clock reading ([`set_printer_clock_reading`](Self::set_printer_clock_reading)) is
     /// on the old timer, so it is cleared.
     #[must_use]
@@ -397,9 +397,9 @@ where
     /// parameters. The FTPS [`TlsConnector`] is independent from MQTT's (some models
     /// require different TLS settings for FTPS, e.g. `TlsVersions::Tls12Only`).
     ///
-    /// **FTPS reads and writes are bounded by this client's timer**, not one of their own, as
-    /// the other channels are: chain [`with_timer()`](Self::with_timer), or every FTPS read is
-    /// unbounded (`DummyTimer` never elapses).
+    /// **FTPS dials, handshakes, reads and writes are bounded by this client's timer**, not one
+    /// of their own, as the other channels are: chain [`with_timer()`](Self::with_timer), or
+    /// every one of them is unbounded (`DummyTimer` never elapses).
     ///
     /// Call [`disconnect_ftps()`](Self::disconnect_ftps) first on a client with a
     /// connected FTPS session: this builder is synchronous and cannot close it, so the session is
