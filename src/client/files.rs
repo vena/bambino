@@ -1316,7 +1316,10 @@ where
     /// never dials one). A failure of that servicing is logged and does not fail the transfer; a
     /// session it broke is redialed by the next command. The printer's wait for the final reply
     /// after the last chunk is not serviced, and neither is the transfer's own setup; on a P1S
-    /// that wait took under 2 s. Verified over FTPS from an ESP32-C6 (#716): a 100 s upload kept
+    /// that wait took under 2 s. It may last up to 300 s on either route, so a link that died
+    /// silently is reported only then, and past about 45 s the broker may end the MQTT session,
+    /// which the next command redials. Dropping this future during the wait is safe: the next
+    /// call on that service reconnects, but whether the file was stored is unknown. Verified over FTPS from an ESP32-C6 (#716): a 100 s upload kept
     /// its session at the control's throughput. The tunnel route is unverified (#637).
     ///
     /// `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,

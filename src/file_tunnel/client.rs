@@ -8,7 +8,7 @@ use serde::de::{DeserializeOwned, IgnoredAny};
 
 use crate::client::transfer_keepalive::{NoHook, TransferHook};
 use crate::error::Error;
-use crate::ftps::protocol::{ftps_deadline_ms, write_bounded};
+use crate::ftps::protocol::{FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS, ftps_deadline_ms, write_bounded};
 use crate::identity::PrinterIdentity;
 use crate::io::{AsyncIo, TimerProvider, TlsConnector, read_chunk, with_deadline};
 use crate::upload::{UploadSource, read_next};
@@ -39,6 +39,17 @@ impl<'de> serde::Deserialize<'de> for IgnoredAnyDefault {
 pub(crate) const FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS: u64 = 8;
 /// Wall-clock budget for each frame read after the handshake, matching the other channels' 30 s.
 pub(crate) const FILE_TUNNEL_READ_TIMEOUT_SECS: u64 = 30;
+/// Wall-clock budget for the whole wait between an upload's last chunk and its final reply.
+///
+/// The printer may say nothing while it flushes the file to storage and checks its MD5, as it does
+/// over FTPS, so this is FTPS's budget (#851). How long a printer takes is unmeasured. The other
+/// clients allow more than the 30 s of an ordinary read too:
+///
+/// - BambuStudio's `SendToPrinterDialog::UploadFileProgressCallback` restarts a 200 s timer
+///   (`timeout_period`) at a progress of exactly 99, and any other progress stops it. When it
+///   fires there it only shows an error. What the closed plugin itself allows is unknown.
+/// - open-bamboo-networking's `run_chunked_upload` sets a 120 s timeout on each socket operation.
+pub(crate) const FILE_TUNNEL_UPLOAD_CONFIRM_TIMEOUT_SECS: u64 = FTPS_TRANSFER_CONFIRM_TIMEOUT_SECS;
 /// Wall-clock budget for writing one frame, and for the TLS close at disconnect.
 pub(crate) const FILE_TUNNEL_WRITE_TIMEOUT_SECS: u64 = 30;
 /// Frames skipped while waiting for one reply (notifies, stale replies) before the session is declared desynced.
@@ -145,14 +156,13 @@ async fn read_exact_bounded<IO: AsyncIo, T: TimerProvider>(
     Ok(())
 }
 
-/// Reads one whole frame, header and payload, within `budget_secs`, refusing a payload over `max_payload`.
+/// Reads one whole frame, header and payload, before `deadline_ms`, refusing a payload over `max_payload`.
 async fn read_frame<IO: AsyncIo, T: TimerProvider>(
     stream: &mut IO,
     timer: &T,
-    budget_secs: u64,
+    deadline_ms: Option<u64>,
     max_payload: usize,
 ) -> Result<(FrameHeader, Vec<u8>), Error> {
-    let deadline_ms = ftps_deadline_ms(timer, budget_secs);
     let mut header = [0u8; p::FRAME_HEADER_LEN];
     read_exact_bounded(stream, &mut header, timer, deadline_ms).await?;
     let header = FrameHeader::decode(&header);
@@ -188,7 +198,7 @@ async fn handshake<IO: AsyncIo, T: TimerProvider>(
     let (ack, _) = read_frame(
         stream,
         timer,
-        FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS,
+        ftps_deadline_ms(timer, FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS),
         HANDSHAKE_MAX_FRAME_PAYLOAD,
     )
     .await?;
@@ -205,7 +215,7 @@ async fn handshake<IO: AsyncIo, T: TimerProvider>(
     let (header, payload) = read_frame(
         stream,
         timer,
-        FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS,
+        ftps_deadline_ms(timer, FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS),
         HANDSHAKE_MAX_FRAME_PAYLOAD,
     )
     .await?;
@@ -354,11 +364,11 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         cmdtype: u32,
         sequence: u32,
     ) -> Result<Vec<u8>, Error> {
-        self.read_reply_frame_within(timer, cmdtype, sequence, MAX_SKIPPED_FRAMES)
+        self.read_reply_frame_within(timer, cmdtype, sequence, FrameDeadline::PerFrame)
             .await
     }
 
-    /// [`read_reply_frame`](Self::read_reply_frame) with its own budget of unrelated skipped frames.
+    /// [`read_reply_frame`](Self::read_reply_frame) with a choice of how the wait is bounded.
     ///
     /// A frame whose `sequence` is in `stale_sequences` is skipped against a separate budget of
     /// [`CANCEL_MAX_SKIPPED_FRAMES`]; a terminal one (any `result` but `CONTINUE`) retires its sequence.
@@ -367,18 +377,17 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         timer: &T,
         cmdtype: u32,
         sequence: u32,
-        max_skipped: usize,
+        deadline: FrameDeadline,
     ) -> Result<Vec<u8>, Error> {
         let mut skipped = 0usize;
         let mut stale_skipped = 0usize;
         loop {
-            let (header, payload) = read_frame(
-                &mut self.stream,
-                timer,
-                FILE_TUNNEL_READ_TIMEOUT_SECS,
-                self.max_frame_payload,
-            )
-            .await?;
+            let deadline_ms = match deadline {
+                FrameDeadline::PerFrame => ftps_deadline_ms(timer, FILE_TUNNEL_READ_TIMEOUT_SECS),
+                FrameDeadline::Until(deadline_ms) => deadline_ms,
+            };
+            let (header, payload) =
+                read_frame(&mut self.stream, timer, deadline_ms, self.max_frame_payload).await?;
             match header.magic {
                 p::MAGIC_REJECT => return Err(rejected()),
                 p::MAGIC_CTRL_REPLY => {}
@@ -390,10 +399,10 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             if head.is_notify() {
                 log::debug!("file tunnel notify {:?} skipped", head.cmdtype);
                 skipped += 1;
-                if skipped > max_skipped {
+                if skipped > MAX_SKIPPED_FRAMES {
                     return Err(Error::ProtocolViolation(
                         format!(
-                            "file tunnel sent {max_skipped} unrelated frames without answering"
+                            "file tunnel sent {MAX_SKIPPED_FRAMES} unrelated frames without answering"
                         )
                         .into(),
                     ));
@@ -426,10 +435,12 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 head.sequence
             );
             skipped += 1;
-            if skipped > max_skipped {
+            if skipped > MAX_SKIPPED_FRAMES {
                 return Err(Error::ProtocolViolation(
-                    format!("file tunnel sent {max_skipped} unrelated frames without answering")
-                        .into(),
+                    format!(
+                        "file tunnel sent {MAX_SKIPPED_FRAMES} unrelated frames without answering"
+                    )
+                    .into(),
                 ));
             }
         }
@@ -857,6 +868,11 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// back without reading between them: open-bamboo-networking found that a P2S answers a
     /// per-chunk read with `-9203`.
     ///
+    /// **The wait for the final reply can take 300 s.** The printer may be silent while it writes
+    /// the file out, so after the last chunk the reply gets that long, as over FTPS, and a link
+    /// that died silently is reported only then. The caller may drop the future sooner: the
+    /// session is then poisoned (see the struct docs) and the file may or may not be stored.
+    ///
     /// **Nothing is deleted after a failure**, as neither BambuStudio's send dialog nor
     /// open-bamboo-networking does (`reference/08_file_service.md` §8.4 `FILE_UPLOAD`). Any error
     /// after the init was answered `CONTINUE` or `FILE_EXIST` is [`Error::UploadIncomplete`]
@@ -882,8 +898,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     ///
     /// For `PrinterClient::upload_file`, which keeps its MQTT session alive between chunks
     /// (`.claude/rules/transfer-keepalive.md`). The hook runs after the last chunk too, before the
-    /// final reply is awaited. It adds no read on this session, so the chunks still go out back
-    /// to back (see the module's note on `-9203`).
+    /// final reply is awaited, but not during that wait. It adds no read on this session, so the
+    /// chunks still go out back to back (see the module's note on `-9203`).
     pub(crate) async fn upload_with<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -1036,10 +1052,14 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             hook.between_chunks().await;
         }
         // One final reply; skip any progress frames a firmware sends in between, at most one per
-        // chunk plus the usual slack.
+        // chunk plus the usual slack. One deadline covers the whole wait, whatever arrives.
+        let deadline = FrameDeadline::Until(ftps_deadline_ms(
+            timer,
+            FILE_TUNNEL_UPLOAD_CONFIRM_TIMEOUT_SECS,
+        ));
         for _ in 0..=last as usize + MAX_SKIPPED_FRAMES {
             let payload = self
-                .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence)
+                .read_reply_frame_within(timer, cmd::FILE_UPLOAD, sequence, deadline)
                 .await?;
             let (json, _) = p::split_payload(&payload);
             let env: Envelope<IgnoredAny> = p::parse_envelope(json, "FILE_UPLOAD")?;
@@ -1325,6 +1345,15 @@ impl<S: AsyncIo, T: TimerProvider> FileTunnel<'_, S, T> {
     pub fn is_poisoned(&self) -> bool {
         self.client.is_poisoned()
     }
+}
+
+/// How long a wait for a reply lasts, given that other frames may arrive before it.
+#[derive(Debug, Clone, Copy)]
+enum FrameDeadline {
+    /// Each frame gets a fresh [`FILE_TUNNEL_READ_TIMEOUT_SECS`].
+    PerFrame,
+    /// One absolute deadline from [`ftps_deadline_ms`] covers every frame of the wait.
+    Until(Option<u64>),
 }
 
 /// What bounds a streamed member read, and so which error a member over it is.
@@ -2280,5 +2309,209 @@ mod tests {
                 .await,
             Err(Error::InvalidArgument(_))
         ));
+    }
+
+    /// A clock that jumps to whatever happens next: a frame arriving on its [`LateIo`], or a deadline.
+    #[derive(Default)]
+    struct LateClock {
+        now_ms: core::cell::Cell<u64>,
+        /// When the frame a pending read waits for arrives; `None` if there is none.
+        arrival_ms: core::cell::Cell<Option<u64>>,
+    }
+
+    impl TimerProvider for LateClock {
+        async fn sleep(&self, duration: core::time::Duration) -> Result<(), crate::io::TimerError> {
+            let end = self.now_ms.get() + duration.as_millis() as u64;
+            core::future::poll_fn(|cx| match self.arrival_ms.take() {
+                Some(at) if at < end => {
+                    // The frame comes first: let the read this races against take it.
+                    self.now_ms.set(at);
+                    cx.waker().wake_by_ref();
+                    core::task::Poll::Pending
+                }
+                _ => {
+                    self.now_ms.set(end);
+                    core::task::Poll::Ready(())
+                }
+            })
+            .await;
+            Ok(())
+        }
+
+        fn now_millis(&self) -> u64 {
+            self.now_ms.get()
+        }
+    }
+
+    /// A stream whose frames each arrive at a set time on a [`LateClock`], then silence.
+    struct LateIo<'a> {
+        clock: &'a LateClock,
+        frames: Vec<(u64, Vec<u8>)>,
+    }
+
+    impl embedded_io_async::ErrorType for LateIo<'_> {
+        type Error = embedded_io_async::ErrorKind;
+    }
+
+    impl embedded_io_async::Read for LateIo<'_> {
+        async fn read(&mut self, buf: &mut [u8]) -> Result<usize, Self::Error> {
+            core::future::poll_fn(|_| {
+                let Some((at, bytes)) = self.frames.first_mut() else {
+                    return core::task::Poll::Pending;
+                };
+                if *at > self.clock.now_ms.get() {
+                    self.clock.arrival_ms.set(Some(*at));
+                    return core::task::Poll::Pending;
+                }
+                let n = bytes.len().min(buf.len());
+                buf[..n].copy_from_slice(&bytes[..n]);
+                bytes.drain(..n);
+                if bytes.is_empty() {
+                    self.frames.remove(0);
+                }
+                core::task::Poll::Ready(Ok(n))
+            })
+            .await
+        }
+    }
+
+    impl embedded_io_async::Write for LateIo<'_> {
+        async fn write(&mut self, buf: &[u8]) -> Result<usize, Self::Error> {
+            Ok(buf.len())
+        }
+
+        async fn flush(&mut self) -> Result<(), Self::Error> {
+            Ok(())
+        }
+    }
+
+    /// Uploads a one-chunk file to a printer that sends each frame at its time, in seconds.
+    ///
+    /// Returns the result, whether the session is poisoned, and the time it took, in seconds.
+    async fn upload_against(frames: &[(u64, &str)]) -> (Result<(), Error>, bool, u64) {
+        let clock = LateClock::default();
+        let mut client = FileTunnelClient {
+            stream: LateIo {
+                clock: &clock,
+                frames: frames
+                    .iter()
+                    .map(|(secs, json)| (secs * 1000, reply(json)))
+                    .collect(),
+            },
+            max_frame_payload: crate::file_tunnel::DEFAULT_MAX_FRAME_PAYLOAD,
+            frame_seq: 0,
+            next_sequence: 1,
+            stale_sequences: Vec::new(),
+            reply_owed: false,
+        };
+        let result = client.upload(&clock, "emmc", "a.3mf", &b"data"[..]).await;
+        (result, client.is_poisoned(), clock.now_millis() / 1000)
+    }
+
+    const UPLOAD_INIT: &str =
+        r#"{"cmdtype":5,"result":1,"sequence":1,"reply":{"chunk_size":1,"offset":0}}"#;
+    const UPLOAD_PROGRESS: &str = r#"{"cmdtype":5,"result":1,"sequence":1}"#;
+    const UPLOAD_DONE: &str = r#"{"cmdtype":5,"result":0,"sequence":1}"#;
+    const NOTIFY: &str = r#"{"cmdtype":256,"sequence":0,"notify":{}}"#;
+
+    #[tokio::test]
+    async fn a_final_upload_reply_may_take_longer_than_an_ordinary_one() {
+        let (result, poisoned, secs) =
+            upload_against(&[(0, UPLOAD_INIT), (299, UPLOAD_DONE)]).await;
+        result.unwrap();
+        assert!(!poisoned);
+        assert_eq!(secs, 299);
+    }
+
+    #[tokio::test]
+    async fn other_frames_do_not_extend_the_wait_for_the_final_upload_reply() {
+        let (result, poisoned, secs) = upload_against(&[
+            (0, UPLOAD_INIT),
+            (100, UPLOAD_PROGRESS),
+            (200, NOTIFY),
+            (301, UPLOAD_DONE),
+        ])
+        .await;
+        let err = result.unwrap_err();
+        assert!(
+            matches!(err.upload_cause(), Error::Network(SocketError::TimedOut)),
+            "{err:?}"
+        );
+        assert!(poisoned);
+        assert_eq!(secs, 300);
+    }
+
+    #[tokio::test]
+    async fn an_upload_without_a_final_reply_fails_at_the_deadline() {
+        let (result, poisoned, secs) = upload_against(&[(0, UPLOAD_INIT)]).await;
+        let err = result.unwrap_err();
+        assert!(matches!(err, Error::UploadIncomplete { .. }), "{err:?}");
+        assert!(
+            matches!(err.upload_cause(), Error::Network(SocketError::TimedOut)),
+            "{err:?}"
+        );
+        assert!(poisoned);
+        assert_eq!(secs, 300);
+    }
+
+    /// Only the final reply gets the long wait: the init's reply has an ordinary read's 30 s.
+    #[tokio::test]
+    async fn an_unanswered_upload_init_fails_after_an_ordinary_read() {
+        let (result, poisoned, secs) = upload_against(&[(31, UPLOAD_INIT)]).await;
+        assert!(
+            matches!(result, Err(Error::Network(SocketError::TimedOut))),
+            "{result:?}"
+        );
+        assert!(poisoned);
+        assert_eq!(secs, 30);
+    }
+
+    /// The request is over once its final frame is read, whether or not the body makes sense (#882).
+    #[tokio::test]
+    async fn an_unparsable_final_body_keeps_the_session() {
+        let mut client = connected(&[
+            reply(r#"{"cmdtype":4,"result":0,"sequence":1,"reply":{"offset":"x"}}"#),
+            reply(r#"{"cmdtype":7,"result":0,"sequence":2,"reply":{"storage":["emmc"]}}"#),
+        ])
+        .await;
+        let result = client
+            .download(&DummyTimer, &listed(Some("/a"), None), |_| Ok(()))
+            .await;
+        assert!(matches!(result, Err(Error::Serialization(_))), "{result:?}");
+        assert!(!client.is_poisoned());
+        assert_eq!(client.media_ability(&DummyTimer).await.unwrap(), ["emmc"]);
+    }
+
+    /// A reply with no `result` doesn't say that the request is over (#882).
+    #[tokio::test]
+    async fn a_reply_without_a_result_poisons_the_session() {
+        let mut client = connected(&[reply(r#"{"cmdtype":3,"sequence":1}"#)]).await;
+        let result = client
+            .delete_file(&DummyTimer, &listed(Some("/a"), None))
+            .await;
+        assert!(
+            matches!(result, Err(Error::ProtocolViolation(_))),
+            "{result:?}"
+        );
+        assert!(client.is_poisoned());
+    }
+
+    /// `FILE_EXIST` is never taken as an upload's last reply, not even after the last chunk (#882).
+    #[tokio::test]
+    async fn a_file_exist_after_the_last_chunk_poisons_the_session() {
+        let mut client = connected(&[
+            reply(UPLOAD_INIT),
+            reply(r#"{"cmdtype":5,"result":19,"sequence":1}"#),
+        ])
+        .await;
+        let err = client
+            .upload(&DummyTimer, "emmc", "a.3mf", &b"data"[..])
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err.upload_cause(), Error::TunnelReply { result: 19, .. }),
+            "{err:?}"
+        );
+        assert!(client.is_poisoned());
     }
 }

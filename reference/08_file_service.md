@@ -228,7 +228,7 @@ The first reply frame carries `reply.mem_dl_param_size` and the printer's own JS
 
 1. Init (JSON only): `{"type":"model","storage":"<label>","path":"<name>","total":<bytes>}`. Read the reply before sending any data. `result` 1 (`CONTINUE`) or 19 (`FILE_EXIST`; continue, it overwrites) carries `reply.chunk_size` in **KiB** and `reply.offset` (resume point).
 2. Chunks, all on the init's `sequence`: `{"frag_id":<n>,"offset":<bytes>,"size":<bytes>}` + `\n\n` + bytes. The last chunk adds `"file_md5"`, the lowercase hex MD5 of the whole file.
-3. One final reply, `result` 0.
+3. One final reply, `result` 0. How long a printer takes to send it after a large file is unmeasured (OBN's P2S capture of 2.6 MiB took about 0.75 s in all). BambuStudio's `SendToPrinterDialog::UploadFileProgressCallback` restarts a 200 s timer (`timeout_period`) at a progress of exactly 99 and stops it at any other, and the timer only shows an error; the closed plugin's own limit is unknown. OBN's `run_chunked_upload` sets 120 s per socket operation, not for the whole upload. bambino waits 300 s in all, as it does for FTPS's `226`.
 
 **(OBN only), P2S**: send every chunk back to back without reading between them. Waiting for a per-chunk reply, or polling the socket mid-pipeline, gets `-9203` for files over 255 KiB. The printer sends no per-chunk replies, so read exactly one final reply. A P2S reported `chunk_size` 255, and an X2D 255 over LAN. `storage: "emmc"` uploads land in `/userdata/model/history/<path>` on the X2D, where a `FILE_DOWNLOAD` of that path returns the uploaded bytes. Don't send `FILE_DEL` before an upload: `FILE_EXIST` already overwrites.
 
