@@ -41,13 +41,10 @@ pub(crate) const MQTT_MAX_PAYLOAD_BYTES: usize = 65_536; // 64 KiB
 ///
 /// Bounds a single `poll_wire()` invocation's total wait for *new* bytes to arrive —
 /// independent of, and strictly lower-level than, `PrinterClient::poll_until`'s
-/// command timeout / `POLL_UNTIL_MAX_MESSAGES` valves (`src/client/mod.rs`), which
-/// only ever run *after* a full frame has already been received and therefore cannot
-/// catch a stall that happens mid-read [REF-MQTT-STALL]. A connection that stalls with
-/// zero incoming bytes may take up to this long to surface as
-/// `Error::Network(SocketError::TimedOut)`, even if the caller configured a
-/// shorter command timeout — the two timeouts are independent layers, not summed
-/// or coordinated.
+/// command timeout (`src/client/mod.rs`), which races the whole `poll_wire()` call and
+/// ends the wait first when it is shorter [REF-MQTT-STALL]. A connection that stalls with
+/// zero incoming bytes takes up to this long to surface as
+/// `Error::Network(SocketError::TimedOut)` to a caller with no shorter deadline.
 pub(crate) const MQTT_READ_TIMEOUT_SECS: u64 = 30;
 
 /// How much the payload buffer grows per read pass in [`read_exact_packet`].

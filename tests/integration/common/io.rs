@@ -434,3 +434,26 @@ impl RawStreamFactory<TokioIo<tokio::io::DuplexStream>> for MockDataStreamFactor
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
+
+/// A real clock running a hundred times faster than wall time, so a test can wait out the
+/// client's fixed deadlines (keepalive pings, homing) in under a second.
+pub struct FastClock(std::time::Instant);
+
+impl FastClock {
+    const SPEEDUP: u32 = 100;
+
+    pub fn new() -> Self {
+        Self(std::time::Instant::now())
+    }
+}
+
+impl bambino::io::TimerProvider for FastClock {
+    async fn sleep(&self, duration: std::time::Duration) -> Result<(), bambino::io::TimerError> {
+        tokio::time::sleep(duration / Self::SPEEDUP).await;
+        Ok(())
+    }
+
+    fn now_millis(&self) -> u64 {
+        (self.0.elapsed() * Self::SPEEDUP).as_millis() as u64
+    }
+}

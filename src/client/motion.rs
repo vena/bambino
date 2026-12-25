@@ -10,7 +10,7 @@ use crate::quirks::{
 };
 use crate::types::telemetry::bits;
 
-use super::{CommandHandle, PrinterClient, Telemetry, WaitBudget};
+use super::{CommandHandle, PrinterClient, Telemetry};
 
 /// How long [`PrinterClient::wait_for_homing`] waits for a homing cycle to complete.
 ///
@@ -365,38 +365,27 @@ where
     /// Only resolves successfully after observing a not-all-homed `home_flag` reading
     /// followed by an all-homed reading: an already-homed printer at call time does not
     /// resolve instantly, and a call where nothing ever homes times out rather than
-    /// returning early.
+    /// returning early. A not-all-homed reading already cached from this connection counts.
     ///
-    /// Times out after [`HOMING_WAIT_TIMEOUT`], independent of the command timeout. Like
-    /// `poll_until` (`src/client/mod.rs`), that deadline (or, without a real clock, the
-    /// message-count valve) is only checked *after* each `poll_telemetry().await` below
-    /// has already returned — neither protects against that single call stalling
-    /// forever on a connection that stops delivering bytes mid-homing (printer powered
-    /// off, network drop). That protection is a distinct, lower layer: the underlying
-    /// `MqttClient::poll_wire()` (`src/mqtt/client/mod.rs`) races each low-level read
-    /// step against `self.timer` internally, bounding a single call regardless of what
-    /// this loop does above it.
+    /// Returns [`Error::Timeout`] after [`HOMING_WAIT_TIMEOUT`], independent of the command
+    /// timeout. It waits through [`poll_telemetry_until()`](Self::poll_telemetry_until), so the
+    /// timeout also holds on a link that has gone silent, and without a real clock the wait ends
+    /// after 200 messages instead.
     pub async fn wait_for_homing(&mut self) -> Result<(), Error> {
-        // The timeout is a local, not a temporary write to the command timeout: a caller that
-        // drops this future mid-wait (`select!`, `tokio::time::timeout`) would otherwise leave
-        // every later command running against the homing deadline.
-        let mut wait = WaitBudget::start(&self.timer, Some(HOMING_WAIT_TIMEOUT));
         let mut saw_not_all_homed = false;
-
-        loop {
-            self.poll_telemetry().await?;
-
-            if let Some(all_homed) = self.telemetry().is_all_axes_homed() {
-                if all_homed && saw_not_all_homed {
-                    return Ok(());
+        let homed = self
+            .poll_telemetry_until(HOMING_WAIT_TIMEOUT, |telemetry| {
+                match telemetry.is_all_axes_homed() {
+                    Some(true) => saw_not_all_homed,
+                    Some(false) => {
+                        saw_not_all_homed = true;
+                        false
+                    }
+                    None => false,
                 }
-                if !all_homed {
-                    saw_not_all_homed = true;
-                }
-            }
-
-            wait.after_message(&self.timer)?;
-        }
+            })
+            .await?;
+        if homed { Ok(()) } else { Err(Error::Timeout) }
     }
 }
 

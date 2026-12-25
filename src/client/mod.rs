@@ -97,7 +97,7 @@ use crate::error::Error;
 use crate::file_tunnel::FileTunnelClient;
 use crate::ftps::FtpsClient;
 use crate::identity::PrinterIdentity;
-use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
+use crate::io::{AsyncIo, Raced, RawStreamFactory, TimerProvider, TlsConnector, race};
 use crate::models::PrinterModel;
 use crate::mqtt::client::Claimed;
 use crate::mqtt::{MqttClient, MqttMessage};
@@ -124,6 +124,11 @@ pub(crate) fn sequence_id_from_seed(seed: u64) -> u64 {
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// Message-count backstop for request-response waits under a timer with no real clock.
 pub(crate) const POLL_UNTIL_MAX_MESSAGES: usize = 200;
+/// Longest single sleep `poll_until` races a read against, one hour.
+///
+/// The command timeout may be as large as `Duration::MAX`, and adding a sleep that long to the
+/// current time overflows on embassy. A longer wait races one slice after another.
+const MAX_RACED_READ_MS: u64 = 3_600_000;
 /// Default bound on each channel's dial+TLS+handshake; override with [`PrinterClient::with_connect_timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -173,6 +178,15 @@ impl WaitBudget {
             real_clock: timer.has_real_clock(),
             messages: 0,
         }
+    }
+
+    /// Returns the milliseconds left, or `None` when there is no deadline to measure.
+    fn remaining_ms<T: TimerProvider>(&self, timer: &T) -> Option<u64> {
+        if !self.real_clock {
+            return None;
+        }
+        let elapsed = timer.now_millis().wrapping_sub(self.start_ms);
+        Some(self.timeout_ms?.saturating_sub(elapsed))
     }
 
     /// Counts one message read without ending the wait; `Err(Timeout)` once the budget is spent.
@@ -791,17 +805,13 @@ where
     /// Returns `Error::Timeout` once `timeout` elapses (`None` disables it). Under a timer with
     /// no real clock the deadline can't be measured, so `POLL_UNTIL_MAX_MESSAGES` buffered
     /// messages end the wait instead; with a real clock that count is not applied, since a busy
-    /// link would otherwise time out a wait well inside its deadline. Neither of
-    /// these protects against a fully-stalled read on the wire itself: both only run
-    /// *after* `poll_wire().await` below has already returned, so a connection that
-    /// stalls with zero incoming bytes mid-`await` bypasses them entirely — a real
-    /// `Timer` does not help either, since the elapsed-time check is simply never
-    /// reached. That protection is a distinct, lower layer: `poll_wire()`
-    /// (`src/mqtt/client/mod.rs`) races each low-level read step against `self.timer`
-    /// internally, bounding how long a single call below can hang regardless of what
-    /// this function's own loop does. See `read_exact_packet`'s doc comment for the
-    /// mechanism and the resumability invariant that keeps a timed-out read from
-    /// desyncing the stream for the next attempt.
+    /// link would otherwise time out a wait well inside its deadline.
+    ///
+    /// With a real clock each read is raced against the time left, because `poll_wire()` returns
+    /// only for a PUBLISH: on a link that answers pings and publishes nothing it never returns
+    /// (#864). Cutting a read off is safe, since `FrameReadState` keeps a partial frame for the
+    /// next one, and a message parked by a cancelled PUBACK write is still checked for a match.
+    /// The connect is not raced; the connect timeout bounds it.
     pub(crate) async fn poll_until<F, T>(
         &mut self,
         timeout: Option<Duration>,
@@ -824,7 +834,23 @@ where
         let mut wait = WaitBudget::start(self.timer, timeout);
         loop {
             let client = self.client.as_mut().unwrap();
-            let msg = client.poll_wire(self.timer).await?;
+            let read = client.poll_wire(self.timer);
+            let msg = match wait.remaining_ms(self.timer) {
+                None => read.await?,
+                Some(remaining) => {
+                    let slice = Duration::from_millis(remaining.min(MAX_RACED_READ_MS));
+                    match race(read, self.timer.sleep(slice)).await {
+                        Raced::Left(msg) => msg?,
+                        Raced::Right(Ok(())) if remaining > MAX_RACED_READ_MS => continue,
+                        Raced::Right(Ok(())) => {
+                            return client
+                                .take_pending_matching(&mut matcher)
+                                .ok_or(Error::Timeout);
+                        }
+                        Raced::Right(Err(e)) => return Err(Error::TimerFailure(e)),
+                    }
+                }
+            };
             if let Some(value) = matcher(&msg) {
                 return Ok(Claimed {
                     value,

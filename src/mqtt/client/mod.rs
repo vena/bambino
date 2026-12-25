@@ -894,9 +894,8 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// Bounds each individual low-level read step to
     /// [`MQTT_READ_TIMEOUT_SECS`] when `timer` has a real wall-clock (see
     /// [`TimerProvider::has_real_clock`]) — closes the "connection stalls with zero
-    /// incoming bytes" hang that neither `PrinterClient::poll_until`'s wall-clock
-    /// timeout nor its message-count valve can catch, since both only run *after* a full
-    /// frame has already been received (see `read_exact_packet`'s doc comment for the
+    /// incoming bytes" hang for a caller with no deadline of its own, or one longer than this
+    /// (see `read_exact_packet`'s doc comment for the
     /// mechanism, and the resumability invariant that makes retrying after a timeout
     /// safe rather than stream-corrupting).
     pub(crate) async fn poll_wire<T: TimerProvider>(

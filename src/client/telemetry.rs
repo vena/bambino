@@ -275,7 +275,9 @@ where
     /// reading from the wire. A timeout is noticed on the next call, so it is delivered late by
     /// however long this call blocks on the wire — at most `MQTT_READ_TIMEOUT_SECS` (30s) on a
     /// completely silent link, and in practice far sooner, since the printer pushes telemetry
-    /// continuously and this call sends a keepalive every 20s.
+    /// continuously. A link that answers this call's keepalives but publishes nothing holds the
+    /// call for as long as that lasts; use
+    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) for a bounded wait.
     ///
     /// Cancellation-safe in a `select!`: outcome bookkeeping happens only after the wire read
     /// has returned, never across an await.
@@ -327,6 +329,7 @@ where
     /// [`Error::InvalidArgument`] for a handle whose outcome this client no longer holds — it
     /// was delivered more than 32 outcomes ago, already returned by an earlier `await_ack`, or
     /// dropped undelivered because the caller let more than 200 pile up without polling.
+    /// [`Error::TimerFailure`] if the timer can't schedule the timeout.
     /// Transport errors from reading the wire are returned as-is; the command then resolves as
     /// [`CommandOutcome::ConnectionLost`] once the session is re-established. If the session is
     /// redialed by this call (the old one was poisoned), the wait ends at once with

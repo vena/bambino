@@ -13,11 +13,14 @@ use bambino::client::{
 use bambino::error::Error;
 use bambino::io::{TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::common::client::{SERIAL, spawn_broker, test_identity, with_broker};
-use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
-use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
+use crate::common::io::{DummyTlsConnector, FastClock, MockDataStreamFactory};
+use crate::common::mock_mqtt::{
+    ReportPublisher, build_publish, handle_mqtt_handshake, read_publish_payload,
+    run_mock_mqtt_broker,
+};
 
 /// A real-clock timer whose `now_millis()` only moves when a test advances it, so a deadline
 /// can be crossed without sleeping through it.
@@ -296,6 +299,76 @@ async fn test_await_ack_returns_the_outcome_once_and_keeps_other_traffic() {
         "an outcome already returned by await_ack is not held a second time"
     );
 
+    broker_task.await.expect("broker task panicked");
+}
+
+/// The command timeout must end the wait on a link that answers pings and publishes nothing,
+/// where the read itself never returns (#864).
+#[tokio::test]
+async fn test_await_ack_times_out_while_only_pings_are_answered() {
+    // Kept alive: the broker stops once its injection channel closes.
+    let (inject, inject_rx) = tokio::sync::mpsc::channel(1);
+    let (acked, _) = tokio::sync::oneshot::channel();
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, |server| {
+        run_mock_mqtt_broker(server, SERIAL.to_string(), inject_rx, acked)
+    })
+    .await;
+    // Longer than the 20 s ping interval, so the wait spans answered pings.
+    let mut client = client.with_timer(FastClock::new());
+    client.set_command_timeout(Some(std::time::Duration::from_secs(50)));
+
+    let handle = client.pause_print().await.expect("pause_print failed");
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.await_ack(&handle))
+            .await
+            .expect("await_ack outlasted its timeout (500 ms of wall time)")
+            .expect("await_ack failed");
+    assert_eq!(outcome, CommandOutcome::TimedOut);
+
+    drop(inject);
+    broker_task.abort();
+}
+
+/// A timeout that cuts a read off part-way through a frame must keep the bytes already read, so
+/// the next poll decodes that frame whole.
+#[tokio::test]
+async fn test_await_ack_timeout_mid_frame_keeps_the_stream_in_step() {
+    let (resume, resumed) = tokio::sync::oneshot::channel::<()>();
+    let (client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            read_command(&mut server_stream).await;
+            let frame = build_publish(
+                &bambino::mqtt::report_topic(SERIAL),
+                1,
+                br#"{"print":{"command":"push_status","gcode_state":"RUNNING"}}"#,
+            );
+            let (first, rest) = frame.split_at(frame.len() / 2);
+            server_stream.write_all(first).await.unwrap();
+            resumed.await.unwrap();
+            server_stream.write_all(rest).await.unwrap();
+            server_stream
+        })
+        .await;
+    let mut client = client.with_timer(bambino::io::tokio::TokioTimer::new());
+    client.set_command_timeout(Some(std::time::Duration::from_millis(200)));
+
+    let handle = client.pause_print().await.expect("pause_print failed");
+    let outcome =
+        tokio::time::timeout(std::time::Duration::from_secs(5), client.await_ack(&handle))
+            .await
+            .expect("await_ack outlasted its 200 ms timeout")
+            .expect("await_ack failed");
+    assert_eq!(outcome, CommandOutcome::TimedOut);
+
+    resume.send(()).unwrap();
+    match client.poll_telemetry().await.expect("the resumed frame") {
+        TelemetryEvent::Report(report, _) => assert_eq!(
+            report.print.and_then(|print| print.gcode_state).as_deref(),
+            Some("RUNNING")
+        ),
+        other => panic!("expected the split report, got {other:?}"),
+    }
     broker_task.await.expect("broker task panicked");
 }
 

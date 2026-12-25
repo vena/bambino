@@ -7,8 +7,10 @@ use bambino::error::Error;
 use bambino::models::PrinterModel;
 
 use crate::common::client::{SERIAL, with_broker};
+use crate::common::io::FastClock;
 use crate::common::mock_mqtt::{
     ReportPublisher, handle_mqtt_handshake, read_gcode_param, read_publish_payload,
+    run_mock_mqtt_broker,
 };
 
 #[tokio::test]
@@ -174,6 +176,28 @@ async fn test_wait_for_homing_resolves_when_already_in_progress() {
         .expect("wait_for_homing should resolve on a join-in-progress external home");
 
     broker_task.await.expect("Broker task panicked");
+}
+
+/// `HOMING_WAIT_TIMEOUT` must hold on a link that answers pings and publishes nothing, where
+/// the read itself never returns (#864).
+#[tokio::test]
+async fn test_wait_for_homing_times_out_while_only_pings_are_answered() {
+    // Kept alive: the broker stops once its injection channel closes.
+    let (inject, inject_rx) = tokio::sync::mpsc::channel(1);
+    let (acked, _) = tokio::sync::oneshot::channel();
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, |server| {
+        run_mock_mqtt_broker(server, SERIAL.to_string(), inject_rx, acked)
+    })
+    .await;
+    let mut client = client.with_timer(FastClock::new());
+
+    let result = tokio::time::timeout(std::time::Duration::from_secs(5), client.wait_for_homing())
+        .await
+        .expect("wait_for_homing outlasted its timeout (900 ms of wall time)");
+    assert!(matches!(result, Err(Error::Timeout)), "got {result:?}");
+
+    drop(inject);
+    broker_task.abort();
 }
 
 #[tokio::test]
