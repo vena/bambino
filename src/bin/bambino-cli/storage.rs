@@ -22,10 +22,10 @@ use bambino::ftps::project::{
     pick_image_member, plate_image_member, read_project,
 };
 use bambino::ftps::{CurrentDateTime, Ftps};
-use bambino::io::TlsVersions;
 use bambino::io::TokioIo;
 use bambino::io::tokio::TokioTlsConnector;
 use bambino::io::tokio::{TokioRawStreamFactory, TokioTimer};
+use bambino::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector, TlsVersions};
 use bambino::mqtt::{BedType, PrintJobConfig};
 use bambino::resolve_model;
 use clap::{Subcommand, ValueEnum};
@@ -184,7 +184,8 @@ pub enum FilesAction {
     /// the job is started with the derived mapping. This starts a real print, so it asks for
     /// confirmation first. It refuses if the printer is busy, if any filament found no loaded
     /// tray (as Bambu Studio does; load matching filament), and if the mapping names a tray the
-    /// printer's last report lacks.
+    /// printer's last report lacks. It checks again that the printer is idle after the upload,
+    /// on a new connection; a refusal there leaves the uploaded file on the card.
     ///
     /// --external-spool (with --print) is the explicit opt-in for a printer with no AMS: the
     /// job prints from the external spool, the derived mapping is ignored (it is never sent, not
@@ -446,19 +447,21 @@ impl LocalSink {
     }
 }
 
-/// Prints how a download ended; `session_closed` is whether FTPS ended with it.
-fn report_download(outcome: Outcome, local_path: &str, session_closed: bool) {
+/// Says how a download ended; `ftps_closed` is whether FTPS ended with it, `None` if the file didn't come over FTPS.
+fn describe_download(outcome: Outcome, local_path: &str, ftps_closed: Option<bool>) -> String {
     match outcome {
-        Outcome::Written(n) => println!("Success: {n} bytes written to '{local_path}'."),
+        Outcome::Written(n) => format!("Success: {n} bytes written to '{local_path}'."),
         Outcome::Stopped(n) => {
-            println!("Stopped after {n} bytes (--stop-after); '{local_path}' is partial.");
-            if session_closed {
-                println!("The data channel was reset; the printer has closed this FTPS session.");
-            } else {
-                println!("Unexpected: the FTPS session is still usable after the stop.");
-            }
+            let session = match ftps_closed {
+                Some(true) => {
+                    "\nThe data channel was reset; the printer has closed this FTPS session."
+                }
+                Some(false) => "\nUnexpected: the FTPS session is still usable after the stop.",
+                None => "",
+            };
+            format!("Stopped after {n} bytes (--stop-after); '{local_path}' is partial.{session}")
         }
-        Outcome::Nothing => println!("Nothing to download; nothing written."),
+        Outcome::Nothing => String::from("Nothing to download; nothing written."),
     }
 }
 
@@ -625,7 +628,8 @@ pub async fn run(
                     .await;
                 print_transfer_time("RETR", started);
                 let outcome = sink.finish(result.map(Some))?;
-                report_download(outcome, &local_path, client.is_poisoned());
+                let ftps_closed = Some(client.is_poisoned());
+                println!("{}", describe_download(outcome, &local_path, ftps_closed));
             }
             FilesAction::Head {
                 remote_path,
@@ -802,6 +806,8 @@ async fn run_catalog(
     source: CatalogSource,
     op: Option<CatalogOp>,
 ) -> Result<(), CliError> {
+    // The tunnel never connects FTPS, so a closed FTPS session says nothing there.
+    let over_ftps = matches!(source, CatalogSource::Folder(_));
     let started = Instant::now();
     let mut rows = Vec::new();
     let mut files = Vec::new();
@@ -877,7 +883,8 @@ async fn run_catalog(
                 .await;
             print_transfer_time("download_file", started);
             let outcome = sink.finish(result.map(Some))?;
-            report_download(outcome, &local_path, !printer.is_ftps_connected());
+            let ftps_closed = over_ftps.then(|| !printer.is_ftps_connected());
+            println!("{}", describe_download(outcome, &local_path, ftps_closed));
         }
         Some(CatalogOp::Thumb { name, local_path }) => {
             let file = find(&name)?.clone();
@@ -887,7 +894,10 @@ async fn run_catalog(
                 .await;
             match sink.finish(result)? {
                 Outcome::Nothing => println!("'{name}' has no cover image."),
-                outcome => report_download(outcome, &local_path, !printer.is_ftps_connected()),
+                outcome => {
+                    let ftps_closed = over_ftps.then(|| !printer.is_ftps_connected());
+                    println!("{}", describe_download(outcome, &local_path, ftps_closed));
+                }
             }
         }
         Some(CatalogOp::Dialog { name, out_dir }) => {
@@ -900,7 +910,7 @@ async fn run_catalog(
             let read = printer.read_project(&file, &options, &mut buf).await?;
             print_transfer_time("read_project", started);
             print_dialog(&read, out_dir.as_deref())?;
-            if !printer.is_ftps_connected() {
+            if over_ftps && !printer.is_ftps_connected() {
                 println!("Transfer stopped early; the printer has closed this FTPS session.");
             }
         }
@@ -1343,6 +1353,39 @@ fn refuse_if_busy(status: Option<PrintStatus>) -> Result<(), CliError> {
     }
 }
 
+/// [`refuse_if_busy`] on a full status report from a new MQTT session.
+///
+/// For use after a prompt and an upload: the broker drops a session whose keep-alive stalls at a
+/// prompt, and a job may have been started from the printer's screen meanwhile. The report also
+/// refreshes the trays `start_print` checks materials against.
+async fn refuse_if_busy_now<Raw, Tls, Factory, Timer, FtpsRaw, FtpsTls, FtpsFactory>(
+    printer: &mut PrinterClient<Raw, Tls, Factory, Timer, FtpsRaw, FtpsTls, FtpsFactory>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+    FtpsRaw: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRaw>,
+    FtpsFactory: RawStreamFactory<FtpsRaw>,
+{
+    printer.disconnect_mqtt().await;
+    printer.connect_mqtt().await?;
+    let arrived = printer
+        .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
+            t.has_full_report()
+        })
+        .await?;
+    if !arrived {
+        return Err(CliError::Other(format!(
+            "no full status report within {RESPONSE_TIMEOUT_SECS}s; cannot confirm the printer \
+             is still idle, not starting a print"
+        )));
+    }
+    refuse_if_busy(printer.telemetry().print_status())
+}
+
 /// Polls telemetry until the cache holds AMS data (and a print state, if `need_state`) or `RESPONSE_TIMEOUT_SECS` pass; returns whether AMS data arrived.
 async fn wait_for_ams(printer: &mut FtpsPrinter, need_state: bool) -> Result<bool, CliError> {
     let deadline = Instant::now() + Duration::from_secs(RESPONSE_TIMEOUT_SECS);
@@ -1524,6 +1567,7 @@ async fn run_map(
         config.sliced_for(file.sliced_for.clone())
     }
     .require_matching_materials(plate_filaments);
+    refuse_if_busy_now(printer).await?;
     let started = printer.start_print(&config).await?;
     for finding in &started.findings {
         eprintln!("warning: {finding}");
@@ -1559,6 +1603,10 @@ fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod map_tests {
     use super::*;
+    use crate::common::client::{SERIAL, spawn_broker, test_identity};
+    use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
+    use crate::common::mock_mqtt::{build_publish, handle_mqtt_handshake, read_packet};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
 
     /// Writes `bytes` to a uniquely named file in the temp dir and returns its path.
     fn temp_file(tag: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -1603,6 +1651,74 @@ mod map_tests {
                 assert_eq!(&buf[..n], expected, "{tag} at {offset}");
             }
             let _ = fs::remove_file(path);
+        }
+    }
+
+    /// One MQTT connection's broker: answers `get_version`, and each status request with a full report in `state`.
+    async fn serve_state(mut stream: DuplexStream, state: &str) {
+        handle_mqtt_handshake(&mut stream).await;
+        let mut print = serde_json::json!({"command": "push_status", "gcode_state": state});
+        for i in 0..40 {
+            print[format!("filler_{i}")] = 0.into();
+        }
+        let full = serde_json::to_vec(&serde_json::json!({ "print": print })).unwrap();
+        let full = build_publish(&format!("device/{SERIAL}/report"), 1, &full);
+        // Until the client hangs up; its PUBACKs are read and ignored.
+        while let Ok((_, packet)) = read_packet(&mut stream).await {
+            // Topic length (2), topic, packet id (2), then the JSON payload. PUBACKs don't parse.
+            let sent = packet
+                .get(1)
+                .and_then(|&len| packet.get(usize::from(len) + 4..));
+            let Some(sent) = sent.and_then(|p| serde_json::from_slice::<serde_json::Value>(p).ok())
+            else {
+                continue;
+            };
+            let reply = if sent["info"]["command"] == "get_version" {
+                let version = serde_json::json!({"info": {
+                    "command": "get_version",
+                    "sequence_id": sent["info"]["sequence_id"],
+                    "module": [{"name": "ota", "sw_ver": "01.09.00.00", "hw_ver": "", "sn": ""}],
+                }});
+                let version = serde_json::to_vec(&version).unwrap();
+                build_publish(&format!("device/{SERIAL}/report"), 2, &version)
+            } else if sent["pushing"]["command"] == "pushall" {
+                full.clone()
+            } else {
+                continue;
+            };
+            if stream.write_all(&reply).await.is_err() {
+                break;
+            }
+        }
+    }
+
+    /// The printer is idle on the first connection and in `state` on the one opened afterwards.
+    #[tokio::test]
+    async fn test_the_idle_check_after_the_upload_reads_a_new_connection() {
+        for (state, starts) in [("RUNNING", false), ("IDLE", true)] {
+            let (stream, first) = spawn_broker(|s| serve_state(s, "IDLE"));
+            let (factory, next) = MockDataStreamFactory::with_stream(stream);
+            let identity = test_identity(PrinterModel::P1S);
+            let mut printer = PrinterClient::new(DummyTlsConnector, factory, identity);
+            printer.connect_mqtt().await.unwrap();
+            assert!(printer.refresh_state(Duration::from_secs(5)).await.unwrap());
+
+            let (stream, second) = spawn_broker(move |s| serve_state(s, state));
+            *next.lock().await = Some(stream);
+            let result = refuse_if_busy_now(&mut printer).await;
+            assert_eq!(result.is_ok(), starts, "{state}: {result:?}");
+            drop(printer);
+            first.await.expect("broker");
+            second.await.expect("broker");
+        }
+    }
+
+    #[test]
+    fn test_only_an_ftps_download_mentions_the_ftps_session() {
+        for (ftps_closed, mentioned) in [(Some(true), true), (Some(false), true), (None, false)] {
+            let text = describe_download(Outcome::Stopped(4), "out", ftps_closed);
+            assert_eq!(text.contains("FTPS"), mentioned, "{text}");
+            assert!(text.contains("Stopped after 4 bytes"), "{text}");
         }
     }
 
