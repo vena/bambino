@@ -390,7 +390,7 @@ Enumeration of possible physical feed locations for loaded spools.
 
 - **`ExternalInput`**
 
-  One of the H3C's per-hotend external inputs (`247..=255`, `vir_slot` ids).
+  One of the per-hotend external inputs of a rack with no fixed hotend (`vir_slot` ids).
   
   The `ams_mapping2` entry is `{ams_id, slot_id: 0}`, the shape BambuStudio builds for an
   external tray (`DevMapping.cpp`, `try_add` with `slot_id` 0). Build it through

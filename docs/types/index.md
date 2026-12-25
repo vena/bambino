@@ -672,7 +672,10 @@ the intermediate `print.ams` object.
 
 - <span id="amsstatusreport-unit"></span>`fn unit(&self, ams_id: u8) -> Option<&AmsUnit>` — [`AmsUnit`](telemetry/ams/index.md#amsunit)
 
-  The unit at bus id `ams_id`, as normalized on ingest (an A2L's AMS Lite is `6`).
+  The unit at bus id `ams_id`.
+
+  Ids are held as normalized on ingest (an A2L's AMS Lite is `6`); its physical id `16`
+  finds it too.
 
 - <span id="amsstatusreport-tray"></span>`fn tray(&self, ams_id: u8, slot: u8) -> Option<&AmsTray>` — [`AmsTray`](telemetry/ams/index.md#amstray)
 
@@ -1812,7 +1815,7 @@ Laser/cutter external tool telemetry from `device.ext_tool`.
 ```rust
 struct ExtruderCollection {
     pub info: Option<Vec<ExtruderInfo>>,
-    pub state: Option<u32>,
+    pub state: Option<super::loose::WireWord>,
 }
 ```
 
@@ -1827,7 +1830,7 @@ IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder
   `Option<Vec<_>>` for the same absent-vs-present-empty reason as `NozzleCollection.info`
   — see its doc comment.
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
 
@@ -2104,7 +2107,8 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 
   Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
   
-  BambuStudio reads it as an int; a string or negative value reads `None` here.
+  BambuStudio reads it as an int. A decimal string is accepted here too; a negative or
+  non-numeric value reads `None`.
 
 - **`job`**: `Option<i32>`
 
@@ -2350,7 +2354,8 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
   The camera the live view currently shows, an integer id (4 and 5 on printers with a
   birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
   
-  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number; this crate
+  also reads a decimal string.
 
 - **`support_liveview_cams`**: `Option<Vec<i32>>`
 
@@ -2502,8 +2507,8 @@ Network interface state from `print.net` [REF-NET-PORTS].
 ```rust
 struct NozzleCollection {
     pub info: Option<Vec<NozzleInfo>>,
-    pub exist: Option<u32>,
-    pub state: Option<u32>,
+    pub exist: Option<super::loose::WireWord>,
+    pub state: Option<super::loose::WireWord>,
     pub src_id: Option<u32>,
     pub tar_id: Option<u32>,
     pub hc: Option<u32>,
@@ -2525,15 +2530,17 @@ Wrap block holding nozzle characteristics.
   json_diff.cpp`) — its generic recursive JSON-delta merge treats a present array
   differing from the last-known value as the new authoritative value (including an empty
   array replacing a non-empty one), and only an absent key as "carry the old value
-  forward." `#[serde(default)]` on `Option<Vec<_>>` gives this distinction for free
-  (absent key -> `None`, present key -> `Some(_)` however short) — previously both
-  collapsed to the same empty `Vec` (same shape as the `AmsTray` fix).
+  forward." So an absent key reads `None` and a list reads `Some(_)`, however short.
+  
+  Anything but a list of entries is `None` too. X1C firmware `01.08.02.00` sends an integer
+  here (#887, `reference/03_mqtt_telemetry.md` [REF-NOZZLE-KEYS]). A list with a bad entry
+  is dropped whole, so that a partial one never replaces the cache.
 
-- **`exist`**: `Option<u32>`
+- **`exist`**: `Option<super::loose::WireWord>`
 
   Bitmask of physically present nozzle IDs (HotendRack).
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Nozzle state bitmask.
 
@@ -2558,7 +2565,7 @@ Wrap block holding nozzle characteristics.
 
   Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`](telemetry/device/index.md#nozzleinfo).
 
-  `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+  `None` when `exist` is absent or unreadable. BambuStudio's `DevNozzle::m_is_exist` then keeps its
   default of present; this accessor leaves that choice to the caller.
 
   Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature
@@ -2947,7 +2954,7 @@ struct PrinterTelemetry {
     pub big_fan2_speed: Option<String>,
     pub heatbreak_fan_speed: Option<String>,
     pub nozzle_target_temper: Option<f64>,
-    pub nozzle_temper: Option<f64>,
+    pub nozzle_temper: Option<super::WireTemp>,
     pub bed_temper: Option<f64>,
     pub bed_target_temper: Option<f64>,
     pub chamber_temper: Option<f64>,
@@ -3171,11 +3178,13 @@ raw field and re-implementing the decode:
   Wire sends both integers and floats depending on model. Never composite-packed —
   unlike `chamber_temper`, no unpacking is needed here.
 
-- **`nozzle_temper`**: `Option<f64>`
+- **`nozzle_temper`**: `Option<super::WireTemp>`
 
   Hotend actual temperature register.
   
-  Wire sends both integers and floats depending on model [REF-THER-DECODE].
+  Wire sends both integers and floats depending on model [REF-THER-DECODE]. A value that
+  can't be read is [`WireTemp::Unreadable`](telemetry/loose/index.md#wiretemp), not `None`: the
+  cold-extrusion check refuses on it.
 
 - **`bed_temper`**: `Option<f64>`
 
@@ -3792,6 +3801,8 @@ Every field degrades to absent when it has the wrong type, as BambuStudio's pars
 - <span id="refillgroup-contains"></span>`fn contains(&self, slot: RefillSlot) -> bool` — [`RefillSlot`](telemetry/refill/index.md#refillslot)
 
   Whether `slot` is in the chain.
+
+  An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
 
 #### Trait Implementations
 
@@ -4674,11 +4685,11 @@ enum DryingMaterial {
 
 A base filament material with vendor-published drying parameters.
 
-Each material's profile stores temperature and time as a 4-element array indexed
-`[N3F idle, N3S idle, N3F printing, N3S printing]` — the mapping is explicit in
-BambuStudio's `DevUtilBackend.cpp`, which reads exactly those four positions into
-`..._on_idle[N3F]`, `..._on_idle[N3S]`, `..._on_print[N3F]`, `..._on_print[N3S]`. Everything
-here is indexed the same way, via [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel) plus a `printing` flag.
+Each material's profile stores temperature and time as an 8-element array: AMS 2 Pro and
+AMS-HT idle, then the same two printing, then AMS 3H idle and printing, then AMS 3P idle and
+printing (`AMS_DRY_IDX_*` in BambuStudio's `DevUtilBackend.cpp`). Softening and
+heat-distortion temperatures are one value per unit. Lookups take an [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel), plus a
+`printing` flag where the value differs.
 
 **A convenience layer, not a replacement for the `&str` parameter.** The wire `dry_filament`
 field is free-form — BambuStudio sends the tray's own `filament_type` string — so
@@ -4781,19 +4792,24 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   Vendor default drying temperature in °C for this material on this unit.
 
-  `printing` selects the lower while-printing column, which exists because the AMS sits in
-  the print's thermal envelope. `None` for a unit with no drying chamber.
+  `printing` selects the while-printing column, which exists because the AMS sits in the
+  print's thermal envelope. `None` for a unit BambuStudio publishes no values for.
+  [`Ams3H`](telemetry/ams/index.md#amsunitmodel) reads the AMS 3H columns, and
+  [`Ams3P`](telemetry/ams/index.md#amsunitmodel) those of the optional `ht` module that dries an AMS 3P's
+  spools. Values here don't mean a unit can dry: see
+  [`AmsUnit::supports_drying`](telemetry/index.md).
 
-  **This is a starting value, not a bound.** It always falls inside
-  [`AmsUnitModel::dry_temp_range`](telemetry/ams/index.md#amsunitmodel), but the range is the hardware limit and this is the
-  vendor's recommendation within it.
+  **This is a starting value, not a bound.** It falls inside
+  [`AmsUnitModel::dry_temp_range`](telemetry/ams/index.md#amsunitmodel) wherever the unit has one, but the range is the hardware
+  limit and this is the vendor's recommendation within it. The AMS 3P has no range of its
+  own; its values fall inside the `ht` module's 45 to 75 °C.
 
   **Capped at [`heat_distortion_temp`](drying/index.md#dryingmaterial) in both columns.**
   BambuStudio disables Start whenever the temperature exceeds the heat-distortion
-  temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet
-  three raw profile values break that rule (TPU idle on both units, PVA idle on the AMS-HT).
-  The value returned is the one BambuStudio would let a loaded tray start with. It also
-  caps the printing column at the softening temperature
+  temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet some raw
+  profile values break that rule (TPU idle on every unit, PVA idle on the AMS-HT and
+  AMS 3H). The value returned is the one BambuStudio would let a loaded tray start with. It
+  also caps the printing column at the softening temperature
   (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`);
   no published printing value exceeds [`softening_temp`](drying/index.md#dryingmaterial), so that
   cap changes nothing today. The idle column is not capped at softening: PETG's idle 65 °C
@@ -4803,12 +4819,16 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   Vendor default drying duration in whole hours for this material on this unit.
 
-  `None` for a unit with no drying chamber.
+  `None` for a unit BambuStudio publishes no values for, as
+  [`default_temp`](drying/index.md#dryingmaterial) does.
 
-- <span id="dryingmaterial-softening-temp"></span>`fn softening_temp(self) -> u32`
+- <span id="dryingmaterial-softening-temp"></span>`fn softening_temp(self, unit: AmsUnitModel) -> Option<u32>` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
 
-  Temperature (°C) at which this material begins to soften
+  Temperature (°C) at which this material begins to soften, as published for this unit
   (`filament_dev_drying_softening_temperature`).
+
+  Several materials publish a higher value for the AMS 3H and AMS 3P than for the AMS 2 Pro
+  and AMS-HT. `None` for a unit BambuStudio publishes no values for.
 
   **Also what a drying cycle sends as its wire `cooling_temp`** — not the profile's
   similarly named `filament_dev_drying_cooling_temperature`. BambuStudio parses that second
@@ -4816,12 +4836,14 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
   the softening temperature (`AMSDryControl.cpp`). See [`DEFAULT_COMMAND_COOLING_TEMP`](drying/index.md#default-command-cooling-temp)
   for what BambuStudio sends when a tray's filament resolves to no preset at all.
 
-- <span id="dryingmaterial-heat-distortion-temp"></span>`fn heat_distortion_temp(self) -> u32`
+- <span id="dryingmaterial-heat-distortion-temp"></span>`fn heat_distortion_temp(self, unit: AmsUnitModel) -> Option<u32>` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
 
-  Heat-distortion temperature (°C) (`filament_dev_ams_drying_heat_distortion_temperature`).
+  Heat-distortion temperature (°C) as published for this unit
+  (`filament_dev_ams_drying_heat_distortion_temperature`).
 
+  `None` for a unit BambuStudio publishes no values for.
   [`Pe`](drying/index.md#dryingmaterial) and [`Pha`](drying/index.md#dryingmaterial) publish no value of their own and inherit 45 °C
-  from `fdm_filament_common.json:108-110`; BambuStudio reads the merged parent+child config
+  from `fdm_filament_common.json`; BambuStudio reads the merged parent+child config
   (`PresetBundle.cpp`). BambuStudio refuses to start a cycle above this on a
   loaded tray (`AMSDryControl.cpp`), and it is one of the three inputs to the
   cap [`default_temp`](drying/index.md#dryingmaterial) applies
@@ -4833,19 +4855,25 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   A `false` here does not mean "don't dry it" — BambuStudio still permits the cycle and
   shows "This filament may not be completely dried" (`AMSDryControl.cpp`). It means
-  the cycle will not fully remove the moisture.
+  the cycle will not fully remove the moisture. `false` too for a unit BambuStudio
+  publishes no values for.
+
+  [`Ams3H`](telemetry/ams/index.md#amsunitmodel) answers for the unit's drying zones, and
+  [`Ams3P`](telemetry/ams/index.md#amsunitmodel) for the optional `ht` module that dries an AMS 3P's
+  spools; neither says a particular unit or zone can dry, which
+  [`AmsUnit::supports_drying`](telemetry/index.md) does.
 
   Read from `filament_dev_ams_drying_ams_limitations`, whose values do **not** use the
-  `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro
-  and `"1"` the AMS-HT (`s_ams_type_map`, `DevUtilBackend.cpp`), where `DevAmsType`
-  makes them `3` and `4`. `["-1"]` means neither unit qualifies.
+  `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro,
+  `"1"` the AMS-HT, `"2"` the AMS 3H and `"3"` the AMS 3P (`s_ams_type_map`,
+  `DevUtilBackend.cpp`), where `DevAmsType` makes them `3`, `4`, `6` and `7`. `["-1"]` means
+  no unit qualifies.
 
-  **A profile that omits the key inherits `["1"]` (AMS-HT only)** from
-  `fdm_filament_common.json:105-107`, which every material preset inherits; BambuStudio
-  reads the merged parent+child config (`PresetBundle.cpp`,
-  `DevUtilBackend.cpp`). So the seven materials with no key of their own — ABS, ASA,
-  HIPS, PC, PA, PVA, TPU — are fully dryable by the AMS-HT and not the AMS 2 Pro. PPA and
-  PPS name `["-1"]` explicitly.
+  **A profile that omits the key inherits `["1", "2", "3"]` (all but the AMS 2 Pro)** from
+  `fdm_filament_common.json`, which every material preset inherits; BambuStudio reads the
+  merged parent+child config (`PresetBundle.cpp`, `DevUtilBackend.cpp`). That covers ABS,
+  ASA, HIPS, PC and TPU. PA and PVA name `["1", "2"]`, so not the AMS 3P either. PPA and
+  PPS name `["-1"]`.
 
 - <span id="dryingmaterial-generic-filament"></span>`const fn generic_filament(self) -> GenericFilament` — [`GenericFilament`](drying/index.md#genericfilament)
 
@@ -6466,6 +6494,114 @@ boolean field can never report a degraded state — only the bit fields distingu
 ##### `impl PartialEq for SdcardState`
 
 - <span id="sdcardstate-partialeq-eq"></span>`fn eq(&self, other: &SdcardState) -> bool` — [`SdcardState`](telemetry/report/index.md#sdcardstate)
+
+### `WireTemp`
+
+```rust
+enum WireTemp {
+    Read(f64),
+    Unreadable,
+}
+```
+
+A temperature that a safety check reads: an unreadable value is kept apart from a missing one.
+
+The float counterpart of [`WireWord`](telemetry/index.md#wireword). An absent key or `null` is `None` on the field. Any other
+value that isn't a finite number, as a number or a decimal string, is
+[`Unreadable`](telemetry/loose/index.md#wiretemp).
+
+#### Variants
+
+- **`Read`**
+
+  The reported value, in °C.
+
+- **`Unreadable`**
+
+  The key was sent with a value this crate can't read.
+
+#### Implementations
+
+- <span id="wiretemp-value"></span>`const fn value(self) -> Option<f64>`
+
+  The value, or `None` when it was unreadable.
+
+#### Trait Implementations
+
+##### `impl Clone for WireTemp`
+
+- <span id="wiretemp-clone"></span>`fn clone(&self) -> WireTemp` — [`WireTemp`](telemetry/index.md#wiretemp)
+
+##### `impl Copy for WireTemp`
+
+##### `impl Debug for WireTemp`
+
+- <span id="wiretemp-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl PartialEq for WireTemp`
+
+- <span id="wiretemp-partialeq-eq"></span>`fn eq(&self, other: &WireTemp) -> bool` — [`WireTemp`](telemetry/index.md#wiretemp)
+
+##### `impl Serialize for WireTemp`
+
+- <span id="wiretemp-serialize"></span>`fn serialize<S: Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
+
+### `WireWord`
+
+```rust
+enum WireWord {
+    Read(u32),
+    Unreadable,
+}
+```
+
+A status word or bitmask that a safety check reads: an unreadable value is kept apart from a missing one.
+
+An absent key or `null` is `None` on the field. Any other value that isn't a `u32`, as a number
+or a decimal string, is [`Unreadable`](telemetry/loose/index.md#wireword), which the client's guards refuse on
+until a readable value replaces it.
+
+#### Variants
+
+- **`Read`**
+
+  The reported value.
+
+- **`Unreadable`**
+
+  The key was sent with a value this crate can't read.
+
+#### Implementations
+
+- <span id="wireword-value"></span>`const fn value(self) -> Option<u32>`
+
+  The value, or `None` when it was unreadable.
+
+#### Trait Implementations
+
+##### `impl Clone for WireWord`
+
+- <span id="wireword-clone"></span>`fn clone(&self) -> WireWord` — [`WireWord`](telemetry/index.md#wireword)
+
+##### `impl Copy for WireWord`
+
+##### `impl Debug for WireWord`
+
+- <span id="wireword-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for WireWord`
+
+##### `impl Hash for WireWord`
+
+- <span id="wireword-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for WireWord`
+
+- <span id="wireword-partialeq-eq"></span>`fn eq(&self, other: &WireWord) -> bool` — [`WireWord`](telemetry/index.md#wireword)
+
+##### `impl Serialize for WireWord`
+
+- <span id="wireword-serialize"></span>`fn serialize<S: Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
 
 ### `XcamSensitivity`
 

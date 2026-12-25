@@ -1039,6 +1039,8 @@ BambuStudio seeds its own result with every slot of the AMS units it knows and d
 
   The reasons `slot` is blocked, empty when it is available.
 
+  An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
+
 #### Trait Implementations
 
 ##### `impl Clone for RefillQueryResult`

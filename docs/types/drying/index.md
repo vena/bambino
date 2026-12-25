@@ -127,11 +127,11 @@ enum DryingMaterial {
 
 A base filament material with vendor-published drying parameters.
 
-Each material's profile stores temperature and time as a 4-element array indexed
-`[N3F idle, N3S idle, N3F printing, N3S printing]` — the mapping is explicit in
-BambuStudio's `DevUtilBackend.cpp`, which reads exactly those four positions into
-`..._on_idle[N3F]`, `..._on_idle[N3S]`, `..._on_print[N3F]`, `..._on_print[N3S]`. Everything
-here is indexed the same way, via [`AmsUnitModel`](../telemetry/ams/index.md#amsunitmodel) plus a `printing` flag.
+Each material's profile stores temperature and time as an 8-element array: AMS 2 Pro and
+AMS-HT idle, then the same two printing, then AMS 3H idle and printing, then AMS 3P idle and
+printing (`AMS_DRY_IDX_*` in BambuStudio's `DevUtilBackend.cpp`). Softening and
+heat-distortion temperatures are one value per unit. Lookups take an [`AmsUnitModel`](../telemetry/ams/index.md#amsunitmodel), plus a
+`printing` flag where the value differs.
 
 **A convenience layer, not a replacement for the `&str` parameter.** The wire `dry_filament`
 field is free-form — BambuStudio sends the tray's own `filament_type` string — so
@@ -234,19 +234,24 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   Vendor default drying temperature in °C for this material on this unit.
 
-  `printing` selects the lower while-printing column, which exists because the AMS sits in
-  the print's thermal envelope. `None` for a unit with no drying chamber.
+  `printing` selects the while-printing column, which exists because the AMS sits in the
+  print's thermal envelope. `None` for a unit BambuStudio publishes no values for.
+  [`Ams3H`](../telemetry/ams/index.md#amsunitmodel) reads the AMS 3H columns, and
+  [`Ams3P`](../telemetry/ams/index.md#amsunitmodel) those of the optional `ht` module that dries an AMS 3P's
+  spools. Values here don't mean a unit can dry: see
+  [`AmsUnit::supports_drying`](../telemetry/index.md).
 
-  **This is a starting value, not a bound.** It always falls inside
-  [`AmsUnitModel::dry_temp_range`](../telemetry/ams/index.md#amsunitmodel), but the range is the hardware limit and this is the
-  vendor's recommendation within it.
+  **This is a starting value, not a bound.** It falls inside
+  [`AmsUnitModel::dry_temp_range`](../telemetry/ams/index.md#amsunitmodel) wherever the unit has one, but the range is the hardware
+  limit and this is the vendor's recommendation within it. The AMS 3P has no range of its
+  own; its values fall inside the `ht` module's 45 to 75 °C.
 
   **Capped at [`heat_distortion_temp`](#dryingmaterial) in both columns.**
   BambuStudio disables Start whenever the temperature exceeds the heat-distortion
-  temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet
-  three raw profile values break that rule (TPU idle on both units, PVA idle on the AMS-HT).
-  The value returned is the one BambuStudio would let a loaded tray start with. It also
-  caps the printing column at the softening temperature
+  temperature and a tray is loaded, idle or printing (`AMSDryControl.cpp`), yet some raw
+  profile values break that rule (TPU idle on every unit, PVA idle on the AMS-HT and
+  AMS 3H). The value returned is the one BambuStudio would let a loaded tray start with. It
+  also caps the printing column at the softening temperature
   (`min(printing_temp, softening_temp, heat_distortion_temp)`, `AMSDryControl.cpp`);
   no published printing value exceeds [`softening_temp`](#dryingmaterial), so that
   cap changes nothing today. The idle column is not capped at softening: PETG's idle 65 °C
@@ -256,12 +261,16 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   Vendor default drying duration in whole hours for this material on this unit.
 
-  `None` for a unit with no drying chamber.
+  `None` for a unit BambuStudio publishes no values for, as
+  [`default_temp`](#dryingmaterial) does.
 
-- <span id="dryingmaterial-softening-temp"></span>`fn softening_temp(self) -> u32`
+- <span id="dryingmaterial-softening-temp"></span>`fn softening_temp(self, unit: AmsUnitModel) -> Option<u32>` — [`AmsUnitModel`](../telemetry/ams/index.md#amsunitmodel)
 
-  Temperature (°C) at which this material begins to soften
+  Temperature (°C) at which this material begins to soften, as published for this unit
   (`filament_dev_drying_softening_temperature`).
+
+  Several materials publish a higher value for the AMS 3H and AMS 3P than for the AMS 2 Pro
+  and AMS-HT. `None` for a unit BambuStudio publishes no values for.
 
   **Also what a drying cycle sends as its wire `cooling_temp`** — not the profile's
   similarly named `filament_dev_drying_cooling_temperature`. BambuStudio parses that second
@@ -269,12 +278,14 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
   the softening temperature (`AMSDryControl.cpp`). See [`DEFAULT_COMMAND_COOLING_TEMP`](#default-command-cooling-temp)
   for what BambuStudio sends when a tray's filament resolves to no preset at all.
 
-- <span id="dryingmaterial-heat-distortion-temp"></span>`fn heat_distortion_temp(self) -> u32`
+- <span id="dryingmaterial-heat-distortion-temp"></span>`fn heat_distortion_temp(self, unit: AmsUnitModel) -> Option<u32>` — [`AmsUnitModel`](../telemetry/ams/index.md#amsunitmodel)
 
-  Heat-distortion temperature (°C) (`filament_dev_ams_drying_heat_distortion_temperature`).
+  Heat-distortion temperature (°C) as published for this unit
+  (`filament_dev_ams_drying_heat_distortion_temperature`).
 
+  `None` for a unit BambuStudio publishes no values for.
   [`Pe`](#dryingmaterial) and [`Pha`](#dryingmaterial) publish no value of their own and inherit 45 °C
-  from `fdm_filament_common.json:108-110`; BambuStudio reads the merged parent+child config
+  from `fdm_filament_common.json`; BambuStudio reads the merged parent+child config
   (`PresetBundle.cpp`). BambuStudio refuses to start a cycle above this on a
   loaded tray (`AMSDryControl.cpp`), and it is one of the three inputs to the
   cap [`default_temp`](#dryingmaterial) applies
@@ -286,19 +297,25 @@ field is free-form — BambuStudio sends the tray's own `filament_type` string �
 
   A `false` here does not mean "don't dry it" — BambuStudio still permits the cycle and
   shows "This filament may not be completely dried" (`AMSDryControl.cpp`). It means
-  the cycle will not fully remove the moisture.
+  the cycle will not fully remove the moisture. `false` too for a unit BambuStudio
+  publishes no values for.
+
+  [`Ams3H`](../telemetry/ams/index.md#amsunitmodel) answers for the unit's drying zones, and
+  [`Ams3P`](../telemetry/ams/index.md#amsunitmodel) for the optional `ht` module that dries an AMS 3P's
+  spools; neither says a particular unit or zone can dry, which
+  [`AmsUnit::supports_drying`](../telemetry/index.md) does.
 
   Read from `filament_dev_ams_drying_ams_limitations`, whose values do **not** use the
-  `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro
-  and `"1"` the AMS-HT (`s_ams_type_map`, `DevUtilBackend.cpp`), where `DevAmsType`
-  makes them `3` and `4`. `["-1"]` means neither unit qualifies.
+  `DevAmsType` numbering the rest of this module does: in that field `"0"` is the AMS 2 Pro,
+  `"1"` the AMS-HT, `"2"` the AMS 3H and `"3"` the AMS 3P (`s_ams_type_map`,
+  `DevUtilBackend.cpp`), where `DevAmsType` makes them `3`, `4`, `6` and `7`. `["-1"]` means
+  no unit qualifies.
 
-  **A profile that omits the key inherits `["1"]` (AMS-HT only)** from
-  `fdm_filament_common.json:105-107`, which every material preset inherits; BambuStudio
-  reads the merged parent+child config (`PresetBundle.cpp`,
-  `DevUtilBackend.cpp`). So the seven materials with no key of their own — ABS, ASA,
-  HIPS, PC, PA, PVA, TPU — are fully dryable by the AMS-HT and not the AMS 2 Pro. PPA and
-  PPS name `["-1"]` explicitly.
+  **A profile that omits the key inherits `["1", "2", "3"]` (all but the AMS 2 Pro)** from
+  `fdm_filament_common.json`, which every material preset inherits; BambuStudio reads the
+  merged parent+child config (`PresetBundle.cpp`, `DevUtilBackend.cpp`). That covers ABS,
+  ASA, HIPS, PC and TPU. PA and PVA name `["1", "2"]`, so not the AMS 3P either. PPA and
+  PPS name `["-1"]`.
 
 - <span id="dryingmaterial-generic-filament"></span>`const fn generic_filament(self) -> GenericFilament` — [`GenericFilament`](#genericfilament)
 

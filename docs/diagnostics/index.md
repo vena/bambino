@@ -208,7 +208,8 @@ A2L's AMS Lite is `16`).
 
   Derives the address as [`new`](kprofile/index.md#caliseladdress) does, also accepting the external inputs `quirks` reports.
 
-  On the H3C, inputs `247..=253` address like `254`/`255`: `tray_id` and `ams_id` are the
+  On a rack with no fixed hotend, inputs `247..=253` (H3C) or `249..=253` (P3C) address like
+  `254`/`255`: `tray_id` and `ams_id` are the
   input's own id and `slot_id` is `0`, because BambuStudio's `GetTrayIndexMap`
   (`DevFilaSystem.cpp`) maps every virtual tray to `{id, 0}`, and `extrusion_cali_sel` takes
   its `tray_id` from there (`AMSMaterialsSetting.cpp`).

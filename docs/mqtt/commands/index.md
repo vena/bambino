@@ -437,6 +437,8 @@ BambuStudio seeds its own result with every slot of the AMS units it knows and d
 
   The reasons `slot` is blocked, empty when it is available.
 
+  An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
+
 #### Trait Implementations
 
 ##### `impl Clone for RefillQueryResult`
@@ -1892,8 +1894,9 @@ The `print` namespace envelope a command payload is published in.
   addressing differs by command family — this rule is *not* the same one used by
   `ams_filament_setting` (filament configuration, see
   [`crate::mqtt::AmsFilamentSettingRequest::new`](../index.md)):
-  * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 254` /
-    `tray_id: 254`. Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
+  * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 255` /
+    `tray_id: 255` (BambuStudio `DevFilaSystem::ParseVirtualTrayInfos`,
+    `AMSMaterialsSetting::save_pa_profile_selection`). Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
     Ext-R requires `ams_id: 255` / `tray_id: 255`. **Warning:** targeting the wrong
     address for Ext-R on IDEX machines mis-routes the pressure advance profile to
     the left carriage (Ext-L) EEPROM, leaving the primary right carriage completely
@@ -1959,7 +1962,8 @@ The `print` namespace envelope a command payload is published in.
     `command_ams_filament_settings`, `DeviceManager.cpp` — `tag_ams_id ==
     VIRTUAL_TRAY_MAIN_ID(255) || VIRTUAL_TRAY_DEPUTY_ID(254)` always maps to
     `tag_tray_id = VIRTUAL_TRAY_DEPUTY_ID(254)`, never `0`).
-  * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 254` / `tray_id: 254`.
+  * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 255` / `tray_id: 255`
+    (BambuStudio `AMSMaterialsSetting::save_pa_profile_selection`).
     Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`; Ext-R requires
     `ams_id: 255` / `tray_id: 255`. **Warning:** targeting the wrong address for
     Ext-R on IDEX machines mis-routes the pressure advance profile to the left

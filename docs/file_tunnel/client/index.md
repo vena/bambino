@@ -78,14 +78,21 @@ struct FileTunnelClient<S: AsyncIo> {
 
 A session with a printer's port-6000 file tunnel.
 
-**Poisoning.** Requests run one at a time, and each reply is matched by `sequence`. A
-transport failure or a frame that can't be parsed can leave frames on the wire that a later
-request would misread. The client then sets `poisoned`; every public method returns
-[`Error::ProtocolViolation`](../../error/index.md#error) after that, and the only way back is a new connection. A stream
-the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL` instead,
-as Studio does: the cancel is sent without waiting for its reply, and the cancelled stream's
-late frames and the cancel's reply are discarded by `sequence` during later reads. Only a
-failure to send the cancel poisons the session. A failure `result` the printer
+**Poisoning.** Requests run one at a time, and each reply is matched by `sequence`. An
+operation that ends before its request's final reply can leave half a frame on the wire, or
+frames that a later request would have to read past. So the client records that a reply is
+owed before a request's first byte is written, and clears it once the final reply is read. An
+operation that ends in between leaves the session poisoned, however it ended: a failed read or
+write, a frame that can't be parsed, or **a future the caller dropped** (a timeout around the
+call, a losing `select!` branch). Every public method then returns
+[`Error::ProtocolViolation`](../../error/index.md#error), and the only way back is a new connection, which
+[`PrinterClient::file_tunnel`](../../client/index.md#printerclient) makes by itself. The
+printer may carry out a dropped request anyway, and a dropped upload can leave part of the file.
+
+A stream the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL`
+instead, as Studio does: the cancel is sent without waiting for its reply, and the cancelled
+stream's late frames and the cancel's reply are discarded by `sequence` during later reads.
+Only a cancel that isn't sent in full poisons the session. A failure `result` the printer
 sends in full (`FILE_NO_EXIST`) is [`Error::TunnelReply`](../../error/index.md#error) and leaves the session usable.
 
 **Timer.** Every method takes the timer that bounds its reads and writes, as the camera
@@ -123,7 +130,7 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
 
 - <span id="filetunnelclient-is-poisoned"></span>`fn is_poisoned(&self) -> bool`
 
-  Whether an earlier failure left the session out of sync; see the struct docs.
+  Whether an earlier operation failed or was dropped part-way, so the session must be replaced; see the struct docs.
 
 - <span id="filetunnelclient-media-ability"></span>`async fn media_ability<T: TimerProvider>(&mut self, timer: &T) -> Result<Vec<String>, Error>` — [`Error`](../../error/index.md#error)
 
@@ -213,6 +220,11 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   with the whole file's MD5 on the last, then one final reply. The chunks go out back to
   back without reading between them: open-bamboo-networking found that a P2S answers a
   per-chunk read with `-9203`.
+
+  **The wait for the final reply can take 300 s.** The printer may be silent while it writes
+  the file out, so after the last chunk the reply gets that long, as over FTPS, and a link
+  that died silently is reported only then. The caller may drop the future sooner: the
+  session is then poisoned (see the struct docs) and the file may or may not be stored.
 
   **Nothing is deleted after a failure**, as neither BambuStudio's send dialog nor
   open-bamboo-networking does (`reference/08_file_service.md` §8.4 `FILE_UPLOAD`). Any error

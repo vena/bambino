@@ -142,6 +142,8 @@ Every field degrades to absent when it has the wrong type, as BambuStudio's pars
 
   Whether `slot` is in the chain.
 
+  An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
+
 #### Trait Implementations
 
 ##### `impl Clone for RefillGroup`

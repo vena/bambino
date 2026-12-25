@@ -22,7 +22,9 @@ and cannot be given the wrong ones.
 **Only context-taking quirks are forwarded here.** Everything a model answers on its own —
 build volume, fan layout, camera protocol — stays on
 [`PrinterClient::quirks()`](../index.md#printerclient), where no telemetry could change
-the answer and a bare `&'static ModelQuirks` is the honest shape.
+the answer and a bare `&'static ModelQuirks` is the honest shape. The one exception is
+[`external_storage_support`](#capabilities), which takes no context
+and is here as the pair of `internal_storage_support`, which does.
 
 The context is a snapshot taken when the view is created. It reflects what the client had
 cached at that moment, so a `Capabilities` held across a

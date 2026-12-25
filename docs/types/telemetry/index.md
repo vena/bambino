@@ -305,7 +305,10 @@ the intermediate `print.ams` object.
 
 - <span id="amsstatusreport-unit"></span>`fn unit(&self, ams_id: u8) -> Option<&AmsUnit>` — [`AmsUnit`](ams/index.md#amsunit)
 
-  The unit at bus id `ams_id`, as normalized on ingest (an A2L's AMS Lite is `6`).
+  The unit at bus id `ams_id`.
+
+  Ids are held as normalized on ingest (an A2L's AMS Lite is `6`); its physical id `16`
+  finds it too.
 
 - <span id="amsstatusreport-tray"></span>`fn tray(&self, ams_id: u8, slot: u8) -> Option<&AmsTray>` — [`AmsTray`](ams/index.md#amstray)
 
@@ -1602,7 +1605,7 @@ Laser/cutter external tool telemetry from `device.ext_tool`.
 ```rust
 struct ExtruderCollection {
     pub info: Option<Vec<ExtruderInfo>>,
-    pub state: Option<u32>,
+    pub state: Option<super::loose::WireWord>,
 }
 ```
 
@@ -1617,7 +1620,7 @@ IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder
   `Option<Vec<_>>` for the same absent-vs-present-empty reason as `NozzleCollection.info`
   — see its doc comment.
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
 
@@ -1836,7 +1839,8 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 
   Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
   
-  BambuStudio reads it as an int; a string or negative value reads `None` here.
+  BambuStudio reads it as an int. A decimal string is accepted here too; a negative or
+  non-numeric value reads `None`.
 
 - **`job`**: `Option<i32>`
 
@@ -2025,8 +2029,8 @@ as `(total_time + 30) / 60`. Only the P3C (`N11`) is known to carry the module.
 ```rust
 struct NozzleCollection {
     pub info: Option<Vec<NozzleInfo>>,
-    pub exist: Option<u32>,
-    pub state: Option<u32>,
+    pub exist: Option<super::loose::WireWord>,
+    pub state: Option<super::loose::WireWord>,
     pub src_id: Option<u32>,
     pub tar_id: Option<u32>,
     pub hc: Option<u32>,
@@ -2048,15 +2052,17 @@ Wrap block holding nozzle characteristics.
   json_diff.cpp`) — its generic recursive JSON-delta merge treats a present array
   differing from the last-known value as the new authoritative value (including an empty
   array replacing a non-empty one), and only an absent key as "carry the old value
-  forward." `#[serde(default)]` on `Option<Vec<_>>` gives this distinction for free
-  (absent key -> `None`, present key -> `Some(_)` however short) — previously both
-  collapsed to the same empty `Vec` (same shape as the `AmsTray` fix).
+  forward." So an absent key reads `None` and a list reads `Some(_)`, however short.
+  
+  Anything but a list of entries is `None` too. X1C firmware `01.08.02.00` sends an integer
+  here (#887, `reference/03_mqtt_telemetry.md` [REF-NOZZLE-KEYS]). A list with a bad entry
+  is dropped whole, so that a partial one never replaces the cache.
 
-- **`exist`**: `Option<u32>`
+- **`exist`**: `Option<super::loose::WireWord>`
 
   Bitmask of physically present nozzle IDs (HotendRack).
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Nozzle state bitmask.
 
@@ -2081,7 +2087,7 @@ Wrap block holding nozzle characteristics.
 
   Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`](device/index.md#nozzleinfo).
 
-  `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+  `None` when `exist` is absent or unreadable. BambuStudio's `DevNozzle::m_is_exist` then keeps its
   default of present; this accessor leaves that choice to the caller.
 
   Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature
@@ -2653,7 +2659,8 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
   The camera the live view currently shows, an integer id (4 and 5 on printers with a
   birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
   
-  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number; this crate
+  also reads a decimal string.
 
 - **`support_liveview_cams`**: `Option<Vec<i32>>`
 
@@ -2818,6 +2825,8 @@ Every field degrades to absent when it has the wrong type, as BambuStudio's pars
 - <span id="refillgroup-contains"></span>`fn contains(&self, slot: RefillSlot) -> bool` — [`RefillSlot`](refill/index.md#refillslot)
 
   Whether `slot` is in the chain.
+
+  An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
 
 #### Trait Implementations
 
@@ -3348,7 +3357,7 @@ struct PrinterTelemetry {
     pub big_fan2_speed: Option<String>,
     pub heatbreak_fan_speed: Option<String>,
     pub nozzle_target_temper: Option<f64>,
-    pub nozzle_temper: Option<f64>,
+    pub nozzle_temper: Option<super::WireTemp>,
     pub bed_temper: Option<f64>,
     pub bed_target_temper: Option<f64>,
     pub chamber_temper: Option<f64>,
@@ -3572,11 +3581,13 @@ raw field and re-implementing the decode:
   Wire sends both integers and floats depending on model. Never composite-packed —
   unlike `chamber_temper`, no unpacking is needed here.
 
-- **`nozzle_temper`**: `Option<f64>`
+- **`nozzle_temper`**: `Option<super::WireTemp>`
 
   Hotend actual temperature register.
   
-  Wire sends both integers and floats depending on model [REF-THER-DECODE].
+  Wire sends both integers and floats depending on model [REF-THER-DECODE]. A value that
+  can't be read is [`WireTemp::Unreadable`](loose/index.md#wiretemp), not `None`: the
+  cold-extrusion check refuses on it.
 
 - **`bed_temper`**: `Option<f64>`
 
@@ -5718,6 +5729,114 @@ connected, paired with the `ZMULTI_A` (AMS 3H) and `ZMULTI_B` AMS types.
 
 - <span id="racktype-partialeq-eq"></span>`fn eq(&self, other: &RackType) -> bool` — [`RackType`](device/index.md#racktype)
 
+### `WireTemp`
+
+```rust
+enum WireTemp {
+    Read(f64),
+    Unreadable,
+}
+```
+
+A temperature that a safety check reads: an unreadable value is kept apart from a missing one.
+
+The float counterpart of [`WireWord`](#wireword). An absent key or `null` is `None` on the field. Any other
+value that isn't a finite number, as a number or a decimal string, is
+[`Unreadable`](loose/index.md#wiretemp).
+
+#### Variants
+
+- **`Read`**
+
+  The reported value, in °C.
+
+- **`Unreadable`**
+
+  The key was sent with a value this crate can't read.
+
+#### Implementations
+
+- <span id="wiretemp-value"></span>`const fn value(self) -> Option<f64>`
+
+  The value, or `None` when it was unreadable.
+
+#### Trait Implementations
+
+##### `impl Clone for WireTemp`
+
+- <span id="wiretemp-clone"></span>`fn clone(&self) -> WireTemp` — [`WireTemp`](#wiretemp)
+
+##### `impl Copy for WireTemp`
+
+##### `impl Debug for WireTemp`
+
+- <span id="wiretemp-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl PartialEq for WireTemp`
+
+- <span id="wiretemp-partialeq-eq"></span>`fn eq(&self, other: &WireTemp) -> bool` — [`WireTemp`](#wiretemp)
+
+##### `impl Serialize for WireTemp`
+
+- <span id="wiretemp-serialize"></span>`fn serialize<S: Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
+
+### `WireWord`
+
+```rust
+enum WireWord {
+    Read(u32),
+    Unreadable,
+}
+```
+
+A status word or bitmask that a safety check reads: an unreadable value is kept apart from a missing one.
+
+An absent key or `null` is `None` on the field. Any other value that isn't a `u32`, as a number
+or a decimal string, is [`Unreadable`](loose/index.md#wireword), which the client's guards refuse on
+until a readable value replaces it.
+
+#### Variants
+
+- **`Read`**
+
+  The reported value.
+
+- **`Unreadable`**
+
+  The key was sent with a value this crate can't read.
+
+#### Implementations
+
+- <span id="wireword-value"></span>`const fn value(self) -> Option<u32>`
+
+  The value, or `None` when it was unreadable.
+
+#### Trait Implementations
+
+##### `impl Clone for WireWord`
+
+- <span id="wireword-clone"></span>`fn clone(&self) -> WireWord` — [`WireWord`](#wireword)
+
+##### `impl Copy for WireWord`
+
+##### `impl Debug for WireWord`
+
+- <span id="wireword-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for WireWord`
+
+##### `impl Hash for WireWord`
+
+- <span id="wireword-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for WireWord`
+
+- <span id="wireword-partialeq-eq"></span>`fn eq(&self, other: &WireWord) -> bool` — [`WireWord`](#wireword)
+
+##### `impl Serialize for WireWord`
+
+- <span id="wireword-serialize"></span>`fn serialize<S: Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
+
 ### `RefillOrigin`
 
 ```rust
@@ -5925,10 +6044,10 @@ climbing. Completion is `gcode_state`/`mc_percent`, never this.
 # Verification
 
 Ids `0`–`77` come from BambuStudio's own `get_stage_string` (`DeviceManager.cpp`), the vendor
-client's table. bambuddy's independent `STAGE_NAMES` corroborates 69 of the 78 and contradicts
-none of them except id `74`, where bambuddy carries a self-described guess ("Preparing", noted
-upstream as seen on H2D) and BambuStudio is taken as authoritative. Ids `67`–`73`, `75` and
-`76` appear in BambuStudio alone.
+client's table. bambuddy's independent `STAGE_NAMES` names 69 of the 78 and contradicts none
+of them except id `50`, which it calls "Cooling heatbed", and id `74`, where it carries a
+self-described guess ("Preparing", noted upstream as seen on H2D). BambuStudio is taken as
+authoritative for both. Ids `67`–`73`, `75` and `76` appear in BambuStudio alone.
 
 Directly observed on hardware here (P1S, firmware `01.10.00.00`): `0`, `1`, `3`, `14`, `25`
 and the `255` idle encoding. Everything else is upstream-sourced, not locally captured.
@@ -6270,7 +6389,10 @@ is the split a raw `i32` would otherwise leak to every consumer.
 
 - <span id="printstage-label"></span>`fn label(self) -> Option<&'static str>`
 
-  Human-readable label, matching BambuStudio's own wording.
+  Human-readable label, following BambuStudio's wording with small fixes.
+
+  Four differ from `get_stage_string`: ids `40`, `47` and `48` have their spelling
+  and spacing tidied, and id `18` carries the same label as `12`.
 
   Returns `None` for [`PrintStage::Unknown`](stage/index.md#printstage) — the caller decides how to render an id
   no upstream table covers, rather than getting a fabricated label.

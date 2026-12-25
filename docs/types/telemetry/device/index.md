@@ -650,7 +650,7 @@ Laser/cutter external tool telemetry from `device.ext_tool`.
 ```rust
 struct ExtruderCollection {
     pub info: Option<Vec<ExtruderInfo>>,
-    pub state: Option<u32>,
+    pub state: Option<super::loose::WireWord>,
 }
 ```
 
@@ -665,7 +665,7 @@ IDEX extruder collection from `device.extruder` [REF-THER-DECODE §Dual-Extruder
   `Option<Vec<_>>` for the same absent-vs-present-empty reason as `NozzleCollection.info`
   — see its doc comment.
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Bitmask: low 4 bits = extruder count, bits 4–7 = active extruder index (`0xF` while switching).
 
@@ -884,7 +884,8 @@ Present on the H3C, P3C and H2C (ha-bambulab's captures). Decode the packed fiel
 
   Packed rack info (`info2`): bit 0 calibrated, bits 1-4 the rack type; the rest are unmodelled.
   
-  BambuStudio reads it as an int; a string or negative value reads `None` here.
+  BambuStudio reads it as an int. A decimal string is accepted here too; a negative or
+  non-numeric value reads `None`.
 
 - **`job`**: `Option<i32>`
 
@@ -1073,8 +1074,8 @@ as `(total_time + 30) / 60`. Only the P3C (`N11`) is known to carry the module.
 ```rust
 struct NozzleCollection {
     pub info: Option<Vec<NozzleInfo>>,
-    pub exist: Option<u32>,
-    pub state: Option<u32>,
+    pub exist: Option<super::loose::WireWord>,
+    pub state: Option<super::loose::WireWord>,
     pub src_id: Option<u32>,
     pub tar_id: Option<u32>,
     pub hc: Option<u32>,
@@ -1096,15 +1097,17 @@ Wrap block holding nozzle characteristics.
   json_diff.cpp`) — its generic recursive JSON-delta merge treats a present array
   differing from the last-known value as the new authoritative value (including an empty
   array replacing a non-empty one), and only an absent key as "carry the old value
-  forward." `#[serde(default)]` on `Option<Vec<_>>` gives this distinction for free
-  (absent key -> `None`, present key -> `Some(_)` however short) — previously both
-  collapsed to the same empty `Vec` (same shape as the `AmsTray` fix).
+  forward." So an absent key reads `None` and a list reads `Some(_)`, however short.
+  
+  Anything but a list of entries is `None` too. X1C firmware `01.08.02.00` sends an integer
+  here (#887, `reference/03_mqtt_telemetry.md` [REF-NOZZLE-KEYS]). A list with a bad entry
+  is dropped whole, so that a partial one never replaces the cache.
 
-- **`exist`**: `Option<u32>`
+- **`exist`**: `Option<super::loose::WireWord>`
 
   Bitmask of physically present nozzle IDs (HotendRack).
 
-- **`state`**: `Option<u32>`
+- **`state`**: `Option<super::loose::WireWord>`
 
   Nozzle state bitmask.
 
@@ -1129,7 +1132,7 @@ Wrap block holding nozzle characteristics.
 
   Whether `nozzle` is physically present, from `exist` indexed by [`NozzleInfo::id`](#nozzleinfo).
 
-  `None` when `exist` is absent. BambuStudio's `DevNozzle::m_is_exist` then keeps its
+  `None` when `exist` is absent or unreadable. BambuStudio's `DevNozzle::m_is_exist` then keeps its
   default of present; this accessor leaves that choice to the caller.
 
   Don't infer presence from the entry itself. A serial of `"N/A"` with no temperature

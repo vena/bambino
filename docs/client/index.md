@@ -857,9 +857,14 @@ client
   of call order. Calling this again replaces the material.
 
   The cooling temperature sent is the material's
-  [`softening_temp`](../types/drying/index.md#dryingmaterial), which is what the wire field carries
-  (see its doc). A unit without a drying chamber has no published parameters, so temperature
-  and duration stay unset and [`send()`](drying/index.md#dryingcycle) rejects rather than publishing a guess.
+  [`softening_temp`](../types/drying/index.md#dryingmaterial) on `unit`, which is what the wire field
+  carries (see its doc). The original AMS, the AMS Lite and the external spool have no
+  published parameters, so temperature and duration stay unset and [`send()`](drying/index.md#dryingcycle)
+  rejects rather than publishing a guess. The AMS 3P has published values, for the optional
+  `ht` module that dries its spools, but `send()` refuses the unit.
+
+  `unit` must be the addressed unit's type: `send()` refuses a cycle where it isn't (see
+  its errors).
 
 - <span id="dryingcycle-printing"></span>`fn printing(self) -> Self`
 
@@ -896,7 +901,7 @@ client
 
   Sets the cooling temperature sent with the command.
 
-  Defaults to the [`material()`](drying/index.md#dryingcycle)'s softening temperature, else
+  Defaults to the [`material()`](drying/index.md#dryingcycle)'s softening temperature on its unit, else
   [`DEFAULT_COMMAND_COOLING_TEMP`](../types/drying/index.md#default-command-cooling-temp), BambuStudio's own fallback.
 
 - <span id="dryingcycle-with-zone"></span>`fn with_zone(self, zone_id: u8) -> Self`
@@ -948,6 +953,12 @@ client
 
   [`Error::InvalidArgument`](../error/index.md#error) for an `ams_id` outside the documented address space.
 
+  [`Error::InvalidArgument`](../error/index.md#error) when [`material()`](drying/index.md#dryingcycle) named a unit other than the
+  one addressed, even if every value was also set explicitly: the published parameters
+  differ per unit, and one unit's can exceed another's heat-distortion temperature. The
+  cached unit's type decides; where none is reported, only what `ams_id` rules out is
+  refused (`0..=3` can't be an AMS-HT or a rack unit, `128..=135` is only an AMS-HT).
+
   On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
   [`Error::ModelMismatch`](../error/index.md#error) when its `zone_info` has not been reported yet (this includes an
   unobserved unit `32` or `33`), or when the [`with_zone()`](drying/index.md#dryingcycle) zone cannot dry;
@@ -970,12 +981,12 @@ client
   to arm it. When the unit is unobserved the temperature range falls back to the
   `ams_id`-derived ceiling, the best guess the address alone supports.
 
-  A temperature above the filament's heat-distortion temperature
+  A temperature above the filament's heat-distortion temperature on the addressed unit
   ([`DryingMaterial::heat_distortion_temp`](../types/drying/index.md#dryingmaterial), for a filament string
   [`DryingMaterial::from_filament_type`](../types/drying/index.md#dryingmaterial) recognizes) is sent as asked but logged with
   `log::warn!`. BambuStudio refuses such a cycle on a loaded tray; here an explicit
-  [`temp()`](drying/index.md#dryingcycle) is the caller's call, and [`material()`](drying/index.md#dryingcycle) never
-  picks one.
+  [`temp()`](drying/index.md#dryingcycle) is the caller's call. [`material()`](drying/index.md#dryingcycle) never picks
+  one for the unit it names, and a unit other than the addressed one is refused as above.
 
 #### Trait Implementations
 
@@ -1007,8 +1018,8 @@ dials anyway, as [`file_tunnel`](../file_tunnel/index.md) documents.
 
 [`file_tunnel()`](file_tunnel/index.md#filetunnelview) hands out the [`FileTunnel`](../file_tunnel/client/index.md#filetunnel) operations, as
 [`file_tunnel`](../file_tunnel/index.md) does, rather than the view repeating each one: the session
-poisons itself after a failure that may have left it unusable, and the next `file_tunnel()`
-redials it.
+poisons itself after a failure that may have left it unusable, or an operation dropped
+part-way (a losing `select!` branch), and the next `file_tunnel()` redials it.
 
 #### Implementations
 
@@ -1028,8 +1039,8 @@ redials it.
 
   Same as [`file_tunnel`](../file_tunnel/index.md): the file tunnel's operations, connecting first if needed.
 
-  The handle borrows this view for one use. A session that a failure poisoned is
-  disconnected and redialed here rather than handed back.
+  The handle borrows this view for one use. A session poisoned by a failure or a dropped
+  operation is disconnected and redialed here rather than handed back.
 
 #### Trait Implementations
 
@@ -1754,12 +1765,18 @@ return outlive it.
 
   That is the active extruder's (`device.extruder.state`, as BambuStudio's
   `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
-  when no temperature has been seen, or when a dual-nozzle model has reported only the flat
-  fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
-  while they switch; [`extrude()`](#printerclient) refuses that before asking.
+  when no temperature has been seen, when a dual-nozzle model has reported only the flat
+  fields, whose per-nozzle routing is not reliable enough to gate on, when the reported
+  extruder entries give none for the active one, or when the flat `nozzle_temper` it would
+  use was sent unreadable. Another extruder's temperature never stands in. With one
+  extruder and no hotend rack, a `nozzle_temper` newer than the entry's `temp` is used
+  instead of it. A rack printer's flat `nozzle_temper` is never used: it can be a parked
+  hotend's. No extruder is active while they switch;
+  [`extrude()`](#printerclient) refuses that before asking.
 
-  This is the value `extrude()` judges its 170 °C minimum on. With `None` it sends, so
-  check for that first if a cold extrusion must not go out.
+  This is the value `extrude()` judges its 170 °C minimum on. `None` here doesn't always
+  make it refuse: in some cases, such as before any temperature has been reported, it sends
+  with a warning. Check for `None` first if a cold extrusion must not go out.
 
 - <span id="supertelemetry-prompt-sound-enabled"></span>`fn prompt_sound_enabled(&self) -> Option<bool>`
 
@@ -1866,7 +1883,9 @@ return outlive it.
   getter may only mean "not sent yet". Poll until this holds before a command whose safety
   check reads the cache, such as [`extrude()`](#printerclient) or
   [`resume_print()`](#printerclient). A `pushall`
-  ([`request_pushall()`](#printerclient)) asks for one.
+  ([`request_pushall()`](#printerclient)) asks for one, and each new
+  connection the client makes sends one by itself. `false` without a session, or with one a
+  failed write has broken, which the next poll replaces.
 
   Judged by size, more than 30 `print` keys, as bambuddy does: captured full reports carry
   63 to 108, and a P1S's incremental ones up to 13.
@@ -2049,7 +2068,9 @@ return outlive it.
   Single-nozzle models return one entry (`id` 0); IDEX models return one entry per physical
   nozzle. Same decode as
   `TelemetryReport::nozzle_temperatures()`,
-  including the undocumented IDEX flat-field routing quirk.
+  including the undocumented IDEX flat-field routing quirk. With one extruder and no
+  hotend rack, a flat `nozzle_temper` newer than the entry's `temp` replaces that entry's
+  `actual`.
 
   On rack printers (P3C, H3C) this can be the temperature of the tool just parked, for 20–40 s
   after a tool change and sometimes for minutes. The mounted tool's own entry in
@@ -2323,10 +2344,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   * `ams_id`: AMS unit index (`0..=3`), AMS-HT unit bus ID (`128..=135`), an A2L-attached
     AMS Lite (`6` as telemetry reports it, or its physical `16`), or `254`/`255` for
-    external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C also takes
-    its per-dock external inputs `247..=253`
-    ([`ModelQuirks::external_spool_ids`](../quirks/index.md#modelquirks)),
-    and its AMS 3H is unit `32`. The P3C's AMS 3P is unit `33`.
+    external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C and P3C also
+    take their per-dock external inputs, `247..=253` and `249..=253`
+    ([`ModelQuirks::external_spool_ids`](../quirks/index.md#modelquirks)).
+    The H3C's AMS 3H is unit `32`; the P3C's AMS 3P is unit `33`.
   * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P), `254` for a
     single-nozzle external-spool load, or `255` to unload/retract (see `ams_change_filament`
     examples in `reference/05_materials_ams.md` §5.3 [REF-AMS-MAP]). A `255` unload on the
@@ -2468,7 +2489,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`ProjectRead::plate_filaments`](../ftps/project/index.md) from
   [`read_project`](../ftps/project/index.md) on a file the caller holds, or built by the caller. The whole result goes to
   [`PrintJobConfig::with_ams_mapping_result`](../mqtt/index.md).
-  `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
+  `ams()`, `vir_slot()` (the external spools of a dual-nozzle model, H3C or P3C; a single-nozzle
   model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
   an H3C or P3C, `device().nozzle` (which slots each rack hotend reaches) are what it matches
   against, so poll telemetry first: with none cached,
@@ -2573,8 +2594,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`AmsFilamentSettingRequest::new`](../mqtt/index.md).
 
   * `ams_id`: AMS unit index (`0..=3`), AMS-HT unit bus ID (`128..=135`), an A2L-attached
-    AMS Lite (`6` or its physical `16`; sent as `16`), or an external spool (on the H3C,
-    any of its inputs `247..=255`).
+    AMS Lite (`6` or its physical `16`; sent as `16`), or an external spool (on the H3C
+    and P3C, any of their inputs, `247..=255` and `249..=255`).
   * `slot_id`: Slot within the unit (`0..=3`, `0` on AMS-HT), or `0` for an external spool.
   * `filament` / `details`: what to store; see [`FilamentSpec`](../mqtt/commands/ams/index.md#filamentspec) and
     [`TrayFilamentDetails`](../mqtt/commands/ams/index.md#trayfilamentdetails). For a plain material, `DryingMaterial::generic_filament().spec()`
@@ -2584,7 +2605,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   **External-spool addressing cheat-sheet.** This command (`ams_filament_setting`) uses
   different `ams_id`/`tray_id` external-spool addressing than `extrusion_cali_sel`
   ([`select_k_profile`](#printerclient)) — do not reuse one rule for both:
-  * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 254` / `tray_id: 254`.
+  * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 255` / `tray_id: 255`.
     Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`; Ext-R requires
     `ams_id: 255` / `tray_id: 255`.
   * `ams_filament_setting` (this command) — Single-Nozzle Platforms: `ams_id: 255` /
@@ -2634,7 +2655,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   * `ams_id`, `slot_id`, `filament`, `details`: as for
     [`set_tray_filament`](#printerclient). A single-nozzle model's external spool is
-    `255` here; the selection's different address (`254`) is derived.
+    `255`.
   * `nozzle_diameter`: the diameter of the nozzle the slot feeds, for example `"0.4"`.
   * `profile`: an entry from [`get_k_profiles`](#printerclient) stored for this
     filament and nozzle, or `None` for the default K. The selection carries the entry's own
@@ -2701,8 +2722,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   **IDEX External-Spool Addressing Cheat-Sheet:** this command (`extrusion_cali_sel`)
   uses different `ams_id`/`tray_id` external-spool addressing than
   `ams_filament_setting` (filament configuration) — do not reuse one rule for both:
-  * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 254` /
-    `tray_id: 254`. Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
+  * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 255` /
+    `tray_id: 255`, as BambuStudio sends (`AMSMaterialsSetting::save_pa_profile_selection`);
+    `254` is also accepted and sent as given. Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
     Ext-R requires `ams_id: 255` / `tray_id: 255`. **Warning:** targeting the wrong
     address for Ext-R on IDEX machines mis-routes the pressure advance profile to
     the left carriage (Ext-L) EEPROM, leaving the primary right carriage completely
@@ -2751,7 +2773,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Automatically sends a priming request on the first call after connection, because the
   firmware silently ignores the initial `extrusion_cali_get` command. Use
-  `set_k_profile_primed(true)` to skip the automatic prime if you handle it yourself.
+  [`set_k_profile_primed(true)`](#printerclient) to skip the automatic prime
+  if you handle it yourself.
 
   `nozzle_diameter` scopes the query to one diameter; that reply is the complete table for
   the diameter *requested*, not a reflection of installed hardware. Passing `None` sends the
@@ -2807,10 +2830,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
 - <span id="superprinterclient-set-k-profile-primed"></span>`fn set_k_profile_primed(&mut self, primed: bool)`
 
-  Controls whether `get_k_profiles()` sends an automatic priming request.
+  Controls whether `get_k_profiles()` and `request_k_profiles()` send an automatic priming request.
 
   Set to `true` to skip the firmware priming quirk — useful if you handle priming
-  yourself or target firmware that does not require it.
+  yourself or target firmware that does not require it. The setting holds across
+  reconnects and may be made before the first connect. The firmware ignores the first
+  `extrusion_cali_get` of every connection, so a caller that primes does so on each one.
+
+  `false` (the default) restores automatic priming, and the next query primes again.
 
 - <span id="superprinterclient-attach-camera"></span>`async fn attach_camera(&mut self, camera: BinaryCameraStream<<CameraTls as >::Stream>)` — [`BinaryCameraStream`](../camera/binary/index.md#binarycamerastream), [`TlsConnector`](../io/index.md#tlsconnector)
 
@@ -3286,6 +3313,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Capabilities::file_tunnel_support`](capabilities/index.md#capabilities)): every
   chamber-image model, and any printer that reported `fun` bit 31 clear. A printer assumed to
   serve it that fails the handshake returns that error, which is the signal to use FTPS.
+  A session poisoned by a failure or a dropped operation is disconnected and redialed
+  here rather than handed back (see [`FileTunnelClient`](../file_tunnel/client/index.md#filetunnelclient)).
 
   The returned handle borrows this client and bounds every call with its timer; chain
   [`.with_timer()`](#printerclient), or a printer that ignores the login is only detected
@@ -3591,7 +3620,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   never dials one). A failure of that servicing is logged and does not fail the transfer; a
   session it broke is redialed by the next command. The printer's wait for the final reply
   after the last chunk is not serviced, and neither is the transfer's own setup; on a P1S
-  that wait took under 2 s. Verified over FTPS from an ESP32-C6 (#716): a 100 s upload kept
+  that wait took under 2 s. It may last up to 300 s on either route, so a link that died
+  silently is reported only then, and past about 45 s the broker may end the MQTT session,
+  which the next command redials. Dropping this future during the wait is safe: the next
+  call on that service reconnects, but whether the file was stored is unknown. Verified over FTPS from an ESP32-C6 (#716): a 100 s upload kept
   its session at the control's throughput. The tunnel route is unverified (#637).
 
   `name` must be non-empty, hold no `/`, and end in `.3mf`, ignoring case. Only `.3mf`,
@@ -3765,10 +3797,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   rest of the download is cancelled with `TASK_CANCEL`, which leaves the session working.
   Nothing is kept.
 
-  **Stop a read this way, not by dropping its future.** Over FTPS a future dropped
-  mid-transfer ends the session, and the next FTPS call reconnects. Over the tunnel it can
-  leave frames of the abandoned download in flight, which isn't recorded for the next call
-  to recover from.
+  **Prefer stopping a read this way to dropping its future.** A future dropped mid-transfer
+  ends the session on either service, and the next call on it reconnects; stopping here
+  keeps the file tunnel's session.
 
   # Errors
 
@@ -4120,7 +4151,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   device-panel jog speed, 3000 for X and Y and 900 for Z. `Some(f)` is sent as given, bounded
   by [`max_feedrate(axis)`](../quirks/index.md#modelquirks), the first (normal-mode)
-  `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60.
+  `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60,
+  except that the H3C and P3C are capped below their profiles.
 
   # Errors
 
@@ -4172,7 +4204,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
   `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
-  temperature seen yet it logs a warning and proceeds, as it does for unhomed axes. Wait for
+  temperature seen yet it logs a warning and proceeds, as it does for unhomed axes; once
+  extruder entries are reported, an active extruder with no readable temperature is refused
+  instead. Wait for
   `has_full_report()` first so that every check
   here has something to read.
   `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
@@ -4188,7 +4222,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidState`](../error/index.md#error) while the last-known telemetry shows the printer switching
   extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
-  too. Poll and retry.
+  too. Also while `device.extruder.state` is unreadable, the reported extruder entries give
+  no temperature for the active one, or the flat `nozzle_temper` that would be judged was
+  sent unreadable. On a rack printer, also while the flat `nozzle_temper` is all that was
+  reported: it can be a parked hotend's. Poll and retry.
 
   Nothing is published on any error.
 
@@ -4869,12 +4906,19 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`RackPosition::Toolhead`](../mqtt/commands/rack/index.md#rackposition) (BambuStudio sends no other move, and what the firmware does
   with one is unknown), or when a [`RackPosition::Dock`](../mqtt/commands/rack/index.md#rackposition) is not a dock of this model's rack.
 
-  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy (preparing, slicing, running
-  or paused), when no print state has been observed, unless the rack has reported status
-  idle, or while it is reading hotends (`device.nozzle.state` reading count above 0; a
-  missing count passes). Stricter than BambuStudio, which sends on an unknown rack status: a
-  rack that never reports `device.holder` can't be moved here. Whether the printer is
-  upgrading is not modelled, so that guard of BambuStudio's is not applied.
+  [`Error::InvalidState`](../error/index.md#error) until a full status report has arrived on the current connection:
+  values from an earlier one don't count, and this never redials. Poll until
+  `has_full_report()` holds (with
+  [`poll_telemetry_until()`](#printerclient), say), then call again. The poll
+  redials if it has to, and a new connection asks for the report by itself.
+
+  [`Error::InvalidState`](../error/index.md#error) also while the print state this connection reported is busy
+  (preparing, slicing, running or paused) or missing, unless the rack status it reported is
+  idle, or while the rack is reading hotends (`device.nozzle.state` reading count above 0; a
+  missing count passes, an unreadable one doesn't). Only polling updates these. Stricter than BambuStudio, which sends
+  on an unknown rack status: a rack that never reports `device.holder` can't be moved
+  here. Whether the printer is upgrading is not modelled, so that guard of BambuStudio's is
+  not applied.
 
 - <span id="superprinterclient-exchange-hotend-skipping-temper-check"></span>`async fn exchange_hotend_skipping_temper_check(&mut self, from: RackPosition, to: RackPosition) -> Result<CommandHandle, Error>` — [`RackPosition`](../mqtt/commands/rack/index.md#rackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4899,10 +4943,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   not a directly connected one (the H2C's AB rack takes
   [`move_ab_rack`](#printerclient)).
 
-  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, when the rack
-  type has not been reported (so the meaning of the move is unknown), unless the rack has
-  reported status idle (stricter than BambuStudio, which sends on unknown), or while it is
-  reading hotends.
+  [`Error::InvalidState`](../error/index.md#error) until a full status report has arrived on the current connection:
+  poll until `has_full_report()` holds, then
+  call again, as for [`exchange_hotend`](#printerclient).
+
+  [`Error::InvalidState`](../error/index.md#error) also while the print state this connection reported is busy or
+  missing, when the rack type has not been reported (so the meaning of the move is unknown),
+  unless the rack status this connection reported is idle (stricter than BambuStudio, which
+  sends on unknown), or while the rack is reading hotends.
 
 - <span id="superprinterclient-move-ab-rack"></span>`async fn move_ab_rack(&mut self, position: AbRackPosition) -> Result<CommandHandle, Error>` — [`AbRackPosition`](../mqtt/commands/rack/index.md#abrackposition), [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4946,11 +4994,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::InvalidArgument`](../error/index.md#error) when `dock` is not a dock of this model's rack.
 
-  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack
-  has reported status idle (stricter than BambuStudio, which sends on unknown), while the
-  rack is already reading hotends (`device.nozzle.state` reading count above 0; a missing
-  count passes), or when no hotend is reported for that dock, or the reported one is absent
-  or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
+  [`Error::InvalidState`](../error/index.md#error) until a full status report has arrived on the current connection:
+  poll until `has_full_report()` holds, then
+  call again, as for [`exchange_hotend`](#printerclient).
+
+  [`Error::InvalidState`](../error/index.md#error) also while the print state this connection reported is busy or
+  missing, unless the rack status it reported is idle (stricter than BambuStudio, which sends
+  on unknown), while the rack is already reading hotends (`device.nozzle.state` reading count
+  above 0; a missing count passes), or when it reported no hotend for that dock, or one that
+  is absent or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
 
 - <span id="superprinterclient-refresh-all-rack-hotends"></span>`async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -4963,13 +5015,17 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   [`Error::ModelMismatch`](../error/index.md#error) when this model has no hotend rack.
 
-  [`Error::InvalidState`](../error/index.md#error) while the cached print state is busy or unobserved, unless the rack reports
-  status idle (an absent or unknown status is refused here, as BambuStudio does), unless a
-  hotend is reported on the rack or on the main extruder (id 0; the H2C's fixed left hotend,
-  id 1, doesn't count), while the extruder is busy loading
+  [`Error::InvalidState`](../error/index.md#error) until a full status report has arrived on the current connection:
+  poll until `has_full_report()` holds, then
+  call again, as for [`exchange_hotend`](#printerclient).
+
+  [`Error::InvalidState`](../error/index.md#error) also, going by what this connection reported, while the print state
+  is busy or missing, unless the rack status is idle (an absent or unknown status is refused
+  here, as BambuStudio does), unless a hotend is reported on the rack or on the main extruder
+  (id 0; the H2C's fixed left hotend, id 1, doesn't count), while the extruder is busy loading
   (`device.extruder.state` bit 19), or while the rack is already reading
   (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
-  passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
+  passes, as BambuStudio defaults them; one that was sent but can't be read is refused. Not applied: whether the printer is upgrading is not
   modelled, and nor is BambuStudio's `ams_status` main state of filament change, which the
   client does not cache.
 

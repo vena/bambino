@@ -269,7 +269,7 @@ struct PrinterTelemetry {
     pub big_fan2_speed: Option<String>,
     pub heatbreak_fan_speed: Option<String>,
     pub nozzle_target_temper: Option<f64>,
-    pub nozzle_temper: Option<f64>,
+    pub nozzle_temper: Option<super::WireTemp>,
     pub bed_temper: Option<f64>,
     pub bed_target_temper: Option<f64>,
     pub chamber_temper: Option<f64>,
@@ -493,11 +493,13 @@ raw field and re-implementing the decode:
   Wire sends both integers and floats depending on model. Never composite-packed —
   unlike `chamber_temper`, no unpacking is needed here.
 
-- **`nozzle_temper`**: `Option<f64>`
+- **`nozzle_temper`**: `Option<super::WireTemp>`
 
   Hotend actual temperature register.
   
-  Wire sends both integers and floats depending on model [REF-THER-DECODE].
+  Wire sends both integers and floats depending on model [REF-THER-DECODE]. A value that
+  can't be read is [`WireTemp::Unreadable`](../loose/index.md#wiretemp), not `None`: the
+  cold-extrusion check refuses on it.
 
 - **`bed_temper`**: `Option<f64>`
 

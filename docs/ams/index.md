@@ -110,9 +110,11 @@ Where one filament landed.
 
   BambuStudio's distance for the pair, `None` when unmatched.
   
-  Under 1000 is a preset match and the colour distance; 10000 to 11000 a class match plus
-  colour; 20000 and above a same-material tray of another class. Read it to decide whether
-  a match is close enough to print.
+  It is the colour distance (0 to 1000), plus 2000 for a tray that reports a colour list or
+  a colour type, plus 0 for a preset match, 10000 for a class match or 20000 for a
+  same-material tray of another class. So a preset match is at most 3000, a class match
+  10000 to 13000, and another class 20000 and above. Read it to decide whether a match is
+  close enough to print.
 
 #### Trait Implementations
 
@@ -675,7 +677,7 @@ Enumeration of possible physical feed locations for loaded spools.
 
 - **`ExternalInput`**
 
-  One of the H3C's per-hotend external inputs (`247..=255`, `vir_slot` ids).
+  One of the per-hotend external inputs of a rack with no fixed hotend (`vir_slot` ids).
   
   The `ams_mapping2` entry is `{ams_id, slot_id: 0}`, the shape BambuStudio builds for an
   external tray (`DevMapping.cpp`, `try_add` with `slot_id` 0). Build it through
@@ -856,6 +858,14 @@ Prefer [`PrinterClient::derive_ams_mapping`](../client/index.md#printerclient),
 which supplies all four. See the module doc for the match and where it differs from
 BambuStudio. A filament whose `id` is 0 or above 32 (BambuStudio's project limit) is left
 unmatched and out of the array.
+
+### `is_ams_ht_id`
+
+```rust
+const fn is_ams_ht_id(ams_id: u8) -> bool
+```
+
+Returns true for an AMS-HT unit id (`128..=135`), a single-slot unit.
 
 ### `normalize_ams_unit_id`
 
@@ -1076,8 +1086,9 @@ fn resolve_global_tray_id_for(quirks: &crate::quirks::ModelQuirks, ams_id: u8, t
 
 Resolves a global tray id as [`resolve_global_tray_id`](parser/index.md#resolve-global-tray-id) does, but accepts the external inputs `quirks` reports.
 
-On the H3C `247..=253` are external inputs too, and resolve to the id itself as `254`/`255`
-do. Every other address resolves exactly as in the model-free function.
+On a rack with no fixed hotend, `247..=253` (H3C) or `249..=253` (P3C) are external inputs
+too, and resolve to the id itself as `254`/`255` do. Every other address resolves exactly as in
+the model-free function.
 
 ### `resolve_printing_global_id`
 

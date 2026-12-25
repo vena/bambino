@@ -393,9 +393,11 @@ must adapt to.
   Returns the fastest move on `axis` this model accepts, in mm/min [REF-MOTO-GCODE].
 
   The first element (normal mode; the second is silent mode) of `machine_max_speed_x`, `_y`
-  or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60.
-  `PrinterClient::move_relative` refuses a faster explicit feedrate. The fallback row for an
-  unrecognized model uses the lowest value of every listed model.
+  or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60. The
+  H3C and P3C are the exception: both are capped below their profiles (1400 mm/s X/Y,
+  35 mm/s Z), at 1000 and 30. `PrinterClient::move_relative` refuses a faster explicit
+  feedrate. The fallback row for an unrecognized model uses the lowest value of every listed
+  model.
 
 - <span id="modelquirks-max-extrude-feedrate"></span>`fn max_extrude_feedrate(&self) -> u32`
 
@@ -441,7 +443,7 @@ must adapt to.
 
 - <span id="modelquirks-external-spool-ids"></span>`fn external_spool_ids(&self) -> core::ops::RangeInclusive<u8>`
 
-  Returns the ids this model's external spool inputs report: `247..=255` on the H3C (one per rack dock), `254..=255` elsewhere.
+  Returns the ids this model's external spool inputs report: `247..=255` on the H3C and `249..=255` on the P3C (one per rack dock), `254..=255` elsewhere.
 
   The model-free `ams::ids::is_external_spool_id` predicate answers only `254`/`255`; use this
   wherever the model is known.
@@ -454,7 +456,7 @@ must adapt to.
 
   Returns the rack address the external input `id` feeds, `255 - id`, or `None` unless this model has a per-dock input there.
 
-  Only a rack with no fixed hotend (the H3C) has per-hotend inputs. BambuStudio's
+  Only a rack with no fixed hotend (H3C, P3C) has per-hotend inputs. BambuStudio's
   `DevAmsTray::get_nozzle_addr_id` (`DevFilaSystem.cpp`), `EXT_SPOOL` branch.
 
 - <span id="modelquirks-external-spool-nozzle-id"></span>`fn external_spool_nozzle_id(&self, id: u8) -> Option<u8>`
@@ -468,8 +470,9 @@ must adapt to.
 
   Returns the `ams_mapping2` feed source for the external input `id`, or `None` if this model has no such input.
 
-  `Some` for `254..=255` on any model, plus `247..=253` on the H3C. The source's entry is
-  `{ams_id: id, slot_id: 0}`, as BambuStudio builds it for an external tray.
+  `Some` for `254..=255` on any model, plus `247..=253` on the H3C and `249..=253` on the P3C.
+  The source's entry is `{ams_id: id, slot_id: 0}`, as BambuStudio builds it for an external
+  tray.
 
 - <span id="modelquirks-ams-pool-composition"></span>`fn ams_pool_composition(&self) -> crate::ams::AmsPoolComposition` — [`AmsPoolComposition`](../ams/mapping/index.md#amspoolcomposition)
 
@@ -1166,9 +1169,10 @@ How a model's hotends are arranged.
 
   Returns the ids the layout's external spool inputs report in `vt_tray` / `vir_slot`.
 
-  A rack with no fixed hotend (the H3C) has one input per dock, ids `256 - docks ..= 255`
-  (`247..=255` for 9 docks). Every other layout answers `254..=255`, the single-nozzle main
-  and IDEX deputy holders; the H2C's per-hotend inputs are unrecorded, so it is not widened.
+  A rack with no fixed hotend (H3C, P3C) has one input per dock, ids `256 - docks ..= 255`
+  (`247..=255` on the H3C, `249..=255` on the P3C). Every other layout answers `254..=255`, the
+  single-nozzle main and IDEX deputy holders; the H2C's per-hotend inputs are unrecorded, so
+  it is not widened.
 
 #### Trait Implementations
 

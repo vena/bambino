@@ -72,9 +72,14 @@ client
   of call order. Calling this again replaces the material.
 
   The cooling temperature sent is the material's
-  [`softening_temp`](../../types/drying/index.md#dryingmaterial), which is what the wire field carries
-  (see its doc). A unit without a drying chamber has no published parameters, so temperature
-  and duration stay unset and [`send()`](#dryingcycle) rejects rather than publishing a guess.
+  [`softening_temp`](../../types/drying/index.md#dryingmaterial) on `unit`, which is what the wire field
+  carries (see its doc). The original AMS, the AMS Lite and the external spool have no
+  published parameters, so temperature and duration stay unset and [`send()`](#dryingcycle)
+  rejects rather than publishing a guess. The AMS 3P has published values, for the optional
+  `ht` module that dries its spools, but `send()` refuses the unit.
+
+  `unit` must be the addressed unit's type: `send()` refuses a cycle where it isn't (see
+  its errors).
 
 - <span id="dryingcycle-printing"></span>`fn printing(self) -> Self`
 
@@ -111,7 +116,7 @@ client
 
   Sets the cooling temperature sent with the command.
 
-  Defaults to the [`material()`](#dryingcycle)'s softening temperature, else
+  Defaults to the [`material()`](#dryingcycle)'s softening temperature on its unit, else
   [`DEFAULT_COMMAND_COOLING_TEMP`](../../types/drying/index.md#default-command-cooling-temp), BambuStudio's own fallback.
 
 - <span id="dryingcycle-with-zone"></span>`fn with_zone(self, zone_id: u8) -> Self`
@@ -163,6 +168,12 @@ client
 
   [`Error::InvalidArgument`](../../error/index.md#error) for an `ams_id` outside the documented address space.
 
+  [`Error::InvalidArgument`](../../error/index.md#error) when [`material()`](#dryingcycle) named a unit other than the
+  one addressed, even if every value was also set explicitly: the published parameters
+  differ per unit, and one unit's can exceed another's heat-distortion temperature. The
+  cached unit's type decides; where none is reported, only what `ams_id` rules out is
+  refused (`0..=3` can't be an AMS-HT or a rack unit, `128..=135` is only an AMS-HT).
+
   On an AMS 3H or AMS 3P, whose type alone does not settle drying, the cached unit decides:
   [`Error::ModelMismatch`](../../error/index.md#error) when its `zone_info` has not been reported yet (this includes an
   unobserved unit `32` or `33`), or when the [`with_zone()`](#dryingcycle) zone cannot dry;
@@ -185,12 +196,12 @@ client
   to arm it. When the unit is unobserved the temperature range falls back to the
   `ams_id`-derived ceiling, the best guess the address alone supports.
 
-  A temperature above the filament's heat-distortion temperature
+  A temperature above the filament's heat-distortion temperature on the addressed unit
   ([`DryingMaterial::heat_distortion_temp`](../../types/drying/index.md#dryingmaterial), for a filament string
   [`DryingMaterial::from_filament_type`](../../types/drying/index.md#dryingmaterial) recognizes) is sent as asked but logged with
   `log::warn!`. BambuStudio refuses such a cycle on a loaded tray; here an explicit
-  [`temp()`](#dryingcycle) is the caller's call, and [`material()`](#dryingcycle) never
-  picks one.
+  [`temp()`](#dryingcycle) is the caller's call. [`material()`](#dryingcycle) never picks
+  one for the unit it names, and a unit other than the addressed one is refused as above.
 
 #### Trait Implementations
 

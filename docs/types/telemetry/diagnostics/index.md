@@ -230,7 +230,8 @@ Camera and recording state telemetry, nested as `print.ipcam` on the wire.
   The camera the live view currently shows, an integer id (4 and 5 on printers with a
   birdseye camera, per ha-bambulab's `LIVEVIEW_CAMERAS`); `None` when not reported.
   
-  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number.
+  BambuStudio (`MachineObject::parse_json`) reads it only when it is a number; this crate
+  also reads a decimal string.
 
 - **`support_liveview_cams`**: `Option<Vec<i32>>`
 
