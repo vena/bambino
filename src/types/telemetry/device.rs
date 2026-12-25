@@ -786,9 +786,7 @@ pub struct NozzleCollection {
     /// json_diff.cpp`) — its generic recursive JSON-delta merge treats a present array
     /// differing from the last-known value as the new authoritative value (including an empty
     /// array replacing a non-empty one), and only an absent key as "carry the old value
-    /// forward." `#[serde(default)]` on `Option<Vec<_>>` gives this distinction for free
-    /// (absent key -> `None`, present key -> `Some(_)` however short) — previously both
-    /// collapsed to the same empty `Vec` (same shape as the `AmsTray` fix).
+    /// forward." So an absent key reads `None` and a list reads `Some(_)`, however short.
     ///
     /// Anything but a list of entries is `None` too. X1C firmware `01.08.02.00` sends an integer
     /// here (#887, `reference/03_mqtt_telemetry.md` [REF-NOZZLE-KEYS]). A list with a bad entry

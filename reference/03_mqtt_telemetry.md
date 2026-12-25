@@ -202,7 +202,7 @@ The structured array nested within `device.nozzle.info` contains nozzle characte
 "device": { "fan": 57130, "nozzle": { "0": { "info": 136, "temp": 14418139 }, "info": 7 } }
 ```
 
-There is no list to read; the flat `nozzle_temper`, `nozzle_diameter` and `nozzle_type` fields carry the nozzle. bambino ignores the numeric keys. Sources: two users' X1C diagnostics (greghesp/ha-bambulab#1348 and #1559), ha-bambulab's `MOCK-MISC.json` and `Info.print_update` (`pybambu/models.py`), and SpoolEase's `PrintDevice::nozzle` (`core/src/bambu_api.rs`). BambuStudio has no parser for this shape. By `01.09.00.01` the X1C sends the list; which release changed it, and whether the X1 or X1E sent the old shape, is not known.
+There is no list to read; the flat `nozzle_temper`, `nozzle_diameter` and `nozzle_type` fields carry the nozzle. bambino ignores the numeric keys. Sources: two users' X1C diagnostics (greghesp/ha-bambulab#1348, whose firmware version is masked, and #1559, which shows `01.08.02.00`), ha-bambulab's `MOCK-MISC.json` and `Info.print_update` (`pybambu/models.py`), and SpoolEase's `PrintDevice::nozzle` (`core/src/bambu_api.rs`). BambuStudio has no parser for this shape. By `01.09.00.01` the X1C sends the list; which release changed it, and whether the X1 or X1E sent the old shape, is not known.
 
 *   **Standard Platforms (X1, P1, A1, A2L, P2S, H2S)**:
     These models utilize standard abbreviated telemetry keys inside the `device.nozzle.info` array:
