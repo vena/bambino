@@ -1143,7 +1143,7 @@ where
 }
 
 /// Polls `fut` up to `polls` times, letting the mock server run after each, then drops it.
-async fn poll_then_drop<F: Future>(fut: F, polls: usize) -> Option<F::Output> {
+pub(crate) async fn poll_then_drop<F: Future>(fut: F, polls: usize) -> Option<F::Output> {
     let mut fut = std::pin::pin!(fut);
     for _ in 0..polls {
         let polled = std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx))).await;

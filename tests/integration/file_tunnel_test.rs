@@ -1,21 +1,29 @@
 //! # Port-6000 File Tunnel Through `PrinterClient`
 //!
 //! Exercises `PrinterClient::file_tunnel()` against a scripted tunnel server on an in-memory
-//! duplex: the capability gate, lazy connect through `.with_file_tunnel()`, and teardown. The
-//! frame-level protocol is unit-tested in `src/file_tunnel/`.
+//! duplex: the capability gate, lazy connect through `.with_file_tunnel()`, teardown, and
+//! operations dropped part-way. The frame-level protocol is unit-tested in `src/file_tunnel/`.
 
-use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use bambino::client::{DummyFactory, DummyTls, PrinterClient};
 use bambino::error::Error;
+use bambino::file_tunnel::{FileKind, FileTunnel, TunnelFile};
+use bambino::io::{AsyncIo, RawStreamFactory, SocketError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
+use bambino::upload::UploadSource;
 
 use crate::client_negative_test::{assert_nothing_published, publish_ready_report};
 use crate::common::client::{ACCESS_CODE, SERIAL, spawn_broker, test_identity};
-use crate::common::io::{CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory};
+use crate::common::io::{
+    CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory, Yielding,
+};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
+use crate::ftps_test::poll_then_drop;
 
 pub(crate) const MAGIC_LOGIN: u32 = 0x0101_013F;
 pub(crate) const MAGIC_LOGIN_ACK: u32 = 0x0001_013F;
@@ -570,4 +578,245 @@ async fn start_print_from_internal_storage_tries_the_tunnel_when_bit_17_is_set()
         matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("connection failed")),
         "{result:?}"
     );
+}
+
+/// The listed file every operation in [`OPS`] works on.
+fn listed_file() -> TunnelFile {
+    TunnelFile {
+        name: "job.3mf".into(),
+        path: Some("/userdata/model/job.3mf".into()),
+        time: 0,
+        size: FILE_BYTES.len() as u64,
+        storage: None,
+    }
+}
+
+/// What [`serve_any_order`] serves for a download, in three fragments.
+const FILE_BYTES: &[u8] = b"0123456789abcdefghijKLMNOPQRST";
+
+/// Builds one reply frame of `cmdtype`/`seq` from `rest` (its `"result"` and `"reply"`) and `binary`.
+fn reply_frame(cmdtype: u64, seq: u64, rest: &str, binary: &[u8]) -> Vec<u8> {
+    let mut payload = format!(r#"{{"cmdtype":{cmdtype},"sequence":{seq},{rest}}}"#).into_bytes();
+    payload.extend_from_slice(b"\n\n");
+    payload.extend_from_slice(binary);
+    payload
+}
+
+/// The reply frames [`serve_any_order`] answers `req` with.
+fn replies_to(req: &serde_json::Value) -> Vec<Vec<u8>> {
+    let seq = req["sequence"].as_u64().unwrap();
+    let cmdtype = req["cmdtype"].as_u64().unwrap();
+    let frame = |rest: &str, binary: &[u8]| reply_frame(cmdtype, seq, rest, binary);
+    match cmdtype {
+        1 => vec![frame(
+            r#""result":0,"reply":{"file_lists":[{"name":"job.3mf","path":"/m/job.3mf","size":30}]}"#,
+            b"",
+        )],
+        2 => vec![
+            frame(r#""result":1,"reply":{"size":3,"continue":true}"#, b"abc"),
+            frame(r#""result":0,"reply":{"size":2}"#, b"de"),
+        ],
+        4 => {
+            let mut frames = Vec::new();
+            if req["req"]["path"] == "mem:/16" {
+                frames.push(frame(
+                    r#""result":1,"reply":{"mem_dl_param_size":12}"#,
+                    br#"{"result":0}"#,
+                ));
+            }
+            let total = FILE_BYTES.len();
+            for (i, chunk) in FILE_BYTES.chunks(10).enumerate() {
+                let offset = i * 10;
+                let rest = format!(
+                    r#""result":{},"reply":{{"offset":{offset},"total":{total},"size":{},"file_md5":"{:x}"}}"#,
+                    u8::from(offset + chunk.len() < total),
+                    chunk.len(),
+                    md5::compute(FILE_BYTES),
+                );
+                frames.push(frame(&rest, chunk));
+            }
+            frames
+        }
+        // An upload's init: over an existing file, resuming 1 KiB in.
+        5 if req["req"]["total"].is_u64() => vec![frame(
+            r#""result":19,"reply":{"chunk_size":1,"offset":1024}"#,
+            b"",
+        )],
+        // A chunk: only the last one is answered.
+        5 if req["req"]["file_md5"].is_null() => vec![],
+        7 => vec![frame(r#""result":0,"reply":{"storage":["emmc"]}"#, b"")],
+        3 | 5 | 4096 => vec![frame(r#""result":0"#, b"")],
+        other => panic!("unexpected cmdtype {other}"),
+    }
+}
+
+/// Accepts a session and answers any request in any order, each successfully, until the client hangs up.
+///
+/// A multi-frame reply goes out whole even if it is cancelled, as when its frames were already in
+/// flight.
+async fn serve_any_order(mut server: DuplexStream) {
+    accept_session(&mut server).await;
+    let mut header = [0u8; 16];
+    // The client drops its end in the middle of anything, so a failed read or write is the end.
+    while server.read_exact(&mut header).await.is_ok() {
+        let len = u32::from_le_bytes(header[0..4].try_into().unwrap()) as usize;
+        let mut payload = vec![0u8; len];
+        if server.read_exact(&mut payload).await.is_err() {
+            return;
+        }
+        let json = payload.windows(2).position(|w| w == b"\n\n");
+        let req = serde_json::from_slice(&payload[..json.unwrap_or(len)]).expect("a request");
+        for reply in replies_to(&req) {
+            let mut frame = (reply.len() as u32).to_le_bytes().to_vec();
+            frame.extend_from_slice(&MAGIC_CTRL_REPLY.to_le_bytes());
+            frame.extend_from_slice(&[0; 8]);
+            frame.extend_from_slice(&reply);
+            if server.write_all(&frame).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
+/// Serves each dial from its own [`serve_any_order`] task, counting the dials.
+struct AnyOrderFactory(Arc<AtomicUsize>);
+
+impl RawStreamFactory<TokioIo<DuplexStream>> for AnyOrderFactory {
+    async fn dial(&self, _host: &str, _port: u16) -> Result<TokioIo<DuplexStream>, SocketError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(spawn_broker(serve_any_order).0)
+    }
+}
+
+/// An upload source that suspends before each read, as an SD card would.
+struct SlowSource<'a>(&'a [u8]);
+
+impl UploadSource for SlowSource<'_> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        tokio::task::yield_now().await;
+        self.0.read_at(offset, buf).await
+    }
+}
+
+/// Every tunnel operation, for [`run_op`]. The `_stopped` ones end early with a `TASK_CANCEL`.
+const OPS: &[&str] = &[
+    "ability",
+    "list",
+    "delete",
+    "member",
+    "member_stopped",
+    "job_member",
+    "job_member_into",
+    "download",
+    "download_stopped",
+    "upload",
+];
+
+/// Runs one of [`OPS`] against [`serve_any_order`] and checks its result.
+async fn run_op<S: AsyncIo, T: TimerProvider>(op: &str, tunnel: &mut FileTunnel<'_, S, T>) {
+    let file = listed_file();
+    match op {
+        "ability" => assert_eq!(tunnel.media_ability().await.unwrap(), ["emmc"]),
+        "list" => {
+            let files = tunnel.list_files(FileKind::Model, None).await.unwrap();
+            assert_eq!(files.len(), 1);
+        }
+        "delete" => tunnel.delete_file(&file).await.unwrap(),
+        "member" => {
+            let member = tunnel.read_file_member(&file, "x", 64).await.unwrap();
+            assert_eq!(member.as_deref(), Some(&b"abcde"[..]));
+        }
+        "member_stopped" => {
+            let stopped = tunnel.read_file_member(&file, "x", 2).await;
+            assert!(matches!(stopped, Err(Error::InvalidProjectFile(_))));
+        }
+        "job_member" => {
+            let member = tunnel.read_running_job_member("x", 64).await.unwrap();
+            assert_eq!(member, FILE_BYTES);
+        }
+        "job_member_into" => {
+            let mut buf = [0; 64];
+            let read = tunnel.read_running_job_member_into("x", &mut buf).await;
+            assert_eq!(&buf[..read.unwrap()], FILE_BYTES);
+        }
+        "download" => {
+            let size = tunnel.download(&file, |_| Ok(())).await.unwrap();
+            assert_eq!(size, file.size);
+        }
+        "download_stopped" => {
+            let stopped = tunnel.download(&file, |_| Err(Error::Cancelled)).await;
+            assert!(matches!(stopped, Err(Error::Cancelled)));
+        }
+        "upload" => tunnel
+            .upload("emmc", "job.3mf", SlowSource(&[7; 3000]))
+            .await
+            .unwrap(),
+        other => panic!("unknown op {other}"),
+    }
+}
+
+/// Issue #882: wherever an operation's future is dropped, the next call works, redialing first if
+/// the drop left the session unusable. An operation that ran to its end keeps the session, one
+/// that stopped itself with `TASK_CANCEL` included.
+///
+/// Drops each operation after 0, 1, 2, ... polls until it completes, over I/O that suspends at
+/// every call, so each await is a drop point.
+#[tokio::test]
+async fn dropping_an_operation_never_breaks_the_next_call() {
+    for op in OPS {
+        let mut redials = 0;
+        for polls in 0.. {
+            assert!(polls < 1000, "{op} never completed");
+            let at = format!("{op} dropped after {polls} polls");
+            let dials = Arc::new(AtomicUsize::new(0));
+            let mut printer =
+                PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P2S))
+                    .with_file_tunnel(
+                        Yielding(DummyTlsConnector),
+                        Yielding(AnyOrderFactory(dials.clone())),
+                    );
+            let mut tunnel = printer.file_tunnel().await.expect("connect");
+            let outcome = poll_then_drop(run_op(op, &mut tunnel), polls).await;
+            let poisoned = tunnel.is_poisoned();
+            assert_eq!(printer.is_file_tunnel_connected(), !poisoned, "{at}");
+
+            // Bounded: an unnoticed drop can leave the next call waiting for a reply that never
+            // comes, and `DummyTimer` bounds nothing.
+            let next = async { printer.file_tunnel().await?.media_ability().await };
+            let next = tokio::time::timeout(Duration::from_secs(5), next)
+                .await
+                .unwrap_or_else(|_| panic!("{at}: the next call hung"));
+            assert_eq!(next.expect(&at), ["emmc"], "{at}");
+            let expected_dials = 1 + usize::from(poisoned);
+            assert_eq!(dials.load(Ordering::SeqCst), expected_dials, "{at}");
+
+            if polls == 0 {
+                assert!(!poisoned, "{op}: nothing was sent, so nothing is owed");
+            }
+            if outcome.is_some() {
+                assert!(!poisoned, "{op} ran to its end, so nothing is owed");
+                break;
+            }
+            redials += usize::from(poisoned);
+        }
+        assert!(redials > 0, "{op}: no drop landed mid-operation");
+    }
+}
+
+/// Issue #882: a session whose operation was dropped is torn down without a `close_notify`, as any
+/// poisoned one is.
+#[tokio::test]
+async fn disconnecting_after_a_dropped_operation_skips_the_close() {
+    let (tls, closes) = CloseCountingTlsConnector::new();
+    let mut printer = PrinterClient::new(DummyTls, DummyFactory, test_identity(PrinterModel::P2S))
+        .with_file_tunnel(tls, AnyOrderFactory(Arc::default()));
+    let mut tunnel = printer.file_tunnel().await.expect("connect");
+    let dropped = poll_then_drop(tunnel.delete_file(&listed_file()), 1).await;
+    assert!(dropped.is_none(), "FILE_DEL must still await its reply");
+    printer.disconnect_file_tunnel().await;
+    assert_eq!(closes.load(Ordering::SeqCst), 0);
 }

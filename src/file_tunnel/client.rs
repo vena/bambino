@@ -58,14 +58,21 @@ const HANDSHAKE_MAX_FRAME_PAYLOAD: usize = 1024;
 
 /// A session with a printer's port-6000 file tunnel.
 ///
-/// **Poisoning.** Requests run one at a time, and each reply is matched by `sequence`. A
-/// transport failure or a frame that can't be parsed can leave frames on the wire that a later
-/// request would misread. The client then sets `poisoned`; every public method returns
-/// [`Error::ProtocolViolation`] after that, and the only way back is a new connection. A stream
-/// the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL` instead,
-/// as Studio does: the cancel is sent without waiting for its reply, and the cancelled stream's
-/// late frames and the cancel's reply are discarded by `sequence` during later reads. Only a
-/// failure to send the cancel poisons the session. A failure `result` the printer
+/// **Poisoning.** Requests run one at a time, and each reply is matched by `sequence`. An
+/// operation that ends before its request's final reply can leave half a frame on the wire, or
+/// frames that a later request would have to read past. So the client records that a reply is
+/// owed before a request's first byte is written, and clears it once the final reply is read. An
+/// operation that ends in between leaves the session poisoned, however it ended: a failed read or
+/// write, a frame that can't be parsed, or **a future the caller dropped** (a timeout around the
+/// call, a losing `select!` branch). Every public method then returns
+/// [`Error::ProtocolViolation`], and the only way back is a new connection, which
+/// [`PrinterClient::file_tunnel`](crate::client::PrinterClient::file_tunnel) makes by itself. The
+/// printer may carry out a dropped request anyway, and a dropped upload can leave part of the file.
+///
+/// A stream the client stops itself (a sink error, a size limit) is cancelled with `TASK_CANCEL`
+/// instead, as Studio does: the cancel is sent without waiting for its reply, and the cancelled
+/// stream's late frames and the cancel's reply are discarded by `sequence` during later reads.
+/// Only a cancel that isn't sent in full poisons the session. A failure `result` the printer
 /// sends in full (`FILE_NO_EXIST`) is [`Error::TunnelReply`] and leaves the session usable.
 ///
 /// **Timer.** Every method takes the timer that bounds its reads and writes, as the camera
@@ -91,7 +98,12 @@ pub struct FileTunnelClient<S: AsyncIo> {
     next_sequence: u32,
     /// Sequences of cancelled streams and of cancels, whose frames later reads discard (bounded).
     stale_sequences: Vec<u32>,
-    poisoned: bool,
+    /// Whether a request already written still awaits its final reply (see the struct docs).
+    ///
+    /// Set before a request's first byte and cleared when its final reply is read or its cancel is
+    /// sent, so it is already right wherever an operation stops, a dropped future included. No
+    /// operation starts while it is `true`.
+    reply_owed: bool,
 }
 
 /// Writes one frame: the header, then the payload, as two writes, the way both reference clients send them.
@@ -214,6 +226,19 @@ async fn handshake<IO: AsyncIo, T: TimerProvider>(
     }
 }
 
+/// Whether a reply with this `result` is the last its request gets, so the printer owes nothing more.
+///
+/// `FILE_EXIST` answers an upload's init as `CONTINUE` does: the printer then waits for the
+/// chunks, and its final reply comes after them. A reply with no `result` doesn't say that the
+/// request is over, so it isn't taken as final.
+fn is_final_reply(cmdtype: u32, code: Option<i64>) -> bool {
+    match code {
+        None | Some(result::CONTINUE) => false,
+        Some(result::FILE_EXIST) => cmdtype != cmd::FILE_UPLOAD,
+        Some(_) => true,
+    }
+}
+
 /// Returns `Ok` for `SUCCESS`, and `TunnelReply` for any failure code.
 ///
 /// `CONTINUE` is handled by the caller, since only a streamed reply may send it.
@@ -261,7 +286,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             frame_seq,
             next_sequence: 1,
             stale_sequences: Vec::new(),
-            poisoned: false,
+            reply_owed: false,
         })
     }
 
@@ -274,27 +299,26 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         self
     }
 
-    /// Whether an earlier failure left the session out of sync; see the struct docs.
+    /// Whether an earlier operation failed or was dropped part-way, so the session must be replaced; see the struct docs.
     pub fn is_poisoned(&self) -> bool {
-        self.poisoned
+        self.reply_owed
     }
 
     fn check_poisoned(&self) -> Result<(), Error> {
-        if self.poisoned {
+        if self.reply_owed {
             return Err(Error::ProtocolViolation(
-                "file tunnel session is out of sync after an earlier failure; reconnect".into(),
+                "file tunnel session is out of sync after an operation that failed or was \
+                 dropped; reconnect"
+                    .into(),
             ));
         }
         Ok(())
     }
 
-    /// Records a failure that leaves the session out of sync, and passes it on.
-    fn poison<R>(&mut self, err: Error) -> Result<R, Error> {
-        self.poisoned = true;
-        Err(err)
-    }
-
     /// Sends one request and returns the `sequence` its reply will carry.
+    ///
+    /// Records first that its reply is owed, so a failed write, or a future dropped with the
+    /// request partly sent, leaves the session poisoned.
     async fn send_request<R: Serialize, T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -305,17 +329,15 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let sequence = self.next_sequence;
         self.next_sequence = self.next_sequence.wrapping_add(1).max(1);
         let payload = p::encode_request(cmdtype, sequence, req, binary)?;
-        if let Err(e) = write_frame(
+        self.reply_owed = true;
+        write_frame(
             &mut self.stream,
             timer,
             &mut self.frame_seq,
             p::MAGIC_CTRL,
             &payload,
         )
-        .await
-        {
-            return self.poison(e);
-        }
+        .await?;
         Ok(sequence)
     }
 
@@ -323,6 +345,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     ///
     /// Matches on both, as ha-bambulab and open-bamboo-networking do; Studio matches on
     /// `sequence` alone. A reply that omits `cmdtype` is accepted on its `sequence`.
+    ///
+    /// Reading a request's final reply records that nothing is owed any more; a failed or dropped
+    /// read leaves the session poisoned.
     async fn read_reply_frame<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -347,33 +372,26 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let mut skipped = 0usize;
         let mut stale_skipped = 0usize;
         loop {
-            let (header, payload) = match read_frame(
+            let (header, payload) = read_frame(
                 &mut self.stream,
                 timer,
                 FILE_TUNNEL_READ_TIMEOUT_SECS,
                 self.max_frame_payload,
             )
-            .await
-            {
-                Ok(frame) => frame,
-                Err(e) => return self.poison(e),
-            };
+            .await?;
             match header.magic {
-                p::MAGIC_REJECT => return self.poison(rejected()),
+                p::MAGIC_REJECT => return Err(rejected()),
                 p::MAGIC_CTRL_REPLY => {}
                 // Only open-bamboo-networking reports the reply magic; ha-bambulab ignores it.
                 other => log::debug!("file tunnel reply frame with magic {other:#010x}"),
             }
             let (json, _) = p::split_payload(&payload);
-            let head: Envelope<IgnoredAny> = match p::parse_envelope(json, "reply") {
-                Ok(head) => head,
-                Err(e) => return self.poison(e),
-            };
+            let head: Envelope<IgnoredAny> = p::parse_envelope(json, "reply")?;
             if head.is_notify() {
                 log::debug!("file tunnel notify {:?} skipped", head.cmdtype);
                 skipped += 1;
                 if skipped > max_skipped {
-                    return self.poison(Error::ProtocolViolation(
+                    return Err(Error::ProtocolViolation(
                         format!(
                             "file tunnel sent {max_skipped} unrelated frames without answering"
                         )
@@ -383,6 +401,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 continue;
             }
             if head.sequence == Some(sequence) && head.cmdtype.is_none_or(|c| c == cmdtype) {
+                self.reply_owed = !is_final_reply(cmdtype, head.result);
                 return Ok(payload);
             }
             if let Some(stale) = head.sequence.filter(|s| self.stale_sequences.contains(s)) {
@@ -392,7 +411,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 log::debug!("file tunnel discarded a frame of cancelled sequence {stale}");
                 stale_skipped += 1;
                 if stale_skipped > CANCEL_MAX_SKIPPED_FRAMES {
-                    return self.poison(Error::ProtocolViolation(
+                    return Err(Error::ProtocolViolation(
                         format!(
                             "file tunnel sent {CANCEL_MAX_SKIPPED_FRAMES} frames of a cancelled stream without answering"
                         )
@@ -408,7 +427,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             );
             skipped += 1;
             if skipped > max_skipped {
-                return self.poison(Error::ProtocolViolation(
+                return Err(Error::ProtocolViolation(
                     format!("file tunnel sent {max_skipped} unrelated frames without answering")
                         .into(),
                 ));
@@ -419,8 +438,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     /// Stops an unfinished streamed reply with `TASK_CANCEL`, as Studio's `CancelRequest` does, so the session stays usable.
     ///
     /// Like Studio, this does not wait for the cancel's reply: it records the stream's `sequence` and
-    /// the cancel's own as stale, and later reads discard their frames by `sequence`. Only a failure
-    /// to send the cancel poisons the session (`send_request` does that itself).
+    /// the cancel's own as stale, and later reads discard their frames by `sequence`. The
+    /// stream's reply stays owed until the cancel is sent in full, so a failed send, or a future
+    /// dropped during it, leaves the session poisoned.
     async fn abandon<T: TimerProvider>(&mut self, timer: &T, sequence: u32) {
         let tasks = [sequence];
         let sent = self
@@ -433,7 +453,10 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             .await;
         self.mark_stale(sequence);
         match sent {
-            Ok(cancel_seq) => self.mark_stale(cancel_seq),
+            Ok(cancel_seq) => {
+                self.mark_stale(cancel_seq);
+                self.reply_owed = false;
+            }
             Err(_) => log::debug!("file tunnel could not send the cancel of sequence {sequence}"),
         }
     }
@@ -460,7 +483,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let (json, _) = p::split_payload(&payload);
         let env: Envelope<B> = p::parse_envelope(json, command)?;
         if env.result == Some(result::CONTINUE) {
-            return self.poison(Error::ProtocolViolation(
+            return Err(Error::ProtocolViolation(
                 format!("file tunnel {command} answered CONTINUE to a single-reply request").into(),
             ));
         }
@@ -723,10 +746,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 .read_reply_frame(timer, cmd::SUB_FILE, sequence)
                 .await?;
             let (json, binary) = p::split_payload(&payload);
-            let env: Envelope<SubFileReply> = match p::parse_envelope(json, "SUB_FILE") {
-                Ok(env) => env,
-                Err(e) => return self.poison(e),
-            };
+            let env: Envelope<SubFileReply> = p::parse_envelope(json, "SUB_FILE")?;
             let more = env.result == Some(result::CONTINUE);
             // An X2D answers a missing member with a final 14 and a size-0 reply.
             let missing_as_14 = env.result == Some(result::FILE_READ_WRITE_ERR)
@@ -768,7 +788,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     )
                     .into(),
                 );
-                return if more { self.poison(err) } else { Err(err) };
+                return Err(err);
             };
             if out.len() + chunk.len() > max_bytes {
                 if more {
@@ -923,12 +943,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence)
             .await?;
         let (json, _) = p::split_payload(&payload);
-        // An init reply that can't be read leaves the printer's state unknown: it may be waiting
-        // for chunks.
-        let env: Envelope<UploadInitReply> = match p::parse_envelope(json, "FILE_UPLOAD init") {
-            Ok(env) => env,
-            Err(e) => return self.poison(e),
-        };
+        let env: Envelope<UploadInitReply> = p::parse_envelope(json, "FILE_UPLOAD init")?;
         // Anything but CONTINUE or FILE_EXIST ends the request before a chunk is sent.
         match env.result {
             Some(result::CONTINUE) => *accepted = Some(false),
@@ -994,8 +1009,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                         self.abandon(timer, sequence).await;
                         return Err(e);
                     }
-                    // Earlier chunks are out, so the printer is waiting for the rest.
-                    Err(e) => return self.poison(e),
+                    // Earlier chunks are out and the printer is waiting for the rest: the final
+                    // reply stays owed, which poisons the session.
+                    Err(e) => return Err(e),
                 }
             }
             let chunk = &buf[..n];
@@ -1008,17 +1024,14 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 file_md5: file_md5.as_deref(),
             };
             let frame = p::encode_request(cmd::FILE_UPLOAD, sequence, &req, chunk)?;
-            if let Err(e) = write_frame(
+            write_frame(
                 &mut self.stream,
                 timer,
                 &mut self.frame_seq,
                 p::MAGIC_CTRL,
                 &frame,
             )
-            .await
-            {
-                return self.poison(e);
-            }
+            .await?;
             offset += n as u64;
             hook.between_chunks().await;
         }
@@ -1029,16 +1042,13 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence)
                 .await?;
             let (json, _) = p::split_payload(&payload);
-            let env: Envelope<IgnoredAny> = match p::parse_envelope(json, "FILE_UPLOAD") {
-                Ok(env) => env,
-                Err(e) => return self.poison(e),
-            };
+            let env: Envelope<IgnoredAny> = p::parse_envelope(json, "FILE_UPLOAD")?;
             if env.result == Some(result::CONTINUE) {
                 continue;
             }
             return require_success("FILE_UPLOAD", env.result);
         }
-        self.poison(Error::ProtocolViolation(
+        Err(Error::ProtocolViolation(
             "file tunnel FILE_UPLOAD sent progress frames without a final reply".into(),
         ))
     }
@@ -1064,10 +1074,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                 .read_reply_frame(timer, cmd::FILE_DOWNLOAD, sequence)
                 .await?;
             let (json, binary) = p::split_payload(&payload);
-            let env: Envelope<DownloadReply> = match p::parse_envelope(json, command) {
-                Ok(env) => env,
-                Err(e) => return self.poison(e),
-            };
+            let env: Envelope<DownloadReply> = p::parse_envelope(json, command)?;
             let code = env.result;
             let more = code == Some(result::CONTINUE);
             if !more {
@@ -1082,7 +1089,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     .get(..len)
                     .and_then(|b| serde_json::from_slice::<MemDownloadStatus>(b).ok());
                 let Some(status) = status else {
-                    return self.poison(Error::ProtocolViolation(
+                    return Err(Error::ProtocolViolation(
                         format!("file tunnel {command} status blob is missing or malformed").into(),
                     ));
                 };
@@ -1138,7 +1145,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     )
                     .into(),
                 );
-                return if more { self.poison(err) } else { Err(err) };
+                return Err(err);
             }
             if body.offset != received {
                 let err = Error::ProtocolViolation(
@@ -1148,7 +1155,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     )
                     .into(),
                 );
-                return if more { self.poison(err) } else { Err(err) };
+                return Err(err);
             }
             let Some(chunk) = usize::try_from(body.size)
                 .ok()
@@ -1162,7 +1169,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     )
                     .into(),
                 );
-                return if more { self.poison(err) } else { Err(err) };
+                return Err(err);
             };
             if let Err(e) = sink(chunk) {
                 if more {
@@ -1210,7 +1217,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         Tls: TlsConnector<RawIO, Stream = S>,
         T: TimerProvider,
     {
-        if !self.poisoned {
+        if !self.reply_owed {
             let close = tls_connector.close(&mut self.stream);
             match with_deadline(
                 close,

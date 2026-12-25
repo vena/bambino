@@ -24,8 +24,8 @@ use super::{ClientConfig, PrinterClient, TunnelState};
 ///
 /// [`file_tunnel()`](Self::file_tunnel) hands out the [`FileTunnel`] operations, as
 /// [`PrinterClient::file_tunnel`] does, rather than the view repeating each one: the session
-/// poisons itself after a failure that may have left it unusable, and the next `file_tunnel()`
-/// redials it.
+/// poisons itself after a failure that may have left it unusable, or an operation dropped
+/// part-way (a losing `select!` branch), and the next `file_tunnel()` redials it.
 pub struct FileTunnelView<'a, CameraRawIO, CameraTls, CameraFactory, Timer>
 where
     CameraRawIO: AsyncIo,
@@ -76,8 +76,8 @@ where
 
     /// Same as [`PrinterClient::file_tunnel`]: the file tunnel's operations, connecting first if needed.
     ///
-    /// The handle borrows this view for one use. A session that a failure poisoned is
-    /// disconnected and redialed here rather than handed back.
+    /// The handle borrows this view for one use. A session poisoned by a failure or a dropped
+    /// operation is disconnected and redialed here rather than handed back.
     pub async fn file_tunnel(&mut self) -> Result<FileTunnel<'_, CameraTls::Stream, Timer>, Error> {
         self.ensure_file_tunnel().await?;
         Ok(FileTunnel {
@@ -149,6 +149,8 @@ where
     /// [`Capabilities::file_tunnel_support`](super::Capabilities::file_tunnel_support)): every
     /// chamber-image model, and any printer that reported `fun` bit 31 clear. A printer assumed to
     /// serve it that fails the handshake returns that error, which is the signal to use FTPS.
+    /// A session poisoned by a failure or a dropped operation is disconnected and redialed
+    /// here rather than handed back (see [`FileTunnelClient`]).
     ///
     /// The returned handle borrows this client and bounds every call with its timer; chain
     /// [`.with_timer()`](Self::with_timer), or a printer that ignores the login is only detected

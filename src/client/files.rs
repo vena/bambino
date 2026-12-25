@@ -1682,10 +1682,9 @@ where
     /// rest of the download is cancelled with `TASK_CANCEL`, which leaves the session working.
     /// Nothing is kept.
     ///
-    /// **Stop a read this way, not by dropping its future.** Over FTPS a future dropped
-    /// mid-transfer ends the session, and the next FTPS call reconnects. Over the tunnel it can
-    /// leave frames of the abandoned download in flight, which isn't recorded for the next call
-    /// to recover from.
+    /// **Prefer stopping a read this way to dropping its future.** A future dropped mid-transfer
+    /// ends the session on either service, and the next call on it reconnects; stopping here
+    /// keeps the file tunnel's session.
     ///
     /// # Errors
     ///
