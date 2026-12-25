@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 
 use bambino::client::{DummyFactory, DummyTls, PrinterClient};
 use bambino::error::Error;
-use bambino::file_tunnel::{FileKind, FileTunnel, TunnelFile};
+use bambino::file_tunnel::{FileKind, FileTunnel, TunnelFile, UploadTestOptions, UploadTrace};
 use bambino::io::{AsyncIo, RawStreamFactory, SocketError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
 use bambino::upload::UploadSource;
@@ -702,6 +702,22 @@ impl UploadSource for SlowSource<'_> {
     }
 }
 
+/// The inner source, failing every read at or past the given offset.
+struct FailsAfter<S>(S, u64);
+
+impl<S: UploadSource> UploadSource for FailsAfter<S> {
+    fn len(&self) -> u64 {
+        self.0.len()
+    }
+
+    async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+        if offset >= self.1 {
+            return Err(Error::Cancelled);
+        }
+        self.0.read_at(offset, buf).await
+    }
+}
+
 /// Every tunnel operation, for [`run_op`]. The `_stopped` ones end early with a `TASK_CANCEL`.
 const OPS: &[&str] = &[
     "ability",
@@ -714,6 +730,7 @@ const OPS: &[&str] = &[
     "download",
     "download_stopped",
     "upload",
+    "upload_stopped",
 ];
 
 /// Runs one of [`OPS`] against [`serve_any_order`] and checks its result.
@@ -755,6 +772,20 @@ async fn run_op<S: AsyncIo, T: TimerProvider>(op: &str, tunnel: &mut FileTunnel<
             .upload("emmc", "job.3mf", SlowSource(&[7; 3000]))
             .await
             .unwrap(),
+        "upload_stopped" => {
+            let options = UploadTestOptions {
+                cancel_on_source_error: true,
+                ..Default::default()
+            };
+            let mut trace = UploadTrace::default();
+            let source = FailsAfter(SlowSource(&[7; 3000]), 2048);
+            let stopped = tunnel
+                .upload_traced("emmc", "job.3mf", source, options, &mut trace)
+                .await;
+            let err = stopped.unwrap_err();
+            assert!(matches!(err.upload_cause(), Error::Cancelled), "{err:?}");
+            assert_eq!(trace.sent_to, Some(2048));
+        }
         other => panic!("unknown op {other}"),
     }
 }

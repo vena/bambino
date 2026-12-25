@@ -29,6 +29,7 @@ mod session_check;
 mod storage;
 mod table;
 mod trust;
+mod tunnel_upload;
 mod verify_tls;
 
 use connection::Target;
@@ -61,7 +62,7 @@ Control actions:  home  move  extrude  fan  temp  led  speed  clear-error
                   passed, and bypasses all model safety checks; see its --help.
                   ams (dry | dry-stop)
 Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete  space
-                  clock-check  catalog (get | thumb | rm | dialog)  map
+                  clock-check  catalog (get | thumb | rm | dialog)  tunnel-upload  map
 Camera actions:   snapshot
 Probe options:    -o/--output  -t/--tests
 Ack-probe:        -o/--output  -t/--tests  --window
@@ -208,7 +209,7 @@ enum Commands {
     /// Traverse and transfer files on the printer's MicroSD card
     #[command(
         flatten_help = true,
-        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] list [REMOTE_PATH]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] upload <LOCAL_PATH> <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] download <REMOTE_PATH> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] head <REMOTE_PATH> <LOCAL_PATH> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] front <REMOTE_PATH> <PLATE> <OUT_DIR> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] job <REMOTE_PATH> <OUT_DIR> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] mkdir <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] rmdir <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] delete <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] clock-check\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] space\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER] [--probe-clock] [get <NAME> <LOCAL_PATH> | thumb <NAME> <LOCAL_PATH> | rm <NAME> | dialog <NAME>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog --tunnel <STORAGE> --kind <KIND> [get <NAME> <LOCAL_PATH> | thumb <NAME> <LOCAL_PATH> | rm <NAME> | dialog <NAME>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE> [--external-spool]] [--allow-other-model]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] help [COMMAND]..."
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] list [REMOTE_PATH]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] upload <LOCAL_PATH> <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] download <REMOTE_PATH> <LOCAL_PATH> [--stop-after <BYTES>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] head <REMOTE_PATH> <LOCAL_PATH> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] front <REMOTE_PATH> <PLATE> <OUT_DIR> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] job <REMOTE_PATH> <OUT_DIR> [BYTES]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] mkdir <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] rmdir <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] delete <REMOTE_PATH>\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] clock-check\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] space\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog [FOLDER] [--probe-clock] [get <NAME> <LOCAL_PATH> | thumb <NAME> <LOCAL_PATH> | rm <NAME> | dialog <NAME>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] catalog --tunnel <STORAGE> --kind <KIND> [get <NAME> <LOCAL_PATH> | thumb <NAME> <LOCAL_PATH> | rm <NAME> | dialog <NAME>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] tunnel-upload <LOCAL_PATH> <NAME> [--storage <LABEL>] [--stop-after <BYTES> [--on-stop <HOW>]] [--md5 <FORM>]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] map <LOCAL_3MF> [--plate <N>] [--print --bed-type <TYPE> [--external-spool]] [--allow-other-model]\n       bambino-cli files <IP> <SERIAL> [ACCESS_CODE] help [COMMAND]..."
     )]
     Files {
         #[command(flatten)]

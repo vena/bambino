@@ -19,7 +19,7 @@
 pub mod client;
 pub(crate) mod protocol;
 
-pub use client::{FileTunnel, FileTunnelClient};
+pub use client::{FileTunnel, FileTunnelClient, UploadMd5, UploadTestOptions, UploadTrace};
 
 /// Port the file tunnel listens on, shared with the chamber-image stream of P1/A1 printers.
 pub const FILE_TUNNEL_PORT: u16 = 6000;

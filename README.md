@@ -818,7 +818,7 @@ Control actions:  home  move  extrude  fan  temp  led  speed  clear-error
                   passed, and bypasses all model safety checks; see its --help.
                   ams (dry | dry-stop)
 Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete  space
-                  clock-check  catalog (get | thumb | dialog | rm)
+                  clock-check  catalog (get | thumb | rm | dialog)  tunnel-upload  map
 Camera actions:   snapshot
 Probe options:    -o/--output  -t/--tests
 Ack-probe:        -o/--output  -t/--tests  --window
@@ -839,6 +839,9 @@ loaded printer.
 `session-check` connects, waits for replies, reads telemetry and disconnects several times on one
 client, and prints how each step went and how long it took. It switches the chamber light and puts
 it back; nothing moves or heats.
+
+`files ... tunnel-upload` uploads a file through the [file tunnel](#internal-storage-file-tunnel) and
+prints the exchange. `--stop-after` interrupts the upload, to test whether the printer resumes it.
 
 - **IP** and **Serial**: shown by `bambino-cli discover`
 - **Access Code**: on the printer's touchscreen under Network > LAN Mode

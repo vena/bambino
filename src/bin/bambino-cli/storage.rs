@@ -40,7 +40,7 @@ const BYTES_PER_GIB: u64 = 1024 * BYTES_PER_MIB;
 /// The buffer `catalog model dialog` reads into: room for every member of a file with many plates.
 const DIALOG_BUFFER_BYTES: usize = 8 * 1024 * 1024;
 /// The buffer `files map` reads a local `.3mf` into: room for `slice_info.config` at its read cap (2 MiB), the only member kept.
-const MAP_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAP_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Subcommand, Debug)]
 pub enum FilesAction {
@@ -173,6 +173,18 @@ pub enum FilesAction {
         #[command(subcommand)]
         op: Option<CatalogOp>,
     },
+    // The test run for issue #852.
+    /// Upload a local file through the file tunnel (port 6000), optionally stopping part-way
+    ///
+    /// Prints the offset the printer asked to start from, the MD5 that was sent, the MD5 of the
+    /// whole file and the printer's final result. Stop an upload with --stop-after, then run the
+    /// command again without it to see whether the printer resumes. No print is started, and
+    /// nothing is deleted: remove the file with `catalog --tunnel`. A .3mf must be sliced for this
+    /// printer. A printer without the file tunnel (A1, A2L, P1) refuses.
+    #[command(
+        override_usage = "bambino-cli files <IP> <SERIAL> [ACCESS_CODE] tunnel-upload <LOCAL_PATH> <NAME> [--storage <LABEL>] [--stop-after <BYTES> [--on-stop <HOW>]] [--md5 <FORM>]"
+    )]
+    TunnelUpload(crate::tunnel_upload::TunnelUploadArgs),
     /// Derive an AMS mapping for a local .3mf from the printer's loaded trays, and optionally print it
     ///
     /// Reads plate PLATE's filaments from the end of LOCAL_3MF (the file is never
@@ -484,6 +496,10 @@ pub async fn run(
     action: FilesAction,
     allow_unverified_tls_1_2: bool,
 ) -> Result<(), CliError> {
+    if let FilesAction::TunnelUpload(args) = &action {
+        return crate::tunnel_upload::run(target, args).await;
+    }
+
     let printer = target.printer()?;
     let model = printer.model();
 
@@ -770,6 +786,7 @@ pub async fn run(
             // Dispatched to `run_catalog` above, before this session was opened.
             FilesAction::Catalog { .. } => unreachable!("catalog runs through run_catalog"),
             FilesAction::Map { .. } => unreachable!("map runs through run_map"),
+            FilesAction::TunnelUpload(_) => unreachable!("handled before the FTPS setup"),
         }
         Ok(())
     }
@@ -1233,7 +1250,7 @@ fn print_file_listing_table(remote_path: &str, files: &[bambino::ftps::FtpFile])
 }
 
 /// A local file read by offset as an [`UploadSource`], so an upload sends it in chunks without loading it.
-struct FileSource {
+pub(crate) struct FileSource {
     file: fs::File,
     len: u64,
     /// The file's name, for read errors.
@@ -1241,7 +1258,7 @@ struct FileSource {
 }
 
 impl FileSource {
-    fn open(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> std::io::Result<Self> {
         let file = fs::File::open(path)?;
         let len = file.metadata()?.len();
         let name = path
@@ -1279,7 +1296,7 @@ fn read_file_at(file: &fs::File, offset: u64, buf: &mut [u8]) -> std::io::Result
 }
 
 /// A file's `printer_model_id` as an operator reads it: the id and the model it names when this crate knows it.
-fn describe_sliced_for(printer_model_id: Option<&str>) -> String {
+pub(crate) fn describe_sliced_for(printer_model_id: Option<&str>) -> String {
     match printer_model_id {
         None => String::from("(no printer_model_id in the file)"),
         Some(id) => match resolve_model("", Some(id)) {

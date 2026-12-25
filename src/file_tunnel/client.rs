@@ -67,6 +67,51 @@ const MEM_DOWNLOAD_COMMAND: &str = "FILE_DOWNLOAD mem:/16";
 /// Largest frame accepted during the handshake: the login ack is 4 bytes and the setup reply a short JSON object.
 const HANDSHAKE_MAX_FRAME_PAYLOAD: usize = 1024;
 
+/// Which bytes the `file_md5` of a resumed upload covers.
+///
+/// The two agree when the printer asks for the file from offset 0. Which one a printer checks on
+/// a resumed upload is unverified (`reference/08_file_service.md` §8.4 "Resume", #852).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UploadMd5 {
+    /// The whole file, as open-bamboo-networking does. What [`FileTunnelClient::upload`] sends.
+    #[default]
+    WholeFile,
+    /// Only the bytes from the printer's offset on, as BambuStudio's unused `UploadFileTask` does.
+    FromOffset,
+}
+
+/// How [`FileTunnelClient::upload_traced`] differs from an ordinary upload; the default is no difference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct UploadTestOptions {
+    /// Which bytes a resumed upload's `file_md5` covers.
+    pub md5: UploadMd5,
+    /// Whether a source error after the first chunk sends `TASK_CANCEL`.
+    ///
+    /// Without it the printer is left waiting and the session is poisoned, so the next
+    /// disconnect drops the connection. A source error before the first chunk always cancels.
+    pub cancel_on_source_error: bool,
+}
+
+/// What passed between client and printer during an upload, filled in as it happens.
+///
+/// After an error, the fields say how far the upload got.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct UploadTrace {
+    /// The init reply's `result` (`1` is `CONTINUE`, `19` is `FILE_EXIST`).
+    pub init_result: Option<i64>,
+    /// The init reply's `chunk_size`, in KiB; `0` when the reply had none.
+    pub chunk_size_kib: Option<u64>,
+    /// The init reply's `offset`, where the printer asks to start; `0` when the reply had none.
+    pub offset: Option<u64>,
+    /// The position in the file up to which chunks were written, or `None` before the first.
+    pub sent_to: Option<u64>,
+    /// The `file_md5` that went out with the last chunk.
+    pub file_md5: Option<String>,
+    /// The final reply's `result` (`0` is `SUCCESS`, `23` is `MD5_COMPARE_ERR`).
+    pub final_result: Option<i64>,
+}
+
 /// A session with a printer's port-6000 file tunnel.
 ///
 /// **Poisoning.** Requests run one at a time, and each reply is matched by `sequence`. An
@@ -894,6 +939,30 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             .await
     }
 
+    /// [`upload`](Self::upload) with test options, recording in `trace` what the printer answered and what was sent.
+    ///
+    /// For finding out how a printer treats an interrupted upload (#852); an application uses
+    /// [`upload`](Self::upload). `trace` is reset first and filled in as the upload runs, so it
+    /// is of use after an error too. To stop part-way, return an error from `source`:
+    /// [`UploadTestOptions::cancel_on_source_error`] decides how the printer learns of it.
+    ///
+    /// # Errors
+    ///
+    /// As for [`upload`](Self::upload).
+    pub async fn upload_traced<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        storage: &str,
+        name: &str,
+        source: impl UploadSource,
+        options: UploadTestOptions,
+        trace: &mut UploadTrace,
+    ) -> Result<(), Error> {
+        *trace = UploadTrace::default();
+        self.upload_noting(timer, storage, name, source, &mut NoHook, options, trace)
+            .await
+    }
+
     /// [`upload`](Self::upload) that runs `hook` after every chunk is written.
     ///
     /// For `PrinterClient::upload_file`, which keeps its MQTT session alive between chunks
@@ -908,20 +977,36 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         source: impl UploadSource,
         hook: &mut impl TransferHook,
     ) -> Result<(), Error> {
-        let mut accepted = None;
-        match self
-            .upload_accepting(timer, storage, name, source, hook, &mut accepted)
+        let options = UploadTestOptions::default();
+        let mut trace = UploadTrace::default();
+        self.upload_noting(timer, storage, name, source, hook, options, &mut trace)
             .await
-        {
-            Err(cause) => match accepted {
-                Some(existed) => Err(Error::upload_incomplete(name, existed, cause)),
-                None => Err(cause),
-            },
-            Ok(()) => Ok(()),
-        }
     }
 
-    /// The upload behind [`upload_with`](Self::upload_with), setting `accepted` once the init is answered: `Some(true)` for `FILE_EXIST`.
+    /// Runs the upload and wraps an error after the printer accepted it in [`Error::UploadIncomplete`].
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_noting<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        storage: &str,
+        name: &str,
+        source: impl UploadSource,
+        hook: &mut impl TransferHook,
+        options: UploadTestOptions,
+        trace: &mut UploadTrace,
+    ) -> Result<(), Error> {
+        let result = self
+            .upload_accepting(timer, storage, name, source, hook, options, trace)
+            .await;
+        result.map_err(|cause| match trace.init_result {
+            Some(result::CONTINUE) => Error::upload_incomplete(name, false, cause),
+            Some(result::FILE_EXIST) => Error::upload_incomplete(name, true, cause),
+            _ => cause,
+        })
+    }
+
+    /// The upload behind [`upload_noting`](Self::upload_noting), filling in `trace` as it goes.
+    #[allow(clippy::too_many_arguments)]
     async fn upload_accepting<T: TimerProvider>(
         &mut self,
         timer: &T,
@@ -929,7 +1014,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         name: &str,
         mut source: impl UploadSource,
         hook: &mut impl TransferHook,
-        accepted: &mut Option<bool>,
+        options: UploadTestOptions,
+        trace: &mut UploadTrace,
     ) -> Result<(), Error> {
         self.check_poisoned()?;
         if storage.is_empty() || name.is_empty() {
@@ -960,10 +1046,10 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             .await?;
         let (json, _) = p::split_payload(&payload);
         let env: Envelope<UploadInitReply> = p::parse_envelope(json, "FILE_UPLOAD init")?;
+        trace.init_result = env.result;
         // Anything but CONTINUE or FILE_EXIST ends the request before a chunk is sent.
         match env.result {
-            Some(result::CONTINUE) => *accepted = Some(false),
-            Some(result::FILE_EXIST) => *accepted = Some(true),
+            Some(result::CONTINUE | result::FILE_EXIST) => {}
             Some(result::SUCCESS) => {
                 return Err(Error::ProtocolViolation(
                     "file tunnel FILE_UPLOAD init finished without asking for data".into(),
@@ -972,6 +1058,8 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             other => require_success("FILE_UPLOAD", other)?,
         }
         let init = env.reply.unwrap_or_default();
+        trace.chunk_size_kib = Some(init.chunk_size);
+        trace.offset = Some(init.offset);
         let chunk_len = init
             .chunk_size
             .checked_mul(1024)
@@ -995,9 +1083,13 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         // BambuStudio's `UploadFileTask` hashes only from the offset on, but nothing calls its
         // entry point. Every observed offset was 0, where both agree, so which form a resumed
         // upload needs is unverified (#852, `reference/08_file_service.md` §8.4 "Resume").
+        // `UploadMd5::FromOffset` sends the second form, for a test.
         let mut digest = md5::Context::new();
         let mut buf = vec![0u8; chunk_len];
-        let mut hashed: u64 = 0;
+        let mut hashed: u64 = match options.md5 {
+            UploadMd5::WholeFile => 0,
+            UploadMd5::FromOffset => start,
+        };
         while hashed < start {
             let want = usize::try_from(start - hashed).map_or(chunk_len, |r| r.min(chunk_len));
             let n = match read_next(&mut source, hashed, &mut buf[..want]).await {
@@ -1023,8 +1115,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             while n < want {
                 match read_next(&mut source, offset + n as u64, &mut buf[n..want]).await {
                     Ok(read) => n += read,
-                    Err(e) if index == 0 => {
-                        // No chunk is out yet: cancel the upload, as before the offset.
+                    Err(e) if index == 0 || options.cancel_on_source_error => {
+                        // No chunk is out yet: cancel the upload, as before the offset. Or a
+                        // test asked for it.
                         self.abandon(timer, sequence).await;
                         return Err(e);
                     }
@@ -1052,6 +1145,10 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             )
             .await?;
             offset += n as u64;
+            trace.sent_to = Some(offset);
+            if file_md5.is_some() {
+                trace.file_md5 = file_md5;
+            }
             hook.between_chunks().await;
         }
         // One final reply; skip any progress frames a firmware sends in between, at most one per
@@ -1069,6 +1166,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             if env.result == Some(result::CONTINUE) {
                 continue;
             }
+            trace.final_result = env.result;
             return require_success("FILE_UPLOAD", env.result);
         }
         Err(Error::ProtocolViolation(
@@ -1342,6 +1440,20 @@ impl<S: AsyncIo, T: TimerProvider> FileTunnel<'_, S, T> {
         source: impl UploadSource,
     ) -> Result<(), Error> {
         self.client.upload(self.timer, storage, name, source).await
+    }
+
+    /// See [`FileTunnelClient::upload_traced`].
+    pub async fn upload_traced(
+        &mut self,
+        storage: &str,
+        name: &str,
+        source: impl UploadSource,
+        options: UploadTestOptions,
+        trace: &mut UploadTrace,
+    ) -> Result<(), Error> {
+        self.client
+            .upload_traced(self.timer, storage, name, source, options, trace)
+            .await
     }
 
     /// See [`FileTunnelClient::is_poisoned`].
@@ -2095,6 +2207,98 @@ mod tests {
             .flat_map(|(_, bin)| bin.iter().copied())
             .collect();
         assert_eq!(rejoined, data[1024..]);
+    }
+
+    /// The trace of a resumed upload whose printer answers the last chunk with `final_result`.
+    async fn resumed_trace(md5: UploadMd5, data: &[u8], final_result: i64) -> UploadTrace {
+        let mut client = connected(&[
+            reply(
+                r#"{"cmdtype":5,"result":19,"sequence":1,"reply":{"chunk_size":1,"offset":1024}}"#,
+            ),
+            reply(&format!(
+                r#"{{"cmdtype":5,"result":{final_result},"sequence":1}}"#
+            )),
+        ])
+        .await;
+        let options = UploadTestOptions {
+            md5,
+            ..Default::default()
+        };
+        let mut trace = UploadTrace::default();
+        let result = client
+            .upload_traced(&DummyTimer, "emmc", "a.3mf", data, options, &mut trace)
+            .await;
+        assert_eq!(result.is_ok(), final_result == 0, "{result:?}");
+        let sent = written_frames(client.stream());
+        let (last, _) = p::split_payload(&sent.last().unwrap().1);
+        let md5 = trace.file_md5.as_deref().unwrap();
+        assert!(core::str::from_utf8(last).unwrap().contains(md5));
+        trace
+    }
+
+    /// Both forms of a resumed upload's MD5, and a refusal that keeps its trace (#852).
+    #[tokio::test]
+    async fn a_traced_upload_records_the_exchange() {
+        let data: Vec<u8> = (0..2148usize).map(|i| (i % 253) as u8).collect();
+        for (md5, covered, final_result) in [
+            (UploadMd5::WholeFile, &data[..], 0),
+            (UploadMd5::FromOffset, &data[1024..], 23),
+        ] {
+            assert_eq!(
+                resumed_trace(md5, &data, final_result).await,
+                UploadTrace {
+                    init_result: Some(19),
+                    chunk_size_kib: Some(1),
+                    offset: Some(1024),
+                    sent_to: Some(2148),
+                    file_md5: Some(md5_hex(covered)),
+                    final_result: Some(final_result),
+                }
+            );
+        }
+    }
+
+    /// Fails every read at or past its limit.
+    struct FailsAt<'a>(&'a [u8], u64);
+
+    impl crate::upload::UploadSource for FailsAt<'_> {
+        fn len(&self) -> u64 {
+            self.0.len() as u64
+        }
+
+        async fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, Error> {
+            if offset >= self.1 {
+                return Err(Error::Cancelled);
+            }
+            self.0.read_at(offset, buf).await
+        }
+    }
+
+    #[tokio::test]
+    async fn a_source_error_after_a_chunk_cancels_only_when_asked() {
+        for cancel_on_source_error in [false, true] {
+            let mut client = connected(&[reply(UPLOAD_INIT)]).await;
+            let options = UploadTestOptions {
+                cancel_on_source_error,
+                ..Default::default()
+            };
+            let mut trace = UploadTrace::default();
+            let source = FailsAt(&[7; 3000], 1024);
+            let err = client
+                .upload_traced(&DummyTimer, "emmc", "a.3mf", source, options, &mut trace)
+                .await
+                .unwrap_err();
+            assert!(matches!(err.upload_cause(), Error::Cancelled), "{err:?}");
+            assert_eq!((trace.sent_to, trace.final_result), (Some(1024), None));
+            assert_eq!(client.is_poisoned(), !cancel_on_source_error);
+            let sent = written_frames(client.stream());
+            let last = String::from_utf8_lossy(&sent.last().unwrap().1).into_owned();
+            assert_eq!(
+                last.contains(r#""cmdtype":4096"#),
+                cancel_on_source_error,
+                "{last}"
+            );
+        }
     }
 
     /// A source that hands back at most 5 bytes per read.
