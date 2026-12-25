@@ -458,8 +458,9 @@ impl<'a> Telemetry<'a> {
     /// hotend's. No extruder is active while they switch;
     /// [`extrude()`](PrinterClient::extrude) refuses that before asking.
     ///
-    /// This is the value `extrude()` judges its 170 °C minimum on. With no extruder entries
-    /// and `None` here it sends, so check for that first if a cold extrusion must not go out.
+    /// This is the value `extrude()` judges its 170 °C minimum on. `None` here doesn't always
+    /// make it refuse: in some cases, such as before any temperature has been reported, it sends
+    /// with a warning. Check for `None` first if a cold extrusion must not go out.
     pub fn extruding_nozzle_temperature(&self) -> Option<u16> {
         match self.extruding_nozzle() {
             ExtrudingNozzle::At(actual) => Some(actual),
