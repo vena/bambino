@@ -12,8 +12,21 @@
 //! The motion guards are **stricter than BambuStudio**, which sends on an unknown rack status and
 //! on an unobserved print state: here both must be observed, the print state not busy and the rack
 //! status `Idle`. Every motion is also refused while the rack is reading hotends, where BambuStudio
-//! checks that only for the rack moves and the read of every hotend. Until `device.holder` has been reported (the H3C, P3C and H2C send it in a
-//! `pushall`; ha-bambulab's captures), these methods refuse.
+//! checks that only for the rack moves and the read of every hotend. Until `device.holder` has been
+//! reported (the H3C, P3C and H2C send it in a `pushall`; ha-bambulab's captures), these methods
+//! refuse.
+//!
+//! **Only what the printer reported on the current connection counts** (#886). The telemetry cache
+//! outlives a connection, and the printer may have started a print or moved the rack meanwhile, so
+//! the motions refuse until a full status report has arrived on the session they would be sent on.
+//! They never redial: with no session, or a broken one, they refuse, and the caller's next poll
+//! redials. The way out of that refusal is to poll until
+//! [`Telemetry::has_full_report`](crate::client::Telemetry::has_full_report) holds:
+//!
+//! ```rust,ignore
+//! client.poll_telemetry_until(timeout, |t| t.has_full_report()).await?;
+//! client.exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0)).await?;
+//! ```
 
 #[cfg(not(feature = "std"))]
 use alloc::format;
@@ -26,7 +39,7 @@ use crate::mqtt::commands::{
 };
 use crate::quirks::RACK_NOZZLE_ID_BASE;
 use crate::types::control::PrintStatus;
-use crate::types::telemetry::{NozzleInfo, NozzleTool, RackStatus};
+use crate::types::telemetry::{NozzleCollection, NozzleInfo, NozzleTool, RackStatus};
 
 use super::hardware::require;
 use super::{CommandHandle, PrinterClient};
@@ -91,12 +104,19 @@ where
     /// [`RackPosition::Toolhead`] (BambuStudio sends no other move, and what the firmware does
     /// with one is unknown), or when a [`RackPosition::Dock`] is not a dock of this model's rack.
     ///
-    /// [`Error::InvalidState`] while the cached print state is busy (preparing, slicing, running
-    /// or paused), when no print state has been observed, unless the rack has reported status
-    /// idle, or while it is reading hotends (`device.nozzle.state` reading count above 0; a
-    /// missing count passes). Stricter than BambuStudio, which sends on an unknown rack status: a
-    /// rack that never reports `device.holder` can't be moved here. Whether the printer is
-    /// upgrading is not modelled, so that guard of BambuStudio's is not applied.
+    /// [`Error::InvalidState`] until a full status report has arrived on the current connection:
+    /// values from an earlier one don't count, and this never redials. Poll until
+    /// [`has_full_report()`](crate::client::Telemetry::has_full_report) holds (with
+    /// [`poll_telemetry_until()`](Self::poll_telemetry_until), say), then call again. The poll
+    /// redials if it has to, and a new connection asks for the report by itself.
+    ///
+    /// [`Error::InvalidState`] also while the print state this connection reported is busy
+    /// (preparing, slicing, running or paused) or missing, unless the rack status it reported is
+    /// idle, or while the rack is reading hotends (`device.nozzle.state` reading count above 0; a
+    /// missing count passes). Only polling updates these. Stricter than BambuStudio, which sends
+    /// on an unknown rack status: a rack that never reports `device.holder` can't be moved
+    /// here. Whether the printer is upgrading is not modelled, so that guard of BambuStudio's is
+    /// not applied.
     pub async fn exchange_hotend(
         &mut self,
         from: RackPosition,
@@ -135,10 +155,14 @@ where
     /// not a directly connected one (the H2C's AB rack takes
     /// [`move_ab_rack`](Self::move_ab_rack)).
     ///
-    /// [`Error::InvalidState`] while the cached print state is busy or unobserved, when the rack
-    /// type has not been reported (so the meaning of the move is unknown), unless the rack has
-    /// reported status idle (stricter than BambuStudio, which sends on unknown), or while it is
-    /// reading hotends.
+    /// [`Error::InvalidState`] until a full status report has arrived on the current connection:
+    /// poll until [`has_full_report()`](crate::client::Telemetry::has_full_report) holds, then
+    /// call again, as for [`exchange_hotend`](Self::exchange_hotend).
+    ///
+    /// [`Error::InvalidState`] also while the print state this connection reported is busy or
+    /// missing, when the rack type has not been reported (so the meaning of the move is unknown),
+    /// unless the rack status this connection reported is idle (stricter than BambuStudio, which
+    /// sends on unknown), or while the rack is reading hotends.
     pub async fn move_direct_rack(
         &mut self,
         position: DirectRackPosition,
@@ -197,19 +221,21 @@ where
     ///
     /// [`Error::InvalidArgument`] when `dock` is not a dock of this model's rack.
     ///
-    /// [`Error::InvalidState`] while the cached print state is busy or unobserved, unless the rack
-    /// has reported status idle (stricter than BambuStudio, which sends on unknown), while the
-    /// rack is already reading hotends (`device.nozzle.state` reading count above 0; a missing
-    /// count passes), or when no hotend is reported for that dock, or the reported one is absent
-    /// or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
+    /// [`Error::InvalidState`] until a full status report has arrived on the current connection:
+    /// poll until [`has_full_report()`](crate::client::Telemetry::has_full_report) holds, then
+    /// call again, as for [`exchange_hotend`](Self::exchange_hotend).
+    ///
+    /// [`Error::InvalidState`] also while the print state this connection reported is busy or
+    /// missing, unless the rack status it reported is idle (stricter than BambuStudio, which sends
+    /// on unknown), while the rack is already reading hotends (`device.nozzle.state` reading count
+    /// above 0; a missing count passes), or when it reported no hotend for that dock, or one that
+    /// is absent or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
     pub async fn refresh_rack_hotend(&mut self, dock: u8) -> Result<CommandHandle, Error> {
         self.check_rack_motion()?;
         self.check_rack_position(RackPosition::Dock(dock))?;
         let is_hotend = self
-            .telemetry()
-            .device()
-            .and_then(|device| {
-                let nozzles = device.nozzle.as_ref()?;
+            .reported_hotends()
+            .and_then(|nozzles| {
                 let info = nozzles
                     .info
                     .as_deref()?
@@ -239,10 +265,14 @@ where
     ///
     /// [`Error::ModelMismatch`] when this model has no hotend rack.
     ///
-    /// [`Error::InvalidState`] while the cached print state is busy or unobserved, unless the rack reports
-    /// status idle (an absent or unknown status is refused here, as BambuStudio does), unless a
-    /// hotend is reported on the rack or on the main extruder (id 0; the H2C's fixed left hotend,
-    /// id 1, doesn't count), while the extruder is busy loading
+    /// [`Error::InvalidState`] until a full status report has arrived on the current connection:
+    /// poll until [`has_full_report()`](crate::client::Telemetry::has_full_report) holds, then
+    /// call again, as for [`exchange_hotend`](Self::exchange_hotend).
+    ///
+    /// [`Error::InvalidState`] also, going by what this connection reported, while the print state
+    /// is busy or missing, unless the rack status is idle (an absent or unknown status is refused
+    /// here, as BambuStudio does), unless a hotend is reported on the rack or on the main extruder
+    /// (id 0; the H2C's fixed left hotend, id 1, doesn't count), while the extruder is busy loading
     /// (`device.extruder.state` bit 19), or while the rack is already reading
     /// (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
     /// passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
@@ -250,8 +280,8 @@ where
     /// client does not cache.
     pub async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error> {
         self.check_rack_present()?;
+        self.check_state_is_current()?;
         self.check_not_printing()?;
-        let device = self.telemetry().device();
         let status = self.rack_status();
         if status != RackStatus::Idle {
             return Err(Error::InvalidState(
@@ -259,8 +289,7 @@ where
                     .into(),
             ));
         }
-        let nozzles = device.and_then(|device| device.nozzle.as_ref());
-        let has_hotend = nozzles.is_some_and(|nozzles| {
+        let has_hotend = self.reported_hotends().is_some_and(|nozzles| {
             nozzles
                 .info
                 .as_deref()
@@ -276,9 +305,15 @@ where
                 "no hotend is reported on the rack or the main extruder".into(),
             ));
         }
-        let busy_loading = device
+        let telemetry = self.telemetry();
+        let busy_loading = telemetry
+            .device()
             .and_then(|device| device.extruder.as_ref())
             .and_then(|extruder| extruder.state)
+            // A state left from an earlier connection is a missing one, which passes.
+            .filter(|_| {
+                telemetry.on_live_session(self.core.mqtt.cache.last_extruder_state_generation)
+            })
             .is_some_and(|state| (state >> EXTRUDER_STATE_BUSY_LOADING_BIT) & 1 != 0);
         if busy_loading {
             return Err(Error::InvalidState(
@@ -334,14 +369,36 @@ where
         }
     }
 
-    /// Refuses unless the cached print state is observed and not busy.
+    /// Refuses unless a full status report has arrived on the session the command would be sent on.
+    ///
+    /// A command that passes is sent on that same session: `dispatch` redials only without one or
+    /// on a poisoned one, and both refuse here (#886). Waiting for the full report also makes a
+    /// missing reading count or extruder state mean that the printer doesn't send one, not that it
+    /// hasn't yet.
+    fn check_state_is_current(&self) -> Result<(), Error> {
+        if self.telemetry().has_full_report() {
+            return Ok(());
+        }
+        Err(Error::InvalidState(
+            "no full status report has arrived on the current connection, so an idle printer and \
+             rack can't be confirmed; poll telemetry until telemetry().has_full_report() holds, \
+             then call again"
+                .into(),
+        ))
+    }
+
+    /// Refuses unless this connection has reported a print state, and it is not busy.
     ///
     /// Stricter than BambuStudio, which treats an unobserved state as not printing.
     fn check_not_printing(&self) -> Result<(), Error> {
-        match self.telemetry().print_status() {
+        let telemetry = self.telemetry();
+        let status = telemetry.print_status().filter(|_| {
+            telemetry.on_live_session(self.core.mqtt.cache.last_gcode_state_generation)
+        });
+        match status {
             Some(PrintStatus::Unknown) | None => Err(Error::InvalidState(
-                "no print state has been observed, so an idle printer can't be confirmed; \
-                 poll telemetry (or request_pushall) first"
+                "no print state has been reported on this connection, so an idle printer can't be \
+                 confirmed; call request_pushall and poll telemetry first"
                     .into(),
             )),
             Some(status) if status.is_busy() => Err(Error::InvalidState(
@@ -352,18 +409,20 @@ where
         }
     }
 
-    /// The guards every rack motion command shares: a rack, an observed idle print state, an
-    /// observed rack status of `Idle`, and no hotend read in progress.
+    /// The guards every rack motion command shares: a rack, a full report on this connection, and
+    /// in what this connection reported an idle print state, a rack status of `Idle` and no hotend
+    /// read in progress.
     ///
     /// Stricter than BambuStudio, which sends on an unknown rack status.
     fn check_rack_motion(&self) -> Result<(), Error> {
         self.check_rack_present()?;
+        self.check_state_is_current()?;
         self.check_not_printing()?;
         let status = self.rack_status();
         if status == RackStatus::Unknown {
             return Err(Error::InvalidState(
-                "no Idle rack status has been reported (device.holder.stat); poll telemetry \
-                 (or request_pushall) first"
+                "no known rack status has been reported on this connection (device.holder.stat); \
+                 call request_pushall and poll telemetry first"
                     .into(),
             ));
         }
@@ -391,17 +450,14 @@ where
         if !self.quirks().has_nozzle_rack() {
             return Ok(());
         }
-        let cache = &self.core.mqtt.cache;
-        if self.on_live_session(cache.last_rack_reading_generation) && self.rack_is_reading() {
+        if self.rack_is_reading() {
             return Err(Error::InvalidState(
                 "the rack is reading hotends; refusing to start a print until it has finished"
                     .into(),
             ));
         }
         let status = self.rack_status();
-        if self.on_live_session(cache.last_rack_stat_generation)
-            && !matches!(status, RackStatus::Idle | RackStatus::Unknown)
-        {
+        if !matches!(status, RackStatus::Idle | RackStatus::Unknown) {
             return Err(Error::InvalidState(
                 format!("rack status is {status:?}; refusing to start a print until it is Idle")
                     .into(),
@@ -410,26 +466,37 @@ where
         Ok(())
     }
 
-    /// Whether a value stamped with `generation` was reported on the MQTT session still in use.
-    fn on_live_session(&self, generation: Option<u32>) -> bool {
-        self.mqtt.as_ref().is_some_and(|mqtt| !mqtt.is_poisoned())
-            && generation == Some(self.core.mqtt.connection_generation)
+    /// The hotends, `None` unless `device.nozzle.info` was reported on the live session.
+    fn reported_hotends(&self) -> Option<&NozzleCollection> {
+        let telemetry = self.telemetry();
+        if !telemetry.on_live_session(self.core.mqtt.cache.last_nozzle_info_generation) {
+            return None;
+        }
+        telemetry.device().and_then(|device| device.nozzle.as_ref())
     }
 
-    /// Whether the rack reports a hotend read in progress.
+    /// Whether the rack has reported, on the live session, a hotend read in progress.
     ///
     /// A missing reading count is no read, as BambuStudio defaults it to 0.
     fn rack_is_reading(&self) -> bool {
-        self.telemetry()
+        let telemetry = self.telemetry();
+        if !telemetry.on_live_session(self.core.mqtt.cache.last_rack_reading_generation) {
+            return false;
+        }
+        telemetry
             .device()
             .and_then(|device| device.nozzle.as_ref())
             .and_then(|nozzles| nozzles.rack_reading_count())
             .is_some_and(|count| count > 0)
     }
 
-    /// The cached rack status; [`RackStatus::Unknown`] when no `device.holder` was reported.
+    /// The rack status; [`RackStatus::Unknown`] when none was reported on the live session.
     fn rack_status(&self) -> RackStatus {
-        self.telemetry()
+        let telemetry = self.telemetry();
+        if !telemetry.on_live_session(self.core.mqtt.cache.last_rack_stat_generation) {
+            return RackStatus::Unknown;
+        }
+        telemetry
             .device()
             .and_then(|device| device.holder.as_deref())
             .map_or(RackStatus::Unknown, |holder| holder.status())

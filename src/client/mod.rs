@@ -707,6 +707,7 @@ where
         Telemetry {
             state: &self.core.mqtt,
             config: &self.core.config,
+            session_live: telemetry::session_is_live(&self.mqtt),
         }
     }
 

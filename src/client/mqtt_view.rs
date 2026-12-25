@@ -60,6 +60,7 @@ where
         Telemetry {
             state: &*self.state,
             config: self.config,
+            session_live: super::telemetry::session_is_live(&*self.client),
         }
     }
 

@@ -81,14 +81,21 @@ pub(crate) struct TelemetryCache {
     /// same unit — letting it go cold would fall back to the conservative 110 °C bed clamp
     /// for no gain. The two share a field but not a fate; do not collapse them.
     pub(crate) last_home_flag_generation: Option<u32>,
-    /// `connection_generation` when `device.holder.stat` was last reported. `start_print`'s rack
-    /// check ignores a status from an earlier connection, which would otherwise refuse the job
-    /// before anything redialed.
+    /// `connection_generation` when `device.holder.stat` was last reported. The rack checks
+    /// (`client/rack.rs`) read a status from an earlier connection as unreported: `start_print`
+    /// must not refuse on it, and it must not let a rack motion through.
     pub(crate) last_rack_stat_generation: Option<u32>,
     /// The same for the rack's reading count in `device.nozzle.state`, which can arrive without
     /// the status.
     pub(crate) last_rack_reading_generation: Option<u32>,
+    /// The same for the hotend list in `device.nozzle.info`.
+    pub(crate) last_nozzle_info_generation: Option<u32>,
+    /// The same for `device.extruder.state`, whose bit 19 says the extruder is busy loading.
+    pub(crate) last_extruder_state_generation: Option<u32>,
     pub(crate) last_gcode_state: Option<String>,
+    /// `connection_generation` when `last_gcode_state` was last reported. Only the rack motion
+    /// checks compare it; `Telemetry::print_status()` keeps the value across a reconnect.
+    pub(crate) last_gcode_state_generation: Option<u32>,
     pub(crate) last_door_open: Option<bool>,
     /// Top cover state from `stat` bit 24; only written on models whose door sensor is `DoorSensor::Stat`.
     pub(crate) last_top_cover_open: Option<bool>,
@@ -218,9 +225,23 @@ fn reply_error_for(outcome: CommandOutcome) -> Error {
 pub struct Telemetry<'a> {
     pub(crate) state: &'a MqttState,
     pub(crate) config: &'a ClientConfig,
+    /// Whether the client held a usable MQTT session when the handle was made (`session_is_live`).
+    pub(crate) session_live: bool,
+}
+
+/// Whether `session` is one the next command would be sent on, rather than redial first.
+pub(crate) fn session_is_live<S: AsyncIo>(session: &Option<crate::mqtt::MqttClient<S>>) -> bool {
+    session.as_ref().is_some_and(|mqtt| !mqtt.is_poisoned())
 }
 
 impl Telemetry<'_> {
+    /// Whether a value stamped with `generation` was reported on the MQTT session still in use.
+    ///
+    /// The generation alone doesn't say so: a poisoned session keeps it until the redial.
+    pub(crate) fn on_live_session(&self, generation: Option<u32>) -> bool {
+        self.session_live && generation == Some(self.state.connection_generation)
+    }
+
     /// Returns the model quirks row, as [`PrinterClient::quirks()`] does.
     pub(crate) fn quirks(&self) -> &'static crate::quirks::ModelQuirks {
         self.config.identity.model.quirks()
@@ -477,12 +498,14 @@ impl<'a> Telemetry<'a> {
     /// getter may only mean "not sent yet". Poll until this holds before a command whose safety
     /// check reads the cache, such as [`extrude()`](PrinterClient::extrude) or
     /// [`resume_print()`](PrinterClient::resume_print). A `pushall`
-    /// ([`request_pushall()`](PrinterClient::request_pushall)) asks for one.
+    /// ([`request_pushall()`](PrinterClient::request_pushall)) asks for one, and each new
+    /// connection the client makes sends one by itself. `false` without a session, or with one a
+    /// failed write has broken, which the next poll replaces.
     ///
     /// Judged by size, more than 30 `print` keys, as bambuddy does: captured full reports carry
     /// 63 to 108, and a P1S's incremental ones up to 13.
     pub fn has_full_report(&self) -> bool {
-        self.state.cache.last_full_report_generation == Some(self.state.connection_generation)
+        self.on_live_session(self.state.cache.last_full_report_generation)
     }
 
     /// Returns the job attribute bitmask (`print.job_attr`) as of the last-observed telemetry that carried one.
@@ -1205,6 +1228,12 @@ where
             if nozzle.is_some_and(|n| n.rack_reading_count().is_some()) {
                 self.state.cache.last_rack_reading_generation = generation;
             }
+            if nozzle.is_some_and(|n| n.info.is_some()) {
+                self.state.cache.last_nozzle_info_generation = generation;
+            }
+            if device.extruder.as_ref().is_some_and(|e| e.state.is_some()) {
+                self.state.cache.last_extruder_state_generation = generation;
+            }
         }
         // Read before the `print` early-return: both accessors check the top level too.
         if let Some(fun2) = report.fun2() {
@@ -1239,7 +1268,10 @@ where
             self.state.cache.last_home_flag = Some(flag);
             self.state.cache.last_home_flag_generation = Some(self.state.connection_generation);
         }
-        keep_new(&mut self.state.cache.last_gcode_state, &print.gcode_state);
+        if print.gcode_state.is_some() {
+            keep_new(&mut self.state.cache.last_gcode_state, &print.gcode_state);
+            self.state.cache.last_gcode_state_generation = Some(self.state.connection_generation);
+        }
         keep_new(&mut self.state.cache.last_cfg, &print.cfg);
         keep_new(&mut self.state.cache.last_aux, &print.aux);
         keep_new(&mut self.state.cache.last_flag3, &print.flag3);

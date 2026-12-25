@@ -2,15 +2,22 @@
 //!
 //! Wire payloads and every client-side refusal of the rack control methods.
 
-use bambino::client::{AbRackPosition, DirectRackPosition, RackPosition};
+use bambino::client::{
+    AbRackPosition, CommandHandle, DirectRackPosition, PrinterClient, RackPosition, TelemetryEvent,
+};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 use bambino::mqtt::PrintJobConfig;
 
 use bambino::io::TokioIo;
+use tokio::io::DuplexStream;
 
 use crate::client_negative_test::assert_nothing_published;
-use crate::common::client::{SERIAL, TestClient, connect_idle_client, with_broker};
+use crate::common::client::{
+    SERIAL, TestClient, connect_idle_client, connect_test_mqtt, spawn_broker, test_identity,
+    with_broker,
+};
+use crate::common::io::{DummyTlsConnector, MockDataStreamFactory};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
 /// Rack `info2` of a directly connected type A rack, as in the H3C capture.
@@ -43,7 +50,17 @@ where
     polled(PrinterModel::H3C, report, expect).await
 }
 
-/// Connects a client that has polled `report` and then serves `expect` on the broker side.
+/// `report` with enough filler `print` keys to count as a full status report (more than 30).
+fn full_report(report: &[u8]) -> Vec<u8> {
+    let filler: String = (0..31).map(|i| format!(r#""filler{i}":0,"#)).collect();
+    let report = std::str::from_utf8(report).expect("report is UTF-8");
+    let padded = report.replacen(r#"{"print":{"#, &format!(r#"{{"print":{{{filler}"#), 1);
+    assert_ne!(padded, report, "report has no print object to pad");
+    padded.into_bytes()
+}
+
+/// Connects a client that has polled `report`, padded to a full one, and then serves `expect` on
+/// the broker side.
 async fn polled<F, Fut>(
     model: PrinterModel,
     report: Vec<u8>,
@@ -59,7 +76,9 @@ where
     let (mut client, broker) = with_broker(SERIAL, model, |mut server_stream| async move {
         let mut reports = ReportPublisher::new(SERIAL);
         handle_mqtt_handshake(&mut server_stream).await;
-        reports.publish(&mut server_stream, &report).await;
+        reports
+            .publish(&mut server_stream, &full_report(&report))
+            .await;
         expect(server_stream).await;
     })
     .await;
@@ -624,4 +643,259 @@ async fn test_rack_motion_refused_on_unobserved_or_unknown_state() {
     ));
     drop(client);
     broker.await.expect("broker task panicked");
+}
+
+/// Every method the rack motion guards cover.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Motion {
+    Exchange,
+    ExchangeSkippingCheck,
+    MoveDirect,
+    MoveAb,
+    RefreshOne,
+    RefreshAll,
+}
+
+impl Motion {
+    const ALL: [Self; 6] = [
+        Self::Exchange,
+        Self::ExchangeSkippingCheck,
+        Self::MoveDirect,
+        Self::MoveAb,
+        Self::RefreshOne,
+        Self::RefreshAll,
+    ];
+
+    async fn send(
+        self,
+        client: &mut TestClient<TokioIo<DuplexStream>>,
+    ) -> Result<CommandHandle, Error> {
+        let (from, to) = (RackPosition::Toolhead, RackPosition::Dock(0));
+        match self {
+            Self::Exchange => client.exchange_hotend(from, to).await,
+            Self::ExchangeSkippingCheck => {
+                client.exchange_hotend_skipping_temper_check(from, to).await
+            }
+            Self::MoveDirect => client.move_direct_rack(DirectRackPosition::Up).await,
+            Self::MoveAb => client.move_ab_rack(AbRackPosition::Home).await,
+            Self::RefreshOne => client.refresh_rack_hotend(0).await,
+            Self::RefreshAll => client.refresh_all_rack_hotends().await,
+        }
+    }
+
+    /// The `device.holder.info2` whose rack type this motion is for.
+    fn info2(self) -> u32 {
+        if self == Self::MoveAb {
+            1
+        } else {
+            DIRECT_INFO2
+        }
+    }
+
+    fn command(self) -> &'static str {
+        match self {
+            Self::Exchange | Self::ExchangeSkippingCheck => "nozzle_exchange",
+            Self::MoveDirect | Self::MoveAb => "nozzle_holder_ctrl",
+            Self::RefreshOne | Self::RefreshAll => "holder_nozzle_refresh",
+        }
+    }
+}
+
+/// Whether `result` is the refusal that tells the caller to poll for a full report.
+fn refused_as_stale(result: &Result<CommandHandle, Error>) -> bool {
+    matches!(result, Err(Error::InvalidState(message)) if message.contains("has_full_report"))
+}
+
+/// Polls past command outcomes until a status report has been applied.
+async fn poll_report(client: &mut TestClient<TokioIo<DuplexStream>>) {
+    while !matches!(
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed"),
+        TelemetryEvent::Report(..)
+    ) {}
+}
+
+/// An H3C client that polled `before`, reconnected, and polled `after`, each padded to a full report.
+async fn reattached(before: Vec<u8>, after: &[u8]) -> TestClient<TokioIo<DuplexStream>> {
+    let (mut client, first) = polled_h3c(before, |_s| async move {}).await;
+    first.await.expect("first broker panicked");
+    client.disconnect_mqtt().await;
+    let after = full_report(after);
+    let (stream, _broker) = spawn_broker(move |mut s| async move {
+        handle_mqtt_handshake(&mut s).await;
+        read_publish_payload(&mut s).await; // the connect-time pushall
+        ReportPublisher::new(SERIAL).publish(&mut s, &after).await;
+        // Keeps the broker's end open for the command under test.
+        std::future::pending::<()>().await;
+    });
+    client
+        .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
+        .await;
+    poll_report(&mut client).await;
+    client
+}
+
+/// An idle printer and rack from before a reconnect let no motion through (#886).
+///
+/// Not with no session, not on the new one before its first report, and not after an incremental
+/// report there. A full report on the new connection does.
+#[tokio::test]
+async fn test_rack_motion_needs_a_full_report_on_this_connection() {
+    for motion in Motion::ALL {
+        let idle = rack_report("IDLE", motion.info2(), 0, 0);
+        let (mut client, first) = polled_h3c(idle.clone(), |_s| async move {}).await;
+        first.await.expect("first broker panicked");
+        client.disconnect_mqtt().await;
+        let result = motion.send(&mut client).await;
+        assert!(refused_as_stale(&result), "{motion:?}: {result:?}");
+
+        let (stream, second) = spawn_broker(move |mut s| async move {
+            handle_mqtt_handshake(&mut s).await;
+            let pushall = read_publish_payload(&mut s).await;
+            assert_eq!(pushall["pushing"]["command"], "pushall");
+            assert_nothing_published(&mut s).await;
+            let mut reports = ReportPublisher::new(SERIAL);
+            reports.publish(&mut s, &idle).await;
+            assert_nothing_published(&mut s).await;
+            reports.publish(&mut s, &full_report(&idle)).await;
+            read_publish_payload(&mut s).await
+        });
+        client
+            .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
+            .await;
+        let result = motion.send(&mut client).await;
+        assert!(refused_as_stale(&result), "{motion:?}: {result:?}");
+        poll_report(&mut client).await;
+        let result = motion.send(&mut client).await;
+        assert!(refused_as_stale(&result), "{motion:?}: {result:?}");
+        poll_report(&mut client).await;
+        motion
+            .send(&mut client)
+            .await
+            .unwrap_or_else(|e| panic!("{motion:?}: {e}"));
+        let sent = second.await.expect("second broker panicked");
+        assert_eq!(sent["print"]["command"], motion.command());
+    }
+}
+
+/// A full report without a print state or rack status doesn't revive the old ones (#886).
+#[tokio::test]
+async fn test_rack_motion_needs_each_state_reported_on_this_connection() {
+    const NOZZLE: &str = r#""nozzle":{"exist":65536,"info":[{"id":16,"addr_id":0,"type":"HS01"}]}"#;
+    for motion in Motion::ALL {
+        let holder = format!(r#""holder":{{"info2":{},"stat":0}}"#, motion.info2());
+        for (missing, report) in [
+            (
+                "print state",
+                format!(r#"{{"print":{{"device":{{{holder},{NOZZLE}}}}}}}"#),
+            ),
+            (
+                "rack status",
+                format!(r#"{{"print":{{"gcode_state":"IDLE","device":{{{NOZZLE}}}}}}}"#),
+            ),
+        ] {
+            let before = rack_report("IDLE", motion.info2(), 0, 0);
+            let mut client = reattached(before, report.as_bytes()).await;
+            assert!(client.telemetry().has_full_report());
+            let result = motion.send(&mut client).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidState(m)) if m.contains(missing)),
+                "{motion:?} without a {missing}: {result:?}"
+            );
+        }
+    }
+}
+
+/// A hotend reported only before the reconnect is not there to refresh (#886).
+#[tokio::test]
+async fn test_rack_refresh_ignores_a_hotend_from_an_earlier_connection() {
+    let report = br#"{"print":{"gcode_state":"IDLE","device":{"holder":{"stat":0}}}}"#;
+    let mut client = reattached(rack_report("IDLE", DIRECT_INFO2, 0, 0), report).await;
+    for motion in [Motion::RefreshOne, Motion::RefreshAll] {
+        let result = motion.send(&mut client).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidState(m)) if m.contains("hotend")),
+            "{motion:?}: {result:?}"
+        );
+    }
+}
+
+/// Busy values from before a reconnect stop refusing after a full idle report, even those it omits (#886).
+#[tokio::test]
+async fn test_rack_motion_sent_after_a_stale_busy_state() {
+    for motion in Motion::ALL {
+        let info2 = motion.info2();
+        let busy = format!(
+            r#"{{"print":{{"gcode_state":"RUNNING","device":{{
+                "holder":{{"info2":{info2},"stat":11}},
+                "extruder":{{"state":524288}},"nozzle":{{"state":16}}}}}}}}"#
+        );
+        // Neither the reading count nor the extruder state is reported again.
+        let idle = format!(
+            r#"{{"print":{{"gcode_state":"IDLE","device":{{
+                "holder":{{"info2":{info2},"stat":0}},
+                "nozzle":{{"exist":65536,"info":[{{"id":16,"addr_id":0,"type":"HS01"}}]}}}}}}}}"#
+        );
+        let mut client = reattached(busy.into_bytes(), idle.as_bytes()).await;
+        motion
+            .send(&mut client)
+            .await
+            .unwrap_or_else(|e| panic!("{motion:?}: {e}"));
+    }
+}
+
+/// On a broken session a rack motion refuses instead of redialing, and polling as the error says recovers (#886).
+#[tokio::test]
+async fn test_rack_motion_refused_on_a_poisoned_session_until_polled() {
+    let idle = full_report(&rack_report("IDLE", DIRECT_INFO2, 0, 0));
+    let report = idle.clone();
+    let (stream_a, broker_a) = spawn_broker(move |mut s| async move {
+        handle_mqtt_handshake(&mut s).await;
+        read_publish_payload(&mut s).await; // the connect-time pushall
+        read_publish_payload(&mut s).await; // request_pushall
+        ReportPublisher::new(SERIAL).publish(&mut s, &report).await;
+        // Dropping the stream makes the client's next write fail.
+    });
+    let (factory, container) = MockDataStreamFactory::with_stream(stream_a);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::H3C));
+    client.request_pushall().await.expect("first dial");
+    client.poll_telemetry().await.expect("idle report");
+    assert!(client.telemetry().has_full_report());
+    broker_a.await.expect("first broker panicked");
+    assert!(client.pause_print().await.is_err(), "the peer is gone");
+
+    let (stream_b, broker_b) = spawn_broker(move |mut s| async move {
+        handle_mqtt_handshake(&mut s).await;
+        let pushall = read_publish_payload(&mut s).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        ReportPublisher::new(SERIAL).publish(&mut s, &idle).await;
+        read_publish_payload(&mut s).await
+    });
+    *container.lock().await = Some(stream_b);
+
+    let (from, to) = (RackPosition::Toolhead, RackPosition::Dock(0));
+    let result = client.exchange_hotend(from, to).await;
+    assert!(refused_as_stale(&result), "{result:?}");
+    assert!(
+        container.lock().await.is_some(),
+        "the refused motion must not redial"
+    );
+    assert!(
+        !client.telemetry().has_full_report(),
+        "a broken session's report must not end the wait the error asks for"
+    );
+    let arrived = client
+        .poll_telemetry_until(std::time::Duration::from_secs(5), |t| t.has_full_report())
+        .await
+        .expect("polling redials");
+    assert!(arrived);
+    client
+        .exchange_hotend(from, to)
+        .await
+        .expect("a current idle report lets the motion through");
+    let sent = broker_b.await.expect("second broker panicked");
+    assert_eq!(sent["print"]["command"], "nozzle_exchange");
 }
