@@ -345,6 +345,9 @@ printer.stop_drying(128).await?;                // ams_id only—every other fie
 - **The unit has no heater:** an external spool, an AMS Lite on an A2L (id `6`/`16`), or a unit
   whose reported type can't dry (the original AMS, AMS Lite).
 
+If `.material()` names a different AMS type than the unit reports, `send()` returns
+`Error::InvalidArgument` instead.
+
 ### File transfer
 
 Add FTPS to a `PrinterClient` with `.with_ftps(tls, factory)`. The FTPS TLS connector is independent from MQTT's—some models require different TLS settings (e.g. TLS 1.2 only for FTPS data channels). FTPS dials, handshakes, reads and writes are bounded by the client's own timer, so chain `.with_timer()` as well, or they are unbounded. Dropping an FTPS call part-way (a timeout around it, a losing `select!` branch) ends the session; the next FTPS call reconnects.
