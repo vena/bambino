@@ -512,7 +512,7 @@ When configuring an External Spool, parameter formatting depends on whether the 
     *   *Single-Nozzle Platforms*: Requires `"ams_id": 255` and `"tray_id": 254`.
     *   *Dual-Nozzle IDEX*: Ext-L requires `ams_id: 254` / `tray_id: 254`. Ext-R requires `ams_id: 255` / `tray_id: 254` (never `0` — BUG-117 / BambuStudio DeviceManager.cpp).
 2.  **Calibration Profile Binding (`extrusion_cali_sel`)**: Handled by the Main Motion/Extruder MCU. Uses global tray rules.
-    *   *Single-Nozzle Platforms*: Requires `"ams_id": 254` and `"tray_id": 254`.
+    *   *Single-Nozzle Platforms*: `"ams_id": 255`, `"tray_id": 255`, `"slot_id": 0`. BambuStudio names the single `vt_tray` `255` (`DevFilaSystem::ParseVirtualTrayInfos`), and `AMSMaterialsSetting::save_pa_profile_selection`, `DevFilaSystem::GetTrayIndexMap` and `MachineObject::commnad_select_pa_calibration` carry that id to the wire. bambuddy (`BambuClient.extrusion_cali_sel`) sends `254`/`254` instead, and its changelog entry for bambuddy #1279 reports that selection succeeding on a P1S. We have no capture and have run neither on hardware; BambuStudio's form is followed.
     *   *Dual-Nozzle IDEX*: Ext-L requires `ams_id: 254` / `tray_id: 254`. Ext-R requires `ams_id: 255` / `tray_id: 255`.
         *   *Warning*: Failing to correctly target the `255` address for Ext-R on IDEX machines will mis-route the pressure advance profile to the left carriage (Ext-L) EEPROM, leaving the primary right carriage completely uncalibrated.
 

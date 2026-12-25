@@ -7,9 +7,9 @@ use alloc::vec::Vec;
 
 use crate::ams::ids::{
     AMS_3H_SLOTS, AMS_3H_UNIT_ID, AMS_3P_SLOTS, AMS_3P_UNIT_ID, AMS_EXTERNAL_SPOOL_DEPUTY_ID,
-    AMS_EXTERNAL_SPOOL_MAIN_ID, AMS_SLOTS_PER_UNIT, SLOT_UNLOAD, VALID_AMS_IDS_TEXT, is_ams_3p_id,
-    is_bus_unit_id, is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id,
-    normalize_ams_unit_id, wire_ams_id,
+    AMS_SLOTS_PER_UNIT, SLOT_UNLOAD, VALID_AMS_IDS_TEXT, is_ams_3p_id, is_bus_unit_id,
+    is_external_spool_id, is_rack_unit_id, is_unit_slot, is_valid_ams_id, normalize_ams_unit_id,
+    wire_ams_id,
 };
 use crate::ams::{LoadExtruderRequirement, load_extruder_requirement};
 use crate::diagnostics::{ExtrusionCaliGetResponse, KProfileEntry};
@@ -675,7 +675,7 @@ where
     /// **External-spool addressing cheat-sheet.** This command (`ams_filament_setting`) uses
     /// different `ams_id`/`tray_id` external-spool addressing than `extrusion_cali_sel`
     /// ([`select_k_profile`](Self::select_k_profile)) — do not reuse one rule for both:
-    /// * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 254` / `tray_id: 254`.
+    /// * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 255` / `tray_id: 255`.
     ///   Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`; Ext-R requires
     ///   `ams_id: 255` / `tray_id: 255`.
     /// * `ams_filament_setting` (this command) — Single-Nozzle Platforms: `ams_id: 255` /
@@ -781,7 +781,7 @@ where
     ///
     /// * `ams_id`, `slot_id`, `filament`, `details`: as for
     ///   [`set_tray_filament`](Self::set_tray_filament). A single-nozzle model's external spool is
-    ///   `255` here; the selection's different address (`254`) is derived.
+    ///   `255`.
     /// * `nozzle_diameter`: the diameter of the nozzle the slot feeds, for example `"0.4"`.
     /// * `profile`: an entry from [`get_k_profiles`](Self::get_k_profiles) stored for this
     ///   filament and nozzle, or `None` for the default K. The selection carries the entry's own
@@ -804,20 +804,8 @@ where
         nozzle_diameter: &str,
         profile: Option<&KProfileEntry>,
     ) -> Result<TrayFilamentWithKProfile, Error> {
-        // The two commands address a single-nozzle model's external spool differently; see the
-        // cheat-sheet on `select_k_profile`.
-        let selection_ams_id =
-            if ams_id == AMS_EXTERNAL_SPOOL_MAIN_ID && self.quirks().physical_nozzle_count() == 1 {
-                AMS_EXTERNAL_SPOOL_DEPUTY_ID
-            } else {
-                ams_id
-            };
         // Checked here so a bad address is refused before the filament is changed.
-        crate::diagnostics::kprofile::CaliSelAddress::new_for(
-            self.quirks(),
-            selection_ams_id,
-            slot_id,
-        )?;
+        crate::diagnostics::kprofile::CaliSelAddress::new_for(self.quirks(), ams_id, slot_id)?;
 
         let handle = self
             .set_tray_filament(ams_id, slot_id, filament, details)
@@ -834,7 +822,7 @@ where
             };
             Some(
                 self.select_k_profile(
-                    selection_ams_id,
+                    ams_id,
                     slot_id,
                     cali_idx,
                     filament_id,
@@ -963,8 +951,9 @@ where
     /// **IDEX External-Spool Addressing Cheat-Sheet:** this command (`extrusion_cali_sel`)
     /// uses different `ams_id`/`tray_id` external-spool addressing than
     /// `ams_filament_setting` (filament configuration) — do not reuse one rule for both:
-    /// * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 254` /
-    ///   `tray_id: 254`. Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
+    /// * `extrusion_cali_sel` (this command) — Single-Nozzle Platforms: `ams_id: 255` /
+    ///   `tray_id: 255`, as BambuStudio sends (`AMSMaterialsSetting::save_pa_profile_selection`);
+    ///   `254` is also accepted and sent as given. Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`;
     ///   Ext-R requires `ams_id: 255` / `tray_id: 255`. **Warning:** targeting the wrong
     ///   address for Ext-R on IDEX machines mis-routes the pressure advance profile to
     ///   the left carriage (Ext-L) EEPROM, leaving the primary right carriage completely

@@ -1997,11 +1997,36 @@ async fn test_set_tray_filament_with_k_profile_selects_after_accept() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// A single-nozzle external spool is selected as `255`/`255`, as BambuStudio sends it (#840).
+#[tokio::test]
+async fn test_select_k_profile_single_nozzle_external_spool_address() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            // `254` is still accepted and sent as given.
+            for id in [255, 254] {
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "extrusion_cali_sel");
+                assert_eq!(json["print"]["ams_id"], id);
+                assert_eq!(json["print"]["tray_id"], id);
+                assert_eq!(json["print"]["slot_id"], 0);
+            }
+        })
+        .await;
+    for id in [255, 254] {
+        client
+            .select_k_profile(id, 0, -1, "GFA01", "0.4", None)
+            .await
+            .expect("external spool");
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
 /// One external-spool address reaches each command in that command's own form.
 #[tokio::test]
 async fn test_set_tray_filament_with_k_profile_external_spool_addresses() {
     for (model, ams_id, sel_id) in [
-        (PrinterModel::P1S, 255, 254),
+        (PrinterModel::P1S, 255, 255),
         (PrinterModel::H2D, 255, 255),
         (PrinterModel::H2D, 254, 254),
     ] {

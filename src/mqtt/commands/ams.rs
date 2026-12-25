@@ -197,7 +197,8 @@ impl AmsFilamentSettingRequest {
     ///   `command_ams_filament_settings`, `DeviceManager.cpp` — `tag_ams_id ==
     ///   VIRTUAL_TRAY_MAIN_ID(255) || VIRTUAL_TRAY_DEPUTY_ID(254)` always maps to
     ///   `tag_tray_id = VIRTUAL_TRAY_DEPUTY_ID(254)`, never `0`).
-    /// * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 254` / `tray_id: 254`.
+    /// * `extrusion_cali_sel` — Single-Nozzle Platforms: `ams_id: 255` / `tray_id: 255`
+    ///   (BambuStudio `AMSMaterialsSetting::save_pa_profile_selection`).
     ///   Dual-Nozzle IDEX: Ext-L requires `ams_id: 254` / `tray_id: 254`; Ext-R requires
     ///   `ams_id: 255` / `tray_id: 255`. **Warning:** targeting the wrong address for
     ///   Ext-R on IDEX machines mis-routes the pressure advance profile to the left

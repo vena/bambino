@@ -204,8 +204,9 @@ pub(crate) fn resolve(inputs: &ScopeInputs<'_>) -> Result<KProfileScope, Error> 
         {
             Some(entry) => entry.hnow.unwrap_or(0),
             // BambuStudio's `get_nozzle_by_id_code` falls back to the main extruder's nozzle for
-            // an extruder it has no entry for. A printer with one extruder relies on it: its
-            // external spool is addressed as 254 by `extrusion_cali_sel`.
+            // an extruder it has no entry for. A printer with one extruder relies on it: it may
+            // report no `device.extruder`, and a caller may name its external spool 254, which
+            // is still accepted and names an extruder it doesn't have.
             None if !multi_extruder => EXTRUDER_MAIN,
             None => {
                 return Err(state(
