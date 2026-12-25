@@ -13,8 +13,10 @@ use crate::ftps::client::PrinterClockProbe;
 use crate::identity::PrinterIdentity;
 use crate::io::{
     AsyncIo, Raced, RawStreamFactory, SocketError, TimerProvider, TlsConnector, join3, race,
+    with_deadline,
 };
 use crate::mqtt::MqttClient;
+use crate::mqtt::client::MQTT_WRITE_TIMEOUT_SECS;
 
 use super::PrinterClient;
 use super::{FileTunnelView, FtpsView, MqttView};
@@ -305,9 +307,10 @@ where
     /// TLS session underneath it is shut down properly before the slot is cleared —
     /// [`TlsConnector::close`] sends `close_notify` so the
     /// printer sees an orderly teardown rather than a truncated stream (GitHub issue #293).
-    /// Failure there is logged and ignored: the connection is going away either way. Dropping
-    /// the client is what releases the session's memory — on MbedTLS/embassy that is ~48 KB,
-    /// freed in `Drop`, not in `close()`. Without this, a dead stream (a
+    /// Failure there is logged and ignored: the connection is going away either way. With a real
+    /// clock ([`with_timer()`](Self::with_timer)) the close is given up after 30 s, and a
+    /// poisoned session is dropped without one. Dropping the client is what releases the
+    /// session's memory — on MbedTLS/embassy that is ~48 KB, freed in `Drop`, not in `close()`. Without this, a dead stream (a
     /// [`tick_zombie_check()`](crate::mqtt::MqttClient::tick_zombie_check)-detected
     /// zombie) left `self.mqtt` stuck `Some(...)` forever, since `ensure_mqtt()` kept handing
     /// back the same broken connection. `ensure_mqtt()` now calls this itself for a poisoned
@@ -1121,11 +1124,20 @@ where
     }
 
     /// Takes the MQTT session out of its slot, if any, and closes its TLS session before it drops.
+    ///
+    /// A poisoned session is dropped without a close (`.claude/rules/tls-session-teardown.md`):
+    /// its unfinished write may still fill the send buffer, and a redial would wait on the close.
     pub(crate) async fn close_mqtt_session(&mut self) {
-        if let Some(mut mqtt) = self.client.take()
-            && let Err(e) = self.tls.close(mqtt.stream_mut()).await
-        {
-            log::debug!("MQTT TLS close failed: {e:?}");
+        let Some(mut mqtt) = self.client.take() else {
+            return;
+        };
+        if mqtt.is_poisoned() {
+            return;
+        }
+        let close = self.tls.close(mqtt.stream_mut());
+        match with_deadline(close, self.timer, MQTT_WRITE_TIMEOUT_SECS * 1000).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) | Err(e) => log::debug!("MQTT TLS close failed: {e:?}"),
         }
     }
 

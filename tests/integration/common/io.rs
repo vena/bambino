@@ -12,7 +12,10 @@
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use bambino::io::{AsyncIo, RawStreamFactory, SocketError, TlsConnector, TlsVersion, TokioIo};
+use bambino::io::{
+    AsyncIo, RawStreamFactory, SocketError, TimerError, TimerProvider, TlsConnector, TlsVersion,
+    TokioIo,
+};
 
 /// The slot a [`MockDataStreamFactory`] dials from: one preloaded duplex stream, or none.
 pub type DataContainer = Arc<Mutex<Option<TokioIo<tokio::io::DuplexStream>>>>;
@@ -370,6 +373,37 @@ impl<RawIO: AsyncIo> TlsConnector<RawIO> for CloseCountingTlsConnector {
         self.closes
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok(())
+    }
+}
+
+/// A real-clock timer that runs 100 times fast, so a 30 s bound takes 300 ms.
+pub struct FastTimer;
+
+impl TimerProvider for FastTimer {
+    async fn sleep(&self, duration: std::time::Duration) -> Result<(), TimerError> {
+        tokio::time::sleep(duration / 100).await;
+        Ok(())
+    }
+
+    /// Stands still: each deadline is computed just before the sleep that enforces it.
+    fn now_millis(&self) -> u64 {
+        0
+    }
+}
+
+/// A pass-through TLS connector whose `close()` never completes, like a `close_notify` flush to a
+/// peer that stopped draining its socket.
+pub struct StallingCloseTlsConnector;
+
+impl<RawIO: AsyncIo> TlsConnector<RawIO> for StallingCloseTlsConnector {
+    type Stream = RawIO;
+
+    async fn connect(&self, _host: &str, raw_stream: RawIO) -> Result<Self::Stream, SocketError> {
+        Ok(raw_stream)
+    }
+
+    async fn close(&self, _stream: &mut Self::Stream) -> Result<(), SocketError> {
+        std::future::pending().await
     }
 }
 

@@ -13,7 +13,7 @@ use bambino::ftps::{CurrentDateTime, FtpTimestamp, Ftps, FtpsClient, TlsVersionC
 use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
 
-use bambino::io::{RawStreamFactory, TimerError, TimerProvider, TlsConnector, TlsVersion};
+use bambino::io::{RawStreamFactory, TimerProvider, TlsConnector, TlsVersion};
 use std::task::Poll;
 use std::time::Duration;
 
@@ -23,7 +23,7 @@ const REF_NOW: CurrentDateTime = CurrentDateTime::new(2026, 6, 17, 15, 0);
 use crate::common::client::{SERIAL, test_identity};
 use crate::common::io::{
     CloseCountingTlsConnector, DataContainer, DummyTlsConnector, FailingDataTlsConnector,
-    FaultyDataTlsConnector, HostCapturingTlsConnector, MockDataStreamFactory,
+    FastTimer, FaultyDataTlsConnector, HostCapturingTlsConnector, MockDataStreamFactory,
     PerCallVersionReportingTlsConnector, StallingDataTlsConnector, StallingFactory,
     VersionReportingTlsConnector, Yielding,
 };
@@ -1268,21 +1268,6 @@ async fn test_ftps_disconnect_after_a_dropped_operation_skips_quit() {
     client.disconnect().await;
     assert_eq!(closes.load(std::sync::atomic::Ordering::SeqCst), 0);
     server.await.expect("no command may follow the dropped one");
-}
-
-/// A real-clock timer that runs 100 times fast, so a 30 s bound takes 300 ms.
-struct FastTimer;
-
-impl TimerProvider for FastTimer {
-    async fn sleep(&self, duration: Duration) -> Result<(), TimerError> {
-        tokio::time::sleep(duration / 100).await;
-        Ok(())
-    }
-
-    /// Stands still: each deadline is computed just before the sleep that enforces it.
-    fn now_millis(&self) -> u64 {
-        0
-    }
 }
 
 /// Runs `op` over `tls` and `factory` with [`FastTimer`], returning its result and the session's

@@ -16,7 +16,10 @@ use bambino::io::TokioIo;
 use bambino::models::PrinterModel;
 
 use crate::common::client::{ACCESS_CODE, spawn_broker, test_identity};
-use crate::common::io::{CloseCountingTlsConnector, DummyTlsConnector, MockDataStreamFactory};
+use crate::common::io::{
+    CloseCountingTlsConnector, DummyTlsConnector, FastTimer, MockDataStreamFactory,
+    StallingCloseTlsConnector,
+};
 use crate::common::mock_camera::{
     mock_frame, run_mock_camera_server, run_mock_camera_server_drops_mid_frame,
 };
@@ -225,6 +228,32 @@ async fn test_disconnect_camera_closes_the_tls_session() {
         1,
         "disconnect_camera must close the TLS session before dropping the stream"
     );
+
+    server_handle.abort();
+}
+
+/// A close that never completes ends at its deadline and still clears the slot (#857).
+#[tokio::test]
+async fn test_disconnect_camera_gives_up_on_a_stalled_close() {
+    let (stream, server_handle) =
+        spawn_broker(|server| run_mock_camera_server(server, ACCESS_CODE, 1));
+    let camera_stream = authenticated_camera(stream).await;
+    let mut client = PrinterClient::new(
+        DummyTlsConnector,
+        DummyFactory,
+        test_identity(PrinterModel::P1S),
+    )
+    .with_timer(FastTimer)
+    .with_camera(StallingCloseTlsConnector, MockDataStreamFactory::empty());
+    client.attach_camera(camera_stream).await;
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        client.disconnect_camera(),
+    )
+    .await
+    .expect("disconnect_camera must not wait forever on the close");
+    assert!(!client.is_camera_connected());
 
     server_handle.abort();
 }

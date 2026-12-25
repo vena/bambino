@@ -25,4 +25,6 @@ Two traps this has already sprung (GitHub issue #293, found only because `mbedtl
 
 `Ftps::download_prefix`'s and `download_file_each`'s early stop (`abort_data_channel`) closes too, then marks the raw stream for an RST before the drop: the RST is a TCP-level stop for a printer that ignores FINs (#629), not a replacement for `close_notify`.
 
-Error paths deliberately skip the close: a transfer that failed mid-stream has already poisoned the client, and there is no orderly shutdown to negotiate with a peer that may itself be the failure. Close failures on the success path are logged and swallowed — the connection is going away either way.
+**Bound every close with `with_deadline` (or `close_bounded` in FTPS).** On a stalled link the close has to flush into a full send buffer, so an unbounded one can hang the disconnect, and the redial behind it (#323, #857).
+
+Error paths deliberately skip the close, and so does every teardown of a poisoned session (`is_poisoned()`: MQTT, FTPS, the file tunnel): a transfer that failed mid-stream has already poisoned the client, and there is no orderly shutdown to negotiate with a peer that may itself be the failure. Close failures on the success path are logged and swallowed — the connection is going away either way.

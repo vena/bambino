@@ -38,10 +38,8 @@ use codec::{
 };
 
 mod frame;
-use frame::{
-    FrameReadState, MQTT_MAX_PAYLOAD_BYTES, MQTT_READ_TIMEOUT_SECS, MQTT_WRITE_TIMEOUT_SECS,
-    read_exact_packet,
-};
+pub(crate) use frame::MQTT_WRITE_TIMEOUT_SECS;
+use frame::{FrameReadState, MQTT_MAX_PAYLOAD_BYTES, MQTT_READ_TIMEOUT_SECS, read_exact_packet};
 
 mod pending;
 pub(crate) use pending::{Claimed, PendingMessage};

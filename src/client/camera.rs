@@ -3,7 +3,7 @@ use alloc::vec::Vec;
 
 use crate::camera::binary::BinaryCameraStream;
 use crate::error::Error;
-use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
+use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector, with_deadline};
 
 use super::PrinterClient;
 use crate::camera::binary::CAMERA_READ_TIMEOUT_SECS;
@@ -100,7 +100,8 @@ where
     /// underneath it is shut down properly before the slot is cleared —
     /// [`TlsConnector::close`] sends `close_notify` so the
     /// printer sees an orderly teardown rather than a truncated stream (GitHub issue #293).
-    /// Failure there is logged and ignored: the connection is going away either way.
+    /// Failure there is logged and ignored: the connection is going away either way. With a real
+    /// clock ([`with_timer()`](Self::with_timer)) the close is given up after 30 s.
     ///
     /// Idempotent, and reconnectable like [`disconnect_ftps()`](Self::disconnect_ftps):
     /// `ensure_camera()` never consumes `camera_config` (nothing is moved out of it), so the
@@ -108,9 +109,12 @@ where
     pub async fn disconnect_camera(&mut self) {
         if let Some((tls, _)) = self.camera_config.as_ref()
             && let Some(mut camera) = self.camera.take()
-            && let Err(e) = tls.close(camera.stream_mut()).await
         {
-            log::debug!("camera TLS close failed: {e:?}");
+            let close = tls.close(camera.stream_mut());
+            match with_deadline(close, &self.timer, CAMERA_READ_TIMEOUT_SECS * 1000).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) | Err(e) => log::debug!("camera TLS close failed: {e:?}"),
+            }
         }
         self.camera = None;
     }

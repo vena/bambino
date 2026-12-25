@@ -22,8 +22,8 @@ use crate::common::client::{
     SERIAL, connect_idle_client, connect_test_mqtt, spawn_broker, test_identity, with_broker,
 };
 use crate::common::io::{
-    CloseCountingTlsConnector, DataContainer, DummyTlsConnector, HostCapturingTlsConnector,
-    MockDataStreamFactory,
+    CloseCountingTlsConnector, DataContainer, DummyTlsConnector, FastTimer,
+    HostCapturingTlsConnector, MockDataStreamFactory, StallingCloseTlsConnector,
 };
 use crate::common::mock_ftps;
 use crate::common::mock_mqtt::{
@@ -199,8 +199,12 @@ async fn test_first_lazy_command_carries_a_reseeded_sequence_id_with_a_real_cloc
 /// this counts it.
 #[tokio::test]
 async fn test_disconnect_mqtt_closes_the_tls_session() {
+    // The broker returns its stream: a failed connect-time pushall would poison the session,
+    // which is then dropped without a close.
     let (stream, broker_task) = spawn_broker(|mut server_stream| async move {
         handle_mqtt_handshake(&mut server_stream).await;
+        read_publish_payload(&mut server_stream).await;
+        server_stream
     });
 
     let (connector, closes) = CloseCountingTlsConnector::new();
@@ -212,7 +216,7 @@ async fn test_disconnect_mqtt_closes_the_tls_session() {
     client
         .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
         .await;
-    broker_task.await.expect("mock broker task panicked");
+    let _server_stream = broker_task.await.expect("mock broker task panicked");
 
     client.disconnect_mqtt().await;
     assert_eq!(
@@ -220,6 +224,63 @@ async fn test_disconnect_mqtt_closes_the_tls_session() {
         1,
         "disconnect_mqtt must close the TLS session before dropping it"
     );
+}
+
+/// A poisoned MQTT session is dropped without a close (#857).
+///
+/// Its last write may still be stuck behind a full send buffer, and the redial would wait on the
+/// close before it starts.
+#[tokio::test]
+async fn test_poisoned_mqtt_session_is_dropped_without_a_close() {
+    let (stream, broker_task) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        read_publish_payload(&mut server_stream).await;
+    });
+    let (connector, closes) = CloseCountingTlsConnector::new();
+    let mut client = PrinterClient::new(
+        connector,
+        MockDataStreamFactory::empty(),
+        test_identity(PrinterModel::P1S),
+    );
+    client
+        .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
+        .await;
+    broker_task.await.expect("mock broker task panicked");
+
+    let failed = client.pause_print().await;
+    assert!(failed.is_err(), "write to a dropped peer must fail");
+    client.disconnect_mqtt().await;
+    assert!(!client.is_mqtt_connected());
+    assert_eq!(
+        closes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "there is no orderly shutdown to negotiate on a poisoned session"
+    );
+}
+
+/// A close that never completes ends at its deadline and still clears the slot (#857).
+#[tokio::test]
+async fn test_disconnect_mqtt_gives_up_on_a_stalled_close() {
+    let (stream, broker_task) = spawn_broker(|mut server_stream| async move {
+        handle_mqtt_handshake(&mut server_stream).await;
+        read_publish_payload(&mut server_stream).await;
+        server_stream
+    });
+    let mut client = PrinterClient::new(
+        StallingCloseTlsConnector,
+        MockDataStreamFactory::empty(),
+        test_identity(PrinterModel::P1S),
+    )
+    .with_timer(FastTimer);
+    client
+        .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
+        .await;
+    let _server_stream = broker_task.await.expect("mock broker task panicked");
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), client.disconnect_mqtt())
+        .await
+        .expect("disconnect_mqtt must not wait forever on the close");
+    assert!(!client.is_mqtt_connected());
 }
 
 #[tokio::test]
