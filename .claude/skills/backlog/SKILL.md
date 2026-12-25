@@ -1,6 +1,6 @@
 ---
 name: backlog
-description: Rules for this repo's GitHub Issues tracker — issue format, labels (P-critical/P-high/P-low/needs-verification plus bug/enhancement), release bar, and closing via commit. Use when opening, triaging, closing, reprioritizing, or fixing issues, or checking the release bar.
+description: Rules for this repo's GitHub Issues tracker — issue format, labels (P-critical/P-high/P-low/needs-verification plus bug/enhancement, and help wanted), release bar, and closing via commit. Use when opening, triaging, closing, reprioritizing, or fixing issues, or checking the release bar.
 ---
 
 # Backlog rules (bambino)
@@ -31,7 +31,7 @@ Supporting files — read only when the task needs them:
 
 1. **Title:** one line stating the problem, not "bug in X".
 2. **Body — self-contained.** Current `file:line`, the offending code quoted, the failure mechanism, a one-sentence fix direction, plus any code, `reference/` or `.claude/rules/` passages (quoted, not just linked) and related issue numbers the fixer needs. **Never point at a `*-REVIEW.md`, a `*_PLAN.md`, or a commit SHA for the substance, and don't mention review sweeps, finding IDs, or agents** — review and plan files are deleted, so the reference is dead on arrival. Leave out the investigative narrative. Length is not the constraint; needing a second document to act is.
-3. **Labels:** exactly one priority (`P-critical`/`P-high`/`P-low`/`needs-verification`) plus exactly one kind — `bug` if something misbehaves, `enhancement` if nothing is broken. Never both. Don't use the stock `question`/`documentation`/`duplicate`/`wontfix` labels to dodge the choice. No status labels — open/closed is the status. No area/team labels.
+3. **Labels:** exactly one priority (`P-critical`/`P-high`/`P-low`/`needs-verification`) plus exactly one kind — `bug` if something misbehaves, `enhancement` if nothing is broken. Never both. Don't use the stock `question`/`documentation`/`duplicate`/`wontfix` labels to dodge the choice. No status labels — open/closed is the status. No area/team labels. The one optional extra is `help wanted`, next to `needs-verification`; see Severity.
 4. **Numbering:** GitHub assigns it.
 
 ## Severity
@@ -40,6 +40,8 @@ Supporting files — read only when the task needs them:
 - **`P-high`** — silent data corruption, silent success-on-failure, or a core feature broken under a plausible condition. Blocks release.
 - **`P-low`** — everything else: narrow edge cases, footguns with a workaround, doc drift, process gaps.
 - **`needs-verification`** — can't be placed above without evidence only hardware can give. Means "blocked on evidence", not a tier. See `evidence.md` for what closes it.
+  - **Add `help wanted`** (GitHub's stock label, with a space) only when upstream evidence can't settle the issue and our P1S can't either, so it needs someone with another printer. Check the upstreams first: a new or unworked `needs-verification` issue doesn't get it.
+  - A `help wanted` body says what a contributor has to do: which printer and accessories, the exact commands or steps, what to post, and to remove serials, access codes and IP addresses first. Start the body with it, under "How you can help", unless the body already covers it.
 
 **Enhancements are always `P-low`** (or `needs-verification` if their shape depends on hardware evidence). An enhancement that seems to need a blocking tier is really a bug — change the kind label, not the priority.
 
@@ -49,7 +51,7 @@ The commit that fixes a bug or lands an enhancement closes its issue in its mess
 
 **Record the decision in the issue.** When an issue was resolved by a choice — a decide-first option the user picked, or a judgment call the fixer made between fix directions (e.g. reject vs. clamp, a behavior kept or dropped, a doc reworded instead of code changed) — comment on the issue with the option chosen, what it concretely does, what it deliberately does not do, and the landing commit. Post it once the commit is pushed. The commit message alone isn't enough: the issue is where a later reader checking "why this way?" lands.
 
-Resolving `needs-verification`: swap in a real priority label, or close as not-a-bug with `gh issue close <N> --comment "<why>"`. Either way, state what resolved it (wire capture, upstream source).
+Resolving `needs-verification`: remove `help wanted` if present, and swap in a real priority label, or close as not-a-bug with `gh issue close <N> --comment "<why>"`. Either way, state what resolved it (wire capture, upstream source).
 
 Re-verify, don't assume settled: reopen, or file a new issue referencing the old one, if a stronger source later contradicts a prior fix.
 
