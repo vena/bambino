@@ -915,27 +915,11 @@ where
                 "no outcome held for this command handle".into(),
             ));
         }
-        // Dial a poisoned session here, not inside `poll_until`: the redial resolves this
-        // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
-        // the new session, so the wait would only run out its timeout (#730).
-        let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.state.commands.take_known(handle) {
-            return Ok(outcome);
-        }
-        connected?;
-        let result = self
-            .poll_until_command_timeout(|msg| {
-                let echo = parse_command_echo(&msg.payload)?;
-                handle
-                    .is_answered_by(&echo)
-                    .then(|| (echo, msg.payload.clone()))
-            })
-            .await;
-        match result {
+        match self.poll_for_reply(handle).await {
             Ok(claimed) => {
-                let (echo, payload) = &claimed.value;
+                let (echo, msg) = &claimed.value;
                 let outcome = decode_verdict(echo);
-                self.apply_claimed_reply(&claimed, echo, &outcome, payload);
+                self.apply_claimed_reply(&claimed, echo, &outcome, &msg.payload);
                 self.state.commands.forget(handle);
                 Ok(outcome)
             }
@@ -986,19 +970,7 @@ where
                 "no outcome held for this command handle".into(),
             ));
         }
-        // As in `await_ack`: redial here so a lost command ends the wait at once (#730).
-        let connected = self.ensure_mqtt().await;
-        if let Some(outcome) = self.state.commands.take_known(handle) {
-            return Err(reply_error_for(outcome));
-        }
-        connected?;
-        let result = self
-            .poll_until_command_timeout(|msg| {
-                let echo = parse_command_echo(&msg.payload)?;
-                handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
-            })
-            .await;
-        match result {
+        match self.poll_for_reply(handle).await {
             Ok(claimed) => {
                 let (echo, msg) = &claimed.value;
                 self.apply_claimed_reply(&claimed, echo, &decode_verdict(echo), &msg.payload);
@@ -1015,6 +987,37 @@ where
                 Err(e)
             }
         }
+    }
+
+    /// Claims the message that answers `handle`, a command still pending, buffered or off the wire.
+    ///
+    /// On an `Err` the caller must ask `commands.take_known` first: when the session was
+    /// replaced, that holds this command's outcome and the error is only a stand-in.
+    async fn poll_for_reply(
+        &mut self,
+        handle: &CommandHandle,
+    ) -> Result<Claimed<(CommandEcho, MqttMessage)>, Error> {
+        let matcher = |msg: &MqttMessage| {
+            let echo = parse_command_echo(&msg.payload)?;
+            handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
+        };
+        // Before `ensure_mqtt()`, which drops a poisoned session along with its buffer: the
+        // reply may be there, read by a poll whose PUBACK write was then cancelled (#834).
+        if let Some(claimed) = self
+            .client
+            .as_mut()
+            .and_then(|mqtt| mqtt.take_pending_matching(matcher))
+        {
+            return Ok(claimed);
+        }
+        // Dial a poisoned session here, not inside `poll_until`: the redial resolves this
+        // command as `ConnectionLost` (`begin_connection`), and no echo for it can arrive on
+        // the new session, so the wait would only run out its timeout (#730).
+        self.ensure_mqtt().await?;
+        if !self.state.commands.is_pending(handle) {
+            return Err(Error::Network(crate::io::SocketError::NotConnected));
+        }
+        self.poll_until_command_timeout(matcher).await
     }
 
     /// Caches the firmware version and the connection generation a `get_version` reply was read on.
@@ -1354,6 +1357,10 @@ where
 
     /// Same as [`PrinterClient::poll_raw`](super::PrinterClient::poll_raw).
     pub async fn poll_raw(&mut self) -> Result<MqttMessage, Error> {
+        // Before `ensure_mqtt()`, which drops a poisoned session along with its buffer.
+        if let Some(entry) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
+            return Ok(entry.message);
+        }
         self.ensure_mqtt().await?;
         self.client
             .as_mut()

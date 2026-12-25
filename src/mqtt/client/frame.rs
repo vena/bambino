@@ -107,7 +107,7 @@ pub(crate) enum FrameReadState {
     /// middle of the discarded payload as a fresh fixed header and returned garbage forever. The
     /// doc below says the caller must reconnect; nothing enforced it, since `poll_wire` just
     /// propagates the error and `PrinterClient` has no auto-invalidation. This mirrors the write
-    /// side's `write_poisoned` flag, which already makes the same guarantee structurally.
+    /// side's `write_unfinished` flag, which already makes the same guarantee structurally.
     Poisoned,
 }
 

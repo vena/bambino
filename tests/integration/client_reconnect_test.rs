@@ -7,20 +7,28 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 use bambino::camera::binary::BinaryCameraStream;
-use bambino::client::{Channel, DummyFactory, DummyTimer, DummyTls, PrinterClient};
+use bambino::client::{
+    Channel, CommandHandle, CommandOutcome, DummyFactory, DummyRawIo, DummyTimer, DummyTls,
+    PrinterClient, TelemetryEvent,
+};
 use bambino::error::Error;
 use bambino::ftps::FtpsClient;
+use bambino::io::tokio::TokioTimer;
 use bambino::io::{SocketError, TokioIo};
 use bambino::models::PrinterModel;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::common::client::{
     SERIAL, connect_idle_client, connect_test_mqtt, spawn_broker, test_identity, with_broker,
 };
 use crate::common::io::{
-    CloseCountingTlsConnector, DummyTlsConnector, HostCapturingTlsConnector, MockDataStreamFactory,
+    CloseCountingTlsConnector, DataContainer, DummyTlsConnector, HostCapturingTlsConnector,
+    MockDataStreamFactory,
 };
 use crate::common::mock_ftps;
-use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
+use crate::common::mock_mqtt::{
+    ReportPublisher, build_publish, handle_mqtt_handshake, read_publish_payload,
+};
 
 #[tokio::test]
 async fn test_connect_all_reports_rtsps_camera_as_not_attempted() {
@@ -303,6 +311,173 @@ async fn test_poisoned_mqtt_session_is_redialled_by_the_next_command() {
         .await
         .expect("a poisoned session must be redialled, not handed back");
     broker_b.await.expect("second broker panicked");
+}
+
+/// A client that dials its MQTT session through `MockDataStreamFactory`, on a real clock.
+type RedialingClient = PrinterClient<
+    TokioIo<DuplexStream>,
+    DummyTlsConnector,
+    MockDataStreamFactory,
+    TokioTimer,
+    DummyRawIo,
+    DummyTls,
+    DummyFactory,
+    DummyRawIo,
+    DummyTls,
+    DummyFactory,
+>;
+
+/// Long enough for a client task to reach a blocked write, short enough to wait out in a test.
+const CANCEL_AFTER: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// A client whose session takes no more writes, with `report(pause's sequence id)` on the wire.
+///
+/// It has sent one `pause`, whose handle is returned. The next poll reads the report and then
+/// blocks writing its PUBACK, so cancelling that poll is a write cancelled mid-frame. The factory
+/// slot is empty: a test that expects a redial fills it.
+async fn client_with_blocked_writes(
+    report: fn(&str) -> String,
+) -> (
+    RedialingClient,
+    CommandHandle,
+    DataContainer,
+    tokio::task::JoinHandle<()>,
+) {
+    /// `spawn_broker`'s duplex size.
+    const BUFFER: usize = 8192;
+    let (filled, writes_blocked) = tokio::sync::oneshot::channel::<()>();
+    let (paused, pause_read) = tokio::sync::oneshot::channel::<()>();
+    let (stream, broker) = spawn_broker(move |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        read_publish_payload(&mut server).await; // the connect-time pushall
+        let pause = read_publish_payload(&mut server).await;
+        paused.send(()).unwrap();
+        writes_blocked.await.unwrap();
+        let payload = report(pause["print"]["sequence_id"].as_str().unwrap());
+        let topic = bambino::mqtt::report_topic(SERIAL);
+        server
+            .write_all(&build_publish(&topic, 1, payload.as_bytes()))
+            .await
+            .unwrap();
+        // Reads nothing more, but keeps the connection open.
+        std::future::pending::<()>().await;
+        drop(server);
+    });
+    let (factory, container) = MockDataStreamFactory::with_stream(stream);
+    let mut client =
+        PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S))
+            .with_timer(TokioTimer::new());
+    client.set_command_timeout(Some(CANCEL_AFTER));
+    let handle = client.pause_print().await.expect("pause_print failed");
+    pause_read.await.unwrap();
+
+    // One frame of exactly the buffer's size: fixed header (1 + 2), topic (2 + n), packet id (2).
+    let overhead = 7 + bambino::mqtt::request_topic(SERIAL).len();
+    client
+        .mqtt()
+        .await
+        .unwrap()
+        .publish_command(&vec![b' '; BUFFER - overhead], &TokioTimer::new())
+        .await
+        .expect("the filler must fit the buffer");
+    filled.send(()).unwrap();
+    (client, handle, container, broker)
+}
+
+fn running_report(_pause_seq: &str) -> String {
+    r#"{"print":{"command":"push_status","gcode_state":"RUNNING"}}"#.to_string()
+}
+
+fn pause_echo(pause_seq: &str) -> String {
+    format!(r#"{{"print":{{"command":"pause","sequence_id":"{pause_seq}","result":"success"}}}}"#)
+}
+
+/// Asserts that `client`'s very next command redials and goes out on the new session.
+async fn assert_next_command_redials(client: &mut RedialingClient, container: &DataContainer) {
+    let (stream, broker) = spawn_broker(|mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        let pushall = read_publish_payload(&mut server).await;
+        assert_eq!(pushall["pushing"]["command"], "pushall");
+        let stop = read_publish_payload(&mut server).await;
+        assert_eq!(stop["print"]["command"], "stop");
+    });
+    *container.lock().await = Some(stream);
+    client
+        .stop_print()
+        .await
+        .expect("the first command after a cancelled write must redial, not fail");
+    broker.await.expect("second broker panicked");
+}
+
+#[tokio::test]
+async fn test_command_after_a_cancelled_send_redials() {
+    // Regression (#834): the session counted as healthy until the next write noticed the
+    // cancelled one, so that command failed with `ConnectionAborted`.
+    let (mut client, _, container, broker) = client_with_blocked_writes(running_report).await;
+    let cancelled = tokio::time::timeout(CANCEL_AFTER, client.resume_print()).await;
+    assert!(cancelled.is_err(), "the send must have been pending");
+
+    assert_next_command_redials(&mut client, &container).await;
+    broker.abort();
+}
+
+#[tokio::test]
+async fn test_await_ack_timeout_during_a_blocked_puback_keeps_the_message_and_redials() {
+    // The command timeout cancels the read `await_ack` is making, which here is a PUBACK write
+    // (#834). What it had read must still be delivered, across a keepalive tick too.
+    let (mut client, pause, container, broker) = client_with_blocked_writes(running_report).await;
+    assert_eq!(
+        client.await_ack(&pause).await.unwrap(),
+        CommandOutcome::TimedOut
+    );
+
+    client
+        .keepalive_tick()
+        .await
+        .expect("a tick must leave the session for the poll that follows");
+    match client.poll_telemetry().await.expect("the parked report") {
+        TelemetryEvent::Report(report, _) => assert_eq!(
+            report.print.and_then(|print| print.gcode_state).as_deref(),
+            Some("RUNNING")
+        ),
+        other => panic!("expected the parked report, got {other:?}"),
+    }
+
+    assert_next_command_redials(&mut client, &container).await;
+    broker.abort();
+}
+
+#[tokio::test]
+async fn test_await_ack_finds_the_reply_a_cancelled_poll_had_read() {
+    // Redialing the poisoned session first would drop the reply and report `ConnectionLost`.
+    let (mut client, pause, container, broker) = client_with_blocked_writes(pause_echo).await;
+    let cancelled = tokio::time::timeout(CANCEL_AFTER, client.poll_telemetry()).await;
+    assert!(
+        cancelled.is_err(),
+        "the PUBACK write must have been pending"
+    );
+
+    assert_eq!(
+        client.await_ack(&pause).await.unwrap(),
+        CommandOutcome::Accepted
+    );
+    assert_next_command_redials(&mut client, &container).await;
+    broker.abort();
+}
+
+#[tokio::test]
+async fn test_poll_raw_returns_the_message_a_cancelled_poll_had_read() {
+    let (mut client, _, container, broker) = client_with_blocked_writes(running_report).await;
+    let cancelled = tokio::time::timeout(CANCEL_AFTER, client.poll_raw()).await;
+    assert!(
+        cancelled.is_err(),
+        "the PUBACK write must have been pending"
+    );
+
+    let message = client.poll_raw().await.expect("the parked report");
+    assert_eq!(message.payload, running_report("").as_bytes());
+    assert_next_command_redials(&mut client, &container).await;
+    broker.abort();
 }
 
 #[tokio::test]

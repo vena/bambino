@@ -111,6 +111,14 @@ pub(crate) const MQTT_DRAIN_MAX_FRAMES: usize = 8;
 /// holds more than a few reports, without slowing a fast transfer.
 pub(crate) const TRANSFER_SERVICE_INTERVAL_MS: u64 = 1000;
 
+/// Most PUBLISH packets [`MqttClient::connect`] accepts while it waits for the SUBACK.
+///
+/// A broker sends the SUBACK within moments, and the printer reports about once a second, so a
+/// real one stays far below this. It ends a handshake that a peer streaming messages and never
+/// acknowledging the subscription would hold open. The buffer they go to is bounded in bytes by
+/// `push_pending`.
+pub(crate) const MQTT_MAX_PUBLISHES_BEFORE_SUBACK: usize = 32;
+
 // ============================================================================
 // MQTT Client Session Management
 // ============================================================================
@@ -171,19 +179,18 @@ pub struct MqttClient<IO: AsyncIo> {
     /// when the caller calls `tick_zombie_check`, so gating keepalives on it would reproduce the
     /// very "works only if the consumer knows to do extra work" flaw this exists to remove.
     ///
-    /// `None` means unstamped — no write has happened yet, or the timer has no real clock. It is
-    /// an `Option` rather than a `0` sentinel because a monotonic clock legitimately reads 0:
+    /// `None` means unstamped — nothing was written since the handshake, or only under a timer
+    /// with no real clock — and the next keepalive check pings at once. It is an `Option` rather than a `0` sentinel because a monotonic clock legitimately reads 0:
     /// `TokioTimer` measures from its own construction, so the first `now_millis()` of a fresh
     /// client really is 0, and a sentinel would read that as "never stamped" forever.
     last_outbound_ms: Option<u64>,
-    /// Set once a `write_frame_with_timer` call fails — a write timeout or I/O error may
-    /// already have put a partial frame on the wire, and unlike a read timeout (safe to
-    /// retry via `FrameReadState`), a write has no resumable partial-progress state.
-    /// Every subsequent write fails fast instead of writing again into a desynced stream.
-    write_poisoned: bool,
-    /// Set for the duration of a `write_frame_guarded` write. Still set on entry means the
-    /// previous write's future was dropped mid-frame, which poisons like a failed write.
-    write_in_progress: bool,
+    /// Set before each `write_frame_guarded` write and cleared only when it succeeds.
+    ///
+    /// Still set between calls means a write failed, timed out or was dropped part-way (#834).
+    /// It may have put a partial frame on the wire, and unlike a read timeout (safe to retry
+    /// via `FrameReadState`), a write has no resumable partial-progress state, so every later
+    /// write fails fast instead of writing again into a desynced stream.
+    write_unfinished: bool,
 }
 
 /// Advances an MQTT packet identifier, skipping 0 (reserved) on wraparound.
@@ -423,16 +430,14 @@ async fn write_frame_with_timer<IO: AsyncIo, T: TimerProvider>(
     }
 }
 
-/// Reads one handshake packet and checks its type and minimum length, returning its body.
+/// Reads one packet while the handshake awaits `what`, returning its fixed header and body.
 ///
 /// Unbounded (`DummyTimer`), like the rest of the handshake — see `MqttClient::connect`.
-async fn read_expect<IO: AsyncIo>(
+async fn read_handshake_packet<IO: AsyncIo>(
     stream: &mut IO,
     read_state: &mut FrameReadState,
-    packet_type: u8,
     what: &'static str,
-    min_len: usize,
-) -> Result<Vec<u8>, Error> {
+) -> Result<(u8, Vec<u8>), Error> {
     let (header, body) = read_exact_packet(
         stream,
         read_state,
@@ -445,6 +450,17 @@ async fn read_expect<IO: AsyncIo>(
         header >> 4,
         body.len()
     );
+    Ok((header, body))
+}
+
+/// Checks a handshake packet's type and minimum length.
+fn expect_packet(
+    header: u8,
+    body: &[u8],
+    packet_type: u8,
+    what: &'static str,
+    min_len: usize,
+) -> Result<(), Error> {
     if header >> 4 != packet_type {
         return Err(Error::ProtocolViolation(
             format!("expected {what} frame, got packet type {}", header >> 4).into(),
@@ -455,7 +471,7 @@ async fn read_expect<IO: AsyncIo>(
             format!("short {what} payload ({} bytes)", body.len()).into(),
         ));
     }
-    Ok(body)
+    Ok(())
 }
 
 impl<IO: AsyncIo> MqttClient<IO> {
@@ -476,39 +492,37 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// partial-progress state — once poisoned, every subsequent call fails immediately
     /// without touching the stream again.
     ///
-    /// Cancel-safe in the same sense: a caller racing this in `select!` can drop it mid-write,
-    /// where no `inspect_err` runs. `write_in_progress` is still set in that case, and the next
-    /// call poisons on entry rather than writing into a stream that may hold half a frame (#306).
+    /// A caller racing this in `select!` can drop it mid-write, which poisons the same way:
+    /// `write_unfinished` is set before the write and cleared only on success, so no path out
+    /// leaves a stream that may hold half a frame looking usable (#306, #834).
     async fn write_frame_guarded<T: TimerProvider>(
         &mut self,
         packet: &[u8],
         timer: &T,
     ) -> Result<(), Error> {
-        if self.write_in_progress {
-            log::warn!("a previous MQTT write was cancelled mid-frame; poisoning the connection");
-            self.write_poisoned = true;
-        }
-        if self.write_poisoned {
+        if self.write_unfinished {
+            log::warn!("an earlier MQTT write failed or was cancelled; refusing to write again");
             return Err(Error::Network(SocketError::ConnectionAborted));
         }
-        self.write_in_progress = true;
-        let result = write_frame_with_timer(&mut self.stream, packet, timer).await;
-        self.write_in_progress = false;
-        result
-            .inspect_err(|_| self.write_poisoned = true)
-            .inspect(|_| {
-                // Every outbound frame resets the keepalive clock, not just PINGREQ: the broker
-                // deadline is about client-to-broker traffic of any kind, so a client publishing
-                // commands steadily never needs to ping at all.
-                if timer.has_real_clock() {
-                    self.last_outbound_ms = Some(timer.now_millis());
-                }
-            })
+        self.write_unfinished = true;
+        write_frame_with_timer(&mut self.stream, packet, timer).await?;
+        self.write_unfinished = false;
+        // Every outbound frame resets the keepalive clock, not just PINGREQ: the broker
+        // deadline is about client-to-broker traffic of any kind, so a client publishing
+        // commands steadily never needs to ping at all.
+        if timer.has_real_clock() {
+            self.last_outbound_ms = Some(timer.now_millis());
+        }
+        Ok(())
     }
+
     /// Executes a secure local network connection handshake and subscription loop with the printer.
     ///
     /// **Authentication Note:** If the printer's physical broker rejects credentials due to
     /// an invalid access code, this function returns `Error::AccessDenied`.
+    ///
+    /// A message the broker publishes before its SUBACK is acknowledged and buffered;
+    /// [`poll_telemetry`](Self::poll_telemetry) returns it first.
     ///
     /// **Unbounded by design — callers must supply their own deadline.** The CONNECT/CONNACK
     /// and SUBSCRIBE/SUBACK writes and reads inside this function have no internal timeout
@@ -540,14 +554,9 @@ impl<IO: AsyncIo> MqttClient<IO> {
 
         log::debug!("Awaiting broker CONNACK response packet");
 
-        let payload_buf = read_expect(
-            &mut stream,
-            &mut read_state,
-            PACKET_TYPE_CONNACK,
-            "CONNACK",
-            2,
-        )
-        .await?;
+        let (header, payload_buf) =
+            read_handshake_packet(&mut stream, &mut read_state, "CONNACK").await?;
+        expect_packet(header, &payload_buf, PACKET_TYPE_CONNACK, "CONNACK", 2)?;
         let connack_code = payload_buf[1];
 
         log::debug!("Connection accepted response byte: {}", connack_code);
@@ -599,18 +608,34 @@ impl<IO: AsyncIo> MqttClient<IO> {
 
         write_frame(&mut stream, &subscribe_pkt).await?;
 
-        // Read SUBACK packet. `read_state` was reset to `Idle` on the successful CONNACK
-        // read above, so reusing it here starts a fresh frame read.
+        // The CONNACK read finished its frame, so the client's fresh `read_state` starts the
+        // next one.
+        let mut client = Self::with_stream(stream, serial);
         log::debug!("Awaiting broker SUBACK verification packet");
 
-        let payload_buf = read_expect(
-            &mut stream,
-            &mut read_state,
-            PACKET_TYPE_SUBACK,
-            "SUBACK",
-            3,
-        )
-        .await?;
+        // MQTT 3.1.1 §3.8.4 lets the broker start publishing before it sends the SUBACK (#836).
+        let mut early_publishes = 0;
+        let payload_buf = loop {
+            let (header, body) =
+                read_handshake_packet(&mut client.stream, &mut client.read_state, "SUBACK").await?;
+            if header >> 4 != PACKET_TYPE_PUBLISH {
+                expect_packet(header, &body, PACKET_TYPE_SUBACK, "SUBACK", 3)?;
+                break body;
+            }
+            early_publishes += 1;
+            if early_publishes > MQTT_MAX_PUBLISHES_BEFORE_SUBACK {
+                return Err(Error::ProtocolViolation(
+                    "broker keeps publishing without sending a SUBACK".into(),
+                ));
+            }
+            if let Some(message) = client.handle_packet(header, body, &DummyTimer).await? {
+                client.push_pending(message);
+            }
+            // `handle_packet` only logs a failed PUBACK, but this session is not usable yet.
+            if client.is_poisoned() {
+                return Err(Error::Network(SocketError::ConnectionAborted));
+            }
+        };
         // The SUBACK's variable header echoes the SUBSCRIBE packet id. A mismatch means the bytes
         // at [2] are not the return code for the subscription we sent, so validating the code
         // alone would be meaningless.
@@ -636,13 +661,13 @@ impl<IO: AsyncIo> MqttClient<IO> {
             ));
         }
 
-        Ok(Self::with_stream(stream, serial))
+        Ok(client)
     }
 
-    /// Wraps a stream whose handshake has completed; the one place a client's initial state is written.
+    /// Wraps a stream the broker has accepted; the one place a client's initial state is written.
     ///
-    /// `connect()` ends here, and so do unit tests that need a client without scripting a
-    /// handshake.
+    /// `connect()` calls it once the SUBSCRIBE is out, and unit tests that need a client
+    /// without scripting a handshake call it directly.
     fn with_stream(stream: IO, serial: &str) -> Self {
         Self {
             stream,
@@ -658,8 +683,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
             last_outbound_ms: None,
             secs_since_last_message: 0,
             read_state: FrameReadState::default(),
-            write_poisoned: false,
-            write_in_progress: false,
+            write_unfinished: false,
         }
     }
 
@@ -810,19 +834,15 @@ impl<IO: AsyncIo> MqttClient<IO> {
             return Ok(());
         }
 
-        // First call after connect: stamp the clock rather than ping, so the interval is
-        // measured from a real outbound event instead of from the timer's origin.
-        let Some(last_outbound_ms) = self.last_outbound_ms else {
-            self.last_outbound_ms = Some(timer.now_millis());
-            return Ok(());
-        };
-
-        let idle_ms = timer.now_millis().saturating_sub(last_outbound_ms);
-        if idle_ms < MQTT_PING_INTERVAL_SECS * 1000 {
-            return Ok(());
+        if let Some(last_outbound_ms) = self.last_outbound_ms {
+            let idle_ms = timer.now_millis().saturating_sub(last_outbound_ms);
+            if idle_ms < MQTT_PING_INTERVAL_SECS * 1000 {
+                return Ok(());
+            }
+            log::trace!("Keepalive due after {}ms of outbound silence", idle_ms);
         }
-
-        log::trace!("Keepalive due after {}ms of outbound silence", idle_ms);
+        // With no stamp the silence can't be measured: `connect()` has no timer, so it may have
+        // sent the SUBSCRIBE any time ago. Ping now and measure from that (#835).
         self.send_ping(timer).await
     }
 
@@ -1058,8 +1078,8 @@ impl<IO: AsyncIo> MqttClient<IO> {
                     self.parked = Some(message);
 
                     // Deliver the message even if the ack write fails: the payload is
-                    // already off the wire and parsed, and `write_frame_guarded` sets
-                    // `write_poisoned` internally, so propagating here would destroy
+                    // already off the wire and parsed, and `write_frame_guarded` leaves
+                    // `write_unfinished` set, so propagating here would destroy
                     // received data and then reject every subsequent QoS 1 PUBLISH the
                     // same way, silently ending telemetry on a still-readable socket.
                     let ack = encode_puback(id);
@@ -1131,14 +1151,17 @@ impl<IO: AsyncIo> MqttClient<IO> {
 
     /// Returns true once either side of the stream is permanently desynced.
     ///
-    /// The write side poisons when a write fails: it may have put a partial frame on the wire and,
+    /// The write side poisons when a write fails, times out or is cancelled part-way (its future
+    /// dropped, by a `select!` or a timeout): it may have put a partial frame on the wire and,
     /// unlike a read, has no resumable progress state, so every later `publish_command`,
     /// `send_ping` and automatic PUBACK returns `ConnectionAborted`. The read side poisons on a
     /// malformed length prefix or an oversized frame, after which every read returns
     /// `InvalidInput`. Either way the client can never recover; the correct response is to drop
-    /// the connection and reconnect (`PrinterClient::disconnect_mqtt()`), not to retry.
+    /// the connection and reconnect (`PrinterClient::disconnect_mqtt()`), not to retry. Messages
+    /// already buffered are still there to take with [`poll_telemetry`](Self::poll_telemetry).
     pub fn is_poisoned(&self) -> bool {
-        self.write_poisoned || matches!(self.read_state, FrameReadState::Poisoned)
+        // A write holds `&mut self`, so a caller sees the flag set only once the write has ended.
+        self.write_unfinished || matches!(self.read_state, FrameReadState::Poisoned)
     }
 
     /// Advances the liveness clocks by `elapsed_secs` and reports the first violated condition.
@@ -1214,6 +1237,51 @@ mod tests {
         ] {
             assert_eq!(advance_packet_id(current), expected, "{label}");
         }
+    }
+
+    /// A broker's CONNACK, `publishes` QoS 1 reports numbered from 1, then the SUBACK.
+    fn handshake_with_early_publishes(publishes: u16) -> crate::test_support::MockIo {
+        let [id_hi, id_lo] = SUBSCRIBE_PACKET_ID.to_be_bytes();
+        let mut chunks = vec![vec![0x20, 0x02, 0x00, 0x00]];
+        chunks.extend(
+            (1..=publishes).map(|id| encode_publish_qos1(id, "report", format!("{id}").as_bytes())),
+        );
+        chunks.push(vec![0x90, 0x03, id_hi, id_lo, 0x01]);
+        let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+        crate::test_support::MockIo::with_chunks(&chunks)
+    }
+
+    #[tokio::test]
+    async fn test_publishes_before_the_suback_are_acknowledged_and_buffered() {
+        // Regression (#836): MQTT 3.1.1 §3.8.4 allows this order, and connect() rejected it.
+        let mut client = MqttClient::connect(
+            handshake_with_early_publishes(2),
+            "01P000000000000",
+            "12345678",
+        )
+        .await
+        .expect("a PUBLISH before the SUBACK must not fail the handshake");
+
+        // After the CONNECT and SUBSCRIBE frames, one PUBACK each.
+        assert_eq!(
+            client.stream.writes[2..],
+            [encode_puback(1), encode_puback(2)]
+        );
+        for expected in [b"1", b"2"] {
+            let message = client.poll_telemetry(&DummyTimer).await.unwrap();
+            assert_eq!(message.payload, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_endless_publishes_without_a_suback_fail_the_handshake() {
+        let result = MqttClient::connect(
+            handshake_with_early_publishes(MQTT_MAX_PUBLISHES_BEFORE_SUBACK as u16 + 1),
+            "01P000000000000",
+            "12345678",
+        )
+        .await;
+        assert!(matches!(result.err(), Some(Error::ProtocolViolation(_))));
     }
 
     #[cfg(feature = "tokio")]
@@ -1541,7 +1609,9 @@ mod tests {
                     .expect("connect should succeed");
 
             // Poison the write channel so the automatic PUBACK write fails.
-            client.write_poisoned = true;
+            client.write_unfinished = true;
+            // Stamped, so the poll reads instead of failing on a keepalive ping first.
+            client.last_outbound_ms = Some(0);
 
             let timer = crate::io::tokio::TokioTimer::new();
             let msg = tokio::time::timeout(
@@ -1594,6 +1664,12 @@ mod tests {
             )
             .await;
             assert!(dropped.is_err(), "the PUBACK write must have been pending");
+            // Before any further call: `ensure_mqtt()` asks first, and must redial now rather
+            // than let one more command fail (#834).
+            assert!(
+                client.is_poisoned(),
+                "a write dropped mid-frame must poison"
+            );
 
             let msg = client
                 .poll_telemetry(&DummyTimer)
@@ -1605,10 +1681,6 @@ mod tests {
                 client.send_ping(&DummyTimer).await,
                 Err(Error::Network(SocketError::ConnectionAborted))
             ));
-            assert!(
-                client.is_poisoned(),
-                "a write dropped mid-frame must poison"
-            );
 
             server_task.abort();
         }
@@ -1699,6 +1771,34 @@ mod tests {
             fn now_millis(&self) -> u64 {
                 self.now_ms.get()
             }
+        }
+
+        #[tokio::test]
+        async fn test_stalled_write_times_out_and_poisons() {
+            // The peer never reads, so a frame larger than the buffer can't be written whole and
+            // the write must end at MQTT_WRITE_TIMEOUT_SECS (#837).
+            let (client_stream, _server_stream) = tokio::io::duplex(16);
+            let mut client =
+                MqttClient::with_stream(TokioIo::new(client_stream), "01P000000000000");
+            let clock = VirtualClock {
+                now_ms: core::cell::Cell::new(0),
+            };
+
+            let result = tokio::time::timeout(
+                core::time::Duration::from_secs(5),
+                client.publish_command(&[b' '; 64], &clock),
+            )
+            .await
+            .expect("the write must end at its own deadline");
+
+            assert!(matches!(result, Err(Error::Network(SocketError::TimedOut))));
+            assert_eq!(clock.now_ms.get(), MQTT_WRITE_TIMEOUT_SECS * 1000);
+            assert!(client.is_poisoned());
+            assert_eq!(client.in_flight_count(), 0);
+            assert!(matches!(
+                client.send_ping(&clock).await,
+                Err(Error::Network(SocketError::ConnectionAborted))
+            ));
         }
 
         /// One step of a [`ScriptedIo`] read side.
@@ -1892,23 +1992,30 @@ mod tests {
             let timer = FakeClock {
                 now_ms: core::cell::Cell::new(1_000),
             };
-            let (client_stream, _server_stream) = tokio::io::duplex(8192);
+            let (client_stream, mut server_stream) = tokio::io::duplex(8192);
             let mut client =
                 MqttClient::with_stream(TokioIo::new(client_stream), "01P000000000000");
 
-            // First call stamps the clock instead of pinging, so the interval is measured from
-            // a real outbound event rather than from the epoch.
+            // `connect()` has no timer, so the first check can't tell how long ago the SUBSCRIBE
+            // went out. It must ping; stamping the clock instead let a client idle for 30 s
+            // after connecting pass the broker's 45 s limit (#835).
             client
                 .send_keepalive_if_due(&timer)
                 .await
-                .expect("stamping call should not error");
-            assert_eq!(
-                client.last_outbound_ms,
-                Some(1_000),
-                "first call must stamp the clock"
-            );
+                .expect("the first ping should send");
+            let mut ping = [0u8; 2];
+            tokio::time::timeout(
+                core::time::Duration::from_secs(5),
+                server_stream.read_exact(&mut ping),
+            )
+            .await
+            .expect("the first check must ping")
+            .unwrap();
+            assert_eq!(ping[..], encode_pingreq());
+            assert_eq!(client.last_outbound_ms, Some(1_000));
 
-            // Still inside the interval: no ping.
+            // Inside the interval: no ping.
+            timer.now_ms.set(2_000);
             client
                 .send_keepalive_if_due(&timer)
                 .await

@@ -661,7 +661,8 @@ where
     /// An `Err` from either step means the connection is unusable — a failed write poisons
     /// it, and a zombie is dead by definition. Don't retry on it: a poisoned session is
     /// dropped and redialed by the next command (or `keepalive_tick()`), and a zombie by
-    /// [`disconnect_mqtt()`](Self::disconnect_mqtt).
+    /// [`disconnect_mqtt()`](Self::disconnect_mqtt). While a poisoned session still holds
+    /// messages already read, this leaves it for `poll_telemetry()` to deliver them first.
     ///
     /// It reads nothing and sends no `pushall`: to refresh a long session's state, see
     /// [`request_pushall()`](Self::request_pushall).
@@ -961,6 +962,15 @@ where
 
     /// Same as [`PrinterClient::keepalive_tick`](PrinterClient::keepalive_tick).
     pub async fn keepalive_tick(&mut self) -> Result<(), Error> {
+        // The `select!` branch that runs this may have just cancelled a poll during its PUBACK
+        // write. Redialing now would drop the message that poll had read, so leave the session
+        // for the next poll to take it from; the call after that redials (#834).
+        if let Some(mqtt) = self.client.as_mut()
+            && mqtt.is_poisoned()
+            && mqtt.has_pending()
+        {
+            return Ok(mqtt.tick_zombie_check(KEEPALIVE_TICK_SECS)?);
+        }
         self.ensure_mqtt().await?;
         let mqtt = self.client.as_mut().unwrap();
         mqtt.send_keepalive_if_due(self.timer).await?;

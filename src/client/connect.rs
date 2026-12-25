@@ -979,6 +979,11 @@ where
     /// the redial fails with the `PreConnected` factory's dial error.
     pub(crate) async fn ensure_mqtt(&mut self) -> Result<(), Error> {
         match &*self.client {
+            // Deliberately drops the messages the old session still had buffered; a command whose
+            // reply was among them resolves as `ConnectionLost`. Carried over, they would be
+            // cached as the new connection's reports, and the safety checks that ask for a report
+            // from this connection (`Telemetry::has_full_report`) would pass on old state. Poll
+            // paths take from the buffer before calling this (#834).
             Some(client) if client.is_poisoned() => self.disconnect().await,
             Some(_) => return Ok(()),
             None => {}

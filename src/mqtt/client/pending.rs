@@ -157,6 +157,11 @@ impl<IO: AsyncIo> MqttClient<IO> {
         Some(entry)
     }
 
+    /// Whether a message is waiting to be taken, a parked one included.
+    pub(crate) fn has_pending(&self) -> bool {
+        self.parked.is_some() || !self.pending_messages.is_empty()
+    }
+
     /// Returns how many messages the buffer holds.
     pub(crate) fn pending_len(&self) -> usize {
         self.pending_messages.len()
