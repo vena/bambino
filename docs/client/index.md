@@ -1774,9 +1774,13 @@ return outlive it.
   hotend's. No extruder is active while they switch;
   [`extrude()`](#printerclient) refuses that before asking.
 
-  This is the value `extrude()` judges its 170 °C minimum on. `None` here doesn't always
-  make it refuse: in some cases, such as before any temperature has been reported, it sends
-  with a warning. Check for `None` first if a cold extrusion must not go out.
+  `extrude()` refuses when this is below 170 °C. `None` here doesn't always make it refuse:
+  in some cases, such as before any temperature has been reported, it sends with a warning.
+  Check for `None` first if a cold extrusion must not go out.
+
+  On a P3C or H3C this can be the parked hotend's temperature for a while after a swap.
+  `extrude()` therefore also judges the mounted hotend's own entry in `device.nozzle.info`
+  there, which this doesn't return: it can refuse although this is 170 °C or more.
 
 - <span id="supertelemetry-prompt-sound-enabled"></span>`fn prompt_sound_enabled(&self) -> Option<bool>`
 
@@ -4209,6 +4213,13 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   instead. Wait for
   `has_full_report()` first so that every check
   here has something to read.
+
+  On a P3C or H3C a hotend swap can leave that temperature at the parked hotend's for a
+  while, so there this also refuses while the mounted hotend's own `device.nozzle.info`
+  entry (`id` 0) reports less than 170 °C, whatever the extruder's says. An entry that is
+  missing or has no temperature changes nothing. Poll after a swap: until a report describes
+  the new hotend, both readings can be the old one's.
+
   `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
   does not.
 
@@ -4218,7 +4229,9 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `feedrate` is `Some(0)`, or, on the np path, when `length` truncates to 0 mm.
 
   [`Error::ModelMismatch`](../error/index.md#error) when an explicit `feedrate` exceeds the model's maximum, or when
-  the nozzle is below 170 °C.
+  the nozzle is below 170 °C. The message says which reading was too low. Both are the last
+  reported, so once the nozzle is hot, poll until a newer report has arrived, with
+  [`request_pushall()`](#printerclient) if none comes by itself.
 
   [`Error::InvalidState`](../error/index.md#error) while the last-known telemetry shows the printer switching
   extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
