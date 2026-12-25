@@ -12,6 +12,9 @@ A connected port-6000 file tunnel session [REF-FILESVC].
 |------|------|-------------|
 | [`FileTunnel`](#filetunnel) | struct | A [`FileTunnelClient`](#filetunnelclient) paired with the timer that bounds it, as [`PrinterClient::file_tunnel`](../../client/index.md#printerclient) hands it out. |
 | [`FileTunnelClient`](#filetunnelclient) | struct | A session with a printer's port-6000 file tunnel. |
+| [`UploadTestOptions`](#uploadtestoptions) | struct | How [`FileTunnelClient::upload_traced`](#filetunnelclient) differs from an ordinary upload; the default is no difference. |
+| [`UploadTrace`](#uploadtrace) | struct | What passed between client and printer during an upload, filled in as it happens. |
+| [`UploadMd5`](#uploadmd5) | enum | Which bytes the `file_md5` of a resumed upload covers. |
 
 ## Types
 
@@ -61,6 +64,10 @@ The same operations as the client, without the timer argument. Borrowed from the
 - <span id="filetunnel-upload"></span>`async fn upload(&mut self, storage: &str, name: &str, source: impl UploadSource) -> Result<(), Error>` — [`UploadSource`](../../upload/index.md#uploadsource), [`Error`](../../error/index.md#error)
 
   See [`upload`](../../upload/index.md).
+
+- <span id="filetunnel-upload-traced"></span>`async fn upload_traced(&mut self, storage: &str, name: &str, source: impl UploadSource, options: UploadTestOptions, trace: &mut UploadTrace) -> Result<(), Error>` — [`UploadSource`](../../upload/index.md#uploadsource), [`UploadTestOptions`](#uploadtestoptions), [`UploadTrace`](#uploadtrace), [`Error`](../../error/index.md#error)
+
+  See [`FileTunnelClient::upload_traced`](#filetunnelclient).
 
 - <span id="filetunnel-is-poisoned"></span>`fn is_poisoned(&self) -> bool`
 
@@ -237,6 +244,19 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   captures alone. Which print URL finds a file uploaded to a storage other than `emmc`
   (`udisk`) is also unchecked.
 
+- <span id="filetunnelclient-upload-traced"></span>`async fn upload_traced<T: TimerProvider>(&mut self, timer: &T, storage: &str, name: &str, source: impl UploadSource, options: UploadTestOptions, trace: &mut UploadTrace) -> Result<(), Error>` — [`UploadSource`](../../upload/index.md#uploadsource), [`UploadTestOptions`](#uploadtestoptions), [`UploadTrace`](#uploadtrace), [`Error`](../../error/index.md#error)
+
+  [`upload`](#filetunnelclient) with test options, recording in `trace` what the printer answered and what was sent.
+
+  For finding out how a printer treats an interrupted upload (#852); an application uses
+  [`upload`](#filetunnelclient). `trace` is reset first and filled in as the upload runs, so it
+  is of use after an error too. To stop part-way, return an error from `source`:
+  [`UploadTestOptions::cancel_on_source_error`](#uploadtestoptions) decides how the printer learns of it.
+
+  # Errors
+
+  As for [`upload`](#filetunnelclient).
+
 - <span id="filetunnelclient-disconnect"></span>`async fn disconnect<RawIO, Tls, T>(self, tls_connector: &Tls, timer: &T)`
 
   Closes the TLS session through `tls_connector` (the one that opened it), then drops it.
@@ -245,4 +265,159 @@ header is refused above [`DEFAULT_MAX_FRAME_PAYLOAD`](../index.md#default-max-fr
   with a peer in an unknown state (`.claude/rules/tls-session-teardown.md`).
 
 #### Trait Implementations
+
+### `UploadTestOptions`
+
+```rust
+struct UploadTestOptions {
+    pub md5: UploadMd5,
+    pub cancel_on_source_error: bool,
+}
+```
+
+How [`FileTunnelClient::upload_traced`](#filetunnelclient) differs from an ordinary upload; the default is no difference.
+
+#### Fields
+
+- **`md5`**: `UploadMd5`
+
+  Which bytes a resumed upload's `file_md5` covers.
+
+- **`cancel_on_source_error`**: `bool`
+
+  Whether a source error after the first chunk sends `TASK_CANCEL`.
+  
+  Without it the printer is left waiting and the session is poisoned, so the next
+  disconnect drops the connection. A source error before the first chunk always cancels.
+
+#### Trait Implementations
+
+##### `impl Clone for UploadTestOptions`
+
+- <span id="uploadtestoptions-clone"></span>`fn clone(&self) -> UploadTestOptions` — [`UploadTestOptions`](#uploadtestoptions)
+
+##### `impl Copy for UploadTestOptions`
+
+##### `impl Debug for UploadTestOptions`
+
+- <span id="uploadtestoptions-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for UploadTestOptions`
+
+- <span id="uploadtestoptions-default"></span>`fn default() -> UploadTestOptions` — [`UploadTestOptions`](#uploadtestoptions)
+
+##### `impl Eq for UploadTestOptions`
+
+##### `impl PartialEq for UploadTestOptions`
+
+- <span id="uploadtestoptions-partialeq-eq"></span>`fn eq(&self, other: &UploadTestOptions) -> bool` — [`UploadTestOptions`](#uploadtestoptions)
+
+### `UploadTrace`
+
+```rust
+struct UploadTrace {
+    pub init_result: Option<i64>,
+    pub chunk_size_kib: Option<u64>,
+    pub offset: Option<u64>,
+    pub sent_to: Option<u64>,
+    pub file_md5: Option<String>,
+    pub final_result: Option<i64>,
+}
+```
+
+What passed between client and printer during an upload, filled in as it happens.
+
+After an error, the fields say how far the upload got.
+
+#### Fields
+
+- **`init_result`**: `Option<i64>`
+
+  The init reply's `result` (`1` is `CONTINUE`, `19` is `FILE_EXIST`).
+
+- **`chunk_size_kib`**: `Option<u64>`
+
+  The init reply's `chunk_size`, in KiB; `0` when the reply had none.
+
+- **`offset`**: `Option<u64>`
+
+  The init reply's `offset`, where the printer asks to start; `0` when the reply had none.
+
+- **`sent_to`**: `Option<u64>`
+
+  The position in the file up to which chunks were written, or `None` before the first.
+
+- **`file_md5`**: `Option<String>`
+
+  The `file_md5` that went out with the last chunk.
+
+- **`final_result`**: `Option<i64>`
+
+  The final reply's `result` (`0` is `SUCCESS`, `23` is `MD5_COMPARE_ERR`).
+
+#### Trait Implementations
+
+##### `impl Clone for UploadTrace`
+
+- <span id="uploadtrace-clone"></span>`fn clone(&self) -> UploadTrace` — [`UploadTrace`](#uploadtrace)
+
+##### `impl Debug for UploadTrace`
+
+- <span id="uploadtrace-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for UploadTrace`
+
+- <span id="uploadtrace-default"></span>`fn default() -> UploadTrace` — [`UploadTrace`](#uploadtrace)
+
+##### `impl Eq for UploadTrace`
+
+##### `impl PartialEq for UploadTrace`
+
+- <span id="uploadtrace-partialeq-eq"></span>`fn eq(&self, other: &UploadTrace) -> bool` — [`UploadTrace`](#uploadtrace)
+
+### `UploadMd5`
+
+```rust
+enum UploadMd5 {
+    WholeFile,
+    FromOffset,
+}
+```
+
+Which bytes the `file_md5` of a resumed upload covers.
+
+The two agree when the printer asks for the file from offset 0. Which one a printer checks on
+a resumed upload is unverified (`reference/08_file_service.md` §8.4 "Resume", #852).
+
+#### Variants
+
+- **`WholeFile`**
+
+  The whole file, as open-bamboo-networking does. What [`upload`](../../upload/index.md) sends.
+
+- **`FromOffset`**
+
+  Only the bytes from the printer's offset on, as BambuStudio's unused `UploadFileTask` does.
+
+#### Trait Implementations
+
+##### `impl Clone for UploadMd5`
+
+- <span id="uploadmd5-clone"></span>`fn clone(&self) -> UploadMd5` — [`UploadMd5`](#uploadmd5)
+
+##### `impl Copy for UploadMd5`
+
+##### `impl Debug for UploadMd5`
+
+- <span id="uploadmd5-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for UploadMd5`
+
+- <span id="uploadmd5-default"></span>`fn default() -> UploadMd5` — [`UploadMd5`](#uploadmd5)
+
+##### `impl Eq for UploadMd5`
+
+##### `impl PartialEq for UploadMd5`
+
+- <span id="uploadmd5-partialeq-eq"></span>`fn eq(&self, other: &UploadMd5) -> bool` — [`UploadMd5`](#uploadmd5)
 

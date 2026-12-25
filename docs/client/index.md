@@ -922,6 +922,19 @@ client
   The interlock exists because several drying units on one supply can exceed it; overriding
   it is the caller asserting they know the power situation.
 
+- <span id="dryingcycle-printer-model-unchecked"></span>`fn printer_model_unchecked(self) -> Self`
+
+  Sends the cycle even when `supports_ams_remote_drying()` says that this printer ignores the command.
+
+  Skips that check and no other: the AMS unit's own heater, its temperature range, its zones
+  and [`material()`](drying/index.md#dryingcycle)'s unit are checked as usual.
+
+  **Don't add this casually.** It is for finding out whether a refused printer dries after
+  all (the X1C, #809). Such a printer answers `success` whether it dries or not, so watch the
+  unit's [`dry_status`](../types/telemetry/ams/index.md#amsunit) and whether `dry_time` counts down, and be ready
+  to call [`stop_drying`](#printerclient). `bambino-cli control <IP> <SERIAL> ams
+  dry-test` does all of that.
+
 - <span id="dryingcycle-send"></span>`async fn send(self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Validates and publishes the cycle, returning the published command's [`CommandHandle`](command/index.md#commandhandle) [REF-AMS-DRYER].
@@ -941,7 +954,8 @@ client
   A1/A1 Mini, P1P/P1S or X1/X1C, and below the minimum firmware on
   H2D/H2D Pro/H2S/H2C/P2S/X2D. Such
   firmware acks this command `result: success` and silently discards it rather than driving
-  the AMS heater.
+  the AMS heater. [`printer_model_unchecked()`](drying/index.md#dryingcycle) skips this
+  check only.
 
   [`Error::ModelMismatch`](../error/index.md#error) also when the addressed unit has no drying chamber — an
   external-spool sentinel (`254`/`255`), an AMS Lite on an A2L (`6`/`16`, an id only that
