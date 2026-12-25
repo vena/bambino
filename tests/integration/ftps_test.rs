@@ -592,7 +592,7 @@ async fn test_ftps_directory_operations() {
                 ..
             })
         ),
-        "a pre-2000 entry must survive the existence check: {refused:?}"
+        "an entry with a rejected date must survive the existence check: {refused:?}"
     );
 
     client

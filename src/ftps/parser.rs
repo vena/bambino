@@ -50,6 +50,12 @@ pub struct FtpFile {
     pub year_is_inferred: bool,
 }
 
+/// The earliest year accepted in a file's timestamp, from `LIST` or `MDTM`.
+///
+/// A card can hold files written elsewhere: FAT dates start at 1980, and a device with an unset
+/// clock can leave 1970 (#885).
+const MIN_FILE_YEAR: i32 = 1970;
+
 /// How far ahead of the reference a listing entry may be and still be placed in the year after it.
 ///
 /// A chosen margin that covers the 42 hours a P1S was seen listing files ahead of its clock
@@ -154,8 +160,8 @@ pub fn parse_mdtm_timestamp(body: &str) -> Option<FtpTimestamp> {
     let second = digits[12..14].parse::<u8>().ok()?;
 
     // Same range discipline `parse_unix_listing` applies to LIST fields, including the
-    // leap-year-aware month length; a printer filesystem doesn't predate 2000.
-    if !(2000..=9999).contains(&year)
+    // leap-year-aware month length.
+    if !(MIN_FILE_YEAR..=9999).contains(&year)
         || !(1..=12).contains(&month)
         || day < 1
         || day > days_in_month(month, year)
@@ -537,9 +543,9 @@ pub(crate) fn parse_listing_line(line: &str, now: CurrentDateTime) -> Option<Ftp
         // Field contains direct YYYY calendar year representation.
         // Sibling gap to the day/hour/minute range checks above — a parse failure
         // must reject the line, not silently default to current_year, and a parsed value
-        // still needs a sanity range (printer filesystems don't predate 2000).
+        // still needs a sanity range.
         match time_or_year.parse::<i32>() {
-            Ok(y) if (2000..=9999).contains(&y) => year = y,
+            Ok(y) if (MIN_FILE_YEAR..=9999).contains(&y) => year = y,
             _ => return None,
         }
     }
@@ -814,6 +820,23 @@ mod tests {
     }
 
     #[test]
+    fn test_entries_dated_before_2000_are_listed() {
+        let payload = "-rw-r--r--    1 1000     1000      1024 Jan  1  1980 old.3mf\n\
+                       drwxr-xr-x    2 1000     1000      4096 Jan  1  1980 old\n\
+                       -rw-r--r--    1 1000     1000      1024 Dec 31  1969 older.3mf\n";
+        let files = parse_unix_listing(payload, CurrentDateTime::new(2026, 6, 17, 12, 0));
+        let got: Vec<_> = files
+            .iter()
+            .map(|f| (f.name.as_str(), f.is_dir, f.modified.year))
+            .collect();
+        assert_eq!(got, vec![("old.3mf", false, 1980), ("old", true, 1980)]);
+        assert_eq!(
+            parse_mdtm_timestamp("19700101000000").map(|t| t.year),
+            Some(1970)
+        );
+    }
+
+    #[test]
     fn test_january_entry_ahead_of_a_december_clock_is_next_year() {
         let line = "-rw-r--r--    1 1000     1000      1024 Jan  1 01:00 a.3mf";
         let files = parse_unix_listing(line, CurrentDateTime::new(2026, 12, 31, 23, 0));
@@ -973,7 +996,7 @@ mod tests {
         assert!(parse_mdtm_timestamp("202411030941070").is_none());
         assert!(parse_mdtm_timestamp("").is_none());
         assert!(parse_mdtm_timestamp("2024110309410x").is_none());
-        assert!(parse_mdtm_timestamp("19991103094107").is_none()); // predates 2000
+        assert!(parse_mdtm_timestamp("19691231235959").is_none()); // predates MIN_FILE_YEAR
         assert!(parse_mdtm_timestamp("20241303094107").is_none()); // month 13
         assert!(parse_mdtm_timestamp("20241100094107").is_none()); // day 0
         assert!(parse_mdtm_timestamp("20240230094107").is_none()); // Feb 30

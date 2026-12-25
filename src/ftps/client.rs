@@ -1397,7 +1397,7 @@ where
             return Err(refused);
         };
         // Each line's name column, not parsed entries: the parser drops a line whose date it
-        // rejects (a year before 2000, #844), and `list_directory` stops at
+        // rejects (#844), and `list_directory` stops at
         // `FTP_MAX_LISTING_ENTRIES`. Either would make a present entry read as absent, and a
         // refused removal as already done. The parent may start with `-`, which only a path's
         // final segment may not (#843).

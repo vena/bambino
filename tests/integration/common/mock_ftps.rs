@@ -552,11 +552,11 @@ pub async fn run_mock_server_dir_ops(
     )
     .await;
 
-    // And for a target dated before 2000, which the listing parser drops (#844).
+    // And for a target whose date the listing parser rejects, so it drops the line (#844).
     ctl.expect("RMD /model/old\r\n", b"550 \r\n").await;
     ctl.serve_listing(
         "/model",
-        b"drwxr-xr-x    2 1000     1000           0 Jan  1  1980 old\r\n",
+        b"drwxr-xr-x    2 1000     1000           0 Jan  1  1969 old\r\n",
     )
     .await;
 
