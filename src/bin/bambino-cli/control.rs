@@ -454,7 +454,8 @@ where
 
 /// Extrudes or retracts, once the printer's report lets the library check for a cold nozzle or an extruder switch.
 ///
-/// Refuses when the report has no usable nozzle temperature. BambuStudio does the same: its
+/// Refuses when the report has no usable temperature for the active extruder; `extrude` itself
+/// refuses on a cold one, and on a P3C's or H3C's cold mounted hotend. BambuStudio does the same: its
 /// temperature starts at 0 (`DevExtder::m_cur_temp`), below the 170 °C its buttons need.
 async fn run_extrude<Raw, Tls, Factory, Timer>(
     client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
@@ -476,8 +477,8 @@ where
         .is_some_and(|e| e.is_switching_extruders());
     if !switching && telemetry.extruding_nozzle_temperature().is_none() {
         return Err(CliError::Other(
-            "the printer reported no nozzle temperature, so a cold nozzle can't be ruled out; \
-             the extrusion was not sent"
+            "the printer reported no temperature for the active extruder, so a cold nozzle can't \
+             be ruled out; the extrusion was not sent"
                 .into(),
         ));
     }

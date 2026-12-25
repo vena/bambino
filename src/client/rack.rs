@@ -47,7 +47,7 @@ use super::{CommandHandle, PrinterClient};
 /// Bit of `device.extruder.state` BambuStudio reads as `IsBusyLoading` (`ExtderSystemParser::ParseV2_0`).
 const EXTRUDER_STATE_BUSY_LOADING_BIT: u32 = 19;
 /// `nozzle.info` id of the hotend on the main extruder, BambuStudio's `MAIN_EXTRUDER_ID`.
-const MAIN_EXTRUDER_NOZZLE_ID: u8 = 0;
+pub(super) const MAIN_EXTRUDER_NOZZLE_ID: u8 = 0;
 
 impl<
     MqttRawIO,

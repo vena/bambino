@@ -937,6 +937,31 @@ async fn test_rack_refresh_ignores_a_hotend_from_an_earlier_connection() {
     }
 }
 
+/// `extrude` refuses on a cold mounted hotend from before a reconnect only until the new connection has sent a full report (#889).
+#[tokio::test]
+async fn test_extrude_drops_an_earlier_connections_mounted_hotend_after_a_full_report() {
+    let cold = br#"{"print":{"gcode_state":"IDLE","device":{
+        "extruder":{"state":1,"info":[{"id":0,"temp":220}]},
+        "nozzle":{"info":[{"id":0,"addr_id":5,"temp":25}]}}}}"#;
+    let (mut client, broker) = polled_h3c(cold.to_vec(), |_s| async move {}).await;
+    broker.await.expect("broker panicked");
+    client.disconnect_mqtt().await;
+    let result = client.extrude(None, None).await;
+    assert!(
+        matches!(&result, Err(Error::ModelMismatch(m)) if m.contains("device.nozzle.info")),
+        "{result:?}"
+    );
+
+    // The new full report has no hotend list, so nothing replaces the cached one.
+    let report = br#"{"print":{"gcode_state":"IDLE","device":{"extruder":{"state":1,"info":[{"id":0,"temp":220}]}}}}"#;
+    let mut client = reattached(cold.to_vec(), report).await;
+    assert!(client.telemetry().has_full_report());
+    client
+        .extrude(None, None)
+        .await
+        .expect("the old reading no longer counts");
+}
+
 /// Busy values from before a reconnect stop refusing after a full idle report, even those it omits (#886).
 #[tokio::test]
 async fn test_rack_motion_sent_after_a_stale_busy_state() {

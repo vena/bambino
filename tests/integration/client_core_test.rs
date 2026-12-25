@@ -1097,6 +1097,122 @@ async fn test_extrude_ignores_a_newer_flat_temperature_on_a_rack_printer() {
     }
 }
 
+/// What [`check_extrude_after_each`] expects of `extrude` after a report.
+enum Extrude {
+    Sends,
+    /// Refuses with a `ModelMismatch` whose message contains this.
+    Refuses(&'static str),
+}
+
+/// Polls each report in turn and checks what `extrude` then does.
+async fn check_extrude_after_each(model: PrinterModel, steps: Vec<(String, Extrude)>) {
+    let served: Vec<(String, bool)> = steps
+        .iter()
+        .map(|(report, expected)| (report.clone(), matches!(expected, Extrude::Sends)))
+        .collect();
+    let (mut client, broker_task) = with_broker(SERIAL, model, |mut server_stream| async move {
+        let mut reports = ReportPublisher::new(SERIAL);
+        handle_mqtt_handshake(&mut server_stream).await;
+        for (report, sends) in served {
+            reports.publish(&mut server_stream, report.as_bytes()).await;
+            // Reading here, in step: a refused call that published would be read as the next
+            // report's PUBACK.
+            if sends {
+                assert_eq!(
+                    read_gcode_param(&mut server_stream).await,
+                    "M83\nG0 E2.00 F900\n"
+                );
+            }
+        }
+        server_stream
+    })
+    .await;
+
+    for (report, expected) in steps {
+        client.poll_telemetry().await.expect("report");
+        let result = client.extrude(Some(2.0), None).await;
+        match expected {
+            Extrude::Sends => assert!(result.is_ok(), "{model:?} {report}: {result:?}"),
+            Extrude::Refuses(reason) => assert!(
+                matches!(&result, Err(Error::ModelMismatch(m)) if m.contains(reason)),
+                "{model:?} {report}: {result:?}"
+            ),
+        }
+    }
+    let mut server_stream = broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut server_stream).await;
+}
+
+/// With one extruder and a rack, a cold mounted hotend refuses whatever the extruder entry says,
+/// and an entry that is missing or has no temperature changes nothing (#889).
+#[tokio::test]
+async fn test_extrude_refuses_a_cold_mounted_hotend_on_a_rack_printer() {
+    const MOUNTED: Extrude = Extrude::Refuses("device.nozzle.info");
+    const EXTRUDER: Extrude = Extrude::Refuses("active extruder");
+    let extruder = |temp: u32| {
+        format!(r#"{{"device":{{"extruder":{{"state":1,"info":[{{"id":0,"temp":{temp}}}]}}}}}}"#)
+    };
+    // The docked hotend is listed first and stays cold, as in ha-bambulab's captures.
+    let hotends = |mounted: &str| {
+        format!(
+            r#"{{"device":{{"nozzle":{{"info":[{{"id":16,"addr_id":0,"temp":17}}{mounted}]}}}}}}"#
+        )
+    };
+    let mounted = |target: u32, actual: u32| {
+        hotends(&format!(
+            r#",{{"id":0,"addr_id":5,"temp":{}}}"#,
+            (target << 16) | actual
+        ))
+    };
+    for model in [PrinterModel::P3C, PrinterModel::H3C] {
+        check_extrude_after_each(
+            model,
+            vec![
+                // No extruder entry yet: a hot hotend leaves the warn-and-send policy alone.
+                (mounted(220, 220), Extrude::Sends),
+                (mounted(0, 25), MOUNTED),
+                (extruder(220), MOUNTED),
+                (mounted(220, 220), Extrude::Sends),
+                (mounted(220, 169), MOUNTED),
+                (mounted(220, 170), Extrude::Sends),
+                // The list replaces the cached one, so the cold entry goes with it.
+                (mounted(0, 25), MOUNTED),
+                (hotends(""), Extrude::Sends),
+                (mounted(0, 25), MOUNTED),
+                (hotends(r#",{"id":0,"addr_id":5}"#), Extrude::Sends),
+                (
+                    hotends(r#",{"id":0,"addr_id":5,"temp":"x"}"#),
+                    Extrude::Sends,
+                ),
+                // A hot mounted hotend never lets a cold extruder entry through.
+                (mounted(220, 220), Extrude::Sends),
+                (extruder(25), EXTRUDER),
+            ],
+        )
+        .await;
+    }
+}
+
+/// The H2C mounts two hotends, so its `nozzle.info` entries aren't judged, not even with a `temp`.
+#[tokio::test]
+async fn test_extrude_does_not_judge_the_h2c_nozzle_entries() {
+    let report = |extruder: u32, temp: &str| {
+        format!(
+            r#"{{"device":{{"extruder":{{"state":2,"info":[{{"id":0,"temp":{extruder}}},{{"id":1,"temp":40}}]}},"nozzle":{{"info":[{{"id":0{temp}}},{{"id":1{temp}}},{{"id":16}}]}}}}}}"#
+        )
+    };
+    check_extrude_after_each(
+        PrinterModel::H2C,
+        vec![
+            // Without `temp`, as in the one capture.
+            (report(220, ""), Extrude::Sends),
+            (report(220, r#","temp":25"#), Extrude::Sends),
+            (report(44, ""), Extrude::Refuses("active extruder")),
+        ],
+    )
+    .await;
+}
+
 /// On a rack printer the flat `nozzle_temper` never stands in for a mounted temperature that
 /// wasn't reported, so it can't let an extrusion through.
 #[tokio::test]

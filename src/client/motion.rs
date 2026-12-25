@@ -10,6 +10,7 @@ use crate::quirks::{
 };
 use crate::types::telemetry::{WireWord, bits, round_temp};
 
+use super::rack::MAIN_EXTRUDER_NOZZLE_ID;
 use super::{CommandHandle, PrinterClient, Telemetry};
 
 /// How long [`PrinterClient::wait_for_homing`] waits for a homing cycle to complete.
@@ -233,6 +234,13 @@ where
     /// instead. Wait for
     /// [`has_full_report()`](crate::client::Telemetry::has_full_report) first so that every check
     /// here has something to read.
+    ///
+    /// On a P3C or H3C a hotend swap can leave that temperature at the parked hotend's for a
+    /// while, so there this also refuses while the mounted hotend's own `device.nozzle.info`
+    /// entry (`id` 0) reports less than 170 °C, whatever the extruder's says. An entry that is
+    /// missing or has no temperature changes nothing. Poll after a swap: until a report describes
+    /// the new hotend, both readings can be the old one's.
+    ///
     /// `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
     /// does not.
     ///
@@ -242,7 +250,9 @@ where
     /// `feedrate` is `Some(0)`, or, on the np path, when `length` truncates to 0 mm.
     ///
     /// [`Error::ModelMismatch`] when an explicit `feedrate` exceeds the model's maximum, or when
-    /// the nozzle is below 170 °C.
+    /// the nozzle is below 170 °C. The message says which reading was too low. Both are the last
+    /// reported, so once the nozzle is hot, poll until a newer report has arrived, with
+    /// [`request_pushall()`](Self::request_pushall) if none comes by itself.
     ///
     /// [`Error::InvalidState`] while the last-known telemetry shows the printer switching
     /// extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
@@ -304,6 +314,20 @@ where
         let extruder_index = extruder
             .and_then(|e| e.active_extruder_index())
             .map_or(0, i32::from);
+        if let Some(actual) = self
+            .telemetry()
+            .mounted_hotend_temperature()
+            .filter(|actual| *actual < MIN_EXTRUDE_NOZZLE_TEMP)
+        {
+            return Err(Error::ModelMismatch(
+                format!(
+                    "the mounted hotend's own reading (device.nozzle.info id {MAIN_EXTRUDER_NOZZLE_ID}) is {actual} °C; \
+                     heat it to at least {MIN_EXTRUDE_NOZZLE_TEMP} °C and poll telemetry for a newer report before \
+                     extruding or retracting"
+                )
+                .into(),
+            ));
+        }
         match self.telemetry().extruding_nozzle() {
             ExtrudingNozzle::Unknown => {
                 return Err(Error::InvalidState(
@@ -313,7 +337,9 @@ where
             ExtrudingNozzle::At(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
                 return Err(Error::ModelMismatch(
                     format!(
-                        "nozzle is at {actual} °C; heat it to at least {MIN_EXTRUDE_NOZZLE_TEMP} °C before extruding or retracting"
+                        "the active extruder's nozzle reading is {actual} °C; heat it to at least \
+                         {MIN_EXTRUDE_NOZZLE_TEMP} °C and poll telemetry for a newer report before \
+                         extruding or retracting"
                     )
                     .into(),
                 ));
@@ -458,14 +484,53 @@ impl<'a> Telemetry<'a> {
     /// hotend's. No extruder is active while they switch;
     /// [`extrude()`](PrinterClient::extrude) refuses that before asking.
     ///
-    /// This is the value `extrude()` judges its 170 °C minimum on. `None` here doesn't always
-    /// make it refuse: in some cases, such as before any temperature has been reported, it sends
-    /// with a warning. Check for `None` first if a cold extrusion must not go out.
+    /// `extrude()` refuses when this is below 170 °C. `None` here doesn't always make it refuse:
+    /// in some cases, such as before any temperature has been reported, it sends with a warning.
+    /// Check for `None` first if a cold extrusion must not go out.
+    ///
+    /// On a P3C or H3C this can be the parked hotend's temperature for a while after a swap.
+    /// `extrude()` therefore also judges the mounted hotend's own entry in `device.nozzle.info`
+    /// there, which this doesn't return: it can refuse although this is 170 °C or more.
     pub fn extruding_nozzle_temperature(&self) -> Option<u16> {
         match self.extruding_nozzle() {
             ExtrudingNozzle::At(actual) => Some(actual),
             ExtrudingNozzle::Unreported | ExtrudingNozzle::Unknown => None,
         }
+    }
+
+    /// The mounted hotend's own temperature on a rack printer with one extruder (P3C, H3C), if reported.
+    ///
+    /// `device.extruder.info` can hold the parked hotend's temperature after a swap (#889), so
+    /// `extrude` refuses on this too. It only ever refuses on it: `None` leaves the decision to
+    /// [`extruding_nozzle`](Self::extruding_nozzle).
+    ///
+    /// The H2C is excluded outright. It mounts two hotends, and its one capture has no `temp` on
+    /// these entries, so nothing shows how they'd relate to the active extruder.
+    ///
+    /// `nozzle.exist` isn't consulted: ignoring a cold entry because its bit is clear would let
+    /// more through.
+    ///
+    /// A reading from an earlier connection counts until this one has sent a full report. If that
+    /// report has no hotend list, the old one would otherwise be judged forever.
+    fn mounted_hotend_temperature(&self) -> Option<u16> {
+        let quirks = self.quirks();
+        if !quirks.has_nozzle_rack() || quirks.extruder_count() != 1 {
+            return None;
+        }
+        let from_this_connection =
+            self.state.cache.last_nozzle_info_generation == Some(self.state.connection_generation);
+        if !from_this_connection && self.has_full_report() {
+            return None;
+        }
+        self.device()?
+            .nozzle
+            .as_ref()?
+            .info
+            .as_deref()?
+            .iter()
+            .find(|hotend| hotend.id == MAIN_EXTRUDER_NOZZLE_ID)?
+            .temperatures()
+            .map(|temps| temps.actual)
     }
 
     /// What the cache knows of the nozzle a manual extrusion would feed.
@@ -508,7 +573,7 @@ impl<'a> Telemetry<'a> {
     }
 }
 
-/// The temperature `extrude` judges, or why there is none.
+/// The active extruder's temperature as `extrude` judges it, or why there is none.
 enum ExtrudingNozzle {
     /// The nozzle's actual temperature, in °C.
     At(u16),
