@@ -12,6 +12,9 @@ use clap::{Parser, Subcommand};
 
 mod ack_probe;
 mod camera;
+#[cfg(test)]
+#[path = "../../../tests/integration/common/mod.rs"]
+mod common;
 mod connection;
 mod control;
 mod discover;

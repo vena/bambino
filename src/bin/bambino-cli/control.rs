@@ -11,14 +11,17 @@
 use std::time::Duration;
 
 use bambino::Error;
-use bambino::client::{AirductMode, Axis, CalibrationOption, FanTarget, LedNode, PrintSpeed};
+use bambino::client::{
+    AirductMode, Axis, CalibrationOption, FanTarget, LedNode, PrintSpeed, PrinterClient, Telemetry,
+};
+use bambino::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use bambino::types::DryingMaterial;
 use bambino::types::telemetry::AmsUnitModel;
 use clap::{Subcommand, ValueEnum};
 
 use crate::error::CliError;
 
-use crate::connection::{Printer, RESPONSE_TIMEOUT_SECS, Target};
+use crate::connection::{RESPONSE_TIMEOUT_SECS, Target};
 
 #[derive(Clone, ValueEnum, Debug)]
 pub enum TempTargetArg {
@@ -271,52 +274,154 @@ pub struct DryArgs {
     close_power_conflict: bool,
 }
 
-/// How long [`resolve_dry_unit`] waits for telemetry that actually names the AMS unit before
-/// giving up and warning. Sized to cover a pushall round trip on a busy printer without
-/// stalling an interactive command; the fallback is still a sound answer if it expires.
-const DRY_UNIT_RESOLVE_TIMEOUT_SECS: u64 = 5;
+/// Requests a full status report and waits for it, so the library's cache-backed safety checks have something to read.
+///
+/// A control subcommand starts from an empty telemetry cache, and those checks let a command
+/// through when the cache says nothing. Any command that relies on one calls this first.
+/// Waits for the full report, not for the first field of interest: an incremental report can
+/// carry `gcode_state` and a nozzle temperature without the rest. A printer that sends none is
+/// an error, so nothing is published unchecked.
+///
+/// Generic over the MQTT side, like the functions below that take a client, so the tests can
+/// run them against a mock broker.
+async fn wait_for_full_report<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    client.request_pushall().await?;
+    let arrived = client
+        .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
+            t.has_full_report()
+        })
+        .await?;
+    if arrived {
+        return Ok(());
+    }
+    Err(CliError::Other(format!(
+        "no full status report within {RESPONSE_TIMEOUT_SECS}s of requesting one; the safety \
+         checks for this command can't run, so it was not sent"
+    )))
+}
+
+/// Extrudes or retracts, once the printer's report lets the library check for a cold nozzle or an extruder switch.
+///
+/// Refuses when the report has no usable nozzle temperature. BambuStudio does the same: its
+/// temperature starts at 0 (`DevExtder::m_cur_temp`), below the 170 °C its buttons need.
+async fn run_extrude<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    length: f32,
+    feedrate: Option<u32>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    wait_for_full_report(client).await?;
+    let telemetry = client.telemetry();
+    // While extruders switch no temperature is expected, and `extrude` names that cause itself.
+    let switching = telemetry
+        .device()
+        .and_then(|d| d.extruder.as_ref())
+        .is_some_and(|e| e.is_switching_extruders());
+    if !switching && telemetry.extruding_nozzle_temperature().is_none() {
+        return Err(CliError::Other(
+            "the printer reported no nozzle temperature, so a cold nozzle can't be ruled out; \
+             the extrusion was not sent"
+                .into(),
+        ));
+    }
+    dispatch(
+        "Dispatching relative extrusion manual feed sequence...",
+        "Extrusion command published successfully.",
+        client.extrude(Some(length), feedrate),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Resumes the print, once the printer's report lets the library refuse a job that may only be resumed at the printer.
+///
+/// A full report without `job_attr` only warns: captured P1 and A1 reports don't carry it, and
+/// BambuStudio allows the resume then (`MachineObject::check_resume_condition`).
+async fn run_resume<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    wait_for_full_report(client).await?;
+    if client.telemetry().job_attr().is_none() {
+        eprintln!(
+            "warning: this printer doesn't report whether the job may be resumed remotely \
+             (job_attr); resuming anyway."
+        );
+    }
+    dispatch(
+        "Resuming print queue execution...",
+        "Resume command published successfully.",
+        client.resume_print(),
+    )
+    .await?;
+    Ok(())
+}
 
 /// Resolves the attached AMS unit so a material's parameters can be read from the right column.
 ///
 /// Bambu publishes different values per unit type — PA is 65 °C on an AMS 2 Pro and 85 °C on an
 /// AMS-HT — so the material cannot be applied without knowing which is plugged in.
 ///
-/// Requests a full state dump and then polls until the AMS array actually arrives, rather than
-/// reading whatever a single poll happens to return. Automatic broadcasts carry only fields that
-/// changed since the last transmission [REF-MQTT-TELEMETRY], so on a printer whose AMS state has
-/// been static the `ams.ams` array may not appear in any incremental frame at all — one poll
-/// routinely lands on a temperature-only delta and leaves the cache empty. `probe.rs`'s homing
-/// warm-up loop exists for the same reason.
+/// Reads the cache, so call it after [`wait_for_full_report`]: incremental reports carry only
+/// fields that changed [REF-MQTT-TELEMETRY], and often no `ams.ams` array at all.
 ///
 /// Falls back to the AMS 2 Pro column when the unit cannot be identified, matching bambuddy
 /// (`print_scheduler.py`, `temp_key = module_type if module_type in ("n3f","n3s") else
 /// "n3f"`). That is also the lower of the two columns on every material where they differ, so an
 /// unidentified unit errs cool rather than hot — and the real ceiling is enforced by the drying
-/// gate regardless. The fallback now warns on stderr: erring cool still means the filament
-/// under-dries, and silently substituting a guessed column is the failure this exists to make
-/// visible.
-async fn resolve_dry_unit(client: &mut Printer, ams_id: u8) -> AmsUnitModel {
-    // Neither the pushall nor a failed poll is fatal: the fallback below is a sound answer, and
-    // the drying gate still refuses anything the hardware would reject.
-    let _ = client.request_pushall().await;
-    let found = client
-        .poll_telemetry_until(Duration::from_secs(DRY_UNIT_RESOLVE_TIMEOUT_SECS), |c| {
-            c.ams_unit_model(ams_id).is_some()
-        })
-        .await;
-    if let (Ok(true), Some(model)) = (found, client.telemetry().ams_unit_model(ams_id)) {
+/// gate regardless. The fallback warns on stderr: erring cool still means the filament
+/// under-dries, and without a material it means the unit's heater went unchecked.
+fn resolve_dry_unit(telemetry: Telemetry<'_>, ams_id: u8, has_material: bool) -> AmsUnitModel {
+    if let Some(model) = telemetry.ams_unit_model(ams_id) {
         return model;
     }
-    eprintln!(
-        "warning: AMS {ams_id} never reported its unit type within {DRY_UNIT_RESOLVE_TIMEOUT_SECS}s — \
-         using the AMS 2 Pro material column. An AMS-HT dries this material hotter, so the \
-         filament may be under-dried; pass --temp explicitly to override."
-    );
+    if has_material {
+        eprintln!(
+            "warning: the printer reported no unit type for AMS {ams_id} — using the AMS 2 Pro \
+             material column. An AMS-HT dries this material hotter, so the filament may be \
+             under-dried; pass --temp explicitly to override."
+        );
+    } else {
+        eprintln!(
+            "warning: the printer reported no unit type for AMS {ams_id} — can't check that it \
+             has a drying chamber, and its temperature limit is assumed from the id."
+        );
+    }
     AmsUnitModel::Ams2Pro
 }
 
 /// Builds and sends an `ams dry` cycle.
-async fn run_dry(client: &mut Printer, args: DryArgs) -> Result<(), CliError> {
+///
+/// Connects first rather than leaving it to the first command: `connect_mqtt` also reads the
+/// firmware version, which decides remote-drying support on several models.
+async fn run_dry<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    args: DryArgs,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
     let DryArgs {
         id,
         material,
@@ -349,11 +454,15 @@ async fn run_dry(client: &mut Printer, args: DryArgs) -> Result<(), CliError> {
         },
     };
 
-    // Only pay the poll when a material actually needs a column chosen.
-    let unit = match resolved {
-        Some(_) => resolve_dry_unit(client, id).await,
-        None => AmsUnitModel::Ams2Pro,
-    };
+    if resolved.is_none() && (temp.is_none() || duration_hours.is_none()) {
+        return Err(CliError::InvalidArgs(
+            "pass --material, or both --temp and --duration-hours".into(),
+        ));
+    }
+
+    client.connect_mqtt().await?;
+    wait_for_full_report(client).await?;
+    let unit = resolve_dry_unit(client.telemetry(), id, resolved.is_some());
 
     let mut cycle = client.dry(id).rotate_tray(rotate);
     if let Some(m) = resolved {
@@ -428,12 +537,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             }
         }
         ControlAction::Extrude { length, feedrate } => {
-            dispatch(
-                "Dispatching relative extrusion manual feed sequence...",
-                "Extrusion command published successfully.",
-                client.extrude(Some(length), feedrate),
-            )
-            .await?;
+            run_extrude(&mut client, length, feedrate).await?;
         }
         ControlAction::Fan {
             target,
@@ -492,14 +596,8 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             )
             .await?;
         }
-        ControlAction::Resume => {
-            dispatch(
-                "Resuming print queue execution...",
-                "Resume command published successfully.",
-                client.resume_print(),
-            )
-            .await?;
-        }
+        ControlAction::Resume => run_resume(&mut client).await?,
+        // Deliberately not behind `wait_for_full_report`: a stop must never wait on telemetry.
         ControlAction::Stop => {
             dispatch(
                 "Aborting active print job pipeline...",
@@ -607,4 +705,174 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::client::{SERIAL, with_broker};
+    use crate::common::mock_mqtt::{
+        ReportPublisher, build_publish, handle_mqtt_handshake, read_packet, read_publish_payload,
+    };
+    use bambino::models::PrinterModel;
+    use serde_json::{Value, json};
+    use tokio::io::{AsyncWriteExt, DuplexStream};
+
+    /// A report holding `fields`, padded past the size that marks a full status report.
+    fn full_report(mut fields: Value) -> Vec<u8> {
+        let print = fields.as_object_mut().expect("an object of print fields");
+        print.insert("command".into(), json!("push_status"));
+        print.insert("gcode_state".into(), json!("IDLE"));
+        for i in 0..40 {
+            print.insert(format!("filler_{i}"), json!(0));
+        }
+        serde_json::to_vec(&json!({ "print": fields })).expect("serializable")
+    }
+
+    /// Answers the client's status requests: first a small incremental report, which must not
+    /// satisfy the wait, then `full`. Returns the first other command, or `None` once the
+    /// client hangs up without sending one.
+    async fn serve(mut stream: DuplexStream, full: Vec<u8>) -> Option<Value> {
+        let mut reports = ReportPublisher::new(SERIAL);
+        handle_mqtt_handshake(&mut stream).await;
+        loop {
+            let (_, packet) = read_packet(&mut stream).await.ok()?;
+            // Topic length (2), topic, packet id (2), then the JSON payload.
+            let topic_len = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
+            let sent: Value = serde_json::from_slice(&packet[topic_len + 4..]).expect("JSON");
+            if sent["info"]["command"] == "get_version" {
+                let reply = json!({"info": {
+                    "command": "get_version",
+                    "sequence_id": sent["info"]["sequence_id"],
+                    "module": [{"name": "ota", "sw_ver": "01.03.00.00", "hw_ver": "", "sn": ""}],
+                }});
+                let reply = serde_json::to_vec(&reply).expect("serializable");
+                reports.publish(&mut stream, &reply).await;
+            } else if sent["pushing"]["command"] == "pushall" {
+                let partial = br#"{"print":{"command":"push_status","gcode_state":"IDLE"}}"#;
+                reports.publish(&mut stream, partial).await;
+                reports.publish(&mut stream, &full).await;
+            } else {
+                return Some(sent);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn extrude_reads_the_nozzle_temperature_before_sending() {
+        for (fields, sent) in [
+            (json!({"nozzle_temper": 25.0}), false),
+            (json!({"nozzle_temper": 220.0}), true),
+            // Reported, but without a temperature: a cold nozzle can't be ruled out.
+            (json!({}), false),
+        ] {
+            let full = full_report(fields.clone());
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+            let result = run_extrude(&mut client, 10.0, None).await;
+            assert_eq!(result.is_ok(), sent, "{fields}: {result:?}");
+            drop(client);
+            let command = broker.await.expect("broker");
+            assert_eq!(command.is_some(), sent, "{fields}: {command:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn extrude_uses_the_np_command_when_the_full_report_shows_np_firmware() {
+        let full = full_report(json!({
+            "nozzle_temper": 220.0, "cfg": "0", "fun": "0", "aux": "0", "stat": "0"
+        }));
+        let (mut client, broker) =
+            with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+        run_extrude(&mut client, 10.0, None).await.expect("extrude");
+        let command = broker.await.expect("broker").expect("a command");
+        assert_eq!(command["print"]["command"], "set_extrusion_length");
+    }
+
+    #[tokio::test]
+    async fn resume_reads_job_attr_before_sending() {
+        for (fields, sent) in [
+            // Job state 2: resumable only at the printer.
+            (json!({"job_attr": 0x20}), false),
+            (json!({"job_attr": 0x11}), true),
+            // As on a P1 or A1.
+            (json!({}), true),
+        ] {
+            let full = full_report(fields.clone());
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+            let result = run_resume(&mut client).await;
+            assert_eq!(result.is_ok(), sent, "{fields}: {result:?}");
+            drop(client);
+            let command = broker.await.expect("broker");
+            assert_eq!(command.is_some(), sent, "{fields}: {command:?}");
+        }
+    }
+
+    /// `info` is the unit type: `1` an original AMS (no heater), `3` an AMS 2 Pro.
+    #[tokio::test]
+    async fn dry_without_a_material_reads_the_unit_before_sending() {
+        for (info, fun2, sent) in [("1", "20", false), ("3", "20", true), ("3", "0", false)] {
+            let full = full_report(json!({
+                "fun2": fun2,
+                "ams": {"ams": [{"id": "0", "info": info, "tray": []}]},
+            }));
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::H2D, move |s| serve(s, full)).await;
+            let args = DryArgs {
+                id: 0,
+                material: None,
+                temp: Some(55),
+                duration_hours: Some(8),
+                filament: None,
+                rotate: false,
+                humidity: None,
+                cooling_temp: None,
+                close_power_conflict: false,
+            };
+            let result = run_dry(&mut client, args).await;
+            assert_eq!(result.is_ok(), sent, "info {info} fun2 {fun2}: {result:?}");
+            drop(client);
+            let command = broker.await.expect("broker");
+            assert_eq!(
+                command.is_some(),
+                sent,
+                "info {info} fun2 {fun2}: {command:?}"
+            );
+        }
+    }
+
+    /// Only incremental reports ever arrive, so neither command may go out.
+    #[tokio::test]
+    async fn nothing_is_sent_without_a_full_report() {
+        for resume in [false, true] {
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::P1S, |mut stream| async move {
+                    handle_mqtt_handshake(&mut stream).await;
+                    let pushall = read_publish_payload(&mut stream).await;
+                    assert_eq!(pushall["pushing"]["command"], "pushall");
+                    let partial = build_publish(
+                        &format!("device/{SERIAL}/report"),
+                        1,
+                        br#"{"print":{"gcode_state":"PAUSE","nozzle_temper":220.0}}"#,
+                    );
+                    // Until the client gives up and hangs up; every packet back is a PUBACK.
+                    while stream.write_all(&partial).await.is_ok() {
+                        match read_packet(&mut stream).await {
+                            Ok((header, _)) => assert_eq!(header >> 4, 4, "expected a PUBACK"),
+                            Err(_) => break,
+                        }
+                    }
+                })
+                .await;
+            let result = if resume {
+                run_resume(&mut client).await
+            } else {
+                run_extrude(&mut client, 10.0, None).await
+            };
+            assert!(matches!(result, Err(CliError::Other(_))), "{result:?}");
+            drop(client);
+            broker.await.expect("broker");
+        }
+    }
 }

@@ -1149,6 +1149,40 @@ fn full_report(home_flag: u32) -> String {
     format!(r#"{{"print":{{"home_flag":{home_flag}{filler}}}}}"#)
 }
 
+/// Only a full report on the current connection counts: neither an incremental one carrying
+/// `gcode_state`, nor one from before a reconnect.
+#[tokio::test]
+async fn test_has_full_report_is_scoped_to_the_connection() {
+    let partial = r#"{"print":{"gcode_state":"IDLE","job_attr":17}}"#;
+    let (mut client, first) =
+        with_broker(SERIAL, PrinterModel::P1S, move |mut stream| async move {
+            let mut publisher = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut stream).await;
+            for report in [partial.to_string(), full_report(0)] {
+                publisher.publish(&mut stream, report.as_bytes()).await;
+            }
+        })
+        .await;
+    assert!(!client.telemetry().has_full_report());
+    client.poll_telemetry().await.expect("partial report");
+    assert_eq!(client.telemetry().job_attr(), Some(17));
+    assert!(!client.telemetry().has_full_report());
+    client.poll_telemetry().await.expect("full report");
+    assert!(client.telemetry().has_full_report());
+    first.await.expect("Broker task panicked");
+
+    let (stream, second) = spawn_broker(|mut stream| async move {
+        handle_mqtt_handshake(&mut stream).await;
+        // The pushall `attach_mqtt` sends.
+        read_publish_payload(&mut stream).await;
+    });
+    client
+        .attach_mqtt(connect_test_mqtt(stream, SERIAL).await)
+        .await;
+    assert!(!client.telemetry().has_full_report());
+    second.await.expect("Broker task panicked");
+}
+
 /// `print_option` settings read `home_flag` until a `cfg` arrives, then `cfg` alone; once `cfg`
 /// has been seen, a heartbeat's partial `home_flag` changes nothing; a reported support bit lifts
 /// the setter gate past the model rule.

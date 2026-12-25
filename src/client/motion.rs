@@ -187,33 +187,6 @@ where
         self.send_gcode_raw(&gcode).await.map(Some)
     }
 
-    /// Returns the last-known actual temperature of the nozzle a manual extrusion would feed.
-    ///
-    /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
-    /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
-    /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
-    /// fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
-    /// while they switch; [`extrude()`](Self::extrude) refuses that before asking.
-    fn extruding_nozzle_temperature(&self) -> Option<u16> {
-        let temps = self.telemetry().nozzle_temperatures();
-        let device = self.core.mqtt.cache.last_device.as_ref();
-        let extruder = device.and_then(|d| d.extruder.as_ref());
-        let has_extruder_info = extruder
-            .and_then(|e| e.info.as_deref())
-            .is_some_and(|info| !info.is_empty());
-        if temps.len() > 1 && !has_extruder_info {
-            return None;
-        }
-        let active = extruder
-            .and_then(|e| e.active_extruder_index())
-            .unwrap_or(0);
-        temps
-            .iter()
-            .find(|t| t.id == active)
-            .or_else(|| temps.first())
-            .map(|t| t.actual)
-    }
-
     /// Dispatches a manual relative extrusion command sequence [REF-GCODE-EXTRUDE].
     ///
     /// Configures the active extruder drive gear to relative mode (`M83`) and feeds `length` mm
@@ -254,7 +227,9 @@ where
     ///
     /// Like BambuStudio, this refuses a nozzle below 170 °C (`TEMP_THRESHOLD_ALLOW_E_CTRL` in
     /// `StatusPanel.cpp`), judged on the last-known temperature of the active extruder. With no
-    /// temperature seen yet it logs a warning and proceeds, as it does for unhomed axes.
+    /// temperature seen yet it logs a warning and proceeds, as it does for unhomed axes. Wait for
+    /// [`has_full_report()`](crate::client::Telemetry::has_full_report) first so that every check
+    /// here has something to read.
     /// `run_extrude` additionally lets a Bowden extruder with no filament loaded through; this
     /// does not.
     ///
@@ -316,7 +291,7 @@ where
         let extruder_index = extruder
             .and_then(|e| e.active_extruder_index())
             .map_or(0, i32::from);
-        match self.extruding_nozzle_temperature() {
+        match self.telemetry().extruding_nozzle_temperature() {
             Some(actual) if actual < MIN_EXTRUDE_NOZZLE_TEMP => {
                 return Err(Error::ModelMismatch(
                     format!(
@@ -460,5 +435,34 @@ impl<'a> Telemetry<'a> {
     pub fn is_all_axes_homed(&self) -> Option<bool> {
         self.home_flag_this_connection()
             .map(bits::is_all_axes_homed)
+    }
+
+    /// Returns the last-known actual temperature of the nozzle a manual extrusion would feed.
+    ///
+    /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
+    /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
+    /// when no temperature has been seen, or when a dual-nozzle model has reported only the flat
+    /// fields, whose per-nozzle routing is not reliable enough to gate on. No extruder is active
+    /// while they switch; [`extrude()`](PrinterClient::extrude) refuses that before asking.
+    ///
+    /// This is the value `extrude()` judges its 170 °C minimum on. With `None` it sends, so
+    /// check for that first if a cold extrusion must not go out.
+    pub fn extruding_nozzle_temperature(&self) -> Option<u16> {
+        let temps = self.nozzle_temperatures();
+        let extruder = self.device().and_then(|d| d.extruder.as_ref());
+        let has_extruder_info = extruder
+            .and_then(|e| e.info.as_deref())
+            .is_some_and(|info| !info.is_empty());
+        if temps.len() > 1 && !has_extruder_info {
+            return None;
+        }
+        let active = extruder
+            .and_then(|e| e.active_extruder_index())
+            .unwrap_or(0);
+        temps
+            .iter()
+            .find(|t| t.id == active)
+            .or_else(|| temps.first())
+            .map(|t| t.actual)
     }
 }

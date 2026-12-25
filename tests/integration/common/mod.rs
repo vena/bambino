@@ -11,8 +11,9 @@
 //! make it a test target in its own right rather than a shared module.
 //!
 //! Since #245 the suite is a single test target rooted at `tests/integration/main.rs`,
-//! so this is one module of that binary and is compiled exactly once -- it is no longer
-//! recompiled per test suite, because there is only one. Reach these helpers as
+//! so this is one module of that binary rather than recompiled per test suite. The CLI's unit
+//! tests include it too (`#[path]` in `src/bin/bambino-cli/main.rs`), as an integration test
+//! can't reach a binary's functions. Reach these helpers as
 //! `crate::common::...` from the sibling test modules; a bare `common::...` path only
 //! resolves from a crate root, which these modules no longer are.
 

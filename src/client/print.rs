@@ -248,7 +248,8 @@ where
     /// job that may only be resumed at the printer, such as a laser job, is refused, as
     /// BambuStudio does (`MachineObject::check_resume_condition`). The printer says so in
     /// `print.job_attr` ([`PrinterTelemetry::job_attr`](crate::types::PrinterTelemetry::job_attr)),
-    /// read from the telemetry cache. **Poll telemetry first:** until a report carries
+    /// read from the telemetry cache. **Poll telemetry first**, until
+    /// [`has_full_report()`](crate::client::Telemetry::has_full_report): before a report carries
     /// `job_attr` the resume is sent, and whether the firmware refuses it itself is unrecorded.
     ///
     /// # Errors

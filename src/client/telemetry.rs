@@ -156,6 +156,9 @@ pub(crate) struct TelemetryCache {
     // incremental frame may list only the node that changed, so only a full one makes the set
     // above complete.
     pub(crate) lights_list_complete: bool,
+    // The connection a full status report (`FULL_REPORT_MIN_KEYS`) last arrived on. Read by
+    // `Telemetry::has_full_report()`.
+    pub(crate) last_full_report_generation: Option<u32>,
 }
 
 /// Maps a command outcome that is known before its reply arrived to the error `await_reply` returns.
@@ -390,7 +393,9 @@ where
     /// A `pushall` reply carries `gcode_state`, so this waits for the reply on a cold cache; on a
     /// cache that already holds one it returns at once without waiting for the new dump. For
     /// a field that only some frames carry (an AMS unit's type, say), follow this with
-    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) on that field.
+    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) on that field. Incremental reports
+    /// can carry `gcode_state` too, so this can return before the dump arrives; to wait for the
+    /// dump itself, poll until [`has_full_report()`](Telemetry::has_full_report).
     pub async fn refresh_state(&mut self, timeout: core::time::Duration) -> Result<bool, Error> {
         self.request_pushall().await?;
         self.poll_telemetry_until(timeout, |t| t.print_status().is_some())
@@ -416,6 +421,29 @@ impl<'a> Telemetry<'a> {
             .last_gcode_state
             .as_deref()
             .map(PrintStatus::from_gcode_state)
+    }
+
+    /// Returns whether a full status report has arrived on the current MQTT connection.
+    ///
+    /// Incremental reports carry only changed fields, so before a full one a `None` from another
+    /// getter may only mean "not sent yet". Poll until this holds before a command whose safety
+    /// check reads the cache, such as [`extrude()`](PrinterClient::extrude) or
+    /// [`resume_print()`](PrinterClient::resume_print). A `pushall`
+    /// ([`request_pushall()`](PrinterClient::request_pushall)) asks for one.
+    ///
+    /// Judged by size, more than 30 `print` keys, as bambuddy does: captured full reports carry
+    /// 63 to 108, and a P1S's incremental ones up to 13.
+    pub fn has_full_report(&self) -> bool {
+        self.state.cache.last_full_report_generation == Some(self.state.connection_generation)
+    }
+
+    /// Returns the job attribute bitmask (`print.job_attr`) as of the last-observed telemetry that carried one.
+    ///
+    /// Its job state is what [`resume_print()`](PrinterClient::resume_print) refuses on, see
+    /// [`PrinterTelemetry::job_attr`]. `None` before any telemetry carried it; captured P1 and A1
+    /// full reports don't.
+    pub fn job_attr(&self) -> Option<u32> {
+        self.state.cache.last_job_attr
     }
 
     /// Returns the active job's name (`subtask_name`) as of the last-observed telemetry; `None` before any carried it.
@@ -1021,6 +1049,12 @@ where
         }
         match report {
             Some(report) => {
+                let generation = Some(self.state.connection_generation);
+                if self.state.cache.last_full_report_generation != generation
+                    && print_key_count(&msg.payload).is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
+                {
+                    self.state.cache.last_full_report_generation = generation;
+                }
                 // See `last_settings_home_flag`: a printer that sends `cfg` needs a full
                 // report, one that doesn't (P1, A1) doesn't.
                 let settings_home_flag = report

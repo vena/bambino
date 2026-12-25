@@ -1144,9 +1144,9 @@ Clears active error codes from the printer's active status state.
 
 `print.job_attr` is an integer bitmask. Bits 4-7 are the job state (BambuStudio `jobState_ = get_flag_bits(jobAttr, 4, 4)`, `parse_json`, `DeviceManager.cpp`); the other bits are unrecorded. When the state is above `1`, `MachineObject::check_resume_condition` shows "To ensure your safety, certain processing tasks (such as laser) can only be resumed on printer." and nothing is sent. The check runs in `command_task_resume` (`resume`), `command_hms_resume` (`resume` with `err`), `command_hms_ignore` (`ignore`), `command_hms_idle_ignore` (`idle_ignore`) and `command_ams_control` for `resume` only. `pause` and `stop` are never checked. The state starts at `0`, so an unreported `job_attr` allows the resume.
 
-**Single-source (BambuStudio):** neither bambuddy nor ha-bambulab reads `job_attr`. ha-bambulab's captures carry `0`, `3`, `17` and `18`, all state `0` or `1`; none shows a laser job. **Whether the firmware refuses such a resume itself is unrecorded**, so a client that doesn't check may restart a laser with nobody at the machine.
+**Single-source (BambuStudio):** neither bambuddy nor ha-bambulab reads `job_attr`. ha-bambulab's captures carry `0`, `3`, `17` and `18`, all state `0` or `1`; none shows a laser job. Its P1P and A1 full reports, and this repo's P1S one, carry no `job_attr`. **Whether the firmware refuses such a resume itself is unrecorded**, so a client that doesn't check may restart a laser with nobody at the machine.
 
-bambino: `PrinterTelemetry::job_attr`, cached across partial frames. `resume_print`, `resume_print_after_error`, `ignore_error_and_resume`, `dismiss_error` and `retry_filament_load` return `InvalidState` when the state is above `1`.
+bambino: `PrinterTelemetry::job_attr`, cached across partial frames. `resume_print`, `resume_print_after_error`, `ignore_error_and_resume`, `dismiss_error` and `retry_filament_load` return `InvalidState` when the state is above `1`. The cache is empty on a fresh connection, so `bambino-cli control resume` waits for a full report first, and warns when it has no `job_attr`.
 
 ##### Close the On-Screen Error Dialog
 
