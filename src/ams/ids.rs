@@ -11,7 +11,8 @@
 //! - the AMS 3H, unit `32` (9 slots, trays `28..=36`; see [`AMS_3H_UNIT_ID`])
 //! - the AMS 3P, unit `33` (7 slots, trays `37..=43`; see [`AMS_3P_UNIT_ID`])
 //! - AMS-HT units `128..=135` (1 slot each, trays = the unit id)
-//! - external spool holders `254` / `255` (the H3C adds `247..=253`; see
+//! - external spool holders `254` / `255` (a rack with no fixed hotend adds `247..=253` on the
+//!   H3C, `249..=253` on the P3C; see
 //!   [`ModelQuirks::external_spool_ids`](crate::quirks::ModelQuirks::external_spool_ids))
 //!
 //! See `.claude/rules/ams-lite-on-a2l-unit-id.md` before adding a predicate here: the AMS Lite on
@@ -22,7 +23,7 @@ pub(crate) const AMS_SLOTS_PER_UNIT: u8 = 4;
 /// `ams_change_filament` slot (and target) meaning "unload / retract whatever is loaded".
 pub(crate) const SLOT_UNLOAD: u8 = 255;
 /// The `ams_id`s a caller may pass to an AMS command, as `InvalidArgument` messages state them.
-pub(crate) const VALID_AMS_IDS_TEXT: &str = "0..=3, 6 or 16 (AMS Lite on an A2L), 32 (AMS 3H), 33 (AMS 3P), 128..=135, 254, 255 (and 247..=253 on the H3C)";
+pub(crate) const VALID_AMS_IDS_TEXT: &str = "0..=3, 6 or 16 (AMS Lite on an A2L), 32 (AMS 3H), 33 (AMS 3P), 128..=135, 254, 255 (and 247..=253 on the H3C, 249..=253 on the P3C)";
 /// Reverted from `7` back to `3` — the widening to `7` relied on
 /// bambuddy's `ck_ams_id_range` CHECK constraint (0-7), but that range predates bambuddy's
 /// own issue #1274 by a month with no cited evidence of a standard unit above id 3; #1274
@@ -179,8 +180,8 @@ pub(crate) const fn is_rack_unit_id(ams_id: u8) -> bool {
 
 /// Returns true for an external spool holder id: `254` (deputy) or `255` (main).
 ///
-/// **Model-free**: the H3C also reports `247..=253`, one external input per rack dock, and a
-/// caller that knows the model must use
+/// **Model-free**: a rack with no fixed hotend also reports one external input per rack dock
+/// (`247..=253` on the H3C, `249..=253` on the P3C), and a caller that knows the model must use
 /// [`ModelQuirks::is_external_spool_id`](crate::quirks::ModelQuirks::is_external_spool_id)
 /// instead. This is the answer for the callers that hold only an id.
 ///

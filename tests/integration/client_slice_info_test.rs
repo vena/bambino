@@ -250,15 +250,21 @@ async fn test_read_project_with_nothing_asked_sends_nothing() {
     let file = three_mf(&slice_info(P1S_ID));
     let mut ftps = FtpsSide::new();
     let mut client = p1s_client!(MockDataStreamFactory::empty(), &mut ftps);
-    // The script's RETR is never taken.
-    let read = ftps.session(list_then_stopped_retr(&file)).await;
+    // Any command between the listing and the QUIT fails the script.
+    let read = ftps
+        .session(vec![
+            Step::List("/".into(), listing_line(file.len())),
+            Step::expect("QUIT", "221 Goodbye."),
+        ])
+        .await;
     let listed = listed_file!(client);
     let result = client
         .read_project(&listed, &ProjectReadOptions::default(), &mut [])
         .await
         .expect("empty read");
     assert_eq!(result.gcode_plates, None);
-    read.abort();
+    client.disconnect_ftps().await;
+    read.await.expect("read session");
 }
 
 #[tokio::test]

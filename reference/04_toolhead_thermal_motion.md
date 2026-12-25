@@ -24,6 +24,9 @@ Multiple G-code commands can be executed sequentially by separating distinct G-c
 | P1P, P1S, X1, X1 Carbon, X1E | 500 | 20 | 30000 | 1200 |
 | H2D, H2D Pro, H2C, H2S | 1000 | 30 | 60000 | 1800 |
 | P2S, X2D | 1000 | 20 | 60000 | 1200 |
+| H3C, P3C | 1000 | 30 | 60000 | 1800 |
+
+The H3C and P3C row is not the profile's value: both are deliberately capped below their profiles, which list 1400 mm/s X/Y and 35 mm/s Z.
 
 The fallback row for an unrecognized model uses the lowest value of each column (30000 and 1200).
 

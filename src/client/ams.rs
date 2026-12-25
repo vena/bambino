@@ -124,10 +124,10 @@ where
     ///
     /// * `ams_id`: AMS unit index (`0..=3`), AMS-HT unit bus ID (`128..=135`), an A2L-attached
     ///   AMS Lite (`6` as telemetry reports it, or its physical `16`), or `254`/`255` for
-    ///   external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C also takes
-    ///   its per-dock external inputs `247..=253`
-    ///   ([`ModelQuirks::external_spool_ids`](crate::quirks::ModelQuirks::external_spool_ids)),
-    ///   and its AMS 3H is unit `32`. The P3C's AMS 3P is unit `33`.
+    ///   external spool (IDEX Ext-L/Ext-R or single-nozzle, respectively). The H3C and P3C also
+    ///   take their per-dock external inputs, `247..=253` and `249..=253`
+    ///   ([`ModelQuirks::external_spool_ids`](crate::quirks::ModelQuirks::external_spool_ids)).
+    ///   The H3C's AMS 3H is unit `32`; the P3C's AMS 3P is unit `33`.
     /// * `slot_id`: Slot within the AMS (`0..=3`, `0..=8` on the AMS 3H, `0..=6` on the AMS 3P), `254` for a
     ///   single-nozzle external-spool load, or `255` to unload/retract (see `ams_change_filament`
     ///   examples in `reference/05_materials_ams.md` §5.3 [REF-AMS-MAP]). A `255` unload on the
@@ -170,14 +170,15 @@ where
         tar_temp: i32,
         extruder_id: Option<u8>,
     ) -> Result<CommandHandle, Error> {
-        // The model's own external inputs: `247..=255` on the H3C, `254..=255` elsewhere.
+        // The model's own external inputs: `247..=255` on the H3C, `249..=255` on the
+        // P3C, `254..=255` elsewhere.
         let is_external = self.quirks().is_external_spool_id(ams_id);
         let slot_valid = match slot_id {
             SLOT_UNLOAD => true,
             // Only meaningful as the external-spool load sentinel. The reference documents an
             // AMS-HT slot only as `{"ams_id": ams_id, "slot_id": 0}`
             // (`reference/05_materials_ams.md` §5.3), so (130, 254) is not a load. Kept to the
-            // model-free 254/255: what a load from the H3C's other inputs sends is unrecorded.
+            // model-free 254/255: what a load from a rack's other inputs sends is unrecorded.
             SLOT_EXTERNAL_LOAD => is_external_spool_id(ams_id),
             // An external holder takes the local slot range too; a bus unit only its own slots,
             // which for a single-slot AMS-HT is just 0 (#357), matching `resolve_global_tray_id`.
@@ -436,7 +437,7 @@ where
     /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments) from
     /// [`read_project`](crate::ftps::project::read_project) on a file the caller holds, or built by the caller. The whole result goes to
     /// [`PrintJobConfig::with_ams_mapping_result`](crate::mqtt::PrintJobConfig::with_ams_mapping_result).
-    /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model or an H3C; a single-nozzle
+    /// `ams()`, `vir_slot()` (the external spools of a dual-nozzle model, H3C or P3C; a single-nozzle
     /// model never maps to its own), `filament_switch_installed()` on a dual-nozzle model, and, on
     /// an H3C or P3C, `device().nozzle` (which slots each rack hotend reaches) are what it matches
     /// against, so poll telemetry first: with none cached,
@@ -664,8 +665,8 @@ where
     /// [`AmsFilamentSettingRequest::new`](crate::mqtt::AmsFilamentSettingRequest::new).
     ///
     /// * `ams_id`: AMS unit index (`0..=3`), AMS-HT unit bus ID (`128..=135`), an A2L-attached
-    ///   AMS Lite (`6` or its physical `16`; sent as `16`), or an external spool (on the H3C,
-    ///   any of its inputs `247..=255`).
+    ///   AMS Lite (`6` or its physical `16`; sent as `16`), or an external spool (on the H3C
+    ///   and P3C, any of their inputs, `247..=255` and `249..=255`).
     /// * `slot_id`: Slot within the unit (`0..=3`, `0` on AMS-HT), or `0` for an external spool.
     /// * `filament` / `details`: what to store; see [`FilamentSpec`] and
     ///   [`TrayFilamentDetails`]. For a plain material, `DryingMaterial::generic_filament().spec()`
@@ -717,7 +718,7 @@ where
         filament: FilamentSpec<'_>,
         details: TrayFilamentDetails<'_>,
     ) -> Result<CommandHandle, Error> {
-        // The model's own external inputs, so the H3C's `247..=253` are addressable too. Studio's
+        // The model's own external inputs, so a rack's per-dock inputs are addressable too. Studio's
         // `command_ams_filament_settings` gives them `tray_id` = the slot (0), not `254`, which is
         // what `AmsFilamentSettingRequest::new` derives.
         let address_valid = if self.quirks().is_external_spool_id(ams_id) {

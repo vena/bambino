@@ -132,7 +132,8 @@ where
     /// [`jog_feedrate(axis)`](crate::quirks::ModelQuirks::jog_feedrate): BambuStudio's
     /// device-panel jog speed, 3000 for X and Y and 900 for Z. `Some(f)` is sent as given, bounded
     /// by [`max_feedrate(axis)`](crate::quirks::ModelQuirks::max_feedrate), the first (normal-mode)
-    /// `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60.
+    /// `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60,
+    /// except that the H3C and P3C are capped below their profiles.
     ///
     /// # Errors
     ///

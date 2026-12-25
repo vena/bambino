@@ -1844,7 +1844,8 @@ async fn test_ftps_upload_from_over_the_limit_sends_nothing() {
     let server_handle = tokio::spawn(mock_ftps::run_script(
         server_control,
         data_container.clone(),
-        vec![],
+        // Any command before the QUIT fails the script.
+        vec![mock_ftps::Step::expect("QUIT", "221 Goodbye.")],
     ));
     let mut client = connect_client(client_control, factory, PrinterModel::P1S).await;
     let result = client.ftps().upload_from("/model/job.3mf", source).await;

@@ -153,8 +153,8 @@ pub(crate) fn resolve(inputs: &ScopeInputs<'_>) -> Result<KProfileScope, Error> 
     };
 
     // `MachineObject::is_multi_extruders`. `DevExtderSystemParser` also forces one extruder when
-    // the printer reports more than two external inputs, which is the H3C, a rack with no fixed
-    // hotend.
+    // the printer reports more than two external inputs, which is a rack with no fixed hotend
+    // (H3C, P3C).
     let multi_extruder = match inputs.layout {
         NozzleLayout::Rack {
             fixed_hotend: false,

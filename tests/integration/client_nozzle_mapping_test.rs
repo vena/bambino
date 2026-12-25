@@ -11,6 +11,7 @@ use bambino::models::PrinterModel;
 use bambino::mqtt::PrintJobConfig;
 use bambino::mqtt::commands::AutoNozzleMappingReply;
 
+use crate::client_negative_test::assert_nothing_published;
 use crate::common::client::{SERIAL, with_broker};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
@@ -126,10 +127,11 @@ async fn test_get_auto_nozzle_mapping_missing_or_empty_mapping_is_none() {
 
 #[tokio::test]
 async fn test_get_auto_nozzle_mapping_refuses_a_printer_without_a_rack() {
-    // Nothing is published, so the broker only sees the handshake.
+    // The broker only sees the handshake.
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            server_stream
         })
         .await;
     let result = client
@@ -139,7 +141,7 @@ async fn test_get_auto_nozzle_mapping_refuses_a_printer_without_a_rack() {
         matches!(result, Err(Error::InvalidArgument(_))),
         "{result:?}"
     );
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 #[tokio::test]
@@ -147,13 +149,14 @@ async fn test_get_auto_nozzle_mapping_sends_nothing_when_version_0_has_nothing_t
     let (mut client, broker_task) =
         with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
             handle_mqtt_handshake(&mut server_stream).await;
+            server_stream
         })
         .await;
     let result = client
         .get_auto_nozzle_mapping(&job(), &plate(LEFT_ONLY_PLATE), &[], &no_ams())
         .await;
     assert_eq!(result.expect("not an error"), None);
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 #[tokio::test]

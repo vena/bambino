@@ -223,7 +223,7 @@ async fn test_start_print_refuses_pa_profile_sharing_without_support() {
         client.start_print(&config).await,
         Err(Error::ModelMismatch(_))
     ));
-    broker_task.await.expect("P1S broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("P1S broker task panicked")).await;
 }
 
 fn model_job() -> PrintJobConfig {
@@ -287,7 +287,7 @@ async fn test_start_print_refuses_a_file_for_another_model_without_publishing() 
             if m.contains("through FTPS failed") && m.contains("with_ftps()")),
         "{refused:?}"
     );
-    broker_task.await.expect("P1S broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("P1S broker task panicked")).await;
 }
 
 /// Compatible and overridden models publish the `project_file`.
@@ -819,9 +819,8 @@ async fn test_change_filament_refuses_loads_while_the_filament_track_switch_is_n
         .expect_err("no load while the switch is not set up");
     assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
 
-    // Refused before any publish: the broker saw only the handshake and the report.
-    drop(client);
-    broker_task.await.expect("Broker task panicked");
+    // Refused before any publish.
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 #[tokio::test]
@@ -1057,6 +1056,7 @@ async fn test_start_drying_on_ams_3h_refuses_until_zones_are_reported() {
             reports
                 .publish(&mut server_stream, &ams_3h_snapshot(false))
                 .await;
+            server_stream
         })
         .await;
     // Nothing observed yet: unit 32 is still gated.
@@ -1082,8 +1082,7 @@ async fn test_start_drying_on_ams_3h_refuses_until_zones_are_reported() {
         .expect_err("an AMS 3H reporting no zones must be refused");
     assert!(matches!(err, Error::ModelMismatch(_)), "{err:?}");
 
-    drop(client);
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// A synthetic AMS 3P report: unit `33`, type nibble `7`, one zone holding all seven slots, as in
@@ -1220,9 +1219,8 @@ async fn test_unload_all_rack_ams_slots_refuses_without_in_hotend_slots() {
         .expect_err("no tray in state 27");
     assert!(matches!(err, Error::InvalidState(_)), "{err:?}");
 
-    // Refused before any publish: the broker saw only the handshake and the report.
-    drop(client);
-    broker_task.await.expect("Broker task panicked");
+    // Refused before any publish.
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// One in-hotend slot is sent as a plain `ams_change_filament` with `slot_id` `255 - slot`.
@@ -2275,7 +2273,7 @@ async fn test_set_tray_filament_refuses_bad_address_and_colour() {
     };
     let result = client.set_tray_filament(0, 0, TEST_FILAMENT, details).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// The A2L-attached AMS Lite's normalized id and its physical id.
@@ -2582,7 +2580,7 @@ async fn weight_gate_client(
     plain: Option<bool>,
     rfid: Option<bool>,
     published: usize,
-) -> (TestClient<TokioIo<DuplexStream>>, JoinHandle<()>) {
+) -> (TestClient<TokioIo<DuplexStream>>, JoinHandle<DuplexStream>) {
     let frame = weight_gate_frame(plain, rfid);
     let (mut client, broker_task) =
         with_broker(SERIAL, model, move |mut server_stream| async move {
@@ -2593,6 +2591,7 @@ async fn weight_gate_client(
                 let json = read_publish_payload(&mut server_stream).await;
                 assert_eq!(json["print"]["command"], "set_filament_weight");
             }
+            server_stream
         })
         .await;
     client
@@ -2636,7 +2635,7 @@ async fn test_set_filament_weight_is_gated_on_the_model_and_the_reported_flags()
                 );
             }
         }
-        broker_task.await.expect("Broker task panicked");
+        assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
     }
 }
 
@@ -2675,7 +2674,7 @@ async fn test_set_filament_weight_gate_message_and_order() {
     assert!(message.contains("hasn't reported"), "{message}");
     let result = client.set_filament_weight(0, 1, 1000, 2000).await;
     assert!(matches!(result, Err(Error::InvalidArgument(_))));
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 
     let (mut client, broker_task) =
         weight_gate_client(PrinterModel::P1S, Some(false), None, 0).await;
@@ -2684,7 +2683,7 @@ async fn test_set_filament_weight_gate_message_and_order() {
         panic!("a false flag must be refused");
     };
     assert!(message.contains("reports no support"), "{message}");
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// A weight pair that breaks `DevFilamentWeight::Validate`, or an address no tray answers to, is
@@ -2710,7 +2709,7 @@ async fn test_set_filament_weight_refuses_invalid_input() {
         );
     }
 
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// `read_ams_rfid_tags` sends `ams_get_slots_rfid` with `mode: 1` to the AMS 3P.
@@ -2834,7 +2833,7 @@ async fn test_set_ams_user_option_refuses_when_other_options_unreported() {
         .await;
     assert!(matches!(result, Err(Error::InvalidState(_))));
 
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 /// `set_filament_tab_auto_read_rfid` needs AMS telemetry, then a unit with `info` bit 32.

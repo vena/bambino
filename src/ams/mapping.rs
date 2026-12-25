@@ -80,7 +80,7 @@ pub enum MaterialSource {
     /// printer's: the X2D's own screen calls the right nozzle "Auxiliary". Only
     /// [`ExternalSpoolLeft`](Self::ExternalSpoolLeft) (254) differs.
     ExternalSpoolRight,
-    /// One of the H3C's per-hotend external inputs (`247..=255`, `vir_slot` ids).
+    /// One of the per-hotend external inputs of a rack with no fixed hotend (`vir_slot` ids).
     ///
     /// The `ams_mapping2` entry is `{ams_id, slot_id: 0}`, the shape BambuStudio builds for an
     /// external tray (`DevMapping.cpp`, `try_add` with `slot_id` 0). Build it through
@@ -94,7 +94,7 @@ pub enum MaterialSource {
     /// model, so it answers `-1`.
     /// `ProjectFileRequest::from_config` applies the model's rule.
     ExternalInput {
-        /// The input's `vir_slot` id, `247..=255` on the H3C.
+        /// The input's `vir_slot` id, `247..=255` on the H3C, `249..=255` on the P3C.
         ams_id: u8,
     },
     /// Virtual unmapped placeholder slot (indicates an unused project filament).

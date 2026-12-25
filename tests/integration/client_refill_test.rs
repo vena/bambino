@@ -10,6 +10,7 @@ use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{RefillBlockCode, RefillBlockLevel, RefillReply, RefillResult};
 use bambino::types::RefillSlot;
 
+use crate::client_negative_test::assert_nothing_published;
 use crate::common::client::{SERIAL, TestClient, with_broker};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
@@ -30,7 +31,7 @@ async fn refill_client(
     handler: Option<Handler>,
 ) -> (
     TestClient<bambino::io::TokioIo<tokio::io::DuplexStream>>,
-    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<tokio::io::DuplexStream>,
 ) {
     let (mut client, broker_task) = with_broker(SERIAL, model, move |mut server_stream| async move {
         let mut reports = ReportPublisher::new(SERIAL);
@@ -48,6 +49,7 @@ async fn refill_client(
             reports.publish(&mut server_stream, decoy.as_bytes()).await;
             reports.publish(&mut server_stream, reply.as_bytes()).await;
         }
+        server_stream
     })
     .await;
     if fun2.is_some() {
@@ -243,7 +245,7 @@ async fn test_refill_is_gated_on_fun2_bits_25_and_26() {
             client.refill_reset("tag").await,
             Err(Error::ModelMismatch(_))
         ));
-        broker_task.await.expect("Broker task panicked");
+        assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
     }
 }
 
@@ -415,14 +417,14 @@ async fn test_request_refill_refuses_before_publishing() {
         client.request_refill_query().await,
         Err(Error::ModelMismatch(_))
     ));
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 
     let (mut client, broker_task) = refill_client(PrinterModel::H2D, Some(FUN2_REFILL), None).await;
     assert!(matches!(
         client.request_refill_reset("").await,
         Err(Error::InvalidArgument(_))
     ));
-    broker_task.await.expect("Broker task panicked");
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
 }
 
 #[test]

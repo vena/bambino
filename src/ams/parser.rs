@@ -176,8 +176,9 @@ pub fn resolve_global_tray_id(ams_id: u8, tray_id: u8) -> Option<u8> {
 
 /// Resolves a global tray id as [`resolve_global_tray_id`] does, but accepts the external inputs `quirks` reports.
 ///
-/// On the H3C `247..=253` are external inputs too, and resolve to the id itself as `254`/`255`
-/// do. Every other address resolves exactly as in the model-free function.
+/// On a rack with no fixed hotend, `247..=253` (H3C) or `249..=253` (P3C) are external inputs
+/// too, and resolve to the id itself as `254`/`255` do. Every other address resolves exactly as in
+/// the model-free function.
 #[must_use]
 pub fn resolve_global_tray_id_for(
     quirks: &crate::quirks::ModelQuirks,
