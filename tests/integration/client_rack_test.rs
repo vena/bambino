@@ -238,7 +238,7 @@ async fn test_move_rack_checks_rack_kind() {
 }
 
 #[tokio::test]
-async fn test_move_rack_refused_without_reported_rack_type_or_while_reading() {
+async fn test_move_rack_refused_without_reported_rack_type() {
     // Nothing observed: the kind of rack is unknown, so the move's meaning is.
     let (mut client, broker) = connect_idle_client(PrinterModel::H3C).await;
     assert!(matches!(
@@ -247,15 +247,55 @@ async fn test_move_rack_refused_without_reported_rack_type_or_while_reading() {
     ));
     drop(client);
     broker.await.expect("broker task panicked");
+}
 
+/// The rack reports idle, but a non-zero reading count says a hotend read is in progress.
+#[tokio::test]
+async fn test_rack_motion_refused_while_reading() {
     // Reading count 1 is `nozzle.state` bits 4-7.
     let (mut client, broker) =
         polled_h3c(rack_report("IDLE", DIRECT_INFO2, 0, 16), |_s| async move {}).await;
-    assert!(matches!(
-        client.move_direct_rack(DirectRackPosition::Up).await,
-        Err(Error::InvalidState(_))
+    let reading = |result: Result<_, Error>| matches!(result, Err(Error::InvalidState(message)) if message.contains("reading hotends"));
+    assert!(reading(
+        client
+            .exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0))
+            .await
+    ));
+    assert!(reading(
+        client
+            .exchange_hotend_skipping_temper_check(RackPosition::Dock(0), RackPosition::Toolhead)
+            .await
+    ));
+    assert!(reading(client.refresh_rack_hotend(0).await));
+    assert!(reading(
+        client.move_direct_rack(DirectRackPosition::Up).await
     ));
     drop(client);
+    broker.await.expect("broker task panicked");
+
+    // The AB rack's move shares the guard.
+    let (mut client, broker) = polled_h3c(rack_report("IDLE", 1, 0, 16), |_s| async move {}).await;
+    assert!(reading(client.move_ab_rack(AbRackPosition::Home).await));
+    drop(client);
+    broker.await.expect("broker task panicked");
+}
+
+/// A report without `nozzle.state` has no reading count, which counts as no read.
+#[tokio::test]
+async fn test_exchange_hotend_sent_without_a_reading_count() {
+    let report = br#"{"print":{"gcode_state":"IDLE","device":{
+        "holder":{"info":1,"info2":16355,"stat":0},
+        "nozzle":{"exist":65536,"info":[{"id":16,"addr_id":0,"type":"HS01"}]}}}}"#
+        .to_vec();
+    let (mut client, broker) = polled_h3c(report, |mut s| async move {
+        let json = read_publish_payload(&mut s).await;
+        assert_eq!(json["print"]["command"], "nozzle_exchange");
+    })
+    .await;
+    client
+        .exchange_hotend(RackPosition::Toolhead, RackPosition::Dock(0))
+        .await
+        .expect("a missing reading count passes");
     broker.await.expect("broker task panicked");
 }
 

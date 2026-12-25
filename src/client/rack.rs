@@ -11,7 +11,8 @@
 //!
 //! The motion guards are **stricter than BambuStudio**, which sends on an unknown rack status and
 //! on an unobserved print state: here both must be observed, the print state not busy and the rack
-//! status `Idle`. Until `device.holder` has been reported (the H3C, P3C and H2C send it in a
+//! status `Idle`. Every motion is also refused while the rack is reading hotends, where BambuStudio
+//! checks that only for the rack moves and the read of every hotend. Until `device.holder` has been reported (the H3C, P3C and H2C send it in a
 //! `pushall`; ha-bambulab's captures), these methods refuse.
 
 #[cfg(not(feature = "std"))]
@@ -87,10 +88,11 @@ where
     /// [`Error::InvalidArgument`] when a [`RackPosition::Dock`] is not a dock of this model's rack.
     ///
     /// [`Error::InvalidState`] while the cached print state is busy (preparing, slicing, running
-    /// or paused), when no print state has been observed, or unless the rack has reported status
-    /// idle. Stricter than BambuStudio, which sends on an unknown rack status: a rack that never
-    /// reports `device.holder` can't be moved here. Whether the printer is upgrading is not
-    /// modelled, so that guard of BambuStudio's is not applied.
+    /// or paused), when no print state has been observed, unless the rack has reported status
+    /// idle, or while it is reading hotends (`device.nozzle.state` reading count above 0; a
+    /// missing count passes). Stricter than BambuStudio, which sends on an unknown rack status: a
+    /// rack that never reports `device.holder` can't be moved here. Whether the printer is
+    /// upgrading is not modelled, so that guard of BambuStudio's is not applied.
     pub async fn exchange_hotend(
         &mut self,
         from: RackPosition,
@@ -196,8 +198,10 @@ where
     /// [`Error::InvalidArgument`] when `dock` is not a dock of this model's rack.
     ///
     /// [`Error::InvalidState`] while the cached print state is busy or unobserved, unless the rack
-    /// has reported status idle (stricter than BambuStudio, which sends on unknown), or when no hotend is reported for that dock, or
-    /// the reported one is absent or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
+    /// has reported status idle (stricter than BambuStudio, which sends on unknown), while the
+    /// rack is already reading hotends (`device.nozzle.state` reading count above 0; a missing
+    /// count passes), or when no hotend is reported for that dock, or the reported one is absent
+    /// or not a hotend (BambuStudio's `CrtlRackReadNozzle` check).
     pub async fn refresh_rack_hotend(&mut self, dock: u8) -> Result<CommandHandle, Error> {
         self.check_rack_motion()?;
         self.check_rack_position(RackPosition::Dock(dock))?;
@@ -277,10 +281,7 @@ where
                 "a filament change is in progress; refusing to read every hotend".into(),
             ));
         }
-        if nozzles
-            .and_then(|nozzles| nozzles.rack_reading_count())
-            .is_some_and(|count| count > 0)
-        {
+        if self.rack_is_reading() {
             return Err(Error::InvalidState(
                 "the rack is already reading hotends".into(),
             ));
@@ -332,27 +333,43 @@ where
         }
     }
 
-    /// The guards every rack motion command shares: a rack, an observed idle print state, and
-    /// an observed rack status of `Idle`.
+    /// The guards every rack motion command shares: a rack, an observed idle print state, an
+    /// observed rack status of `Idle`, and no hotend read in progress.
     ///
     /// Stricter than BambuStudio, which sends on an unknown rack status.
     fn check_rack_motion(&self) -> Result<(), Error> {
         self.check_rack_present()?;
         self.check_not_printing()?;
         let status = self.rack_status();
-        if status == RackStatus::Idle {
-            Ok(())
-        } else if status == RackStatus::Unknown {
-            Err(Error::InvalidState(
+        if status == RackStatus::Unknown {
+            return Err(Error::InvalidState(
                 "no Idle rack status has been reported (device.holder.stat); poll telemetry \
                  (or request_pushall) first"
                     .into(),
-            ))
-        } else {
-            Err(Error::InvalidState(
-                format!("rack status is {status:?}, not Idle; refusing to move it").into(),
-            ))
+            ));
         }
+        if status != RackStatus::Idle {
+            return Err(Error::InvalidState(
+                format!("rack status is {status:?}, not Idle; refusing to move it").into(),
+            ));
+        }
+        if self.rack_is_reading() {
+            return Err(Error::InvalidState(
+                "the rack is reading hotends; refusing to move it".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether the rack reports a hotend read in progress.
+    ///
+    /// A missing reading count is no read, as BambuStudio defaults it to 0.
+    fn rack_is_reading(&self) -> bool {
+        self.telemetry()
+            .device()
+            .and_then(|device| device.nozzle.as_ref())
+            .and_then(|nozzles| nozzles.rack_reading_count())
+            .is_some_and(|count| count > 0)
     }
 
     /// The cached rack status; [`RackStatus::Unknown`] when no `device.holder` was reported.
@@ -384,17 +401,6 @@ where
                     "this rack is directly connected; use move_direct_rack"
                 }
                 .into(),
-            ));
-        }
-        let reading = self
-            .telemetry()
-            .device()
-            .and_then(|device| device.nozzle.as_ref())
-            .and_then(|nozzles| nozzles.rack_reading_count())
-            .is_some_and(|count| count > 0);
-        if reading {
-            return Err(Error::InvalidState(
-                "the rack is reading hotends; refusing to move it".into(),
             ));
         }
         Ok(())
