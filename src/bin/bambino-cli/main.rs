@@ -120,7 +120,7 @@ enum Commands {
         show_serials: bool,
     },
 
-    /// Run command response capture suite and write report
+    /// Run command response capture suite and write report; by default this moves and homes the printer
     Probe {
         #[command(flatten)]
         target: Target,

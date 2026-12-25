@@ -1567,7 +1567,10 @@ async fn run_map(
         config.sliced_for(file.sliced_for.clone())
     }
     .require_matching_materials(plate_filaments);
-    refuse_if_busy_now(printer).await?;
+    if let Err(refused) = refuse_if_busy_now(printer).await {
+        eprintln!("{} was uploaded and stays on the printer.", file.name);
+        return Err(refused);
+    }
     let started = printer.start_print(&config).await?;
     for finding in &started.findings {
         eprintln!("warning: {finding}");

@@ -412,12 +412,13 @@ fn confirm_or_abort() -> Result<bool, CliError> {
 ║  PROBE: Command Response Capture                           ║
 ║                                                            ║
 ║  This will send commands to your printer to capture        ║
-║  firmware response patterns. By default it homes all axes  ║
-║  and moves Z+1mm and X+5mm. The printer executes these     ║
+║  firmware response patterns. By default it moves Z+1mm     ║
+║  and X+5mm, then homes all axes. The printer executes the  ║
 ║  moves even when it is not homed.                          ║
 ║                                                            ║
-║  Ensure the bed is at least 50mm from the nozzle, and the  ║
-║  toolhead has at least 5mm of room to move in +X.          ║
+║  Ensure the bed is at least 50mm from the nozzle, and      ║
+║  there is at least 1mm of room to move in +Z and 5mm       ║
+║  in +X.                                                    ║
 ║                                                            ║
 ║  Type 'yes' to continue.                                   ║
 ╚══════════════════════════════════════════════════════════════╝
