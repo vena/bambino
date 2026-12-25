@@ -5,9 +5,11 @@
 use bambino::client::{AbRackPosition, DirectRackPosition, RackPosition};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
+use bambino::mqtt::PrintJobConfig;
 
 use bambino::io::TokioIo;
 
+use crate::client_negative_test::assert_nothing_published;
 use crate::common::client::{SERIAL, TestClient, connect_idle_client, with_broker};
 use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake, read_publish_payload};
 
@@ -279,6 +281,70 @@ async fn test_move_rack_checks_rack_kind() {
         .await
         .expect("AB rack accepts an AB move");
     broker.await.expect("broker task panicked");
+}
+
+/// A report with an empty AMS list and `device` as given.
+fn print_report(device: &str) -> Vec<u8> {
+    format!(r#"{{"print":{{"gcode_state":"IDLE","ams":{{"ams":[]}},"device":{device}}}}}"#)
+        .into_bytes()
+}
+
+fn print_job() -> PrintJobConfig {
+    PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+        .with_ams(vec![0])
+        .model_unchecked()
+}
+
+/// BambuStudio disables Send while the rack reads its hotends or moves (#880).
+#[tokio::test]
+async fn test_start_print_refused_while_the_rack_is_reading_or_moving() {
+    for device in [
+        r#"{"holder":{"stat":1}}"#,
+        r#"{"holder":{"stat":11}}"#,
+        r#"{"holder":{"stat":12}}"#,
+        // Reading count 1 is `nozzle.state` bits 4-7, with the rack idle or unreported.
+        r#"{"holder":{"stat":0},"nozzle":{"state":16}}"#,
+        r#"{"nozzle":{"state":16}}"#,
+    ] {
+        let (mut client, broker) = polled_h3c(print_report(device), |mut s| async move {
+            assert_nothing_published(&mut s).await;
+        })
+        .await;
+        let result = client.start_print(&print_job()).await;
+        assert!(
+            matches!(result, Err(Error::InvalidState(_))),
+            "{device}: {result:?}"
+        );
+        broker.await.expect("broker task panicked");
+    }
+}
+
+#[tokio::test]
+async fn test_start_print_sent_with_an_idle_unreported_or_absent_rack() {
+    for (model, device) in [
+        (
+            PrinterModel::H3C,
+            r#"{"holder":{"stat":0},"nozzle":{"state":0}}"#,
+        ),
+        (PrinterModel::H3C, "{}"),
+        (PrinterModel::H3C, r#"{"holder":{"stat":-1}}"#),
+        // No rack on this model, whatever the report says.
+        (
+            PrinterModel::P1S,
+            r#"{"holder":{"stat":11},"nozzle":{"state":16}}"#,
+        ),
+    ] {
+        let (mut client, broker) = polled(model, print_report(device), |mut s| async move {
+            let json = read_publish_payload(&mut s).await;
+            assert_eq!(json["print"]["command"], "project_file");
+        })
+        .await;
+        client
+            .start_print(&print_job())
+            .await
+            .unwrap_or_else(|e| panic!("{model} {device}: {e}"));
+        broker.await.expect("broker task panicked");
+    }
 }
 
 #[tokio::test]

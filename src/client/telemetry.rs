@@ -81,6 +81,13 @@ pub(crate) struct TelemetryCache {
     /// same unit — letting it go cold would fall back to the conservative 110 °C bed clamp
     /// for no gain. The two share a field but not a fate; do not collapse them.
     pub(crate) last_home_flag_generation: Option<u32>,
+    /// `connection_generation` when `device.holder.stat` was last reported. `start_print`'s rack
+    /// check ignores a status from an earlier connection, which would otherwise refuse the job
+    /// before anything redialed.
+    pub(crate) last_rack_stat_generation: Option<u32>,
+    /// The same for the rack's reading count in `device.nozzle.state`, which can arrive without
+    /// the status.
+    pub(crate) last_rack_reading_generation: Option<u32>,
     pub(crate) last_gcode_state: Option<String>,
     pub(crate) last_door_open: Option<bool>,
     /// Top cover state from `stat` bit 24; only written on models whose door sensor is `DoorSensor::Stat`.
@@ -1189,6 +1196,16 @@ where
         // Merge field-by-field rather than replacing wholesale — see `DeviceTelemetry`'s
         // `Mergeable` impl.
         merge_opt(&mut self.state.cache.last_device, report.device());
+        if let Some(device) = report.device() {
+            let generation = Some(self.state.connection_generation);
+            if device.holder.as_ref().is_some_and(|h| h.stat.is_some()) {
+                self.state.cache.last_rack_stat_generation = generation;
+            }
+            let nozzle = device.nozzle.as_ref();
+            if nozzle.is_some_and(|n| n.rack_reading_count().is_some()) {
+                self.state.cache.last_rack_reading_generation = generation;
+            }
+        }
         // Read before the `print` early-return: both accessors check the top level too.
         if let Some(fun2) = report.fun2() {
             self.state.cache.last_fun2 = Some(fun2.to_string());

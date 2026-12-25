@@ -380,6 +380,42 @@ where
         Ok(())
     }
 
+    /// Refuses a print start while the hotend rack is reading hotends or moving.
+    ///
+    /// BambuStudio disables Send in both states (`SelectMachineDialog::CheckErrorRackStatus`).
+    /// Unlike [`check_rack_motion`](Self::check_rack_motion), and as there, a model without a
+    /// rack and a rack that hasn't been reported both pass. So does a value reported on an
+    /// earlier connection or on a poisoned session: this runs before the send redials, so
+    /// refusing on it would never clear.
+    pub(super) fn check_rack_allows_print(&self) -> Result<(), Error> {
+        if !self.quirks().has_nozzle_rack() {
+            return Ok(());
+        }
+        let cache = &self.core.mqtt.cache;
+        if self.on_live_session(cache.last_rack_reading_generation) && self.rack_is_reading() {
+            return Err(Error::InvalidState(
+                "the rack is reading hotends; refusing to start a print until it has finished"
+                    .into(),
+            ));
+        }
+        let status = self.rack_status();
+        if self.on_live_session(cache.last_rack_stat_generation)
+            && !matches!(status, RackStatus::Idle | RackStatus::Unknown)
+        {
+            return Err(Error::InvalidState(
+                format!("rack status is {status:?}; refusing to start a print until it is Idle")
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Whether a value stamped with `generation` was reported on the MQTT session still in use.
+    fn on_live_session(&self, generation: Option<u32>) -> bool {
+        self.mqtt.as_ref().is_some_and(|mqtt| !mqtt.is_poisoned())
+            && generation == Some(self.core.mqtt.connection_generation)
+    }
+
     /// Whether the rack reports a hotend read in progress.
     ///
     /// A missing reading count is no read, as BambuStudio defaults it to 0.

@@ -46,6 +46,7 @@ pub use hardware::{
     PromptSoundRequest, PurifierGear, SmartNozzleBlobDetectRequest, SntpRequest,
     StoreSentFilesRequest, XcamControlRequest,
 };
+pub(crate) use print_job::is_sent_flat_channel;
 pub use print_job::{
     AmsMappingTable, AmsSource, AutoNozzleMappingPayload, AutoNozzleMappingReply,
     AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, BedType,

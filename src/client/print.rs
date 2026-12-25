@@ -23,10 +23,10 @@ use crate::models::PrinterModel;
 use crate::mqtt::commands::CalibrationMode;
 use crate::mqtt::commands::{
     AutoNozzleMappingReply, AutoNozzleMappingRequest, AutoNozzleMappingV0Input, IdleIgnoreScope,
-    StandardCommand,
+    StandardCommand, is_sent_flat_channel,
 };
 use crate::mqtt::{AmsSource, JobFileLocation, PrintJobConfig, SlicedFor, StandardControlRequest};
-use crate::quirks::Support;
+use crate::quirks::{ModelQuirks, Support};
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
 
 /// What [`PrinterClient::start_print`] returns: the published command and what the material check found.
@@ -46,7 +46,7 @@ pub struct PrintStarted {
 /// Refuses a config whose AMS routing is not a choice the caller made, before any telemetry or file is read.
 ///
 /// See [`PrinterClient::start_print`]'s `# Errors`.
-fn check_mapping_choice(config: &PrintJobConfig) -> Result<(), Error> {
+fn check_mapping_choice(config: &PrintJobConfig, quirks: &ModelQuirks) -> Result<(), Error> {
     // The unmatched list belongs to the mapping `with_ams_mapping_result` took; a caller who
     // has since assigned `config.ams` has made their own choice.
     let still_derived = matches!(
@@ -79,7 +79,10 @@ fn check_mapping_choice(config: &PrintJobConfig) -> Result<(), Error> {
         Some(AmsSource::Structured(entries)) => entries
             .iter()
             .all(|entry| *entry == AmsMapping2Entry::UNMAPPED),
-        Some(AmsSource::Flat(flat)) => flat.iter().all(|&channel| channel == -1),
+        // A channel the command would send as `-1` maps nothing either.
+        Some(AmsSource::Flat(flat)) => !flat
+            .iter()
+            .any(|&channel| is_sent_flat_channel(channel, |id| quirks.is_external_spool_id(id))),
     };
     if nothing_mapped {
         return Err(Error::InvalidArgument(
@@ -566,13 +569,14 @@ where
     /// verified on hardware (#637).**
     ///
     /// **A printer without the tunnel (P1 and A1 series) reads the card file over FTPS**, from
-    /// `/` + `job_filename`: FTPS has no `REST` and the slicers write that member after the
-    /// G-code, so this streams the file from the front until the member has passed, which takes
-    /// about as long as downloading the file (nearly all of one that is mostly G-code) at FTPS
-    /// throughput, with the MQTT session kept alive meanwhile. Only the member is kept (see
-    /// [`read_project`](Self::read_project)), so it suits an embedded caller, and the
-    /// transfer is stopped once the member is complete, which ends the FTPS session; the next
-    /// FTPS call reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
+    /// `/` + `job_filename`: the model named at the front of the file answers when a supported
+    /// model carries that name. Otherwise, since FTPS has no `REST` and the slicers write
+    /// `slice_info.config` after the G-code, this streams the file from the front until that
+    /// member has passed, which takes about as long as downloading the file (nearly all of one
+    /// that is mostly G-code) at FTPS throughput. The MQTT session is kept alive meanwhile.
+    /// Only the wanted member is kept (see [`read_project`](Self::read_project)), so it suits
+    /// an embedded caller, and stopping the transfer ends the FTPS session; the next FTPS call
+    /// reconnects. Internal storage isn't on FTPS, so it is refused here. **Supply
     /// [`sliced_for`](PrintJobConfig::sliced_for) to skip the read.** Its timing on a printer is
     /// not verified (#717).
     ///
@@ -581,6 +585,21 @@ where
     /// [`Error::ModelMismatch`] naming the cause and both ways forward
     /// ([`sliced_for`](PrintJobConfig::sliced_for) and
     /// [`model_unchecked`](PrintJobConfig::model_unchecked)), and nothing is published.
+    ///
+    /// [`Error::InvalidState`], before anything is read, on a printer with a hotend rack (H3C,
+    /// P3C, H2C) while the last report says the rack is reading its hotends
+    /// (`device.nozzle.state` reading count above 0) or its status (`device.holder.stat`) is
+    /// neither idle nor unknown. Nothing is published. BambuStudio disables Send in both states
+    /// (`SelectMachineDialog::CheckErrorRackStatus`). A rack that hasn't been reported doesn't
+    /// refuse the job, and neither does a status or reading count from before a reconnect, or
+    /// held by a poisoned session that the send is about to redial.
+    ///
+    /// [`Error::InvalidArgument`], before anything is read, for a
+    /// [`JobFileLocation::Card`] job (what
+    /// [`PrintJobConfig::new`] builds) whose `job_filename` is in a folder: its url would be
+    /// `ftp://<path>`, which reaches only the card root (#765). Move the file to the root;
+    /// [`PrintJobConfig::for_file`] also starts a folder file listed through the file tunnel,
+    /// or over FTPS on a model whose card mount is known. Nothing is published.
     ///
     /// [`Error::ModelMismatch`], before anything is read, for a
     /// [`for_file`](PrintJobConfig::for_file) job in a card folder on a model whose
@@ -662,9 +681,10 @@ where
                 ));
             }
         }
-        // Before the sliced-for check, which can read the file: a config this refuses reads nothing.
+        // Before the sliced-for check, which can read the file: what these refuse reads nothing.
+        self.check_rack_allows_print()?;
         self.check_card_path_reachable(config)?;
-        check_mapping_choice(config)?;
+        check_mapping_choice(config, self.quirks())?;
         self.check_mapping_against_telemetry(config)?;
         let findings = match &config.required_filaments {
             Some(filaments) => self.check_required_materials(filaments, config)?,
@@ -965,9 +985,10 @@ where
     /// on to `slice_info.config`'s `printer_model_id` (#770). Both name the preset the file was
     /// exported with, so the check is the same either way.
     ///
-    /// For a printer without the file tunnel (P1 and A1). The path is the one the start command
-    /// will name: `url: "ftp://<job_filename>"` is the card root, so `/` + `job_filename`
-    /// (`record_job_start` reads it back the same way). Internal storage isn't on FTPS, so
+    /// For a printer without the file tunnel (P1 and A1). The path is the file the start command
+    /// will name: `url: "ftp://<job_filename>"` names a file at the card root
+    /// (`check_card_path_reachable` has refused a folder path), and a `CardPath` job's `file://`
+    /// url ends in the same card path. Internal storage isn't on FTPS, so
     /// that location is a failure here.
     async fn read_sliced_for_over_ftps(
         &mut self,
@@ -995,18 +1016,32 @@ where
         sliced_for_of_read(read)
     }
 
-    /// Refuses a [`JobFileLocation::CardPath`] job in a card folder on a model whose card mount isn't known.
+    /// Refuses a card job in a folder whose url would be `ftp://<path>`.
     ///
-    /// Its url would then be `ftp://<path>`, and `ftp://` reaches only the card root: on a P1S
-    /// `ftp://cache/x.3mf` raised `0500_4003` with a same-named file at the root and `0500_C010`
-    /// without one (#765). A root file is sent, since `ftp://<name>` is what the slicers send for one.
+    /// `ftp://` reaches only the card root: on a P1S `ftp://cache/x.3mf` raised `0500_4003` with
+    /// a same-named file at the root and `0500_C010` without one (#765). That url is what a
+    /// [`JobFileLocation::Card`] job sends, and a [`JobFileLocation::CardPath`] job on a model
+    /// whose card mount isn't known. A root file is sent, since `ftp://<name>` is what the
+    /// slicers send for one.
     fn check_card_path_reachable(&self, config: &PrintJobConfig) -> Result<(), Error> {
-        let in_folder = config.job_filename.trim_start_matches('/').contains('/');
-        if config.file_location != JobFileLocation::CardPath
-            || !in_folder
-            || self.quirks().card_mount_path().is_some()
-        {
+        if !config.job_filename.trim_start_matches('/').contains('/') {
             return Ok(());
+        }
+        match config.file_location {
+            JobFileLocation::Card => {
+                return Err(Error::InvalidArgument(
+                    format!(
+                        "{} is in a card folder, and PrintJobConfig::new starts it as ftp://, \
+                         which reaches the card root alone; move it to the root \
+                         (PrintJobConfig::for_file also starts a folder file listed through \
+                         the file tunnel, or over FTPS where the model's card mount is known)",
+                        config.job_filename
+                    )
+                    .into(),
+                ));
+            }
+            JobFileLocation::CardPath if self.quirks().card_mount_path().is_none() => {}
+            _ => return Ok(()),
         }
         Err(Error::ModelMismatch(
             format!(

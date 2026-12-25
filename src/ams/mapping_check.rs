@@ -39,7 +39,7 @@ use super::ids::{
     AMS_MAX_STANDARD_ID, AMS_SLOTS_PER_UNIT, is_ams_lite_on_a2l_id, is_external_entry_id,
     normalize_ams_unit_id,
 };
-use super::mapping::AmsMapping2Entry;
+use super::mapping::{AmsMapping2Entry, is_physical_flat_channel};
 use crate::ftps::project::{PlateFilament, PlateFilaments};
 use crate::mqtt::AmsSource;
 use crate::quirks::ModelQuirks;
@@ -281,7 +281,9 @@ fn resolve(
                     Resolved::Unmapped
                 }
                 Some(entry) => Resolved::Entry(entry),
-                None => Resolved::Unresolved(channel),
+                // A real channel is here only when it is ambiguous; any other goes out as `-1`.
+                None if is_physical_flat_channel(channel) => Resolved::Unresolved(channel),
+                None => Resolved::Unmapped,
             },
         },
     }
@@ -873,13 +875,11 @@ mod tests {
             PrinterModel::H3C.quirks(),
         );
         assert_eq!(issues(&findings), [(1, &MappingIssue::Unmapped)]);
-        let odd = AmsSource::Flat(vec![4, 100]);
-        let findings = check(&plate, Some(&odd), &ams);
-        assert_eq!(
-            issues(&findings),
-            [(2, &MappingIssue::FlatChannelUnresolved { channel: 100 })]
-        );
-        assert!(!findings[0].issue.is_blocking());
+        // Any other channel that names no tray is sent as -1 too.
+        for odd in [16, 100, 254, 255, -2] {
+            let findings = check(&plate, Some(&AmsSource::Flat(vec![4, odd])), &ams);
+            assert_eq!(issues(&findings), [(2, &MappingIssue::Unmapped)], "{odd}");
+        }
     }
 
     #[test]

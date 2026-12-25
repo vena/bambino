@@ -775,6 +775,25 @@ async fn test_start_print_for_file_prints_the_cache_file_not_the_root_file_of_th
 }
 
 #[tokio::test]
+async fn test_start_print_refuses_a_folder_path_in_an_ftp_url_job() {
+    // `PrintJobConfig::new` sends `ftp://<path>`, which reaches only the card root (#868), even
+    // on a model whose card mount is known.
+    let (mut client, broker) = connect_idle_client(PrinterModel::P1S).await;
+    for name in ["cache/x.3mf", "/cache/x.3mf"] {
+        let config = PrintJobConfig::new(name, "Metadata/plate_1.gcode")
+            .external_spool()
+            .sliced_for(Some(String::from(P1S_ID)));
+        let result = client.start_print(&config).await;
+        let Err(Error::InvalidArgument(message)) = result else {
+            panic!("expected InvalidArgument, got {result:?}");
+        };
+        assert!(message.contains("for_file"), "{message}");
+    }
+    assert_nothing_published(&mut broker.await.expect("broker")).await;
+    drop(client);
+}
+
+#[tokio::test]
 async fn test_start_print_refuses_a_card_folder_file_where_the_card_mount_is_unknown() {
     // Without a known mount the url would be `ftp://cache/x.3mf`, which reaches only the card
     // root (#765): refused before anything is read or published.

@@ -16,6 +16,7 @@ use bambino::ftps::FtpsClient;
 use bambino::io::tokio::TokioTimer;
 use bambino::io::{SocketError, TokioIo};
 use bambino::models::PrinterModel;
+use bambino::mqtt::PrintJobConfig;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use crate::common::client::{
@@ -372,6 +373,84 @@ async fn test_poisoned_mqtt_session_is_redialled_by_the_next_command() {
         .await
         .expect("a poisoned session must be redialled, not handed back");
     broker_b.await.expect("second broker panicked");
+}
+
+/// A rack state reported before the session was lost must not refuse a print, since the check
+/// runs before anything redials (#880).
+#[tokio::test]
+async fn test_start_print_ignores_a_rack_state_from_a_lost_session() {
+    enum Lost {
+        Poisoned,
+        Disconnected,
+        /// Redialed, and only the rack status reported again: the old reading count stays cached.
+        Redialed,
+    }
+    for (n, lost) in [Lost::Poisoned, Lost::Disconnected, Lost::Redialed]
+        .into_iter()
+        .enumerate()
+    {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let report = |device: &str| {
+                format!(
+                    r#"{{"print":{{"gcode_state":"IDLE","ams":{{"ams":[]}},"device":{device}}}}}"#
+                )
+            };
+            let busy = report(r#"{"holder":{"stat":11},"nozzle":{"state":16}}"#);
+            let (stream_a, broker_a) = spawn_broker(move |mut server| async move {
+                handle_mqtt_handshake(&mut server).await;
+                read_publish_payload(&mut server).await; // the connect-time pushall
+                read_publish_payload(&mut server).await; // connect_mqtt's get_version
+                ReportPublisher::new(SERIAL)
+                    .publish(&mut server, busy.as_bytes())
+                    .await;
+                // Dropping the stream makes the client's next write fail.
+            });
+            let (factory, container) = MockDataStreamFactory::with_stream(stream_a);
+            let mut client =
+                PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::H3C));
+            client.connect_mqtt().await.expect("first dial");
+            client.poll_telemetry().await.expect("report");
+            broker_a.await.expect("first broker panicked");
+
+            let idle = report(r#"{"holder":{"stat":0}}"#);
+            let publish_idle = matches!(lost, Lost::Redialed);
+            let (stream_b, broker_b) = spawn_broker(move |mut server| async move {
+                handle_mqtt_handshake(&mut server).await;
+                read_publish_payload(&mut server).await;
+                if publish_idle {
+                    read_publish_payload(&mut server).await; // the requested pushall
+                    ReportPublisher::new(SERIAL)
+                        .publish(&mut server, idle.as_bytes())
+                        .await;
+                }
+                let job = read_publish_payload(&mut server).await;
+                assert_eq!(job["print"]["command"], "project_file");
+            });
+            *container.lock().await = Some(stream_b);
+            match lost {
+                Lost::Poisoned => assert!(client.pause_print().await.is_err()),
+                Lost::Disconnected => client.disconnect_mqtt().await,
+                Lost::Redialed => {
+                    client.disconnect_mqtt().await;
+                    // Not `connect_mqtt()`, which waits for a `get_version` reply.
+                    client.request_pushall().await.expect("redial");
+                    // The old session's unanswered commands are delivered first, without a read.
+                    while matches!(
+                        client.poll_telemetry().await.expect("report"),
+                        TelemetryEvent::Command { .. }
+                    ) {}
+                }
+            }
+
+            let job = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode")
+                .with_ams(vec![0])
+                .model_unchecked();
+            client.start_print(&job).await.expect("start_print");
+            broker_b.await.expect("second broker panicked");
+        })
+        .await
+        .unwrap_or_else(|_| panic!("variant {n} timed out"));
+    }
 }
 
 /// A client that dials its MQTT session through `MockDataStreamFactory`, on a real clock.

@@ -62,10 +62,7 @@ fn sanitize_flat_mapping(
     mapping
         .into_iter()
         .map(|v| {
-            if v == -1
-                || crate::ams::mapping::is_physical_flat_channel(v)
-                || u8::try_from(v).is_ok_and(|id| is_rack_input_id(id) && keep_input(id))
-            {
+            if v == -1 || is_sent_flat_channel(v, &keep_input) {
                 v
             } else {
                 log::warn!("{ctx}: out-of-range flat channel id {v}, mapping to -1 (unmapped)");
@@ -73,6 +70,14 @@ fn sanitize_flat_mapping(
             }
         })
         .collect()
+}
+
+/// Whether flat channel `v` goes out as itself and feeds a filament; anything else is sent as `-1`.
+///
+/// `keep_input` says which of the external inputs `247..=253` count.
+pub(crate) fn is_sent_flat_channel(v: i32, keep_input: impl Fn(u8) -> bool) -> bool {
+    crate::ams::mapping::is_physical_flat_channel(v)
+        || u8::try_from(v).is_ok_and(|id| is_rack_input_id(id) && keep_input(id))
 }
 
 /// Whether `id` is a per-hotend external input outside the legacy `254`/`255`: `247..=253`.
@@ -366,7 +371,10 @@ pub enum NozzleRouting {
 /// Where the printer finds a job's `.3mf`, which decides the start command's `url` [REF-MQTT-LIFECYCLE].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum JobFileLocation {
-    /// On the SD card or USB stick, uploaded over FTPS: `ftp://<name>`.
+    /// At the root of the SD card or USB stick, uploaded over FTPS: `ftp://<name>`.
+    ///
+    /// `start_print` refuses a name in a folder. [`PrintJobConfig::for_file`] starts a folder
+    /// file listed through the file tunnel, or over FTPS on a model whose card mount is known.
     #[default]
     Card,
     /// On internal storage, uploaded through the port-6000 file tunnel to `emmc`: `brtc://emmc/<name>`.
@@ -430,9 +438,9 @@ pub enum SlicedFor {
     /// through the file tunnel, and `start_print` does the same on a printer that serves the
     /// tunnel (needs `.with_file_tunnel()`): it lists the models on the file's storage, finds
     /// `job_filename`, and reads that member. A printer without the tunnel (P1 and A1 series)
-    /// streams the card file over FTPS instead (FTPS has no `REST`, so this reads the file
-    /// from the front until the member has passed: about a full download, though only the
-    /// member is kept). Any failure of either read is refused with [`Error::ModelMismatch`], and
+    /// streams the card file over FTPS instead: the model named at the front of the file
+    /// answers when a supported model carries that name, and otherwise, since FTPS has no
+    /// `REST`, the file is read until `slice_info.config` has passed, about a full download. Any failure of either read is refused with [`Error::ModelMismatch`], and
     /// the caller then supplies the id or overrides with [`PrintJobConfig::model_unchecked`].
     /// Supplying the id skips the read. **The tunnel lookup is not verified on hardware
     /// (#637), nor is the FTPS read's timing (#717).**
@@ -601,6 +609,9 @@ impl PrintJobConfig {
     /// plate's filaments for a derived mapping with
     /// [`ProjectRead::plate_filaments`](crate::ftps::project::ProjectRead::plate_filaments). See
     /// `reference/05_materials_ams.md`, "Choosing a Mapping When the User Is Not Asked".
+    ///
+    /// The job is for a file at the card root unless the location is changed:
+    /// `start_print` refuses a folder path here; see [`JobFileLocation::Card`].
     pub fn new(job_filename: &str, plate_gcode_path: &str) -> Self {
         Self {
             job_filename: String::from(job_filename),
@@ -755,15 +766,17 @@ impl PrintJobConfig {
 
     /// Sends the job even when the file was sliced for another model, or records none.
     ///
-    /// Also what to call when the file's id can't be had: a `.3mf` already on a printer without
-    /// the file tunnel (P1 and A1 series), when no local copy is at hand for
-    /// [`read_project`](crate::ftps::project::read_project).
+    /// A job that never calls [`sliced_for`](Self::sliced_for) doesn't need this:
+    /// [`start_print`](crate::client::PrinterClient::start_print) reads the id from the printer
+    /// itself, through the file tunnel where the printer serves it and over FTPS on one without
+    /// (P1 and A1 series). Call this only when that read fails and no local copy is at hand for
+    /// [`read_project`](crate::ftps::project::read_project), or for a model you know accepts
+    /// the file though BambuStudio doesn't list it.
     ///
     /// **Don't add this casually.** A file's start G-code is written for the model it was sliced
     /// for. An A1 file started on a P1S turned the soft endstops off and commanded X -48.2, 66 mm
     /// past anything the P1S's own start G-code commands, and the printer made loud grinding
-    /// noises (#657). Use it only when the printer's own model really accepts the file, such as a
-    /// model BambuStudio doesn't list as compatible but you know is.
+    /// noises (#657). Use it only when the printer's own model really accepts the file.
     #[must_use]
     pub fn model_unchecked(mut self) -> Self {
         self.sliced_for = SlicedFor::Unchecked;

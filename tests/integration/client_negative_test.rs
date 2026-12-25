@@ -3496,6 +3496,20 @@ async fn test_start_print_refuses_no_mapping_unless_the_external_spool_is_chosen
     assert_eq!(json["print"]["ams_mapping"], "");
 }
 
+/// A channel assigned to `config.ams` directly that goes out as `-1` maps nothing (#820).
+#[tokio::test]
+async fn test_start_print_refuses_a_flat_mapping_sent_as_unmapped() {
+    let mut config = routing_job();
+    // 247 is a rack printer's external input, which a P1S doesn't have.
+    config.ams = Some(bambino::mqtt::AmsSource::Flat(vec![100, 247, -1]));
+    let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+    assert!(
+        matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("maps no filament")),
+        "{result:?}"
+    );
+    assert!(sent.is_none(), "nothing is published: {sent:?}");
+}
+
 #[tokio::test]
 async fn test_start_print_refuses_a_result_with_an_unmatched_filament() {
     let unmatched = derived(None);
