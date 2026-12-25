@@ -122,6 +122,15 @@ fn test_front_members_needs_only_up_to_the_last_requested_member() {
 }
 
 #[test]
+fn test_front_members_fills_every_slot_of_a_repeated_name() {
+    let (file, _, pick, pick_end) = archive(Desc::Signed);
+    // The prefix ends with the member, so an unfilled slot would ask for more of the file.
+    let [first, second] = front_members(&file[..pick_end], [PICK, PICK]).expect("walk");
+    assert_eq!(first, Some(&pick[..]));
+    assert_eq!(second, Some(&pick[..]));
+}
+
+#[test]
 fn test_front_members_reports_absent_members_as_none() {
     // Plate 2 doesn't exist: the front section ends at the first non-`Metadata/` entry.
     let (file, plate, _, _) = archive(Desc::Signed);

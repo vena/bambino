@@ -872,7 +872,9 @@ impl<'b> ProjectRead<'b> {
             .map(|(_, _, span)| &self.data[span.clone()])
     }
 
-    /// Every image kept, as `(plate, kind, bytes)`, in the order the file holds them.
+    /// Every image kept, as `(plate, kind, bytes)`, in no specified order.
+    ///
+    /// Use [`image`](Self::image) to get a particular plate's image.
     pub fn images(&self) -> impl Iterator<Item = (u32, ImageKind, &[u8])> {
         self.images
             .iter()

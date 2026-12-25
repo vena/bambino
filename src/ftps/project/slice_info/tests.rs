@@ -162,6 +162,20 @@ fn test_parse_refuses_malformed_markup() {
 }
 
 #[test]
+fn test_attribute_errors_name_the_member_they_are_in() {
+    // The last pairs its `'`s for the tag's end while its `"` stays open as an attribute.
+    for bad in ["key", "key=plater_id", "a' b=\"'"] {
+        let text = format!("<plate><metadata {bad}/></plate>");
+        let result = parse_plate_bed_overrides(&text);
+        assert!(
+            matches!(&result, Err(Error::InvalidProjectFile(m))
+                if m.starts_with("Metadata/model_settings.config has an")),
+            "{bad}: {result:?}"
+        );
+    }
+}
+
+#[test]
 fn test_unescape_keeps_unknown_entities() {
     assert_eq!(unescape("a &amp;&lt;&gt;&quot;&apos; b"), "a &<>\"' b");
     assert_eq!(unescape("&#35;x & &amp"), "&#35;x & &amp");
@@ -728,7 +742,7 @@ async fn test_read_filament_sequence_from_the_archive() {
     );
     assert!(read_plate_filaments(&without[..], 1).await.is_ok());
 
-    // A member that isn't JSON is a protocol violation.
+    // A member that isn't JSON is an invalid project file.
     let broken = zip(&[("Metadata/filament_sequence.json", 0, b"{")], b"");
     assert!(matches!(
         read_filament_sequence(&broken[..], 1).await,

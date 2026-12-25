@@ -219,13 +219,15 @@ pub(crate) fn walk_front<'a, const N: usize>(
         let Some((data_end, next)) = entry.find_end(buf)? else {
             return Ok(Walk::NeedMore);
         };
-        if let Some(slot) = names.iter().position(|n| n.as_bytes() == entry.name) {
+        // A name may be asked for twice, so every slot that matches is filled.
+        for (slot, name) in found.iter_mut().zip(names) {
+            if name.as_bytes() != entry.name {
+                continue;
+            }
             if entry.method != ZIP_METHOD_STORED {
                 return Err(violation("a requested .3mf member is compressed"));
             }
-            if found[slot].is_none() {
-                found[slot] = Some(&buf[entry.data_start..data_end]);
-            }
+            slot.get_or_insert(&buf[entry.data_start..data_end]);
         }
         pos = next;
     }

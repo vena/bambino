@@ -381,7 +381,7 @@ pub(super) fn parse_plate_bed_overrides(text: &str) -> Result<Vec<(u32, Option<S
         match name {
             "plate" if !self_closing => open = Some((None, None)),
             "metadata" if open.is_some() => {
-                let attrs = Attributes::new(attrs)?;
+                let attrs = Attributes::new(attrs, MODEL_SETTINGS_MEMBER)?;
                 let (id, bed) = open.as_mut().expect("checked by the match guard");
                 match attrs.get("key").as_deref() {
                     Some("plater_id") => {
@@ -466,7 +466,7 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
             "nozzle" if in_plate => {
                 // Optional detail: a malformed `<nozzle>` is skipped, not fatal, as BambuStudio's
                 // importer never rejects a plate over one.
-                let Ok(attrs) = Attributes::new(attrs) else {
+                let Ok(attrs) = Attributes::new(attrs, SLICE_INFO_MEMBER) else {
                     log::debug!("slice_info.config: unreadable <nozzle> attributes, skipped");
                     continue;
                 };
@@ -484,7 +484,7 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                 });
             }
             "metadata" if in_plate => {
-                let attrs = Attributes::new(attrs)?;
+                let attrs = Attributes::new(attrs, SLICE_INFO_MEMBER)?;
                 match attrs.get("key").as_deref() {
                     Some("index") => {
                         current.plate = attrs
@@ -510,7 +510,7 @@ fn scan_plates(text: &str, mut visit: impl FnMut(PlateFilaments) -> bool) -> Res
                 }
             }
             "filament" if in_plate => {
-                let attrs = Attributes::new(attrs)?;
+                let attrs = Attributes::new(attrs, SLICE_INFO_MEMBER)?;
                 let id = attrs
                     .get("id")
                     .and_then(|v| v.trim().parse::<u32>().ok())
@@ -671,8 +671,8 @@ struct Attributes<'a> {
 }
 
 impl<'a> Attributes<'a> {
-    /// Scans `name="value"` and `name='value'` pairs.
-    fn new(mut s: &'a str) -> Result<Self, Error> {
+    /// Scans `name="value"` and `name='value'` pairs of a tag in `member`, which an error names.
+    fn new(mut s: &'a str, member: &str) -> Result<Self, Error> {
         let mut pairs = Vec::new();
         loop {
             s = s.trim_start();
@@ -681,18 +681,18 @@ impl<'a> Attributes<'a> {
             }
             let eq = s
                 .find('=')
-                .ok_or_else(|| violation("XML attribute without a value in slice_info.config"))?;
+                .ok_or_else(|| member_violation(member, "has an XML attribute without a value"))?;
             let name = s[..eq].trim();
             let after = s[eq + 1..].trim_start();
             let quote = after
                 .chars()
                 .next()
                 .filter(|c| *c == '"' || *c == '\'')
-                .ok_or_else(|| violation("unquoted XML attribute in slice_info.config"))?;
+                .ok_or_else(|| member_violation(member, "has an unquoted XML attribute"))?;
             let body = &after[1..];
             let close = body
                 .find(quote)
-                .ok_or_else(|| violation("unterminated XML attribute in slice_info.config"))?;
+                .ok_or_else(|| member_violation(member, "has an unterminated XML attribute"))?;
             pairs.push((name, &body[..close]));
             s = &body[close + 1..];
         }

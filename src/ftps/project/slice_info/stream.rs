@@ -287,8 +287,8 @@ impl<'b, A: Arena<'b>> ProjectStream<A> {
     ///
     /// # Errors
     ///
-    /// - [`Error::InvalidArgument`] when the archive reached its central directory without a
-    ///   `slice_info.config` the read asked for.
+    /// - [`Error::NotSliced`] when the archive reached its central directory without a
+    ///   `slice_info.config` the read needed.
     /// - [`Error::InvalidProjectFile`] when the bytes stopped inside an entry, or before the
     ///   central directory.
     pub(crate) fn finish(self) -> Result<(ProjectParts, A), Error> {
