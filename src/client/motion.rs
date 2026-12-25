@@ -245,8 +245,10 @@ where
     ///
     /// [`Error::InvalidState`] while the last-known telemetry shows the printer switching
     /// extruders, on either path: no extruder is active then, and BambuStudio's buttons refuse
-    /// too. Also while `device.extruder.state` is unreadable, or the reported extruder entries give
-    /// no temperature for the active one. Poll and retry.
+    /// too. Also while `device.extruder.state` is unreadable, the reported extruder entries give
+    /// no temperature for the active one, or the flat `nozzle_temper` that would be judged was
+    /// sent unreadable. On a rack printer, also while the flat `nozzle_temper` is all that was
+    /// reported: it can be a parked hotend's. Poll and retry.
     ///
     /// Nothing is published on any error.
     pub async fn extrude(
@@ -447,9 +449,12 @@ impl<'a> Telemetry<'a> {
     /// That is the active extruder's (`device.extruder.state`, as BambuStudio's
     /// `GetCurrentExtder()`), or nozzle 0 when the printer reports no extruder state. `None`
     /// when no temperature has been seen, when a dual-nozzle model has reported only the flat
-    /// fields, whose per-nozzle routing is not reliable enough to gate on, or when the reported
-    /// extruder entries give none for the active one. Another extruder's temperature never
-    /// stands in. No extruder is active while they switch;
+    /// fields, whose per-nozzle routing is not reliable enough to gate on, when the reported
+    /// extruder entries give none for the active one, or when the flat `nozzle_temper` it would
+    /// use was sent unreadable. Another extruder's temperature never stands in. With one
+    /// extruder and no hotend rack, a `nozzle_temper` newer than the entry's `temp` is used
+    /// instead of it. A rack printer's flat `nozzle_temper` is never used: it can be a parked
+    /// hotend's. No extruder is active while they switch;
     /// [`extrude()`](PrinterClient::extrude) refuses that before asking.
     ///
     /// This is the value `extrude()` judges its 170 °C minimum on. With no extruder entries
@@ -466,7 +471,14 @@ impl<'a> Telemetry<'a> {
         let extruder = self.device().and_then(|d| d.extruder.as_ref());
         let info = extruder.and_then(|e| e.info.as_deref()).unwrap_or_default();
         if info.is_empty() {
+            let rack = self.quirks().rack_nozzle_ids().is_some();
             return match *self.nozzle_temperatures() {
+                // Sent but unreadable is not "not seen yet", which alone is allowed to send.
+                [] | [_] if self.state.cache.last_nozzle_temper_unreadable => {
+                    ExtrudingNozzle::Unknown
+                }
+                // A rack printer's flat field can be a parked hotend's: it can't pass the check.
+                [_] if rack => ExtrudingNozzle::Unknown,
                 [only] => ExtrudingNozzle::At(only.actual),
                 _ => ExtrudingNozzle::Unreported,
             };
@@ -478,15 +490,18 @@ impl<'a> Telemetry<'a> {
             .iter()
             .find(|e| e.id == active)
             .and_then(|e| e.temperatures());
-        if let Some(temps) = reported {
-            return ExtrudingNozzle::At(temps.actual);
-        }
-        // With one extruder the flat field is this nozzle's own reading.
-        match self.state.cache.last_nozzle_temper {
-            Some(flat) if info.len() == 1 && self.quirks().extruder_count() == 1 => {
-                ExtrudingNozzle::At(round_temp(flat))
+        // Where the flat field is this nozzle's own reading, it stands in for a missing `temp`,
+        // and replaces one it is newer than.
+        let own_flat = info.len() == 1 && self.flat_nozzle_temper_is_own_reading();
+        match reported {
+            Some(temps) if !(own_flat && self.flat_nozzle_temper_supersedes_entry()) => {
+                ExtrudingNozzle::At(temps.actual)
             }
-            _ => ExtrudingNozzle::Unknown,
+            None if !own_flat => ExtrudingNozzle::Unknown,
+            _ => match self.current_flat_nozzle_temper() {
+                Some(flat) => ExtrudingNozzle::At(round_temp(flat)),
+                None => ExtrudingNozzle::Unknown,
+            },
         }
     }
 }
@@ -497,6 +512,7 @@ enum ExtrudingNozzle {
     At(u16),
     /// No temperature has been reported that can be tied to a nozzle; `extrude` sends.
     Unreported,
-    /// Extruder entries were reported without a temperature for the active one; `extrude` refuses.
+    /// A temperature was reported that can't be read, or extruder entries without one for the
+    /// active extruder; `extrude` refuses.
     Unknown,
 }

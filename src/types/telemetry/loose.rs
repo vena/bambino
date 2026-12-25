@@ -146,6 +146,57 @@ where
     })
 }
 
+/// A temperature that a safety check reads: an unreadable value is kept apart from a missing one.
+///
+/// The float counterpart of [`WireWord`]. An absent key or `null` is `None` on the field. Any other
+/// value that isn't a finite number, as a number or a decimal string, is
+/// [`Unreadable`](Self::Unreadable).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WireTemp {
+    /// The reported value, in °C.
+    Read(f64),
+    /// The key was sent with a value this crate can't read.
+    Unreadable,
+}
+
+impl WireTemp {
+    /// The value, or `None` when it was unreadable.
+    #[must_use]
+    pub const fn value(self) -> Option<f64> {
+        match self {
+            Self::Read(value) => Some(value),
+            Self::Unreadable => None,
+        }
+    }
+}
+
+impl Serialize for WireTemp {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Read(value) => serializer.serialize_f64(*value),
+            Self::Unreadable => serializer.serialize_str(UNREADABLE_WORD),
+        }
+    }
+}
+
+/// Reads a [`WireTemp`].
+pub(crate) fn deserialize_opt_wire_temp<'de, D>(
+    deserializer: D,
+) -> Result<Option<WireTemp>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    Ok(match Loose::read(deserializer)? {
+        Loose::Null => None,
+        other => Some(
+            other
+                .into_f64()
+                .filter(|f| f.is_finite())
+                .map_or(WireTemp::Unreadable, WireTemp::Read),
+        ),
+    })
+}
+
 /// A bool sent as a JSON bool, an integer (non-zero is true) or a string (`"true"`, `"1"`, or the `sdcard` field's `"HAS_SDCARD_NORMAL"`).
 pub(crate) fn deserialize_permissive_opt_bool<'de, D>(
     deserializer: D,

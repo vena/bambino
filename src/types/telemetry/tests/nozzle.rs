@@ -256,7 +256,12 @@ fn test_decode_nozzle_temperatures_single_nozzle_flat_fallback() {
     let report = parse_report(json);
     let temps = decode_nozzle_temperatures(
         report.device(),
-        report.print.as_ref().unwrap().nozzle_temper,
+        report
+            .print
+            .as_ref()
+            .unwrap()
+            .nozzle_temper
+            .and_then(WireTemp::value),
         report.print.as_ref().unwrap().nozzle_target_temper,
     );
     assert_eq!(nozzle_tuples(&temps), vec![(0, 210, 220)]);
@@ -277,7 +282,12 @@ fn test_decode_nozzle_temperatures_falls_back_when_no_extruder_entry_has_a_temp(
     let report = parse_report(json);
     let temps = decode_nozzle_temperatures(
         report.device(),
-        report.print.as_ref().unwrap().nozzle_temper,
+        report
+            .print
+            .as_ref()
+            .unwrap()
+            .nozzle_temper
+            .and_then(WireTemp::value),
         report.print.as_ref().unwrap().nozzle_target_temper,
     );
     assert_eq!(nozzle_tuples(&temps), vec![(0, 210, 220)]);
@@ -301,7 +311,12 @@ fn test_decode_nozzle_temperatures_flat_fallback_above_composite_threshold() {
     let report = parse_report(json);
     let temps = decode_nozzle_temperatures(
         report.device(),
-        report.print.as_ref().unwrap().nozzle_temper,
+        report
+            .print
+            .as_ref()
+            .unwrap()
+            .nozzle_temper
+            .and_then(WireTemp::value),
         report.print.as_ref().unwrap().nozzle_target_temper,
     );
     assert_eq!(nozzle_tuples(&temps), vec![(0, 600, 600)]);
@@ -325,7 +340,12 @@ fn test_decode_nozzle_temperatures_idex_swapped_fallback() {
     let report = parse_report(json);
     let temps = decode_nozzle_temperatures(
         report.device(),
-        report.print.as_ref().unwrap().nozzle_temper,
+        report
+            .print
+            .as_ref()
+            .unwrap()
+            .nozzle_temper
+            .and_then(WireTemp::value),
         report.print.as_ref().unwrap().nozzle_target_temper,
     );
     assert_eq!(nozzle_tuples(&temps), vec![(0, 0, 220), (1, 210, 0)]);
@@ -348,7 +368,12 @@ fn test_decode_nozzle_temperatures_rack_spare_not_counted_as_mounted_hotend() {
     let report = parse_report(json);
     let temps = decode_nozzle_temperatures(
         report.device(),
-        report.print.as_ref().unwrap().nozzle_temper,
+        report
+            .print
+            .as_ref()
+            .unwrap()
+            .nozzle_temper
+            .and_then(WireTemp::value),
         report.print.as_ref().unwrap().nozzle_target_temper,
     );
     assert_eq!(
@@ -375,7 +400,7 @@ fn test_decode_nozzle_temperatures_h2c_two_mounted_hotends_and_a_spare() {
     let print = report.print.as_ref().unwrap();
     let temps = decode_nozzle_temperatures(
         report.device(),
-        print.nozzle_temper,
+        print.nozzle_temper.and_then(WireTemp::value),
         print.nozzle_target_temper,
     );
     assert_eq!(nozzle_tuples(&temps), vec![(0, 0, 220), (1, 210, 0)]);

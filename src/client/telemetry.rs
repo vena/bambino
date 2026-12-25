@@ -20,7 +20,7 @@ use crate::types::telemetry::merge::{keep_new, merge_keyed, merge_opt};
 use crate::types::telemetry::{
     AirPurifierTelemetry, FULL_REPORT_MIN_KEYS, FanStrings, HeaterTemps, NozzleTemps, RefillInfo,
     bits, decode_bed_temperatures, decode_fan_percent, decode_nozzle_temperatures, print_key_count,
-    unpack_temperature,
+    round_temp, unpack_temperature,
 };
 use crate::types::{
     AmsStatusReport, DeviceTelemetry, HmsEntry, IpcamTelemetry, PrinterTelemetry, SdcardState,
@@ -119,7 +119,12 @@ pub(crate) struct TelemetryCache {
     pub(crate) last_vir_slot: Option<Vec<VirtualTray>>,
     // `print.RefillInfo`, replaced wholesale by any push that carries the key.
     pub(crate) last_refill_info: Option<RefillInfo>,
+    /// The last readable flat `nozzle_temper`.
     pub(crate) last_nozzle_temper: Option<f64>,
+    /// Whether the latest `nozzle_temper` sent couldn't be read.
+    pub(crate) last_nozzle_temper_unreadable: bool,
+    /// Whether a `nozzle_temper` arrived after the last report that carried an extruder `temp`.
+    pub(crate) nozzle_temper_newer_than_entry: bool,
     pub(crate) last_nozzle_target_temper: Option<f64>,
     pub(crate) last_chamber_temper: Option<f64>,
     pub(crate) last_hms: Option<Vec<HmsEntry>>,
@@ -750,17 +755,49 @@ impl<'a> Telemetry<'a> {
     /// Single-nozzle models return one entry (`id` 0); IDEX models return one entry per physical
     /// nozzle. Same decode as
     /// [`TelemetryReport::nozzle_temperatures()`](crate::types::TelemetryReport::nozzle_temperatures),
-    /// including the undocumented IDEX flat-field routing quirk.
+    /// including the undocumented IDEX flat-field routing quirk. With one extruder and no
+    /// hotend rack, a flat `nozzle_temper` newer than the entry's `temp` replaces that entry's
+    /// `actual`.
     ///
     /// On rack printers (P3C, H3C) this can be the temperature of the tool just parked, for 20–40 s
     /// after a tool change and sometimes for minutes. The mounted tool's own entry in
     /// `device.nozzle.info` stays right. Reported on a P3C; not confirmed on an H3C.
     pub fn nozzle_temperatures(&self) -> Vec<NozzleTemps> {
-        decode_nozzle_temperatures(
+        let mut temps = decode_nozzle_temperatures(
             self.state.cache.last_device.as_ref(),
             self.state.cache.last_nozzle_temper,
             self.state.cache.last_nozzle_target_temper,
-        )
+        );
+        // Where the flat field is the only nozzle's own reading, a newer one replaces the reading
+        // the merge carried into the extruder entry.
+        if let [only] = temps.as_mut_slice()
+            && self.flat_nozzle_temper_supersedes_entry()
+            && let Some(flat) = self.current_flat_nozzle_temper()
+        {
+            only.actual = round_temp(flat);
+        }
+        temps
+    }
+
+    /// Whether the flat `nozzle_temper` is the reading of the one nozzle the model has.
+    ///
+    /// Not on a rack printer, where it can be the parked hotend's
+    /// (`reference/04_toolhead_thermal_motion.md`).
+    pub(super) fn flat_nozzle_temper_is_own_reading(&self) -> bool {
+        self.quirks().extruder_count() == 1 && self.quirks().rack_nozzle_ids().is_none()
+    }
+
+    /// Whether the flat `nozzle_temper` is a newer reading of the only nozzle than its entry's.
+    pub(super) fn flat_nozzle_temper_supersedes_entry(&self) -> bool {
+        self.flat_nozzle_temper_is_own_reading() && self.state.cache.nozzle_temper_newer_than_entry
+    }
+
+    /// The flat `nozzle_temper`, or `None` when unseen or the latest one sent couldn't be read.
+    pub(super) fn current_flat_nozzle_temper(&self) -> Option<f64> {
+        self.state
+            .cache
+            .last_nozzle_temper
+            .filter(|_| !self.state.cache.last_nozzle_temper_unreadable)
     }
 
     /// Returns the chamber's temperatures as of the last-observed telemetry (via [`poll_telemetry()`](PrinterClient::poll_telemetry)).
@@ -1237,6 +1274,22 @@ where
                 self.state.cache.last_extruder_state_generation = generation;
             }
         }
+        // Which of the two nozzle readings is newer. Also before the early return: a top-level
+        // `device` carries extruder entries without a `print`.
+        let entry_temp = report
+            .device()
+            .and_then(|d| d.extruder.as_ref())
+            .and_then(|e| e.info.as_deref())
+            .is_some_and(|info| info.iter().any(|e| e.temp.is_some()));
+        if entry_temp {
+            self.state.cache.nozzle_temper_newer_than_entry = false;
+        } else if report
+            .print
+            .as_ref()
+            .is_some_and(|p| p.nozzle_temper.is_some())
+        {
+            self.state.cache.nozzle_temper_newer_than_entry = true;
+        }
         // Read before the `print` early-return: both accessors check the top level too.
         if let Some(fun2) = report.fun2() {
             self.state.cache.last_fun2 = Some(fun2.to_string());
@@ -1352,7 +1405,10 @@ where
         let cache = &mut self.state.cache;
         keep_new(&mut cache.last_bed_temper, &print.bed_temper);
         keep_new(&mut cache.last_bed_target_temper, &print.bed_target_temper);
-        keep_new(&mut cache.last_nozzle_temper, &print.nozzle_temper);
+        if let Some(temper) = print.nozzle_temper {
+            cache.last_nozzle_temper_unreadable = temper.value().is_none();
+            keep_new(&mut cache.last_nozzle_temper, &temper.value());
+        }
         keep_new(
             &mut cache.last_nozzle_target_temper,
             &print.nozzle_target_temper,

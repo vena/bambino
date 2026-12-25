@@ -310,9 +310,11 @@ pub struct PrinterTelemetry {
 
     /// Hotend actual temperature register.
     ///
-    /// Wire sends both integers and floats depending on model [REF-THER-DECODE].
-    #[serde(default, deserialize_with = "super::deserialize_permissive_opt_f64")]
-    pub nozzle_temper: Option<f64>,
+    /// Wire sends both integers and floats depending on model [REF-THER-DECODE]. A value that
+    /// can't be read is [`WireTemp::Unreadable`](super::WireTemp::Unreadable), not `None`: the
+    /// cold-extrusion check refuses on it.
+    #[serde(default, deserialize_with = "super::loose::deserialize_opt_wire_temp")]
+    pub nozzle_temper: Option<super::WireTemp>,
 
     /// Heated build-plate temperature register (actual value; never composite-packed).
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_f64")]

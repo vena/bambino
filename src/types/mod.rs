@@ -24,7 +24,7 @@ pub use telemetry::{
     HolderTelemetry, HtDryerTelemetry, IpcamTelemetry, LightReport, NetInfo, NozzleCollection,
     NozzleFlow, NozzleInfo, NozzleTool, PrinterTelemetry, RackHotendTempState, RackStatus,
     RackType, RefillColor, RefillGroup, RefillInfo, RefillNozzle, RefillOrigin, RefillSlot,
-    RefillSpool, SdcardState, TelemetryReport, VirtualTray, WireWord, XcamDetector,
+    RefillSpool, SdcardState, TelemetryReport, VirtualTray, WireTemp, WireWord, XcamDetector,
     XcamSensitivity, XcamTelemetry, is_developer_mode,
 };
 pub use telemetry::{HeaterTemps, NozzleTemps, hex_bit, unpack_temperature};

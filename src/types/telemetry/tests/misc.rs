@@ -549,7 +549,7 @@ fn test_p1s_wire_capture_end_to_end() {
 
     // Float temperatures.
     assert!((print.bed_temper.unwrap() - 27.625).abs() < 0.001);
-    assert!((print.nozzle_temper.unwrap() - 29.46875).abs() < 0.001);
+    assert!((print.nozzle_temper.unwrap().value().unwrap() - 29.46875).abs() < 0.001);
     assert_eq!(print.nozzle_target_temper.unwrap() as u32, 0);
     assert_eq!(print.chamber_temper.unwrap() as u32, 5);
     assert_eq!(print.bed_target_temper.unwrap() as u32, 0);
@@ -586,12 +586,12 @@ fn test_temperature_fields_accept_float_and_int() {
     let json_float = r#"{ "print": { "bed_temper": 27.625, "nozzle_temper": 29.46875 } }"#;
     let print = parse_print(json_float);
     assert!((print.bed_temper.unwrap() - 27.625).abs() < 0.001);
-    assert!((print.nozzle_temper.unwrap() - 29.46875).abs() < 0.001);
+    assert!((print.nozzle_temper.unwrap().value().unwrap() - 29.46875).abs() < 0.001);
 
     let json_int = r#"{ "print": { "bed_temper": 100, "nozzle_temper": 40 } }"#;
     let print = parse_print(json_int);
     assert_eq!(print.bed_temper.unwrap() as u32, 100);
-    assert_eq!(print.nozzle_temper.unwrap() as u32, 40);
+    assert_eq!(print.nozzle_temper.unwrap().value().unwrap() as u32, 40);
 
     let json_quoted =
         r#"{ "print": { "bed_temper": "27.5", "chamber_temper": "35", "nozzle_temper": "hot" } }"#;
@@ -599,7 +599,13 @@ fn test_temperature_fields_accept_float_and_int() {
     assert_eq!(print.bed_temper, Some(27.5));
     assert_eq!(print.chamber_temper, Some(35.0));
     // Unreadable degrades the field, not the frame.
-    assert_eq!(print.nozzle_temper, None);
+    assert_eq!(print.nozzle_temper, Some(WireTemp::Unreadable));
+
+    // Non-finite numbers are unreadable too; `null` is absent.
+    for (value, expected) in [(r#""inf""#, Some(WireTemp::Unreadable)), ("null", None)] {
+        let json = format!(r#"{{ "print": {{ "nozzle_temper": {value} }} }}"#);
+        assert_eq!(parse_print(&json).nozzle_temper, expected, "{value}");
+    }
 }
 
 #[test]

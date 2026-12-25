@@ -47,7 +47,7 @@ pub use device::{
     RackType,
 };
 pub use diagnostics::{CtcInfo, CtcTelemetry, HmsEntry, IpcamTelemetry};
-pub use loose::WireWord;
+pub use loose::{WireTemp, WireWord};
 pub(crate) use loose::{
     deserialize_permissive_hms_u32, deserialize_permissive_opt_bool,
     deserialize_permissive_opt_f64, deserialize_permissive_opt_flags,
@@ -135,7 +135,7 @@ impl TelemetryReport {
         let print = self.print.as_ref();
         decode_nozzle_temperatures(
             self.device(),
-            print.and_then(|p| p.nozzle_temper),
+            print.and_then(|p| p.nozzle_temper?.value()),
             print.and_then(|p| p.nozzle_target_temper),
         )
     }

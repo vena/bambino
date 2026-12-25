@@ -7,6 +7,7 @@ use bambino::client::{BuzzerMode, FanTarget};
 use bambino::error::Error;
 use bambino::models::PrinterModel;
 
+use crate::client_negative_test::assert_nothing_published;
 use crate::common::client::{SERIAL, X1_SERIAL, connect_idle_client, with_broker};
 use crate::common::mock_mqtt::{
     ReportPublisher, handle_mqtt_handshake, read_gcode_param, read_publish_payload,
@@ -907,6 +908,223 @@ async fn test_extrude_uses_the_flat_temperature_on_a_single_extruder() {
     client.extrude(Some(2.0), None).await.expect("hot nozzle");
 
     broker_task.await.expect("Broker task panicked");
+}
+
+/// A `nozzle_temper` that was sent but can't be read refuses, unlike one not seen yet (#888).
+#[tokio::test]
+async fn test_extrude_refuses_an_unreadable_flat_temperature() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            for (report, sends) in [
+                (br#"{"print":{"nozzle_temper":"x"}}"#.as_slice(), false),
+                (br#"{"print":{"nozzle_temper":220}}"#.as_slice(), true),
+                (br#"{"print":{"nozzle_temper":"x"}}"#.as_slice(), false),
+                (br#"{"print":{"nozzle_temper":220}}"#.as_slice(), true),
+            ] {
+                reports.publish(&mut server_stream, report).await;
+                // Reading here, in step: a refused call that published would be read as the next
+                // report's PUBACK.
+                if sends {
+                    assert_eq!(
+                        read_gcode_param(&mut server_stream).await,
+                        "M83\nG0 E2.00 F900\n"
+                    );
+                }
+            }
+        })
+        .await;
+
+    for _ in 0..2 {
+        client.poll_telemetry().await.expect("unreadable report");
+        let result = client.extrude(Some(2.0), None).await;
+        assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+        client.poll_telemetry().await.expect("hot report");
+        client.extrude(Some(2.0), None).await.expect("hot nozzle");
+    }
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With one extruder, a `nozzle_temper` newer than the entry's carried-forward `temp` is judged
+/// instead of it (#888).
+#[tokio::test]
+async fn test_extrude_prefers_a_newer_flat_temperature_on_a_single_extruder() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2S, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            for (report, sends) in [
+                (br#"{"print":{"nozzle_temper":220,"device":{"extruder":{"state":1,"info":[{"id":0,"temp":220}]}}}}"#.as_slice(), true),
+                (br#"{"print":{"nozzle_temper":25,"device":{"extruder":{"state":1,"info":[{"id":0}]}}}}"#.as_slice(), false),
+                (br#"{"print":{"nozzle_temper":220}}"#.as_slice(), true),
+                (br#"{"print":{"nozzle_temper":25}}"#.as_slice(), false),
+                (br#"{"print":{"nozzle_temper":"x"}}"#.as_slice(), false),
+                // A `temp` is newer than the flat field again, with no `print` beside it too.
+                (br#"{"device":{"extruder":{"info":[{"id":0,"temp":220}]}}}"#.as_slice(), true),
+            ] {
+                reports.publish(&mut server_stream, report).await;
+                // Reading here, in step: a refused call that published would be read as the next
+                // report's PUBACK.
+                if sends {
+                    assert_eq!(
+                        read_gcode_param(&mut server_stream).await,
+                        "M83\nG0 E2.00 F900\n"
+                    );
+                }
+            }
+        })
+        .await;
+
+    // The reading each report leaves, or `None` when it can't be read.
+    for (step, expected) in [Some(220), Some(25), Some(220), Some(25), None, Some(220)]
+        .into_iter()
+        .enumerate()
+    {
+        client.poll_telemetry().await.expect("report");
+        assert_eq!(
+            client.telemetry().extruding_nozzle_temperature(),
+            expected,
+            "report {step}"
+        );
+        if let Some(expected) = expected {
+            let temps = client.telemetry().nozzle_temperatures();
+            assert_eq!(temps[0].actual, expected, "report {step}");
+        }
+        let result = client.extrude(Some(2.0), None).await;
+        match expected {
+            Some(220) => assert!(result.is_ok(), "report {step}: {result:?}"),
+            Some(_) => assert!(
+                matches!(result, Err(Error::ModelMismatch(_))),
+                "report {step}: {result:?}"
+            ),
+            None => assert!(
+                matches!(result, Err(Error::InvalidState(_))),
+                "report {step}: {result:?}"
+            ),
+        }
+    }
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// With two extruders the flat field isn't tied to the active one, so it never replaces an
+/// entry's `temp`.
+#[tokio::test]
+async fn test_extrude_ignores_a_newer_flat_temperature_on_a_dual_extruder() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::H2D, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            for report in [
+                br#"{"device":{"extruder":{"state":2,"info":[{"id":0,"temp":220},{"id":1,"temp":25}]}}}"#.as_slice(),
+                br#"{"print":{"nozzle_temper":25}}"#,
+            ] {
+                reports.publish(&mut server_stream, report).await;
+            }
+            assert_eq!(
+                read_gcode_param(&mut server_stream).await,
+                "M83\nG0 E2.00 F900\n"
+            );
+        })
+        .await;
+
+    client.poll_telemetry().await.expect("entries");
+    client.poll_telemetry().await.expect("flat");
+    client.extrude(Some(2.0), None).await.expect("hot nozzle");
+
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// On a rack printer the flat `nozzle_temper` can be the parked hotend's, so it never replaces
+/// the mounted entry's `temp` (#888).
+#[tokio::test]
+async fn test_extrude_ignores_a_newer_flat_temperature_on_a_rack_printer() {
+    for model in [PrinterModel::P3C, PrinterModel::H3C] {
+        // (mounted entry, later flat-only reading)
+        for (mounted, flat) in [(25, 198), (220, 150)] {
+            let (mut client, broker_task) =
+                with_broker(SERIAL, model, move |mut server_stream| async move {
+                    let mut reports = ReportPublisher::new(SERIAL);
+                    handle_mqtt_handshake(&mut server_stream).await;
+                    for report in [
+                        format!(
+                            r#"{{"device":{{"extruder":{{"state":1,"info":[{{"id":0,"temp":{mounted}}}]}}}}}}"#
+                        ),
+                        format!(r#"{{"print":{{"nozzle_temper":{flat}}}}}"#),
+                    ] {
+                        reports
+                            .publish(&mut server_stream, report.as_bytes())
+                            .await;
+                    }
+                    if mounted >= 170 {
+                        assert_eq!(
+                            read_gcode_param(&mut server_stream).await,
+                            "M83\nG0 E2.00 F900\n"
+                        );
+                    }
+                    server_stream
+                })
+                .await;
+
+            client.poll_telemetry().await.expect("entry");
+            client.poll_telemetry().await.expect("flat");
+            let result = client.extrude(Some(2.0), None).await;
+            if mounted < 170 {
+                assert!(
+                    matches!(result, Err(Error::ModelMismatch(_))),
+                    "{model:?}: {result:?}"
+                );
+            } else {
+                result.expect("hot nozzle");
+            }
+            assert_eq!(
+                client.telemetry().extruding_nozzle_temperature(),
+                Some(mounted),
+                "{model:?}"
+            );
+            assert_eq!(
+                client.telemetry().nozzle_temperatures()[0].actual,
+                mounted,
+                "{model:?}"
+            );
+            let mut server_stream = broker_task.await.expect("Broker task panicked");
+            if mounted < 170 {
+                assert_nothing_published(&mut server_stream).await;
+            }
+        }
+    }
+}
+
+/// On a rack printer the flat `nozzle_temper` never stands in for a mounted temperature that
+/// wasn't reported, so it can't let an extrusion through.
+#[tokio::test]
+async fn test_extrude_refuses_a_flat_only_temperature_on_a_rack_printer() {
+    for model in [PrinterModel::P3C, PrinterModel::H3C] {
+        for report in [
+            br#"{"print":{"nozzle_temper":220}}"#.as_slice(),
+            br#"{"print":{"nozzle_temper":220,"device":{"extruder":{"state":1,"info":[{"id":0}]}}}}"#,
+        ] {
+            let (mut client, broker_task) =
+                with_broker(SERIAL, model, move |mut server_stream| async move {
+                    let mut reports = ReportPublisher::new(SERIAL);
+                    handle_mqtt_handshake(&mut server_stream).await;
+                    reports.publish(&mut server_stream, report).await;
+                    server_stream
+                })
+                .await;
+
+            client.poll_telemetry().await.expect("report");
+            let mut server_stream = broker_task.await.expect("Broker task panicked");
+            let result = client.extrude(Some(2.0), None).await;
+            assert!(
+                matches!(result, Err(Error::InvalidState(_))),
+                "{model:?}: {result:?}"
+            );
+            assert_nothing_published(&mut server_stream).await;
+        }
+    }
 }
 
 // ============================================================================
