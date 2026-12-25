@@ -26,7 +26,7 @@ fn rack_report(gcode_state: &str, info2: u32, stat: i32, nozzle_state: u32) -> V
     .into_bytes()
 }
 
-/// Connects an H3C client that has polled `report` and then serves `expect` on the broker side.
+/// [`polled`] for an H3C.
 async fn polled_h3c<F, Fut>(
     report: Vec<u8>,
     expect: F,
@@ -38,14 +38,29 @@ where
     F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
     Fut: std::future::Future<Output = ()> + Send + 'static,
 {
-    let (mut client, broker) =
-        with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
-            let mut reports = ReportPublisher::new(SERIAL);
-            handle_mqtt_handshake(&mut server_stream).await;
-            reports.publish(&mut server_stream, &report).await;
-            expect(server_stream).await;
-        })
-        .await;
+    polled(PrinterModel::H3C, report, expect).await
+}
+
+/// Connects a client that has polled `report` and then serves `expect` on the broker side.
+async fn polled<F, Fut>(
+    model: PrinterModel,
+    report: Vec<u8>,
+    expect: F,
+) -> (
+    TestClient<TokioIo<tokio::io::DuplexStream>>,
+    tokio::task::JoinHandle<()>,
+)
+where
+    F: FnOnce(tokio::io::DuplexStream) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (mut client, broker) = with_broker(SERIAL, model, |mut server_stream| async move {
+        let mut reports = ReportPublisher::new(SERIAL);
+        handle_mqtt_handshake(&mut server_stream).await;
+        reports.publish(&mut server_stream, &report).await;
+        expect(server_stream).await;
+    })
+    .await;
     client
         .poll_telemetry()
         .await
@@ -139,6 +154,35 @@ async fn test_exchange_hotend_refuses_a_dock_outside_the_rack() {
         client.confirm_rack_hotend(9).await,
         Err(Error::InvalidArgument(_))
     ));
+    drop(client);
+    broker.await.expect("broker task panicked");
+}
+
+/// A hotend moves between the toolhead and a dock, never dock to dock or toolhead to toolhead.
+#[tokio::test]
+async fn test_exchange_hotend_refuses_unless_one_side_is_the_toolhead() {
+    let (mut client, broker) =
+        polled_h3c(rack_report("IDLE", DIRECT_INFO2, 0, 0), |_s| async move {}).await;
+    for (from, to) in [
+        (RackPosition::Dock(1), RackPosition::Dock(2)),
+        (RackPosition::Dock(1), RackPosition::Dock(1)),
+        (RackPosition::Toolhead, RackPosition::Toolhead),
+    ] {
+        assert!(
+            matches!(
+                client.exchange_hotend(from, to).await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "{from:?} to {to:?}"
+        );
+        assert!(
+            matches!(
+                client.exchange_hotend_skipping_temper_check(from, to).await,
+                Err(Error::InvalidArgument(_))
+            ),
+            "{from:?} to {to:?}, skipping the temperature check"
+        );
+    }
     drop(client);
     broker.await.expect("broker task panicked");
 }
@@ -378,6 +422,43 @@ async fn test_refresh_all_hotends() {
         .refresh_all_rack_hotends()
         .await
         .expect("an idle rack with a hotend reads all");
+    broker.await.expect("broker task panicked");
+}
+
+/// With an empty rack, only a hotend on the main extruder (id 0) lets read-all through.
+#[tokio::test]
+async fn test_refresh_all_counts_only_the_main_toolhead_hotend() {
+    let report = |exist: u32| {
+        format!(
+            r#"{{"print":{{"gcode_state":"IDLE","device":{{
+                "holder":{{"info":1,"stat":0}},
+                "nozzle":{{"exist":{exist},"state":0,"info":[
+                    {{"id":0,"type":"HS01"}},{{"id":1,"type":"HS01"}},
+                    {{"id":16,"addr_id":0,"type":"HS01"}}]}}}}}}}}"#
+        )
+        .into_bytes()
+    };
+
+    // Only the fixed left hotend (id 1) is fitted.
+    let (mut client, broker) = polled(PrinterModel::H2C, report(0b10), |_s| async move {}).await;
+    assert!(matches!(
+        client.refresh_all_rack_hotends().await,
+        Err(Error::InvalidState(message)) if message.contains("no hotend")
+    ));
+    drop(client);
+    broker.await.expect("broker task panicked");
+
+    // The main extruder holds one.
+    let (mut client, broker) = polled(PrinterModel::H2C, report(0b01), |mut s| async move {
+        let json = read_publish_payload(&mut s).await;
+        assert_eq!(json["print"]["command"], "holder_nozzle_refresh");
+        assert_eq!(json["print"]["id"], 255);
+    })
+    .await;
+    client
+        .refresh_all_rack_hotends()
+        .await
+        .expect("a hotend on the main extruder is enough");
     broker.await.expect("broker task panicked");
 }
 

@@ -33,6 +33,8 @@ use super::{CommandHandle, PrinterClient};
 
 /// Bit of `device.extruder.state` BambuStudio reads as `IsBusyLoading` (`ExtderSystemParser::ParseV2_0`).
 const EXTRUDER_STATE_BUSY_LOADING_BIT: u32 = 19;
+/// `nozzle.info` id of the hotend on the main extruder, BambuStudio's `MAIN_EXTRUDER_ID`.
+const MAIN_EXTRUDER_NOZZLE_ID: u8 = 0;
 
 impl<
     MqttRawIO,
@@ -85,7 +87,9 @@ where
     ///
     /// [`Error::ModelMismatch`] when this model has no hotend rack.
     ///
-    /// [`Error::InvalidArgument`] when a [`RackPosition::Dock`] is not a dock of this model's rack.
+    /// [`Error::InvalidArgument`] unless exactly one of `from` and `to` is
+    /// [`RackPosition::Toolhead`] (BambuStudio sends no other move, and what the firmware does
+    /// with one is unknown), or when a [`RackPosition::Dock`] is not a dock of this model's rack.
     ///
     /// [`Error::InvalidState`] while the cached print state is busy (preparing, slicing, running
     /// or paused), when no print state has been observed, unless the rack has reported status
@@ -98,9 +102,7 @@ where
         from: RackPosition,
         to: RackPosition,
     ) -> Result<CommandHandle, Error> {
-        self.check_rack_motion()?;
-        self.check_rack_position(from)?;
-        self.check_rack_position(to)?;
+        self.check_hotend_exchange(from, to)?;
         self.dispatch(|seq| NozzleExchangeRequest::new(from, to, seq))
             .await
     }
@@ -117,9 +119,7 @@ where
         from: RackPosition,
         to: RackPosition,
     ) -> Result<CommandHandle, Error> {
-        self.check_rack_motion()?;
-        self.check_rack_position(from)?;
-        self.check_rack_position(to)?;
+        self.check_hotend_exchange(from, to)?;
         self.dispatch(|seq| NozzleExchangeRequest::new_skipping_temper_check(from, to, seq))
             .await
     }
@@ -241,7 +241,8 @@ where
     ///
     /// [`Error::InvalidState`] while the cached print state is busy or unobserved, unless the rack reports
     /// status idle (an absent or unknown status is refused here, as BambuStudio does), unless a
-    /// hotend is reported on the rack or toolhead, while the extruder is busy loading
+    /// hotend is reported on the rack or on the main extruder (id 0; the H2C's fixed left hotend,
+    /// id 1, doesn't count), while the extruder is busy loading
     /// (`device.extruder.state` bit 19), or while the rack is already reading
     /// (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
     /// passes, as BambuStudio defaults them. Not applied: whether the printer is upgrading is not
@@ -265,11 +266,14 @@ where
                 .as_deref()
                 .unwrap_or_default()
                 .iter()
-                .any(|info| nozzles.is_present(info) != Some(false))
+                .any(|info| {
+                    (info.is_rack_stored() || info.id == MAIN_EXTRUDER_NOZZLE_ID)
+                        && nozzles.is_present(info) != Some(false)
+                })
         });
         if !has_hotend {
             return Err(Error::InvalidState(
-                "no hotend is reported on the rack or toolhead".into(),
+                "no hotend is reported on the rack or the main extruder".into(),
             ));
         }
         let busy_loading = device
@@ -294,6 +298,21 @@ where
         require(self.quirks().has_nozzle_rack(), || {
             "hotend rack control not available on this model".into()
         })
+    }
+
+    /// The guards of a `nozzle_exchange`: the motion guards, and one side the toolhead and the other a dock.
+    fn check_hotend_exchange(&self, from: RackPosition, to: RackPosition) -> Result<(), Error> {
+        self.check_rack_motion()?;
+        if (from == RackPosition::Toolhead) == (to == RackPosition::Toolhead) {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "a hotend moves between the toolhead and a rack dock, not from {from:?} to {to:?}"
+                )
+                .into(),
+            ));
+        }
+        self.check_rack_position(from)?;
+        self.check_rack_position(to)
     }
 
     /// Refuses a [`RackPosition::Dock`] that is not a dock of this model's rack.
