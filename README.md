@@ -784,6 +784,9 @@ Commands:
   dump          Dump the raw pushall JSON response and exit (or every subsequent push, with --follow)
   probe         Run command response capture suite and write report
   ack-probe     Check which MQTT commands echo a correlatable `sequence_id` ack
+  print-type-probe
+                Record what the printer reports while you run jobs from its own screen
+  session-check Check that replies, telemetry and reconnects work over several sessions in one run
   control       Dispatch a movement or hardware control command
   files         Traverse and transfer files on the printer's MicroSD card
   camera        Camera streaming operations
@@ -819,6 +822,8 @@ Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete
 Camera actions:   snapshot
 Probe options:    -o/--output  -t/--tests
 Ack-probe:        -o/--output  -t/--tests  --window
+Print-type-probe: -o/--output
+Session-check:    --rounds
 ```
 
 Without `--with-certs`, the CLI performs no certificate verification at all: traffic is
@@ -830,6 +835,10 @@ encrypted but the peer is unauthenticated. With it, every connection goes throug
 `sequence_id`. Depending on `-t/--tests`, that set can include physically-actuating commands
 (`ams_change_filament`, `project_file`), so read its `--help` before running it against a
 loaded printer.
+
+`session-check` connects, waits for replies, reads telemetry and disconnects several times on one
+client, and prints how each step went and how long it took. It switches the chamber light and puts
+it back; nothing moves or heats.
 
 - **IP** and **Serial**: shown by `bambino-cli discover`
 - **Access Code**: on the printer's touchscreen under Network > LAN Mode

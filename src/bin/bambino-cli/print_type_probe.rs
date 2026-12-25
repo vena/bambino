@@ -29,7 +29,8 @@ use tokio::sync::mpsc::{self, UnboundedReceiver};
 use tokio::time::{Instant, Interval, sleep_until, timeout};
 
 use crate::connection::{
-    Printer, RESPONSE_TIMEOUT_SECS, Target, poll_events_for, unix_now_secs, write_report,
+    FULL_REPORT_MIN_KEYS, Printer, RESPONSE_TIMEOUT_SECS, Target, poll_events_for, unix_now_secs,
+    write_report,
 };
 use crate::error::CliError;
 use crate::redact::redact_secrets;
@@ -42,12 +43,6 @@ const TRACKED_KEYS: [&str; 5] = [
     "gcode_file",
     "mc_print_stage",
 ];
-
-/// A `print` object with more keys than this is a full status report.
-///
-/// Mirrors the library's `FULL_REPORT_MIN_KEYS` (`src/types/telemetry/mod.rs`), which is
-/// `pub(crate)` and so unreachable from this binary. Keep the two equal.
-const FULL_REPORT_MIN_KEYS: usize = 30;
 
 /// Delay between `gcode_state` first leaving idle and the mid-job `pushall`.
 const MID_JOB_PUSHALL_DELAY: Duration = Duration::from_secs(10);

@@ -107,6 +107,19 @@ impl Target {
         )
     }
 
+    /// [`printer`](Self::printer) with a TLS connector the caller built.
+    pub(crate) fn printer_with_tls<Tls>(&self, tls: Tls) -> Result<PrinterWith<Tls>, CliError>
+    where
+        Tls: TlsConnector<TokioIo<::tokio::net::TcpStream>>,
+    {
+        create_printer_with(
+            &self.ip,
+            &self.serial,
+            &resolve_access_code(&self.access_code),
+            tls,
+        )
+    }
+
     /// Builds a printer client and connects its MQTT channel, reporting progress on stderr.
     pub(crate) async fn connect_mqtt(&self) -> Result<Printer, CliError> {
         eprintln!(
@@ -121,9 +134,27 @@ impl Target {
     }
 }
 
-pub type Printer = PrinterClient<
+/// A `print` object with more keys than this is a full status report.
+///
+/// Mirrors the library's `FULL_REPORT_MIN_KEYS` (`src/types/telemetry/mod.rs`), which is
+/// `pub(crate)` and so unreachable from this binary. Keep the two equal.
+pub(crate) const FULL_REPORT_MIN_KEYS: usize = 30;
+
+/// Whether `event` came from a full status report rather than one with only what changed.
+pub(crate) fn is_full_report(event: &TelemetryEvent) -> bool {
+    event
+        .raw()
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw.payload).ok())
+        .and_then(|json| json.get("print")?.as_object().map(|print| print.len()))
+        .is_some_and(|keys| keys > FULL_REPORT_MIN_KEYS)
+}
+
+pub type Printer = PrinterWith<TokioTlsConnector>;
+
+/// The CLI's client over TCP, with `Tls` for its MQTT channel and no other channel configured.
+pub type PrinterWith<Tls> = PrinterClient<
     TokioIo<::tokio::net::TcpStream>,
-    TokioTlsConnector,
+    Tls,
     TokioRawStreamFactory,
     TokioTimer,
     DummyRawIo,
@@ -199,12 +230,23 @@ pub(crate) fn write_report(path: &str, report: &impl serde::Serialize) -> Result
 }
 
 pub fn create_printer(ip: &str, serial: &str, access_code: &str) -> Result<Printer, CliError> {
+    let tls = build_cli_tls_connector(TlsVersions::Default)?;
+    create_printer_with(ip, serial, access_code, tls)
+}
+
+fn create_printer_with<Tls>(
+    ip: &str,
+    serial: &str,
+    access_code: &str,
+    tls: Tls,
+) -> Result<PrinterWith<Tls>, CliError>
+where
+    Tls: TlsConnector<TokioIo<::tokio::net::TcpStream>>,
+{
     validate_params(ip, serial, access_code)?;
 
-    let tls_connector = build_cli_tls_connector(TlsVersions::Default)?;
-
     Ok(PrinterClient::new(
-        tls_connector,
+        tls,
         TokioRawStreamFactory,
         PrinterIdentity::new(ip, serial, access_code),
     )

@@ -17,6 +17,30 @@ use bambino::io::{
     TokioIo,
 };
 
+/// A stream factory that hands out its queued streams in order, one per dial, then refuses.
+#[derive(Clone, Default)]
+pub struct QueueFactory(
+    Arc<std::sync::Mutex<std::collections::VecDeque<TokioIo<tokio::io::DuplexStream>>>>,
+);
+
+impl QueueFactory {
+    /// Queues `stream` for a later dial.
+    pub fn push(&self, stream: TokioIo<tokio::io::DuplexStream>) {
+        self.0.lock().unwrap().push_back(stream);
+    }
+}
+
+impl RawStreamFactory<TokioIo<tokio::io::DuplexStream>> for QueueFactory {
+    async fn dial(
+        &self,
+        _host: &str,
+        _port: u16,
+    ) -> Result<TokioIo<tokio::io::DuplexStream>, SocketError> {
+        let next = self.0.lock().unwrap().pop_front();
+        next.ok_or(SocketError::ConnectionRefused)
+    }
+}
+
 /// The slot a [`MockDataStreamFactory`] dials from: one preloaded duplex stream, or none.
 pub type DataContainer = Arc<Mutex<Option<TokioIo<tokio::io::DuplexStream>>>>;
 

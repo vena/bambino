@@ -25,6 +25,7 @@ mod print_type_probe;
 mod probe;
 mod prompt;
 mod redact;
+mod session_check;
 mod storage;
 mod table;
 mod trust;
@@ -64,7 +65,8 @@ Files actions:    list  upload  download  head  front  job  mkdir  rmdir  delete
 Camera actions:   snapshot
 Probe options:    -o/--output  -t/--tests
 Ack-probe:        -o/--output  -t/--tests  --window
-Print-type-probe: -o/--output"
+Print-type-probe: -o/--output
+Session-check:    --rounds"
 )]
 struct Cli {
     /// Enable verbose connection and packet debugging output
@@ -169,6 +171,26 @@ enum Commands {
         /// Output file path
         #[arg(short = 'o', long, default_value = "print_type_probe.json")]
         output: String,
+    },
+
+    // Hardware check for the reply waits (#864) and the bounded TLS closes (#857).
+    /// Check that replies, telemetry and reconnects work over several sessions in one run
+    ///
+    /// Each round connects, asks for the module versions and K-profiles, switches the chamber
+    /// light and waits for the reply, asks for a status report, then disconnects. On a model with
+    /// the binary camera (A1, A2L, P1) it also reads a frame and disconnects the camera. It prints a
+    /// line per step with its time and fails if any step does. The light is put back if the
+    /// printer reported its state. Nothing moves or heats.
+    SessionCheck {
+        #[command(flatten)]
+        target: Target,
+        /// How many times to connect and disconnect
+        #[arg(
+            long,
+            default_value_t = session_check::DEFAULT_ROUNDS,
+            value_parser = clap::value_parser!(u32).range(1..=100)
+        )]
+        rounds: u32,
     },
 
     /// Dispatch a movement or hardware control command
@@ -301,6 +323,7 @@ async fn main() {
         Commands::PrintTypeProbe { target, output } => {
             print_type_probe::run(&target, &output).await
         }
+        Commands::SessionCheck { target, rounds } => session_check::run(&target, rounds).await,
         Commands::Control { target, action } => control::run(&target, action).await,
         Commands::Files {
             target,
