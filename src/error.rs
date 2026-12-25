@@ -24,14 +24,14 @@ use alloc::{borrow::Cow, boxed::Box, string::String, vec::Vec};
 #[non_exhaustive]
 pub enum Error {
     /// Encapsulates direct socket-level failures on TCP, UDP, or TLS streams.
+    ///
+    /// A failed TLS handshake arrives here too. A rejected certificate is
+    /// [`SocketError::CertificateInvalid`](crate::io::SocketError::CertificateInvalid), which
+    /// says why; any other handshake failure is the `SocketError` kind that fits it best.
     Network(crate::io::SocketError),
 
     /// Encapsulates platform timer/sleep scheduling failures (e.g. ESP-IDF FreeRTOS timer resource exhaustion).
     TimerFailure(crate::io::TimerError),
-
-    /// Emitted when local MQTTS, FTPS, or RTSPS TLS negotiations fail.
-    /// This frequently occurs during self-signed certificate verification or SNI mismatches.
-    TlsHandshakeFailed,
 
     /// Emitted when a printer violates expected protocol states or emits illegal data lines.
     ///
@@ -238,7 +238,6 @@ impl core::fmt::Display for Error {
         match self {
             Error::Network(e) => write!(f, "Network transport failure: {e}"),
             Error::TimerFailure(e) => write!(f, "Timer scheduling failure: {e}"),
-            Error::TlsHandshakeFailed => f.write_str("TLS secure channel handshake failed"),
             Error::ProtocolViolation(s) => write!(f, "Protocol violation: {s}"),
             Error::Serialization(s) => write!(f, "JSON serialization failure: {s}"),
             Error::NotConfigured(s) => write!(f, "Not configured: {s}"),

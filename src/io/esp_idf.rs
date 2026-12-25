@@ -6,7 +6,7 @@
 use crate::io::{
     AsyncUdpSocket, BindableUdpSocket, CertificateFailure, RawStreamFactory, SocketError,
     StdIoError, TimerError, TimerProvider, TlsConnector, TlsVersion, account_for_trust_store,
-    esp_tls_read_cap, esp_tls_read_count, map_mbedtls_verify_flags,
+    capped_sleep_micros, esp_tls_read_cap, esp_tls_read_count, map_mbedtls_verify_flags,
     mbedtls_code_from_esp_tls_record, mbedtls_error_kind,
 };
 
@@ -66,6 +66,7 @@ impl TimerProvider for EspIdfTimer {
             })?,
         };
 
+        let duration = core::time::Duration::from_micros(capped_sleep_micros(duration));
         let result = timer.after(duration).await;
 
         // Restore for the next call, unless a concurrent caller already put one back — keep

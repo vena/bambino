@@ -91,6 +91,29 @@ mod test_support {
         (der, Issuer::new(params, key))
     }
 
+    /// Re-issues `issuer`'s CA cert under `parent` (`None`: self-signed), valid only between the given dates.
+    ///
+    /// Same subject and key as the original, so a leaf `issuer` signed chains to either.
+    pub(super) fn reissue_ca_with_validity(
+        common_name: &str,
+        issuer: &Issuer<'static, KeyPair>,
+        parent: Option<&Issuer<'_, KeyPair>>,
+        (not_before, not_after): (time::OffsetDateTime, time::OffsetDateTime),
+    ) -> CertificateDer<'static> {
+        let mut params = CertificateParams::new(Vec::new()).unwrap();
+        params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(DnType::CommonName, common_name);
+        params.not_before = not_before;
+        params.not_after = not_after;
+        params
+            .signed_by(issuer.key(), parent.unwrap_or(issuer))
+            .unwrap()
+            .der()
+            .clone()
+    }
+
     /// Builds an intermediate cert under `parent_issuer` with a caller-chosen
     /// `basicConstraints`/`keyUsage` shape, so `check_ca_capable` can be exercised against
     /// each rejection path (including a deliberately malformed extension, via
@@ -424,6 +447,108 @@ fn test_cn_fallback_verifier_rejects_expired_cert() {
 
     let result = verifier.verify_server_cert(&leaf, &[], &server_name, &[], UnixTime::now());
     assert!(result.is_err(), "an expired cert must be rejected");
+}
+
+/// An issuer outside its validity period is reported as that, not as an unknown issuer (#854).
+///
+/// `UnknownIssuer` maps to `UntrustedAnchor`, the one verdict that invites capturing and pinning
+/// the certificate.
+#[test]
+fn test_cn_fallback_verifier_reports_out_of_date_issuers() {
+    use rustls::CertificateError::{Expired, NotValidYet, UnknownIssuer};
+
+    const INTERMEDIATE: &str = "bambino test intermediate CA";
+    let day = time::Duration::days(1);
+    let epoch = time::OffsetDateTime::UNIX_EPOCH;
+    let past = (epoch, epoch + day);
+    let now = time::OffsetDateTime::now_utc();
+    let future = (now + day, now + day * 2);
+
+    let (root, root_issuer, ..) = test_support::generate_test_ca();
+    let reissued_root = |dates| {
+        test_support::reissue_ca_with_validity("bambino test CA", &root_issuer, None, dates)
+    };
+    let direct_leaf = test_support::generate_test_leaf(&root_issuer, "TESTSERIAL0001", Vec::new());
+
+    let (intermediate, intermediate_issuer) =
+        test_support::generate_test_intermediate_ca(&root_issuer, INTERMEDIATE);
+    let reissued_intermediate = |dates| {
+        test_support::reissue_ca_with_validity(
+            INTERMEDIATE,
+            &intermediate_issuer,
+            Some(&root_issuer),
+            dates,
+        )
+    };
+    let leaf = test_support::generate_test_leaf(&intermediate_issuer, "TESTSERIAL0001", Vec::new());
+    let (unrelated_root, ..) = test_support::generate_test_ca();
+
+    let rows = [
+        (
+            "expired anchor",
+            &direct_leaf,
+            reissued_root(past),
+            vec![],
+            Err(Expired),
+        ),
+        (
+            "anchor not valid yet",
+            &direct_leaf,
+            reissued_root(future),
+            vec![],
+            Err(NotValidYet),
+        ),
+        (
+            "expired anchor above a valid intermediate",
+            &leaf,
+            reissued_root(past),
+            vec![intermediate.clone()],
+            Err(Expired),
+        ),
+        (
+            "expired intermediate",
+            &leaf,
+            root.clone(),
+            vec![reissued_intermediate(past)],
+            Err(Expired),
+        ),
+        (
+            "expired intermediate beside its valid successor",
+            &leaf,
+            root,
+            vec![reissued_intermediate(past), intermediate.clone()],
+            Ok(()),
+        ),
+        (
+            "valid successor adopted, but its root is not trusted",
+            &leaf,
+            unrelated_root.clone(),
+            vec![reissued_intermediate(past), intermediate],
+            Err(UnknownIssuer),
+        ),
+        (
+            "expired anchor of the same name but another key",
+            &direct_leaf,
+            {
+                let (_, other_issuer, ..) = test_support::generate_test_ca();
+                test_support::reissue_ca_with_validity("bambino test CA", &other_issuer, None, past)
+            },
+            vec![],
+            Err(UnknownIssuer),
+        ),
+    ];
+    let server_name = ServerName::try_from("TESTSERIAL0001").unwrap();
+    for (label, leaf, anchor, intermediates, expected) in rows {
+        let verifier = CnFallbackServerVerifier::new([anchor]).unwrap();
+        let result = verifier
+            .verify_server_cert(leaf, &intermediates, &server_name, &[], UnixTime::now())
+            .map(|_| ());
+        assert_eq!(
+            result,
+            expected.map_err(rustls::Error::InvalidCertificate),
+            "{label}"
+        );
+    }
 }
 
 /// The test that would have caught this session's first, broken attempt at this verifier:

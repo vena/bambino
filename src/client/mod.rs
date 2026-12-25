@@ -126,8 +126,9 @@ pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 pub(crate) const POLL_UNTIL_MAX_MESSAGES: usize = 200;
 /// Longest single sleep `poll_until` races a read against, one hour.
 ///
-/// The command timeout may be as large as `Duration::MAX`, and adding a sleep that long to the
-/// current time overflows on embassy. A longer wait races one slice after another.
+/// The command timeout may be as large as `Duration::MAX`, which a caller's own `TimerProvider`
+/// may not be able to add to its clock (the built-in ones handle it). A longer wait races one
+/// slice after another.
 const MAX_RACED_READ_MS: u64 = 3_600_000;
 /// Default bound on each channel's dial+TLS+handshake; override with [`PrinterClient::with_connect_timeout`].
 pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);

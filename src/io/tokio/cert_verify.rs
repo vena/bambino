@@ -101,8 +101,9 @@ impl ServerCertVerifier for NoCertificateVerification {
 ///   failed with `UnknownIssuer` even though the chain was valid) until it either lands on a
 ///   caller-supplied trusted root's public key or runs out of intermediates, verifying each
 ///   issuer/subject match and signature link along the way, with an unexpired validity period
-///   on the leaf. (`verify_server_cert`, via `X509Certificate::verify_signature` — real
-///   aws-lc-rs-backed verification, not hand-rolled crypto.)
+///   on every certificate. A chain that fails because its anchor or intermediate is out of date
+///   is reported as `Expired`/`NotValidYet`, not `UnknownIssuer`.
+///   (`verify_server_cert`, via `X509Certificate::verify_signature` — real aws-lc-rs-backed verification, not hand-rolled crypto.)
 /// - **Handshake-signature check**: does the live TLS handshake signature verify under the
 ///   leaf's own public key? (`verify_tls12_signature`/`verify_tls13_signature`, via
 ///   `rustls_pki_types::SignatureVerificationAlgorithm::verify_signature` directly — this is
@@ -191,6 +192,11 @@ impl ServerCertVerifier for CnFallbackServerVerifier {
 
         let mut current = &leaf;
         let mut chain_trusted = false;
+        // Why an issuer that matched by subject and signature was passed over: it is expired or
+        // not valid yet. Only chooses the error if the walk ends untrusted; it never adds trust.
+        // `UnknownIssuer` there would tell the caller to capture and pin the certificate (#854).
+        let mut anchor_out_of_date = None;
+        let mut intermediate_out_of_date = None;
         // The loop index doubles as the number of intermediates already traversed below the cert
         // about to be adopted — one is adopted per iteration that doesn't break — which is what
         // the `pathLenConstraint` check needs.
@@ -201,10 +207,14 @@ impl ServerCertVerifier for CnFallbackServerVerifier {
             // which is the whole question when auditing a printer's trust path.
             let matched_root = self.trusted_roots.iter().find_map(|root_der| {
                 let (_, root) = X509Certificate::from_der(root_der.as_ref()).ok()?;
-                (current.issuer().as_raw() == root.subject().as_raw()
-                    && current.verify_signature(Some(root.public_key())).is_ok()
-                    && root.validity().is_valid_at(now_asn1))
-                .then(|| root.subject().to_string())
+                if !is_issued_by(current, &root) {
+                    return None;
+                }
+                if let Err(e) = check_validity(&root, now_asn1) {
+                    anchor_out_of_date.get_or_insert(e);
+                    return None;
+                }
+                Some(root.subject().to_string())
             });
             if let Some(root_subject) = matched_root {
                 log::debug!(
@@ -231,13 +241,19 @@ impl ServerCertVerifier for CnFallbackServerVerifier {
                 .iter()
                 .enumerate()
                 .find(|(i, c)| {
-                    !used[*i]
-                        && current.issuer().as_raw() == c.subject().as_raw()
-                        && current.verify_signature(Some(c.public_key())).is_ok()
-                        && c.validity().is_valid_at(now_asn1)
+                    if used[*i] || !is_issued_by(current, c) {
+                        return false;
+                    }
+                    if let Err(e) = check_validity(c, now_asn1) {
+                        intermediate_out_of_date.get_or_insert(e);
+                        return false;
+                    }
+                    true
                 })
                 .map(|(i, _)| i);
             let Some(idx) = next_idx else { break };
+            // A valid sibling took its place, so its dates are not what stops the walk.
+            intermediate_out_of_date = None;
             used[idx] = true;
             current = &parsed_intermediates[idx];
             log::debug!(
@@ -255,8 +271,8 @@ impl ServerCertVerifier for CnFallbackServerVerifier {
             check_validity(current, now_asn1)?;
         }
         if !chain_trusted {
-            return Err(RustlsError::InvalidCertificate(
-                CertificateError::UnknownIssuer,
+            return Err(anchor_out_of_date.or(intermediate_out_of_date).unwrap_or(
+                RustlsError::InvalidCertificate(CertificateError::UnknownIssuer),
             ));
         }
 
@@ -380,6 +396,12 @@ impl ServerCertVerifier for PinnedCertVerifier {
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
         self.algs.supported_schemes()
     }
+}
+
+/// Whether `issuer`'s subject is `cert`'s issuer and its key verifies `cert`'s signature.
+fn is_issued_by(cert: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
+    cert.issuer().as_raw() == issuer.subject().as_raw()
+        && cert.verify_signature(Some(issuer.public_key())).is_ok()
 }
 
 /// Rejects `cert` as `NotValidYet` or `Expired` when `now` is outside its validity period.

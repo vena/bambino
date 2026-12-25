@@ -390,9 +390,10 @@ pub(crate) fn mbedtls_code_from_esp_tls_record(recorded: i32) -> i32 {
 /// `ESP_ERR_NO_MEM` (257) or `ESP_ERR_MBEDTLS_SSL_HANDSHAKE_FAILED` (32794) when saving a TLS 1.3
 /// session ticket fails. Both are positive, and esp-idf-svc 0.53.0's `EspTls::read` passes any
 /// non-negative return through as a byte count. Asking for at most 256 bytes makes either code a
-/// count above the request, which [`esp_tls_read_count`] rejects. ESP-IDF fixed this on master,
-/// `release/v5.5` and `release/v6.0` (return `-1` instead), but no release tag had it as of
-/// 2026-09-30; the cap can go once the oldest supported ESP-IDF tag does (GitHub issue #387).
+/// count above the request, which [`esp_tls_read_count`] rejects. ESP-IDF v5.5.6 and v6.1.1 are
+/// the first releases that return `-1` instead; v6.0.3, the newest v6.0 release as of 2026-12-24,
+/// and v6.1 don't. The cap can go once the oldest supported ESP-IDF release has the fix (GitHub
+/// issue #387).
 #[cfg(any(feature = "esp-idf", test))]
 pub(crate) const ESP_TLS_READ_CAP: usize = 256;
 
@@ -913,6 +914,11 @@ pub trait TimerProvider {
     /// Returns an error on platforms where sleep scheduling can genuinely fail
     /// (e.g. ESP-IDF's FreeRTOS timer/task resources). Infallible platforms
     /// (tokio, embassy) always return `Ok(())`.
+    ///
+    /// `duration` can be as long as `Duration::MAX`, from a caller's timeout meant as "wait
+    /// forever", so an implementation must not overflow its clock. Ending so long a sleep early
+    /// is fine, as long as it is still far beyond any real wait: the built-in embedded timers
+    /// cap it at a year.
     async fn sleep(&self, duration: core::time::Duration) -> Result<(), TimerError>;
 
     /// Returns the current monotonic clock value in milliseconds.
@@ -951,6 +957,22 @@ pub trait TimerProvider {
     fn has_real_clock(&self) -> bool {
         true
     }
+}
+
+/// Longest sleep the embassy and ESP-IDF timers schedule, one year.
+///
+/// Both clocks add the sleep to the current time: embassy-time panics when that overflows, and
+/// `esp_timer` wraps and ends the sleep at once (GitHub issue #883). Callers treat the end of the
+/// sleep as their deadline, so this has to stay far longer than any real wait. Embassy-time's
+/// microsecond conversion overflows after about 814 days at its worst tick rate.
+#[cfg(any(feature = "embassy", feature = "esp-idf"))]
+const MAX_SLEEP: core::time::Duration = core::time::Duration::from_secs(365 * 24 * 60 * 60);
+
+/// Converts a sleep to microseconds, capped at [`MAX_SLEEP`].
+#[cfg(any(feature = "embassy", feature = "esp-idf"))]
+pub(crate) fn capped_sleep_micros(duration: core::time::Duration) -> u64 {
+    // Lossless: a year is about 2^45 microseconds.
+    duration.min(MAX_SLEEP).as_micros() as u64
 }
 
 /// Outcome of [`race`] — which of the two raced futures completed first.

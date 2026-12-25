@@ -6,7 +6,7 @@
 
 use crate::io::{
     AsyncIo, AsyncUdpSocket, RawStreamFactory, SocketError, TimerError, TimerProvider,
-    TlsConnector, TlsVersion, map_mbedtls_verify_flags, mbedtls_error_kind,
+    TlsConnector, TlsVersion, capped_sleep_micros, map_mbedtls_verify_flags, mbedtls_error_kind,
 };
 
 #[cfg(all(feature = "embassy", not(feature = "std")))]
@@ -17,10 +17,7 @@ pub struct EmbassyTimer;
 
 impl TimerProvider for EmbassyTimer {
     async fn sleep(&self, duration: core::time::Duration) -> Result<(), TimerError> {
-        // Saturate, not truncate — as_micros() is u128 and `as u64` wraps. Unreachable in
-        // practice (u64 micros is ~584,942 years), but it is the same defect class fixed in
-        // esp_idf.rs's connect_timeout conversion, where it is reachable.
-        let micros = u64::try_from(duration.as_micros()).unwrap_or(u64::MAX);
+        let micros = capped_sleep_micros(duration);
         ::embassy_time::Timer::after(::embassy_time::Duration::from_micros(micros)).await;
         Ok(())
     }
@@ -355,10 +352,9 @@ where
 
     /// `mbedtls-rs` exposes neither a peer-certificate accessor nor the raw
     /// `mbedtls_ssl_context` pointer that would let this crate call
-    /// `mbedtls_ssl_get_peer_cert` itself (confirmed by reading its source: the only
-    /// post-handshake inspectors on `Session` are `tls_verification_details` and `tls_alpn`).
-    /// The ESP-IDF backend can do this only because `esp_tls_get_ssl_context` hands out that
-    /// pointer. Return `None` honestly — a consumer pinning certificates cannot do so on this
+    /// `mbedtls_ssl_get_peer_cert` itself (confirmed by reading its 0.3.0 source: none of
+    /// `Session`'s public methods gives access to the peer certificate). The ESP-IDF backend
+    /// can do this only because `esp_tls_get_ssl_context` hands out that pointer. Return `None` honestly — a consumer pinning certificates cannot do so on this
     /// backend today, and must fail closed rather than be handed a fabricated empty chain.
     fn peer_chain_der(&self, _stream: &Self::Stream) -> Option<Vec<Vec<u8>>> {
         None
@@ -941,6 +937,21 @@ pub(crate) fn choose_slot(slots: &[SlotView]) -> Choice {
             .iter()
             .position(|s| *s == SlotView::Idle)
             .map_or(Choice::Exhausted, Choice::Reuse)
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::{EmbassyTimer, TimerProvider};
+    use core::future::Future;
+    use core::task::{Context, Waker};
+
+    /// A "wait forever" sleep is scheduled rather than overflowing the clock, which panicked (#883).
+    #[test]
+    fn longest_sleep_is_pending() {
+        let mut sleep = core::pin::pin!(EmbassyTimer.sleep(core::time::Duration::MAX));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(sleep.as_mut().poll(&mut cx).is_pending());
     }
 }
 
