@@ -789,7 +789,11 @@ pub struct NozzleCollection {
     /// forward." `#[serde(default)]` on `Option<Vec<_>>` gives this distinction for free
     /// (absent key -> `None`, present key -> `Some(_)` however short) — previously both
     /// collapsed to the same empty `Vec` (same shape as the `AmsTray` fix).
-    #[serde(default)]
+    ///
+    /// Anything but a list of entries is `None` too. X1C firmware `01.08.02.00` sends an integer
+    /// here (#887, `reference/03_mqtt_telemetry.md` [REF-NOZZLE-KEYS]). A list with a bad entry
+    /// is dropped whole, so that a partial one never replaces the cache.
+    #[serde(default, deserialize_with = "super::refill::deserialize_lenient_opt")]
     pub info: Option<Vec<NozzleInfo>>,
 
     /// Bitmask of physically present nozzle IDs (HotendRack).

@@ -504,6 +504,26 @@ async fn test_rack_refresh_refuses_unreadable_extruder_state_and_exist() {
     broker.await.expect("broker task panicked");
 }
 
+/// A numeric `nozzle.info` (#887) reports no hotend list, though the rest of the report counts.
+#[tokio::test]
+async fn test_numeric_nozzle_info_is_not_a_reported_hotend_list() {
+    let report = br#"{"print":{"gcode_state":"IDLE","device":{
+        "holder":{"info":1,"info2":16355,"stat":0},
+        "nozzle":{"0":{"info":136,"temp":14418139},"info":7}}}}"#
+        .to_vec();
+    let (mut client, broker) = polled_h3c(report, |mut s| async move {
+        assert_nothing_published(&mut s).await;
+    })
+    .await;
+    assert!(client.telemetry().has_full_report());
+    let result = client.refresh_all_rack_hotends().await;
+    assert!(
+        matches!(&result, Err(Error::InvalidState(message)) if message.contains("no hotend")),
+        "{result:?}"
+    );
+    broker.await.expect("broker task panicked");
+}
+
 /// A report without `nozzle.state` has no reading count, which counts as no read.
 #[tokio::test]
 async fn test_exchange_hotend_sent_without_a_reading_count() {

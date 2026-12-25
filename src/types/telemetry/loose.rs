@@ -9,7 +9,8 @@
 //! The exceptions are [`deserialize_permissive_string`], whose field has no "not reported" state
 //! to degrade to, and the structural members, which still fail the frame: the ids of units, trays,
 //! nozzles, extruders, airduct parts and airduct modes, and a nested object or array of objects
-//! (`ams.ams`, `tray`, `hms`, `lights_report`, `device.nozzle.info`, ...) of the wrong shape.
+//! (`ams.ams`, `tray`, `hms`, `lights_report`, ...) of the wrong shape. `device.nozzle.info`
+//! alone reads `None` instead, since one firmware sends it as a number.
 //!
 //! A string parsed as hex, used as an encoded id or matched against fixed words (the `*_bits`
 //! masks, `info`, `tray_color`, `tag_uid`, `setting_id`, `gcode_state`, ...) reads `None` from a

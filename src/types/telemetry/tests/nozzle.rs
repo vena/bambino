@@ -152,6 +152,29 @@ fn test_active_extruder_index_while_switching_or_unreported() {
     assert_eq!(unreadable.extruder_count(), 0);
 }
 
+/// X1C firmware `01.08.02.00` sends `nozzle.info` as an integer beside one key per nozzle (#887).
+#[test]
+fn test_numeric_nozzle_info_leaves_the_report_and_the_cached_list_standing() {
+    let old_shape = parse_report(
+        r#"{"print": {"gcode_state": "RUNNING", "device": {
+            "fan": 57130,
+            "nozzle": {"0": {"info": 136, "temp": 14418139}, "info": 7}
+        }}}"#,
+    );
+    assert_eq!(
+        old_shape.print.as_ref().unwrap().gcode_state.as_deref(),
+        Some("RUNNING")
+    );
+    let nozzle = old_shape.device().unwrap().nozzle.as_ref().unwrap();
+    assert!(nozzle.info.is_none(), "a number is not a reported list");
+
+    let mut cached = parse_report(r#"{"device": {"nozzle": {"info": [{"id": 0}]}}}"#)
+        .device
+        .unwrap();
+    cached.merge_from(old_shape.print.as_ref().unwrap().device.as_ref().unwrap());
+    assert_eq!(cached.nozzle.unwrap().info.unwrap().len(), 1);
+}
+
 #[test]
 fn test_nozzle_diameter_permissive() {
     let diameter = |field: &str| {
