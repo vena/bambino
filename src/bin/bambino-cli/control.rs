@@ -71,6 +71,7 @@ pub enum ControlAction {
     )]
     Move {
         axis: Axis,
+        #[arg(allow_negative_numbers = true)]
         distance: f32,
         feedrate: Option<u32>,
     },
@@ -78,7 +79,11 @@ pub enum ControlAction {
     #[command(
         override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] extrude <LENGTH> [FEEDRATE]"
     )]
-    Extrude { length: f32, feedrate: Option<u32> },
+    Extrude {
+        #[arg(allow_negative_numbers = true)]
+        length: f32,
+        feedrate: Option<u32>,
+    },
     /// Configure PWM fan speed
     #[command(
         override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] fan <TARGET> <SPEED_PERCENT>"
@@ -294,19 +299,157 @@ where
     Factory: RawStreamFactory<Raw>,
     Timer: TimerProvider,
 {
-    client.request_pushall().await?;
-    let arrived = client
-        .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
-            t.has_full_report()
-        })
-        .await?;
-    if arrived {
+    if poll_full_report(client).await? {
         return Ok(());
     }
     Err(CliError::Other(format!(
         "no full status report within {RESPONSE_TIMEOUT_SECS}s of requesting one; the safety \
          checks for this command can't run, so it was not sent"
     )))
+}
+
+/// Requests a full status report and waits for it; returns whether it arrived.
+async fn poll_full_report<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+) -> Result<bool, CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    client.request_pushall().await?;
+    Ok(client
+        .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
+            t.has_full_report()
+        })
+        .await?)
+}
+
+/// [`poll_full_report`] for a check that only warns or has a safe answer without a report: says `without` and lets the command go on.
+async fn read_report_or_warn<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    without: &str,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    if !poll_full_report(client).await? {
+        eprintln!(
+            "warning: no full status report within {RESPONSE_TIMEOUT_SECS}s of requesting one; \
+             {without}."
+        );
+    }
+    Ok(())
+}
+
+/// Reads the printer's mains region first on a model whose bed limit depends on it.
+///
+/// Without a report the library takes the lower limit, so the command still goes out.
+async fn read_mains_region<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    let quirks = client.quirks();
+    if quirks.bed_temp_max(Some(true)) == quirks.bed_temp_max(Some(false)) {
+        return Ok(());
+    }
+    read_report_or_warn(client, "assuming the lower bed temperature limit").await
+}
+
+/// Jogs one axis, once the printer's report lets the library warn that the axis isn't homed.
+async fn run_move<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    axis: Axis,
+    distance: f32,
+    feedrate: Option<u32>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    read_report_or_warn(client, "can't tell whether the axis is homed").await?;
+    println!("Dispatching motion G-code G0 relative move...");
+    // `None` means the library dropped a zero-distance move without publishing.
+    match client.move_relative(axis, distance, feedrate).await? {
+        Some(_) => println!("Motion command published successfully."),
+        None => println!("Zero-distance move: nothing was sent."),
+    }
+    Ok(())
+}
+
+/// Switches a light, once the printer's report lets the library refuse one the printer lacks.
+async fn run_led<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    node: LedNode,
+    turn_on: bool,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    read_report_or_warn(client, "can't check that the printer has this light").await?;
+    dispatch(
+        "Dispatching ledctrl command register block...",
+        "LED command published successfully.",
+        client.set_led(node, turn_on),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Sets the bed temperature, clamped to the limit for the printer's mains region.
+async fn run_bed_temperature<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    value: u16,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    read_mains_region(client).await?;
+    dispatch(
+        "Dispatching build-plate heater target...",
+        "Thermal command published successfully.",
+        client.set_bed_temperature(value),
+    )
+    .await?;
+    Ok(())
+}
+
+/// Sends G-code with the safety checks, including the bed limit for the printer's mains region.
+async fn run_gcode<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    gcode_line: &str,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    read_mains_region(client).await?;
+    dispatch(
+        "Dispatching G-code (with safety checks)...",
+        "G-code command published successfully.",
+        client.send_gcode(gcode_line),
+    )
+    .await?;
+    Ok(())
 }
 
 /// Extrudes or retracts, once the printer's report lets the library check for a cold nozzle or an extruder switch.
@@ -535,14 +678,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             axis,
             distance,
             feedrate,
-        } => {
-            println!("Dispatching motion G-code G0 relative move...");
-            // `None` means the library dropped a zero-distance move without publishing.
-            match client.move_relative(axis, distance, feedrate).await? {
-                Some(_) => println!("Motion command published successfully."),
-                None => println!("Zero-distance move: nothing was sent."),
-            }
-        }
+        } => run_move(&mut client, axis, distance, feedrate).await?,
         ControlAction::Extrude { length, feedrate } => {
             run_extrude(&mut client, length, feedrate).await?;
         }
@@ -566,14 +702,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
                 )
                 .await?;
             }
-            TempTargetArg::Bed => {
-                dispatch(
-                    "Dispatching build-plate heater target...",
-                    "Thermal command published successfully.",
-                    client.set_bed_temperature(value),
-                )
-                .await?;
-            }
+            TempTargetArg::Bed => run_bed_temperature(&mut client, value).await?,
             TempTargetArg::Chamber => {
                 dispatch(
                     "Dispatching chamber heating target...",
@@ -588,12 +717,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
                 LedStateArg::On => true,
                 LedStateArg::Off => false,
             };
-            dispatch(
-                "Dispatching ledctrl command register block...",
-                "LED command published successfully.",
-                client.set_led(node, turn_on),
-            )
-            .await?;
+            run_led(&mut client, node, turn_on).await?;
         }
         ControlAction::Pause => {
             dispatch(
@@ -613,14 +737,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             )
             .await?;
         }
-        ControlAction::Gcode { gcode_line } => {
-            dispatch(
-                "Dispatching G-code (with safety checks)...",
-                "G-code command published successfully.",
-                client.send_gcode(&gcode_line),
-            )
-            .await?;
-        }
+        ControlAction::Gcode { gcode_line } => run_gcode(&mut client, &gcode_line).await?,
         ControlAction::GcodeRaw {
             bypass_safety,
             gcode_line,
@@ -847,6 +964,87 @@ mod tests {
                 "info {info} fun2 {fun2}: {command:?}"
             );
         }
+    }
+
+    /// A light the report doesn't list is refused; a report with no list leaves it allowed.
+    #[tokio::test]
+    async fn led_reads_the_lights_before_sending() {
+        for (fields, sent) in [
+            (
+                json!({"lights_report": [{"node": "chamber_light", "mode": "on"}]}),
+                false,
+            ),
+            (
+                json!({"lights_report": [{"node": "work_light", "mode": "on"}]}),
+                true,
+            ),
+            (json!({}), true),
+        ] {
+            let full = full_report(fields.clone());
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+            let result = run_led(&mut client, LedNode::Work, true).await;
+            assert_eq!(result.is_ok(), sent, "{fields}: {result:?}");
+            drop(client);
+            let command = broker.await.expect("broker");
+            assert_eq!(command.is_some(), sent, "{fields}: {command:?}");
+        }
+    }
+
+    /// `home_flag` without bit 3 is a 110 V X1C, whose bed limit is 120 °C rather than 110 °C.
+    #[tokio::test]
+    async fn bed_commands_read_the_mains_region_before_sending() {
+        for gcode in [false, true] {
+            let full = full_report(json!({"home_flag": 0}));
+            let (mut client, broker) =
+                with_broker(SERIAL, PrinterModel::X1C, move |s| serve(s, full)).await;
+            if gcode {
+                run_gcode(&mut client, "M140 S115").await.expect("gcode");
+            } else {
+                run_bed_temperature(&mut client, 115).await.expect("bed");
+            }
+            let command = broker.await.expect("broker").expect("a command");
+            let line = command["print"]["param"].as_str().expect("gcode");
+            assert_eq!(line.trim(), "M140 S115");
+        }
+    }
+
+    #[tokio::test]
+    async fn move_reads_the_homed_axes_before_sending() {
+        let full = full_report(json!({"home_flag": 0}));
+        let (mut client, broker) =
+            with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+        run_move(&mut client, Axis::Z, -1.0, None)
+            .await
+            .expect("move");
+        assert_eq!(client.telemetry().is_axis_homed(Axis::Z), Some(false));
+        broker.await.expect("broker").expect("a command");
+    }
+
+    #[test]
+    fn move_and_extrude_accept_negative_numbers() {
+        #[derive(clap::Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            action: ControlAction,
+        }
+        let parse = |args: &[&str]| <Cli as clap::Parser>::try_parse_from(args).map(|c| c.action);
+        let moved = parse(&["control", "move", "z", "-10", "900"]);
+        assert!(
+            matches!(
+                moved,
+                Ok(ControlAction::Move { distance, feedrate: Some(900), .. }) if distance == -10.0
+            ),
+            "{moved:?}"
+        );
+        let extruded = parse(&["control", "extrude", "-2.5"]);
+        assert!(
+            matches!(
+                extruded,
+                Ok(ControlAction::Extrude { length, feedrate: None }) if length == -2.5
+            ),
+            "{extruded:?}"
+        );
     }
 
     /// Only incremental reports ever arrive, so neither command may go out.
