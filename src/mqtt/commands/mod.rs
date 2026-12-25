@@ -1324,6 +1324,25 @@ mod tests {
         assert_eq!(string.result_code(), None);
     }
 
+    /// A blocked A2L-attached AMS Lite slot is found by either spelling of its unit id.
+    #[test]
+    fn test_refill_query_blocks_of_takes_both_a2l_ams_lite_ids() {
+        use crate::types::telemetry::RefillSlot;
+        // 4096 is `16 << 8`.
+        let reply = refill_reply(
+            r#"{"print":{"command":"refill","sequence_id":"7","refill_command":5,"result":0,
+            "blocked":[{"pos":4096,"block":1}]}}"#,
+        );
+        let query = reply.query_result().expect("a query result");
+        for ams_id in [6, 16] {
+            assert_eq!(
+                query.blocks_of(RefillSlot::new(ams_id, 0)),
+                [RefillBlockCode::EmptySlot],
+                "ams_id {ams_id}"
+            );
+        }
+    }
+
     /// A query reply shaped from `ParseQueryResult`; no real reply exists.
     #[test]
     fn test_refill_query_reply_groups_blocked_slots() {

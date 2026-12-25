@@ -481,9 +481,13 @@ impl AmsStatusReport {
         self.ams.as_deref().unwrap_or_default()
     }
 
-    /// The unit at bus id `ams_id`, as normalized on ingest (an A2L's AMS Lite is `6`).
+    /// The unit at bus id `ams_id`.
+    ///
+    /// Ids are held as normalized on ingest (an A2L's AMS Lite is `6`); its physical id `16`
+    /// finds it too.
     #[must_use]
     pub fn unit(&self, ams_id: u8) -> Option<&AmsUnit> {
+        let ams_id = crate::ams::normalize_ams_unit_id(ams_id);
         self.units()
             .iter()
             .find(|unit| unit.ams_id() == Some(ams_id))

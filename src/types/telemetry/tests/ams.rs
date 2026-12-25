@@ -1072,6 +1072,15 @@ fn test_ams_typed_accessors() {
     assert!(report.tray(1, 3).is_none());
 }
 
+#[test]
+fn test_ams_unit_lookup_takes_both_a2l_ams_lite_ids() {
+    let report = parse_ams_status(r#"{"ams":[{"id":"16","tray":[{"id":"2"}]}]}"#);
+    for ams_id in [6, 16] {
+        assert!(report.unit(ams_id).is_some(), "ams_id {ams_id}");
+        assert!(report.tray(ams_id, 2).is_some(), "ams_id {ams_id}");
+    }
+}
+
 /// Parses an `ams` object (the value of `print.ams`) on its own.
 fn parse_ams_status(json: &str) -> AmsStatusReport {
     serde_json::from_str(json).expect("ams object parses")

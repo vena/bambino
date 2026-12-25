@@ -10,7 +10,6 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 
 use super::ClampedTaskId;
-use crate::ams::ids::normalize_ams_unit_id;
 use crate::error::Error;
 use crate::types::telemetry::refill::deserialize_lenient_vec;
 use crate::types::telemetry::{
@@ -1541,8 +1540,11 @@ pub struct RefillQueryResult {
 
 impl RefillQueryResult {
     /// The reasons `slot` is blocked, empty when it is available.
+    ///
+    /// An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
     #[must_use]
     pub fn blocks_of(&self, slot: RefillSlot) -> &[RefillBlockCode] {
+        let slot = slot.normalized();
         self.blocked
             .iter()
             .find(|entry| entry.slot == slot)
@@ -1646,8 +1648,7 @@ impl RefillReply {
             if block == 0 {
                 continue;
             }
-            let raw = RefillSlot::from_pos(u32::from(pos));
-            let slot = RefillSlot::new(normalize_ams_unit_id(raw.ams_id), raw.slot_id);
+            let slot = RefillSlot::from_pos(u32::from(pos)).normalized();
             let code = RefillBlockCode::from_code(block);
             match blocked.iter_mut().find(|known| known.slot == slot) {
                 Some(known) if known.blocks.contains(&code) => {}

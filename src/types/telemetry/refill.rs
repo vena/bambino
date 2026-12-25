@@ -59,6 +59,12 @@ impl RefillSlot {
         ((self.ams_id as u16) << 8) | self.slot_id as u16
     }
 
+    /// The same slot with the A2L-attached AMS Lite's physical `16` as the crate's `6`, the
+    /// spelling decoded slots are held in.
+    pub(crate) fn normalized(self) -> Self {
+        Self::new(normalize_ams_unit_id(self.ams_id), self.slot_id)
+    }
+
     /// Unpacks a wire `pos`, keeping only its low two bytes as BambuStudio does.
     #[must_use]
     pub const fn from_pos(pos: u32) -> Self {
@@ -95,11 +101,7 @@ impl RefillSpool {
     /// `None` when the entry has no `pos`, which BambuStudio skips.
     #[must_use]
     pub fn slot(&self) -> Option<RefillSlot> {
-        let slot = RefillSlot::from_pos(self.pos?);
-        Some(RefillSlot::new(
-            normalize_ams_unit_id(slot.ams_id),
-            slot.slot_id,
-        ))
+        Some(RefillSlot::from_pos(self.pos?).normalized())
     }
 
     /// Who made the link, `None` for an absent `ext` or one that is neither `0` nor `1`.
@@ -187,8 +189,11 @@ impl RefillGroup {
     }
 
     /// Whether `slot` is in the chain.
+    ///
+    /// An A2L-attached AMS Lite is found by either id, `6` or its physical `16`.
     #[must_use]
     pub fn contains(&self, slot: RefillSlot) -> bool {
+        let slot = slot.normalized();
         self.slots().any(|s| s == slot)
     }
 }

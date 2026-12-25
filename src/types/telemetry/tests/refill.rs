@@ -97,6 +97,20 @@ fn test_refill_spool_normalizes_the_a2l_ams_lite() {
     assert_eq!(spool.slot(), Some(RefillSlot::new(6, 2)));
 }
 
+/// A group holding an A2L-attached AMS Lite slot is found by either spelling of its unit id.
+#[test]
+fn test_refill_group_lookup_takes_both_a2l_ams_lite_ids() {
+    // 4096 is `16 << 8`.
+    let info = refill_info(r#"{"print":{"RefillInfo":[{"spool":[{"pos":4096}]}]}}"#);
+    for ams_id in [6, 16] {
+        assert!(
+            info.group_of(RefillSlot::new(ams_id, 0)).is_some(),
+            "ams_id {ams_id}"
+        );
+        assert!(info.group_of(RefillSlot::new(ams_id, 1)).is_none());
+    }
+}
+
 #[test]
 fn test_refill_info_degrades_per_element() {
     let info = refill_info(
