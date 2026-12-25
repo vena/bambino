@@ -5,7 +5,8 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use bambino::Error;
-use bambino::client::{Axis, FanTarget, LedNode, PrintStatus};
+use bambino::client::{Axis, FanTarget, LedNode, PrintStatus, PrinterClient};
+use bambino::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use serde::Serialize;
 
 use crate::connection::{
@@ -63,8 +64,8 @@ impl ProbeTest {
 
     fn description(&self) -> &'static str {
         match self {
-            Self::MoveZUnhomed => "Z+1mm move while unhomed (expect rejection)",
-            Self::MoveXUnhomed => "X+5mm move while unhomed (expect rejection)",
+            Self::MoveZUnhomed => "Z+1mm relative move (moves even when unhomed)",
+            Self::MoveXUnhomed => "X+5mm relative move (moves even when unhomed)",
             Self::PauseWhenIdle => "Pause print when no print active",
             Self::ResumeWhenIdle => "Resume print when no print active",
             Self::StopWhenIdle => "Stop print when no print active",
@@ -370,16 +371,23 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
     }
 }
 
-async fn capture_responses(
-    client: &mut Printer,
+/// Records every message for `window`; a poll failure ends the capture and is returned beside what arrived before it.
+async fn capture_responses<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
     window: Duration,
-) -> Result<Vec<CapturedMessage>, Error> {
+) -> (Vec<CapturedMessage>, Option<Error>)
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
     let mut responses = Vec::new();
     let start = Instant::now();
 
     // Goes through poll_telemetry() (not poll_raw()) so every test's capture window
     // also warms PrinterClient's home_flag/gcode_state cache as a side effect.
-    poll_events_for(client, window, |_, event| {
+    let polled = poll_events_for(client, window, |_, event| {
         if let Some(raw) = event.raw()
             && let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw.payload)
         {
@@ -392,9 +400,9 @@ async fn capture_responses(
         }
         ControlFlow::Continue(())
     })
-    .await?;
+    .await;
 
-    Ok(responses)
+    (responses, polled.err())
 }
 
 fn confirm_or_abort() -> Result<bool, CliError> {
@@ -404,9 +412,12 @@ fn confirm_or_abort() -> Result<bool, CliError> {
 ║  PROBE: Command Response Capture                           ║
 ║                                                            ║
 ║  This will send commands to your printer to capture        ║
-║  firmware response patterns.                               ║
+║  firmware response patterns. By default it homes all axes  ║
+║  and moves Z+1mm and X+5mm. The printer executes these     ║
+║  moves even when it is not homed.                          ║
 ║                                                            ║
-║  Ensure the bed is at least 50mm from the nozzle.          ║
+║  Ensure the bed is at least 50mm from the nozzle, and the  ║
+║  toolhead has at least 5mm of room to move in +X.          ║
 ║                                                            ║
 ║  Type 'yes' to continue.                                   ║
 ╚══════════════════════════════════════════════════════════════╝
@@ -547,10 +558,8 @@ async fn run_capture_test(
             };
             (Vec::new(), Some(outcome), None)
         } else {
-            match capture_responses(client, capture_window).await {
-                Ok(r) => (r, None, None),
-                Err(e) => (Vec::new(), None, Some(e.to_string())),
-            }
+            let (responses, error) = capture_responses(client, capture_window).await;
+            (responses, None, error.map(|e| e.to_string()))
         }
     } else {
         (Vec::new(), None, None)
@@ -642,4 +651,29 @@ pub async fn run(
     };
 
     write_report(output_path, &report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::client::{SERIAL, with_broker};
+    use crate::common::mock_mqtt::{ReportPublisher, handle_mqtt_handshake};
+    use bambino::models::PrinterModel;
+
+    #[tokio::test]
+    async fn capture_keeps_the_responses_received_before_a_poll_fails() {
+        let (mut client, broker) =
+            with_broker(SERIAL, PrinterModel::P1S, |mut stream| async move {
+                handle_mqtt_handshake(&mut stream).await;
+                ReportPublisher::new(SERIAL)
+                    .publish(&mut stream, br#"{"print":{"command":"push_status"}}"#)
+                    .await;
+                // Dropping the stream here is the lost connection.
+            })
+            .await;
+        let (responses, error) = capture_responses(&mut client, Duration::from_secs(5)).await;
+        broker.await.expect("broker");
+        assert_eq!(responses.len(), 1);
+        assert!(error.is_some());
+    }
 }

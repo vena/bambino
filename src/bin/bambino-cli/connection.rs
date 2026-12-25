@@ -9,7 +9,7 @@ use bambino::identity::PrinterIdentity;
 use bambino::mqtt::MqttMessage;
 
 use bambino::io::tokio::{TokioRawStreamFactory, TokioTimer, TokioTlsConnector};
-use bambino::io::{RawStreamFactory, TlsConnector, TlsVersions, TokioIo};
+use bambino::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector, TlsVersions, TokioIo};
 
 use crate::error::CliError;
 use crate::trust::build_cli_tls_connector;
@@ -137,11 +137,20 @@ pub type Printer = PrinterClient<
 /// already updated. `window` is a hard wall-clock bound. Unlike
 /// `PrinterClient::poll_telemetry_until`, which drops the events it reads, this hands each one
 /// to `on_event`, which the probes need to record them.
-pub(crate) async fn poll_events_for(
-    client: &mut Printer,
+pub(crate) async fn poll_events_for<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
     window: Duration,
-    mut on_event: impl FnMut(&Printer, TelemetryEvent) -> ControlFlow<()>,
-) -> Result<bool, bambino::Error> {
+    mut on_event: impl FnMut(
+        &PrinterClient<Raw, Tls, Factory, Timer>,
+        TelemetryEvent,
+    ) -> ControlFlow<()>,
+) -> Result<bool, bambino::Error>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
     let deadline = Instant::now() + window;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
