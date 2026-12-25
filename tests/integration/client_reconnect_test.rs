@@ -6,14 +6,15 @@
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use bambino::client::{DummyFactory, DummyTimer, DummyTls, PrinterClient};
+use bambino::camera::binary::BinaryCameraStream;
+use bambino::client::{Channel, DummyFactory, DummyTimer, DummyTls, PrinterClient};
 use bambino::error::Error;
 use bambino::ftps::FtpsClient;
-use bambino::io::TokioIo;
+use bambino::io::{SocketError, TokioIo};
 use bambino::models::PrinterModel;
 
 use crate::common::client::{
-    SERIAL, connect_idle_client, connect_test_mqtt, spawn_broker, test_identity,
+    SERIAL, connect_idle_client, connect_test_mqtt, spawn_broker, test_identity, with_broker,
 };
 use crate::common::io::{
     CloseCountingTlsConnector, DummyTlsConnector, HostCapturingTlsConnector, MockDataStreamFactory,
@@ -30,7 +31,13 @@ async fn test_connect_all_reports_rtsps_camera_as_not_attempted() {
     // connect. This is the one place connect_all() deliberately diverges from the
     // sequential path, so it gets its own test.
 
-    let (mut client, broker_task) = connect_idle_client(PrinterModel::P2S).await;
+    // The broker drops the session after `get_version`, which connect_all() tolerates.
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P2S, |mut server| async move {
+        handle_mqtt_handshake(&mut server).await;
+        read_publish_payload(&mut server).await;
+    })
+    .await;
+    let mut client = client.with_camera(DummyTlsConnector, MockDataStreamFactory::empty());
     let outcome = client.connect_all().await;
 
     assert!(
@@ -632,4 +639,71 @@ async fn test_with_ftps_on_from_mqtt_client_reports_not_configured() {
     );
 
     broker_task.await.expect("mock broker task panicked");
+}
+
+#[tokio::test]
+async fn test_connect_all_fetches_firmware_on_a_connected_session() {
+    // connect_all() used to ask for the version only when it had dialled MQTT itself (#859).
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server| async move {
+            handle_mqtt_handshake(&mut server).await;
+            let request = read_publish_payload(&mut server).await;
+            assert_eq!(request["info"]["command"], "get_version");
+            // Dropping the stream ends the wait; a printer that doesn't answer isn't a failure.
+        })
+        .await;
+
+    let outcome = client.connect_all().await;
+
+    assert!(outcome.mqtt.is_none(), "got {:?}", outcome.mqtt);
+    assert_eq!(outcome.errors().count(), 0);
+    tokio::time::timeout(std::time::Duration::from_secs(5), broker_task)
+        .await
+        .expect("connect_all() never asked for the firmware version")
+        .expect("broker task panicked");
+}
+
+#[tokio::test]
+async fn test_attached_camera_on_from_mqtt_client_is_not_configured_after_disconnect() {
+    let (client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
+    let (stream, _peer) = tokio::io::duplex(64);
+    let mut client = client.with_attached_camera(
+        DummyTlsConnector,
+        BinaryCameraStream::new(TokioIo::new(stream)),
+    );
+    client.disconnect_camera().await;
+
+    let result = client.connect_camera().await;
+    assert!(
+        matches!(&result, Err(Error::NotConfigured(m)) if m.contains(".attach_camera()")),
+        "got {result:?}"
+    );
+    broker_task.await.expect("broker task panicked");
+}
+
+#[tokio::test]
+async fn test_attached_camera_on_a_dialable_client_fails_with_the_dial_error() {
+    let (stream, _peer) = tokio::io::duplex(64);
+    let mut client = PrinterClient::new(
+        DummyTlsConnector,
+        MockDataStreamFactory::empty(),
+        test_identity(PrinterModel::P1S),
+    )
+    .with_attached_camera(
+        DummyTlsConnector,
+        BinaryCameraStream::new(TokioIo::new(stream)),
+    );
+    client.disconnect_camera().await;
+
+    let outcome = client.connect_all().await;
+    let camera_error = outcome
+        .errors()
+        .find(|(channel, _)| *channel == Channel::Camera);
+    assert!(
+        matches!(
+            camera_error,
+            Some((_, Error::Network(SocketError::NotConnected)))
+        ),
+        "got {camera_error:?}"
+    );
 }

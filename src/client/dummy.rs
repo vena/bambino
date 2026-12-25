@@ -73,15 +73,17 @@ impl TimerProvider for DummyTimer {
 }
 
 /// Marker type used as both the `Tls` and `Factory` slot for a `PrinterClient` wrapping an already-connected [`MqttClient`](crate::mqtt::MqttClient) (`from_mqtt()`, used by tests and Embassy).
-/// For as long as the client holds its pre-supplied `MqttClient`, `ensure_mqtt()` short-circuits on
-/// `self.mqtt.is_some()` before either impl below is ever called, so `TlsConnector::connect`'s
-/// identity passthrough is never exercised for real.
+/// `with_attached_camera()` also uses it as the camera slot's factory.
 ///
-/// `RawStreamFactory::dial` is reachable through exactly one path: after `disconnect_mqtt()` clears
-/// `self.mqtt`, the next `ensure_mqtt()`-gated call falls through to a real dial and gets
-/// `SocketError::NotConnected`. That is intentional — a `from_mqtt()` client has no transport to
-/// reconnect with, which is the contract `disconnect_mqtt()`'s own doc
-/// (`src/client/connect.rs`) describes.
+/// `RawStreamFactory::dial` always returns `SocketError::NotConnected`, since there is nothing to
+/// reconnect with, so `TlsConnector::connect`'s identity passthrough is never reached. A dial
+/// happens when a slot holding this factory has to connect:
+///
+/// - MQTT on a `from_mqtt()` client, after `disconnect_mqtt()`, or when `ensure_mqtt()` or
+///   `connect_all()` finds the session poisoned and drops it.
+/// - The camera slot after `with_attached_camera()`, once the attached stream is gone, on a client
+///   with an ip and access code (without them it returns `Error::NotConfigured` before dialing).
+///   The file tunnel shares that slot, so a tunnel connect on such a client dials it too.
 #[doc(hidden)]
 pub struct PreConnected<IO: AsyncIo>(pub(crate) PhantomData<IO>);
 

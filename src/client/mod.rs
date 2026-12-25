@@ -61,7 +61,7 @@ pub use channels::Channels;
 pub use command::{
     AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, CommandResolution,
 };
-pub use connect::ConnectAllOutcome;
+pub use connect::{Channel, ConnectAllOutcome};
 pub use drying::DryingCycle;
 pub use dummy::{DummyFactory, DummyRawIo, DummyTimer, DummyTls, PreConnected};
 pub use file_tunnel::FileTunnelView;
@@ -511,10 +511,10 @@ where
     ///
     /// Use this when you have a pre-established MQTT session (tests, Embassy,
     /// or any context where the caller manages the connection). The resulting client uses
-    /// [`PreConnected`] for both the MQTT `Tls` and `Factory` slots. `ensure_mqtt()`
-    /// short-circuits on `self.mqtt.is_some()`, so `PreConnected`'s `RawStreamFactory::dial` is
-    /// reachable only after [`disconnect_mqtt()`](Self::disconnect_mqtt): the next command then
-    /// returns [`SocketError::NotConnected`](crate::io::SocketError::NotConnected) until
+    /// [`PreConnected`] for both the MQTT `Tls` and `Factory` slots, which can't dial. Once the
+    /// session is gone, after [`disconnect_mqtt()`](Self::disconnect_mqtt) or because a command
+    /// or [`connect_all()`](Self::connect_all) found it poisoned and dropped it, connecting
+    /// fails with [`SocketError::NotConnected`](crate::io::SocketError::NotConnected) until
     /// [`attach_mqtt()`](Self::attach_mqtt) supplies a new session.
     ///
     /// Being synchronous, this skips the connect-time `pushall` a dialled session gets, so
@@ -596,8 +596,11 @@ where
     /// [`DEFAULT_COMMAND_TIMEOUT`] (10 seconds), the same window write-zombie detection allows
     /// for an echo.
     ///
-    /// The timeout needs a real clock ([`with_timer()`](Self::with_timer)). Without one, and with
-    /// `None`, a wait is bounded only by the printer answering or the connection failing.
+    /// The timeout needs a real clock ([`with_timer()`](Self::with_timer)). Without one this
+    /// setting has no effect: a wait for a reply gives up once it has read 200 other messages,
+    /// so a link that delivers nothing, and doesn't fail, holds it indefinitely. With a real
+    /// clock, `None` leaves a wait bounded only by the printer answering or the connection
+    /// failing.
     pub fn set_command_timeout(&mut self, timeout: Option<Duration>) {
         self.core.config.command_timeout = timeout;
     }

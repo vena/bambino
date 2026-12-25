@@ -313,6 +313,11 @@ where
     /// `poll_telemetry()` calls, and the outcome returned here is not delivered again as an
     /// event.
     ///
+    /// An accepted `print_option` or `project_file` (print start) reply claimed here is applied
+    /// to the cache at once, after the messages buffered ahead of it. The
+    /// [`telemetry()`](Self::telemetry) getters can then be ahead of the
+    /// [`TelemetryEvent::Report`] events still waiting for `poll_telemetry()`.
+    ///
     /// - A command that never echoes returns [`CommandOutcome::SettledOnPublish`] at once.
     /// - A command whose outcome is already known returns it at once — including one the
     ///   caller's event loop has already received, for the most recent 32 outcomes.
@@ -355,8 +360,10 @@ where
     /// `poll_telemetry()` directly to see them.
     ///
     /// `timeout` is measured on this client's timer, and each read is raced against the time
-    /// left, so the wait ends at `timeout` even on a link that has gone silent. A read cut off
-    /// mid-frame resumes on the next poll, as for any cancelled
+    /// left, so the wait doesn't run past `timeout` on a link that has stopped publishing. A link
+    /// that delivers nothing at all, not even ping replies, fails the read with
+    /// [`Error::Network`] (`TimedOut`) after about 30 s, even if `timeout` has not passed. A read
+    /// cut off mid-frame resumes on the next poll, as for any cancelled
     /// [`poll_telemetry()`](Self::poll_telemetry). A connect this needs (a client not yet
     /// connected, or a poisoned session) is not raced: it runs to completion under the connect
     /// timeout ([`with_connect_timeout()`](Self::with_connect_timeout)), so a short `timeout`

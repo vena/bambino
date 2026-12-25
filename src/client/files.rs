@@ -442,17 +442,17 @@ impl PrinterFile {
 /// It is the printer's clock, not real time: in LAN mode it runs months behind (see
 /// [`CurrentDateTime`]).
 ///
-/// **Only for the client that read it.** `read_at_ms` is on that client's FTPS timer, whose
-/// epoch is its own: `TokioTimer`'s starts when it is built, so a reading handed to another
-/// client is advanced by the wrong amount. Giving the client a new FTPS timer
-/// ([`with_ftps`](PrinterClient::with_ftps), [`with_attached_ftps`](PrinterClient::with_attached_ftps)
-/// or [`attach_ftps`](PrinterClient::attach_ftps)) clears a supplied reading for the same reason.
+/// **Only for the client that read it.** `read_at_ms` is on that client's timer, whose epoch is
+/// its own: `TokioTimer`'s starts when it is built, so a reading handed to another client is
+/// advanced by the wrong amount. Giving the client a new timer
+/// ([`with_timer`](PrinterClient::with_timer)) clears a supplied reading for the same reason.
+/// New FTPS connectors and sessions keep it.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrinterClockReading {
     /// The printer's date and time when it was read, to the second.
     pub at: FtpTimestamp,
-    /// The client's FTPS timer ([`TimerProvider::now_millis`]) when `at` was read.
+    /// The client's timer ([`TimerProvider::now_millis`]) when `at` was read.
     pub read_at_ms: u64,
 }
 

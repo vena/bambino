@@ -368,9 +368,10 @@ where
     /// returning early. A not-all-homed reading already cached from this connection counts.
     ///
     /// Returns [`Error::Timeout`] after [`HOMING_WAIT_TIMEOUT`], independent of the command
-    /// timeout. It waits through [`poll_telemetry_until()`](Self::poll_telemetry_until), so the
-    /// timeout also holds on a link that has gone silent, and without a real clock the wait ends
-    /// after 200 messages instead.
+    /// timeout. It waits through [`poll_telemetry_until()`](Self::poll_telemetry_until), so that
+    /// holds on a link that answers pings and publishes nothing. A link that delivers nothing at
+    /// all fails earlier, with [`Error::Network`] (`TimedOut`) after about 30 s. Without a real
+    /// clock the wait ends after 200 messages instead of after a time.
     pub async fn wait_for_homing(&mut self) -> Result<(), Error> {
         let mut saw_not_all_homed = false;
         let homed = self

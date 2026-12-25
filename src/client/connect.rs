@@ -53,8 +53,9 @@ fn require_dialable(identity: &PrinterIdentity, channel: &'static str) -> Result
     if identity.ip.is_empty() || identity.access_code.is_empty() {
         return Err(Error::NotConfigured(
             format!(
-                "{channel} needs the printer's ip and access code, which a from_mqtt() client \
-                 doesn't have; use .with_attached_{channel}() instead"
+                "{channel} needs the printer's ip and access code to dial, which a from_mqtt() \
+                 client doesn't have; supply a connected session with .with_attached_{channel}(), \
+                 or with .attach_{channel}() once an earlier attached one has ended"
             )
             .into(),
         ));
@@ -569,7 +570,8 @@ where
     /// (not attempted) rather than as an error:
     ///
     /// - **MQTT** — attempted unless already connected. A poisoned session counts as not
-    ///   connected: it is disconnected and redialed.
+    ///   connected: it is disconnected and redialed. A session that was already connected still
+    ///   has its firmware version fetched if none is cached, as `connect_mqtt()` does.
     /// - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
     ///   connected (a poisoned session is disconnected and redialed). A consumer that never configured FTPS simply gets `None`.
     /// - **Camera** — attempted only if `.with_camera()` supplied a config *and* the model's
@@ -585,11 +587,24 @@ where
     ///
     /// The connect timeout is applied **per channel**, matching the individual
     /// `ensure_*` methods, so a slow or unreachable camera can never cause an otherwise
-    /// healthy MQTT dial to be reported as timed out. Because the channels run concurrently
-    /// the worst-case wall clock for the whole call is still one timeout, not three. A
+    /// healthy MQTT dial to be reported as timed out. Because the dials run concurrently
+    /// they take at most one connect timeout between them, not three. A
     /// shared deadline around the joined future was rejected precisely because it cannot
     /// express partial success: it would discard an already-completed MQTT session when a
     /// hung camera pushed the *combined* future past the deadline.
+    ///
+    /// The firmware version fetch runs after the dials, outside the connect timeout, on any
+    /// MQTT session with no cached version. If `get_version` goes unanswered:
+    ///
+    /// - With a real clock it adds up to the command timeout
+    ///   ([`set_command_timeout()`](Self::set_command_timeout)); with `None`, it lasts until
+    ///   a reply or a link failure.
+    /// - Without one, as on a `from_mqtt()` client by default, it lasts until 200 other
+    ///   messages have been read, or indefinitely on a silent link that doesn't fail.
+    ///
+    /// The failure is only logged at debug level and doesn't change the outcome, even if the
+    /// fetch found the link dead. It isn't remembered, so a later `connect_all()` tries, and
+    /// can wait, again.
     ///
     /// # Cost
     ///
@@ -725,9 +740,10 @@ where
             }
         };
 
-        // Only once the MQTT session is installed — `prime_firmware_version` publishes, and
-        // it is non-fatal, so a failure here leaves the outcome above untouched.
-        if matches!(mqtt, Some(Ok(()))) {
+        // Any installed session, dialled here or not, as `connect_mqtt()` does. Only after the
+        // install: `prime_firmware_version` publishes. It is non-fatal, so a failure here
+        // leaves the outcome above untouched.
+        if self.mqtt.is_some() {
             self.prime_firmware_version().await;
         }
 
@@ -823,10 +839,12 @@ where
     /// are fixed to placeholder types, so [`attach_camera()`](Self::attach_camera) cannot take a
     /// real stream there, and [`with_camera()`](Self::with_camera) needs the ip/access code such
     /// a client lacks. `tls` is the connector that produced the stream; it is kept so
-    /// [`disconnect_camera()`](Self::disconnect_camera) can send `close_notify`. There is no
-    /// dialer, so after a disconnect the next camera call returns
-    /// [`SocketError::NotConnected`] until a camera is
-    /// attached again.
+    /// [`disconnect_camera()`](Self::disconnect_camera) can send `close_notify`.
+    ///
+    /// There is no dialer, so after a disconnect camera calls fail until
+    /// [`attach_camera()`](Self::attach_camera) supplies a new stream: with
+    /// [`Error::NotConfigured`] on a client without an ip and access code, such as a
+    /// `from_mqtt()` one, and with [`SocketError::NotConnected`] on a client that has both.
     ///
     /// Call [`disconnect_camera()`](Self::disconnect_camera) first on a client with a connected
     /// camera session, for the same reason as `.with_ftps()`.
