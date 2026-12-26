@@ -977,9 +977,13 @@ offers in `device.airduct.modeList`.
 
   Exhaust mode, which BambuStudio describes only by name.
   
-  BambuStudio leaves it out of its mode list even when the printer reports it
-  (`DevFan.cpp`, `/*STUDIO-12796*/`), for a reason it does not give. Sendable here, but a
-  consumer offering modes to a user should consider hiding it as BambuStudio does.
+  Probably the airflow for laser work, which the firmware selects itself (inferred; no Bambu
+  source ties the id to laser). In ha-bambulab's captures only H2-series printers and the R1
+  laser list it, and the chamber exhaust is the only fan the user controls in it.
+  
+  Sendable here, but a consumer should not offer it as a choice, and should still show it
+  when `modeCur` reports it. BambuStudio leaves it out of its mode list (`DevFan::ParseV3_0`),
+  and ha-bambulab shows it, as "laser", without letting the user select it.
 
 - **`FullCooling`**
 
