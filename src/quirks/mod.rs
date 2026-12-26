@@ -460,11 +460,12 @@ pub(crate) const SDCARD_MOUNT: Option<&str> = Some("/sdcard");
 /// `/latch.gcode.3mf` was listed and downloaded over the file tunnel as
 /// `/media/usb0/latch.gcode.3mf` (ha-bambulab PR 2152), a file in `/cache` was downloaded as
 /// `/media/usb0/cache/<name>` (ha-bambulab PR 2153), and `SUB_FILE` reads a member of
-/// `/media/usb0/<name>` (open-bamboo-networking issue 135). No source shows a print started on an
-/// H2C with a `file:///media/usb0/` url; that it works is inferred from the mount. BambuStudio's
-/// `resources/printers/<id>.json` sets no `ftp_folder` for any of the three. The other USB-drive
-/// models (H2D Pro, H2S, H3C, P2S) probably share it, but no source shows it, so their rows leave
-/// the mount unknown.
+/// `/media/usb0/<name>` (open-bamboo-networking issue 135). bambuddy's own client saw an H2C
+/// (`01.02.00.00`) look for a bare `FILE_DOWNLOAD` name in `/media/usb0/timelapse/` (bambuddy
+/// issue 2910). No source shows a print started on an H2C with a `file:///media/usb0/` url; that
+/// it works is inferred from the mount. BambuStudio's `resources/printers/<id>.json` sets no
+/// `ftp_folder` for any of the three. The other USB-drive models (H2D Pro, H2S, H3C, P2S) probably
+/// share it, but no source shows it, so their rows leave the mount unknown.
 pub(crate) const MEDIA_USB0_MOUNT: Option<&str> = Some("/media/usb0");
 
 /// A name the slicers give this model in a project's `printer_model`, with the printer type id it stands for.
