@@ -506,7 +506,8 @@ pub struct PrinterTelemetry {
     ///
     /// Bit 9 is BambuStudio's `is_enable_ams_np`, the AMS-side "np" flag
     /// (`DeviceManager.cpp`), read alongside the `cfg`/`fun`/`aux`/`stat` probe — see
-    /// [`Self::reports_np_format`]. Bit 20 is timelapse memory, see
+    /// [`Self::reports_np_format`]. Bit 3 is editing filament settings during a print, see
+    /// `Capabilities::filament_setting_while_printing_support`. Bit 20 is timelapse memory, see
     /// `Capabilities::timelapse_memory_support`. Masked into `u32` like
     /// [`home_flag`](Self::home_flag).
     #[serde(default, deserialize_with = "super::deserialize_permissive_opt_flags")]

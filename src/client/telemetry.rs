@@ -191,8 +191,8 @@ pub(crate) struct TelemetryCache {
     // `quirk_context()`: neither is on every incremental frame.
     pub(crate) last_support_flow_calibration: Option<bool>,
     pub(crate) last_cali_version: Option<i32>,
-    // `print.flag3`, cached for `quirk_context()`: the only reported timelapse-memory bit on
-    // printers that send no `fun2`.
+    // `print.flag3`, cached for `quirk_context()`: filament settings during a print, and the only
+    // reported timelapse-memory bit on printers that send no `fun2`.
     pub(crate) last_flag3: Option<u32>,
     // `print.support_filament_remain_edit` and `..._rfid`, should a printer send them; the
     // model's quirks answer otherwise. Read by `filament_weight_edit_support()`.

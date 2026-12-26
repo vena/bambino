@@ -314,6 +314,28 @@ impl<'a> Capabilities<'a> {
             .map_or(Support::Assumed(false), Support::Reported)
     }
 
+    /// Whether filament settings can be edited while a print runs, with its provenance.
+    ///
+    /// Reported by `flag3` bit 3 only, BambuStudio's `is_support_filament_setting_inprinting`
+    /// (`DeviceManager.cpp`). Without it, its material dialog is disabled for every slot, external
+    /// spools included, while a print runs or is paused. No `flag3` reported means
+    /// `Assumed(false)`, BambuStudio's default. Single-source.
+    ///
+    /// Informational: it doesn't predict the printer's answer for a given slot, and
+    /// [`PrinterClient::set_tray_filament`](crate::client::PrinterClient::set_tray_filament)
+    /// doesn't check it. The slot feeding the running print can still refuse a setting when this
+    /// is supported, and `Assumed(false)` doesn't show that a setting would be refused. See
+    /// `reference/05_materials_ams.md` ("When `ams_filament_setting` Is Refused").
+    #[must_use]
+    pub fn filament_setting_while_printing_support(&self) -> Support {
+        match self.context.flag3 {
+            Some(flag3) => {
+                Support::Reported(flag3 & bits::FLAG3_FILAMENT_SETTING_WHILE_PRINTING != 0)
+            }
+            None => Support::Assumed(false),
+        }
+    }
+
     /// One `fun2` bit, `None` while the printer has reported no `fun2`.
     fn fun2_bit(&self, bit: u32) -> Option<bool> {
         hex_bit(self.context.fun2?, bit)
@@ -418,6 +440,27 @@ mod tests {
                 caps.timelapse_memory_support(),
                 expected,
                 "{fun2:?} {flag3:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_filament_setting_while_printing_support_reads_flag3_bit_3() {
+        for (flag3, expected) in [
+            (None, Support::Assumed(false)),
+            // `tests/mocks/P1S.json`, then the same value with bit 3 clear.
+            (Some(90767), Support::Reported(true)),
+            (Some(90759), Support::Reported(false)),
+            (Some(0x8), Support::Reported(true)),
+        ] {
+            let caps = Capabilities::new(
+                PrinterModel::P1S.quirks(),
+                QuirkContext::empty().with_flag3(flag3),
+            );
+            assert_eq!(
+                caps.filament_setting_while_printing_support(),
+                expected,
+                "{flag3:?}"
             );
         }
     }

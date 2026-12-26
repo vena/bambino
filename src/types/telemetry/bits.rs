@@ -109,6 +109,8 @@ pub const FUN2_REMOTE_DRY_BIT: u32 = 5;
 pub(crate) const AUX_AIR_PURIFIER_BIT: u32 = 37;
 /// `print.aux` bit 29: a Filament Track Switch is installed (BambuStudio `DevFilaSwitch::ParseFilaSwitchInfo`, `DevFilaSwitch.cpp`).
 pub(crate) const AUX_FILAMENT_SWITCH_BIT: u32 = 29;
+/// `flag3` bit 3, BambuStudio's `is_support_filament_setting_inprinting`.
+pub(crate) const FLAG3_FILAMENT_SETTING_WHILE_PRINTING: u32 = 1 << 3;
 /// `flag3` bit 9, BambuStudio's `is_enable_ams_np`.
 pub(crate) const FLAG3_AMS_NEW_PROTOCOL: u32 = 1 << 9;
 /// `flag3` bit 20, BambuStudio's `is_support_timelapse_memory` on printers without `fun2`.
