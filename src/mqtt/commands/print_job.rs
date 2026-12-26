@@ -507,7 +507,7 @@ pub struct PrintJobConfig {
     ///
     /// `None` (the default) uses the start request's own sequence id, which is fresh per
     /// submission. Set it with [`subtask_id`](Self::subtask_id). It stays an unclamped `u64`
-    /// until `ProjectFileRequest::from_config` converts it.
+    /// until `start_print` builds the request.
     pub raw_subtask_id: Option<u64>,
     /// The bed plate type sent as `bed_type`; [`BedType::Auto`] by default.
     ///
@@ -822,15 +822,14 @@ impl PrintJobConfig {
     /// with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
     /// Spool Flat-Mapping Restrictions").
     ///
-    /// A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
-    /// on a model that has that input, and sends `-1` elsewhere (#698).
+    /// A rack printer's external input `247..=253` is kept here. `start_print` sends it only
+    /// to a model that has that input, and sends `-1` elsewhere (#698).
     /// The `with_ams_mapping2`-derived path
     /// already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
     /// (issue #56).
     ///
     /// This is a convenience, not the enforcement point: `ams` is a public field, so
-    /// `ProjectFileRequest::from_config` re-runs the same sanitization at serialization time
-    /// (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
+    /// `start_print` re-runs the same sanitization when it builds the request (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
     /// wire.
     ///
     /// A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
@@ -1074,7 +1073,7 @@ impl PrintJobConfig {
 /// * When `use_ams` is `true` (AMS active mode), the key must serialize as an integer array (e.g. `[0, -1, 1]`).
 ///
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AmsMappingTable {
+pub(crate) enum AmsMappingTable {
     /// External-spool mode: serializes to an empty string.
     Inactive,
     /// AMS active mode: serializes to an integer slot-mapping array.
@@ -1092,7 +1091,7 @@ impl Serialize for AmsMappingTable {
 
 /// Payload layout to submit and execute a physical `.3mf` print from MicroSD card storage.
 #[derive(Debug, Clone, Serialize)]
-pub struct ProjectFilePayload {
+pub(crate) struct ProjectFilePayload {
     /// Wire command name, always `"project_file"`.
     pub command: &'static str,
     /// Request sequence ID, serialized as a string on the wire.
@@ -1170,11 +1169,14 @@ pub struct ProjectFilePayload {
 }
 
 /// Submits a `.3mf` print job from the SD card for execution.
-pub type ProjectFileRequest = super::Print<ProjectFilePayload>;
+///
+/// Crate-private with its payload, so [`start_print`](crate::client::PrinterClient::start_print)
+/// and its checks are the only way a consumer gets one built (#897).
+pub(crate) type ProjectFileRequest = super::Print<ProjectFilePayload>;
 
 impl ProjectFileRequest {
     /// Wire command name.
-    pub const COMMAND: &'static str = "project_file";
+    pub(crate) const COMMAND: &'static str = "project_file";
 
     /// Constructs a print job request from a `PrintJobConfig`, model, and sequence ID.
     ///
@@ -1188,15 +1190,14 @@ impl ProjectFileRequest {
     /// H3C or H2D sent a longer array hangs at the start of the print
     /// (`reference/05_materials_ams.md`, "At most 32 entries"). A mapping that names a tray past
     /// the 32nd entry is **not** cut, since that would drop a filament;
-    /// [`start_print`](crate::client::PrinterClient::start_print) refuses it, so a caller that
-    /// builds the request itself must check for it.
+    /// [`start_print`](crate::client::PrinterClient::start_print) refuses it before building this.
     ///
     /// **Polymorphic Warning [REF-MQTT-LIFECYCLE]:**
     /// `use_ams` is serialized strictly as a JSON boolean. On dual-nozzle IDEX systems,
     /// serializing this field as an integer (e.g., `1` / `0`) causes the printer's JSON engine
     /// to treat the value as the physical carriage index (Target nozzle 1) instead of material
     /// routing parameters.
-    pub fn from_config(
+    pub(crate) fn from_config(
         config: &PrintJobConfig,
         sequence_id: impl Into<ClampedTaskId>,
         model: PrinterModel,

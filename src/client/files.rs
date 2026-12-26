@@ -2076,7 +2076,7 @@ mod tests {
     /// The start command `for_file` gives a file on a P1S: its `file` and `url`.
     fn start_of(file: &PrinterFile) -> (String, String) {
         use crate::models::PrinterModel;
-        use crate::mqtt::{PrintJobConfig, ProjectFileRequest};
+        use crate::mqtt::commands::{PrintJobConfig, ProjectFileRequest};
         let config = PrintJobConfig::for_file(file, "Metadata/plate_1.gcode").unwrap();
         let request = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
         (request.print.file, request.print.url)

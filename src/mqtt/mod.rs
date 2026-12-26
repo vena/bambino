@@ -25,12 +25,11 @@ pub use client::{
 };
 pub use commands::{
     AirductMode, AirductRequest, AmsChangeFilamentRequest, AmsControlRequest,
-    AmsFilamentDryingRequest, AmsFilamentSettingRequest, AmsGetRfidRequest, AmsMappingTable,
-    AmsSource, BedType, BuzzerRequest, CalibrationMode, CalibrationRequest, ClampedTaskId,
-    CleanPrintErrorRequest, DryingParams, GCodeRequest, GetAccessCodeRequest, GetVersionRequest,
-    HmsActionRequest, IdleIgnoreRequest, JobFileLocation, LedCtrlRequest,
-    MultiSlotAmsChangeFilamentRequest, MultiSlotChangeEntry, NozzleRack, PrintJobConfig,
-    PrintSpeedRequest, ProjectFileRequest, PromptSoundRequest, PushAllRequest,
-    SetExtrusionLengthRequest, SkipObjectsRequest, SlicedFor, StandardControlRequest, UiopRequest,
-    resolve_rack_nozzle_mapping,
+    AmsFilamentDryingRequest, AmsFilamentSettingRequest, AmsGetRfidRequest, AmsSource, BedType,
+    BuzzerRequest, CalibrationMode, CalibrationRequest, ClampedTaskId, CleanPrintErrorRequest,
+    DryingParams, GCodeRequest, GetAccessCodeRequest, GetVersionRequest, HmsActionRequest,
+    IdleIgnoreRequest, JobFileLocation, LedCtrlRequest, MultiSlotAmsChangeFilamentRequest,
+    MultiSlotChangeEntry, NozzleRack, PrintJobConfig, PrintSpeedRequest, PromptSoundRequest,
+    PushAllRequest, SetExtrusionLengthRequest, SkipObjectsRequest, SlicedFor,
+    StandardControlRequest, UiopRequest, resolve_rack_nozzle_mapping,
 };

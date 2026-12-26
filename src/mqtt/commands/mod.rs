@@ -46,13 +46,13 @@ pub use hardware::{
     PromptSoundRequest, PurifierGear, SmartNozzleBlobDetectRequest, SntpRequest,
     StoreSentFilesRequest, XcamControlRequest,
 };
-pub(crate) use print_job::is_sent_flat_channel;
 pub use print_job::{
-    AmsMappingTable, AmsSource, AutoNozzleMappingPayload, AutoNozzleMappingReply,
-    AutoNozzleMappingRequest, AutoNozzleMappingResponse, AutoNozzleMappingV0Input, BedType,
-    CalibrationMode, FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack,
-    NozzleRouting, PrintJobConfig, ProjectFileRequest, SlicedFor, resolve_rack_nozzle_mapping,
+    AmsSource, AutoNozzleMappingPayload, AutoNozzleMappingReply, AutoNozzleMappingRequest,
+    AutoNozzleMappingResponse, AutoNozzleMappingV0Input, BedType, CalibrationMode,
+    FilamentNozzleInfo, HotendInfo, JobFileLocation, NozzleGroupInfo, NozzleRack, NozzleRouting,
+    PrintJobConfig, SlicedFor, resolve_rack_nozzle_mapping,
 };
+pub(crate) use print_job::{ProjectFileRequest, is_sent_flat_channel};
 pub use rack::{
     AbRackPosition, DirectRackPosition, HolderNozzleRefreshRequest, NozzleExchangeRequest,
     NozzleHolderCtrlRequest, NozzleInfoConfirmRequest, RackPosition,

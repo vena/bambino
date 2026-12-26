@@ -749,7 +749,9 @@ where
             ),
         }
         let handle = self
-            .dispatch(|seq| crate::mqtt::ProjectFileRequest::from_config(config, seq, model))
+            .dispatch(|seq| {
+                crate::mqtt::commands::ProjectFileRequest::from_config(config, seq, model)
+            })
             .await?;
         Ok(PrintStarted { handle, findings })
     }

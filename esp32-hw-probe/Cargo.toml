@@ -47,7 +47,7 @@ embassy-futures = "0.1"
 # For probes that wrap a bambino stream (the #763 MQTT tap). Must match the root crate's
 # `embedded-io-async` so the wrapper implements the same traits bambino's `AsyncIo` names.
 embedded-io-async = "0.7.0"
-# For probes that edit a bambino request before publishing it raw (#770's fields removed).
+# For probes that publish hand-written command JSON through `PrinterClient::mqtt()`.
 serde_json = "1"
 
 [build-dependencies]

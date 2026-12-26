@@ -34,7 +34,6 @@ use bambino::client::{
     XcamHaltSensitivity, XcamModule,
 };
 use bambino::io::tokio::TokioTimer;
-use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{
     AirPrintDetectRequest, AirPurificationRequest, AmsControlOp, AutoRecoveryRequest, ChangeTemps,
     DoorOpenCheckRequest, FilamentBackupRequest, FilamentTangleDetectRequest,
@@ -43,8 +42,8 @@ use bambino::mqtt::commands::{
 };
 use bambino::mqtt::{
     AirductMode, AirductRequest, AmsChangeFilamentRequest, AmsControlRequest, AmsGetRfidRequest,
-    BuzzerRequest, GetAccessCodeRequest, PrintJobConfig, ProjectFileRequest, PromptSoundRequest,
-    SkipObjectsRequest, echo_key,
+    BuzzerRequest, ClampedTaskId, GetAccessCodeRequest, PromptSoundRequest, SkipObjectsRequest,
+    echo_key,
 };
 use serde::Serialize;
 
@@ -58,6 +57,8 @@ use crate::redact::redact_secrets;
 /// `probe.rs` runs have observed on a P1S, while keeping a full default sweep short enough to
 /// watch interactively.
 pub(crate) const DEFAULT_ACK_WINDOW_SECS: u64 = 5;
+/// Wire name of the print-start command, which the library sends only from `start_print`.
+const PROJECT_FILE_COMMAND: &str = "project_file";
 /// Filename used by the `project_file` test. `project_file` *starts a print job*, so the test
 /// names a file that cannot exist on the SD card rather than a real one — nothing prints.
 ///
@@ -138,7 +139,7 @@ impl AckTest {
             Self::AmsGetRfid => AmsGetRfidRequest::COMMAND,
             Self::AmsChangeFilament => AmsChangeFilamentRequest::COMMAND,
             Self::SkipObjects => SkipObjectsRequest::COMMAND,
-            Self::ProjectFile => ProjectFileRequest::COMMAND,
+            Self::ProjectFile => PROJECT_FILE_COMMAND,
             Self::SetAirduct => AirductRequest::COMMAND,
             Self::PrintOption => PromptSoundRequest::COMMAND,
             Self::BuzzerCtrl => BuzzerRequest::COMMAND,
@@ -317,7 +318,7 @@ impl AckTest {
     /// Arguments are chosen to be the least consequential ones the command accepts — the point
     /// is to observe the *response envelope*, not to make the command succeed. A firmware
     /// rejection is just as good an ack as a success [REF-MQTT-ACK].
-    fn build_payload(&self, model: PrinterModel, seq: u64) -> Result<serde_json::Value, CliError> {
+    fn build_payload(&self, seq: u64) -> Result<serde_json::Value, CliError> {
         let value = match self {
             Self::AmsControl => {
                 serde_json::to_value(AmsControlRequest::new(AmsControlOp::Resume, seq))
@@ -330,16 +331,7 @@ impl AckTest {
                 seq,
             )),
             Self::SkipObjects => serde_json::to_value(SkipObjectsRequest::new(vec![1], seq)),
-            Self::ProjectFile => {
-                let config =
-                    PrintJobConfig::new(NONEXISTENT_PROJECT_FILE, "Metadata/plate_1.gcode")
-                        .subtask_name("bambino ack probe")
-                        .subtask_id(seq)
-                        // The file doesn't exist on purpose, to observe the ack envelope, so there is no
-                        // model to check; a config like this would be refused by `start_print`.
-                        .model_unchecked();
-                serde_json::to_value(ProjectFileRequest::from_config(&config, seq, model))
-            }
+            Self::ProjectFile => Ok(project_file_payload(seq)),
             Self::SetAirduct => {
                 serde_json::to_value(AirductRequest::new(AirductMode::Cooling, seq))
             }
@@ -390,6 +382,39 @@ impl AckTest {
             ))
         })
     }
+}
+
+/// The `project_file` test's request, written out here because the library doesn't expose one.
+///
+/// `start_print` can't serve the test, which has to choose the `sequence_id` it listens for. The
+/// fields are those `start_print` sends for a default job on a single-nozzle printer.
+fn project_file_payload(seq: u64) -> serde_json::Value {
+    let id = ClampedTaskId::from(seq).to_string();
+    serde_json::json!({
+        "print": {
+            "command": PROJECT_FILE_COMMAND,
+            "sequence_id": id,
+            "param": "Metadata/plate_1.gcode",
+            "subtask_name": "bambino ack probe",
+            "subtask_id": id,
+            "project_id": id,
+            "task_id": id,
+            "profile_id": "0",
+            "file": NONEXISTENT_PROJECT_FILE,
+            "url": format!("ftp://{NONEXISTENT_PROJECT_FILE}"),
+            "bed_type": "auto",
+            "bed_leveling": true,
+            "auto_bed_leveling": 1,
+            "flow_cali": true,
+            "extrude_cali_flag": 1,
+            "nozzle_offset_cali": 0,
+            "vibration_cali": false,
+            "layer_inspect": true,
+            "timelapse": false,
+            "use_ams": false,
+            "ams_mapping": "",
+        }
+    })
 }
 
 /// Lets clap parse `-t` and list the tests, from the same name and description tables.
@@ -571,9 +596,8 @@ async fn run_one(
     test: AckTest,
     window: Duration,
 ) -> Result<AckEntry, CliError> {
-    let model = client.model();
     let seq = client.next_sequence_id();
-    let payload_value = test.build_payload(model, seq)?;
+    let payload_value = test.build_payload(seq)?;
     // The clamped sequence_id the constructor actually wrote, not the raw counter — these
     // differ once the counter wraps TASK_ID_MAX, and it is the wire value we must match.
     let payload_bytes = serde_json::to_vec(&payload_value).map_err(|e| {
