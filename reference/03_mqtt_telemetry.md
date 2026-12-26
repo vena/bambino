@@ -843,11 +843,13 @@ Controls the target routing of the internal air circulation flaps.
 }
 ```
 *   `modeId`: `0` = Cooling, `1` = Heating, `2` = Exhaust, `3` = Full Cooling, per BambuStudio's `AIR_DUCT` enum (`DeviceCore/DevFan.h`). BambuStudio describes Cooling as "suitable for printing PLA/PETG/TPU materials and filters the chamber air", Heating as "suitable for printing ABS/ASA/PC/PA materials and circulates filters the chamber air", and Full Cooling as "Strong cooling mode is suitable for printing PLA/TPU materials. In this mode, the printouts will be fully cooled." (`Widgets/FanControl.cpp`). It names Exhaust without a description.
-*   **Mode `2` is probably the airflow for laser work, selected by the firmware (inferred).** No Bambu source ties the id to laser, and no BambuStudio printer definition names a laser airduct mode. The evidence:
+*   **Mode `2` is probably the airflow for laser work, selected by the firmware (inferred).** Bambu documents a laser air mode on the H2 series, but no Bambu source ties it to `modeId` `2`, and no BambuStudio printer definition names a laser airduct mode. The evidence:
     *   In ha-bambulab's captures, only the `H2S`, `H2D`, `H2D Pro`, `H2C` and the R1 laser list mode `2` in `modeList` (`pybambu/mock_data/`, `tests/pybambu/R1.json`). `P2S`, `X2D`, `H3C` and `P3C` list only `0` and `1`.
     *   Its entry is `{"modeId": 2, "ctrl": [48], "off": []}`: the chamber exhaust is the only fan the user controls, not part cooling (`16`) or the auxiliary fan (`32`).
     *   ha-bambulab names it `"laser"` (`AIRDUCT_MODES`, `pybambu/const.py`), and its PR #1925 says the firmware sets it automatically.
-    *   Bambu's wiki reportedly describes a laser air mode on the H2 series, beside cooling and heating (`h2/manual/cooling-fan-system`; seen only as a search summary, page not read).
+    *   Bambu's wiki says "The H2 series air system has three modes": cooling, heating and laser (`h2/manual/cooling-fan-system`, read 2026-12-26). The H2 series also reports exactly three `modeList` entries, and `0` and `1` are cooling and heating, which leaves `2` for laser. The wiki names no exhaust mode.
+    *   In laser mode "the Active Chamber Exhaust Grille is open and the Filter Switch Flap is positioned downward", so chamber air is vented rather than recirculated through the filter. In cooling mode the grille opens only while the chamber exhaust fan runs; in heating mode it stays closed.
+    *   The HMS codes for a failed mode switch run in the same order: `0300-C100-0001-0001` cooling, `-0002` "chamber temperature maintenance", `-0003` "laser/cutting" (`h2/troubleshooting/hmscode/0300_C100_0001_0001`).
 *   **Don't offer mode `2` as a choice, but show it when `modeCur` reports it.** BambuStudio skips it when building its mode list (`DevFan::ParseV3_0`, "Filter the AIR_DUCT_EXHAUST mode in Studio", STUDIO-12796, no reason given) and separately keeps only the first two modes on the H2 series; OrcaSlicer has the same filter. ha-bambulab shows it but leaves it out of its select entity, which is unavailable while the mode is active. What a printer does when sent `modeId` `2` is untested.
 
 #### Sound & Alerting Commands
