@@ -47,7 +47,7 @@ where
 A drying cycle being configured, returned by [`PrinterClient::dry`](../index.md#printerclient).
 
 Nothing is sent until [`send()`](#dryingcycle), which runs the same validation the command
-always did — host capability, unit model, temperature range — and publishes.
+always did — host capability, unit model, temperature and duration ranges — and publishes.
 
 ```rust,ignore
 client
@@ -95,6 +95,8 @@ client
 - <span id="dryingcycle-duration-hours"></span>`fn duration_hours(self, hours: u32) -> Self`
 
   Sets the cycle duration in whole hours, overriding any material default.
+
+  [`send()`](#dryingcycle) refuses one outside [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`](../../types/telemetry/ams/index.md#amsunitmodel).
 
 - <span id="dryingcycle-filament"></span>`fn filament(self, filament: &str) -> Self`
 
@@ -202,6 +204,10 @@ client
   clamped**: BambuStudio refuses a temperature below the floor exactly as it refuses one
   above the ceiling (`AMSDryControl.cpp`), and silently rewriting a caller's value
   would start a heating cycle they did not ask for.
+
+  [`Error::InvalidArgument`](../../error/index.md#error) when the duration falls outside
+  [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`](../../types/telemetry/ams/index.md#amsunitmodel), rejected rather than clamped for the same
+  reason.
 
   [`Error::DryingBlocked`](../../error/index.md#error) when the cached unit, or on an AMS 3H the zone being started,
   reports a reason it won't dry ([`dry_block_reasons`](../../types/telemetry/ams/index.md#amsunit)): the

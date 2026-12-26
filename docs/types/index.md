@@ -450,13 +450,13 @@ Drying cycle configuration embedded within AMS unit telemetry [REF-AMS-DRYER].
 
 - **`dry_duration`**: `Option<i32>`
 
-  Configured drying duration in hours (firmware range 1-24), not minutes.
+  Configured drying duration in hours, not minutes.
   
   Confirmed against BambuStudio, which declares the same field as `dry_hour`
   (`DeviceCore/DevFilaSystem.h`, comment "hours") and parses it unscaled
-  (`DevFilaSystem.cpp`), with a "1-24 h" UI input hint (`AMSDryControl.cpp`);
-  ha-bambulab likewise exposes it as a `UnitOfTime.HOURS` sensor with the value
-  taken unmodified off the wire.
+  (`DevFilaSystem.cpp`); ha-bambulab likewise exposes it as a `UnitOfTime.HOURS` sensor
+  with the value taken unmodified off the wire. The range a start accepts is
+  [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`](telemetry/ams/index.md#amsunitmodel).
 
 - **`dry_filament`**: `Option<String>`
 
@@ -5961,6 +5961,8 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
   [`AmsUnit::supports_drying`](telemetry/ams/index.md#amsunit) reads from the reported zones. Confirmed by BambuStudio (`Widgets/AMSItem.hpp`,
   `support_drying() { return ams_type == N3S || ams_type == N3F; }`) and independently by
   bambuddy (`print_scheduler.py`, `if module_type not in ("n3f", "n3s"): skip`).
+
+- <span id="amsunitmodel-const-dry-duration-hours-range"></span>`const DRY_DURATION_HOURS_RANGE: (u32, u32)`
 
 - <span id="amsunitmodel-dry-temp-range"></span>`fn dry_temp_range(self) -> Option<(u32, u32)>`
 
