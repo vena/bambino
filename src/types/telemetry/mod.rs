@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 pub use ams::{
     AmsDryFanStatus, AmsDrySetting, AmsDryStatus, AmsDrySubStatus, AmsFilamentStep,
     AmsStatusReport, AmsTaskRunStatus, AmsTray, AmsTrayPrintStatus, AmsUnit, AmsUnitModel, AmsZone,
-    DryBlockReason, FilamentSwitchInlet, VirtualTray,
+    DryBlockReason, DryingStartResult, FilamentSwitchInlet, VirtualTray,
 };
 pub use bits::{FUN2_REMOTE_DRY_BIT, hex_bit};
 pub use device::{

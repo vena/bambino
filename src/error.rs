@@ -158,6 +158,16 @@ pub enum Error {
     /// stale reading; poll and retry rather than treating it as final.
     InvalidState(Cow<'static, str>),
 
+    /// A drying start was refused because the AMS unit reports a reason it won't dry.
+    ///
+    /// Returned by [`DryingCycle::send`](crate::client::DryingCycle::send); nothing was published.
+    /// Holds the reason most worth showing;
+    /// [`AmsUnit::dry_block_reasons`](crate::types::telemetry::AmsUnit::dry_block_reasons) has them
+    /// all. [`needs_user_action`](crate::types::telemetry::DryBlockReason::needs_user_action) tells
+    /// one that clears on its own from one that needs the user. Like [`Error::InvalidState`], it
+    /// rests on cached telemetry, so poll before retrying.
+    DryingBlocked(crate::types::telemetry::DryBlockReason),
+
     /// The caller stopped the call through the progress callback it passed.
     ///
     /// Returned by [`read_project_with_progress`](crate::client::PrinterClient::read_project_with_progress)
@@ -278,6 +288,7 @@ impl core::fmt::Display for Error {
                 Ok(())
             }
             Error::InvalidState(s) => write!(f, "Invalid printer state: {s}"),
+            Error::DryingBlocked(reason) => write!(f, "The AMS unit won't dry: {reason}"),
             Error::Cancelled => f.write_str("Stopped by the caller"),
             Error::UploadIncomplete {
                 path,

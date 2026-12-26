@@ -1293,7 +1293,7 @@ Because an ack confirms receipt only, whether a command took effect has to be re
 | `gcode_line` motion (`move_relative`, `extrude`) | none reported — no absolute position over MQTT | HMS |
 | `gcode_line` heaters (`set_bed_temperature`, `set_nozzle_temperature`, `set_chamber_temperature`) | `bed_target_temper`, `nozzle_target_temper`, chamber target | HMS |
 | `gcode_line` fans (`set_fan_speed`) | `cooling_fan_speed`, `big_fan1_speed`, `big_fan2_speed` | — |
-| `ams_filament_drying` (`dry(..).send()`, `stop_drying`) | AMS unit `dry_status`, `dry_sub_status` | `dry_block_reasons` (`dry_sf_reason`), issue #277 |
+| `ams_filament_drying` (`dry(..).send()`, `stop_drying`) | AMS unit `dry_status`, `dry_sub_status` | `dry_block_reasons` (`dry_sf_reason`); for a start, see "Reading the Result of a Drying Start" below |
 | `ams_change_filament`/`ams_control` (`change_filament`) | `ams_status` main/sub state, tray `tray_now` | ack `errno` (above), HMS |
 | `ams_filament_setting` (`set_tray_filament`) | tray `tray_type`, `tray_color`, `tray_info_idx`, `nozzle_temp_min`/`nozzle_temp_max` read back on the next push (bambuddy #2756); the ack can say `success` over a corrupted colour (P1S) | ack `result` |
 | `extrusion_cali_sel` (`select_k_profile`) | tray `cali_idx` | ack `result` |
@@ -1306,6 +1306,23 @@ Because an ack confirms receipt only, whether a command took effect has to be re
 | `xcam_control_set` (`set_xcam_detector`) | `print.xcam` detector fields (`xcam()`), `print.cfg` bit 12 for first-layer inspection | none known; no reply on a P1S |
 | `calibration` (`start_calibration`) | `gcode_state`, `stg_cur` stage | unsupported option bits are silently dropped (§3.3) |
 | `skip_objects` | `s_obj` list; a P1S (`01.10.00.00`) sends it only in full status reports, so a frame without it says nothing: keep the last list until the job changes (bambuddy #3980) | — |
+
+###### Reading the Result of a Drying Start
+
+`AmsUnit::drying_start_result()` (`AmsZone::drying_start_result()` for a start that named a zone) applies these rules to one report. Use only reports that arrive after the ack.
+
+| Report | Result |
+| :--- | :--- |
+| `dry_status` `1` (Checking) or `2` (Drying) | started |
+| otherwise, a `dry_sf_reason` code other than `4` and `6` | refused, for that reason |
+| anything else, `3` (Cooling) and `4` (Stopping) included | nothing yet |
+
+*   Codes `4` (already starting) and `6` (already drying) say that the unit can't take another start, so after a start they mean it worked. `6` is an ordinary value on a unit that is drying: bambuddy's `test_h3c_ams3h.py` has it in its drying data.
+*   Cooling and Stopping belong to an earlier cycle that is ending.
+*   The reading of `4`, and which statuses count as started, are inferred from the names and the upstream sources. No capture of a start being accepted or refused has been checked.
+*   P1-family firmware never sends `dry_sf_reason` (bambuddy, `PrintersPage.tsx`), so there a refused start only ever reads as nothing yet.
+
+**How long to wait after the ack.** No measurement exists. bambuddy gives up after 30 s in its UI (`DRY_START_CONFIRM_MS`) and ignores a missing countdown for 120 s in its scheduler (`SCHEDULED_DRYING_GRACE_SECONDS`, "firmware needs time to report dry_time"). A countdown that is set but stands still isn't a running cycle either (`05_materials_ams.md`, "An Accepted Drying Command Is Not Proof of a Running Cycle").
 
 ---
 

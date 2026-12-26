@@ -13,8 +13,8 @@ use bambino::models::PrinterModel;
 use bambino::mqtt::commands::{FilamentSpec, TrayFilamentDetails};
 use bambino::mqtt::{BedType, CalibrationMode, MQTT_ZOMBIE_TIMEOUT_SECS, PrintJobConfig};
 use bambino::quirks::Support;
-use bambino::types::DryingMaterial;
 use bambino::types::telemetry::AmsUnitModel;
+use bambino::types::{DryBlockReason, DryingMaterial};
 
 use bambino::io::TokioIo;
 use tokio::io::DuplexStream;
@@ -1082,6 +1082,158 @@ async fn test_start_drying_on_ams_3h_refuses_until_zones_are_reported() {
     assert!(matches!(err, Error::ModelMismatch(_)), "{err:?}");
 
     assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
+}
+
+/// One AMS 2 Pro per `(id, dry_sf_reason)` pair; `None` omits the field.
+fn dry_reasons_snapshot(units: &[(u8, Option<&str>)]) -> Vec<u8> {
+    let units = units
+        .iter()
+        .map(|(id, reasons)| {
+            let reasons = reasons.map_or(String::new(), |r| format!(r#","dry_sf_reason":{r}"#));
+            format!(r#"{{"id":"{id}","info":"3"{reasons}}}"#)
+        })
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(r#"{{"print":{{"ams":{{"ams":[{units}]}}}}}}"#).into_bytes()
+}
+
+/// A start is refused, and not published, while the unit reports a reason it won't dry (#898).
+#[tokio::test]
+async fn test_start_drying_refused_while_the_unit_reports_a_reason() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            // The second report omits the field, which keeps the cached reasons.
+            for reasons in [Some("[2,8]"), None] {
+                reports
+                    .publish(&mut server_stream, &dry_reasons_snapshot(&[(0, reasons)]))
+                    .await;
+            }
+            server_stream
+        })
+        .await;
+    for _ in 0..2 {
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed");
+        let err = client
+            .dry(0)
+            .temp(55)
+            .duration_hours(8)
+            .send()
+            .await
+            .expect_err("a unit reporting reasons must be refused");
+        // The one that needs the user, not the first.
+        assert!(
+            matches!(
+                err,
+                Error::DryingBlocked(DryBlockReason::ExternalPowerRequired)
+            ),
+            "{err:?}"
+        );
+    }
+    // A refusal that can't clear is reported first.
+    let err = client
+        .dry(0)
+        .temp(200)
+        .duration_hours(8)
+        .send()
+        .await
+        .expect_err("200°C is out of range");
+    assert!(matches!(err, Error::InvalidArgument(_)), "{err:?}");
+
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
+}
+
+/// No reason for the addressed unit, or `block_reasons_unchecked()`, and the start goes out.
+#[tokio::test]
+async fn test_start_drying_sent_without_a_reason_on_the_addressed_unit() {
+    for (units, unchecked) in [
+        (&[(0, Some("[]"))][..], false),
+        (&[(0, None)][..], false),
+        // Unit 0 unobserved, and another unit's reason.
+        (&[(1, Some("[2]"))][..], false),
+        (&[(0, Some("[2]"))][..], true),
+    ] {
+        let snapshot = dry_reasons_snapshot(units);
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
+                let mut reports = ReportPublisher::new(SERIAL);
+                handle_mqtt_handshake(&mut server_stream).await;
+                reports.publish(&mut server_stream, &snapshot).await;
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "ams_filament_drying");
+                assert_eq!(json["print"]["ams_id"], 0);
+            })
+            .await;
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed");
+        let mut cycle = client.dry(0).temp(55).duration_hours(8);
+        if unchecked {
+            cycle = cycle.block_reasons_unchecked();
+        }
+        cycle
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{units:?}: {e:?}"));
+        broker_task.await.expect("Broker task panicked");
+    }
+}
+
+/// On an AMS 3H the started zone's reasons count as well as the unit's, and no other zone's.
+#[tokio::test]
+async fn test_start_drying_on_ams_3h_checks_the_zones_reasons() {
+    for (unit, zones, refused) in [
+        ("[]", ["[2]", "[]"], true),
+        ("[2]", ["[]", "[]"], true),
+        ("[]", ["[]", "[2]"], false),
+    ] {
+        let snapshot = format!(
+            r#"{{"print":{{"ams":{{"ams":[{{"id":"32","info":"6","dry_sf_reason":{unit},"zone_info":[
+                {{"zone_id":0,"zone_slots":[5,7],"dry_sf_reason":{}}},
+                {{"zone_id":1,"zone_slots":[0,1],"dry_sf_reason":{}}}]}}]}}}}}}"#,
+            zones[0], zones[1]
+        );
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::H3C, |mut server_stream| async move {
+                let mut reports = ReportPublisher::new(SERIAL);
+                handle_mqtt_handshake(&mut server_stream).await;
+                reports
+                    .publish(&mut server_stream, snapshot.as_bytes())
+                    .await;
+                if !refused {
+                    let json = read_publish_payload(&mut server_stream).await;
+                    assert_eq!(json["print"]["zone_id"], 0);
+                }
+                server_stream
+            })
+            .await;
+        client
+            .poll_telemetry()
+            .await
+            .expect("poll_telemetry failed");
+        let result = client
+            .dry(32)
+            .with_zone(0)
+            .temp(55)
+            .duration_hours(8)
+            .send()
+            .await;
+        let mut server_stream = broker_task.await.expect("Broker task panicked");
+        if refused {
+            assert!(
+                matches!(result, Err(Error::DryingBlocked(DryBlockReason::AmsBusy))),
+                "unit {unit} zones {zones:?}: {result:?}"
+            );
+            assert_nothing_published(&mut server_stream).await;
+        } else {
+            result.expect("the other zone's reason doesn't count");
+        }
+    }
 }
 
 /// A synthetic AMS 3P report: unit `33`, type nibble `7`, one zone holding all seven slots, as in

@@ -21,7 +21,7 @@ use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::{AmsFilamentDryingRequest, DryingParams};
 use crate::types::DryingMaterial;
 use crate::types::drying::DEFAULT_COMMAND_COOLING_TEMP;
-use crate::types::telemetry::{AmsUnit, AmsUnitModel};
+use crate::types::telemetry::{AmsUnit, AmsUnitModel, AmsZone, DryBlockReason};
 
 use super::MqttView;
 use super::{CommandHandle, PrinterClient};
@@ -176,6 +176,7 @@ pub struct DryingCycle<
     rotate_tray: bool,
     zone_id: u8,
     printer_model_unchecked: bool,
+    block_reasons_unchecked: bool,
 }
 
 impl<
@@ -249,6 +250,7 @@ where
             rotate_tray: false,
             zone_id: 0,
             printer_model_unchecked: false,
+            block_reasons_unchecked: false,
         }
     }
 
@@ -354,6 +356,31 @@ where
         self
     }
 
+    /// Sends the cycle even when the unit reports a reason it won't dry.
+    ///
+    /// Skips that check and no other. The firmware is expected to ignore such a start, so this is
+    /// for testing that (`bambino-cli control <IP> <SERIAL> ams dry-test`), or for a cached reason
+    /// known to be out of date. Check
+    /// [`drying_start_result`](AmsUnit::drying_start_result) afterwards.
+    pub fn block_reasons_unchecked(mut self) -> Self {
+        self.block_reasons_unchecked = true;
+        self
+    }
+
+    /// The reason not to send a start for `zone_id`: the unit's own, or for a zoned unit the zone's.
+    fn block_reason(unit: &AmsUnit, zoned: bool, zone_id: u8) -> Option<DryBlockReason> {
+        let mut reasons = unit.dry_block_reasons().unwrap_or_default();
+        if zoned {
+            let zones = unit.zone_info.as_deref().unwrap_or_default();
+            let zone = zones.iter().find(|zone| zone.zone_id == Some(zone_id));
+            reasons.extend(
+                zone.and_then(AmsZone::dry_block_reasons)
+                    .unwrap_or_default(),
+            );
+        }
+        DryBlockReason::primary(&reasons)
+    }
+
     /// Refuses a cycle on a zoned unit (AMS 3H, AMS 3P) whose zone cannot be shown to dry.
     ///
     /// Fails safe when the unit's `zone_info` has not been reported: a zone id cannot be checked
@@ -453,6 +480,18 @@ where
     /// clamped**: BambuStudio refuses a temperature below the floor exactly as it refuses one
     /// above the ceiling (`AMSDryControl.cpp`), and silently rewriting a caller's value
     /// would start a heating cycle they did not ask for.
+    ///
+    /// [`Error::DryingBlocked`] when the cached unit, or on an AMS 3H the zone being started,
+    /// reports a reason it won't dry ([`dry_block_reasons`](AmsUnit::dry_block_reasons)): the
+    /// firmware ignores such a start without saying so. It is checked last, so a permanent refusal
+    /// is reported before one that may clear. An empty list, or none (P1 firmware sends none), lets
+    /// the start through. **A cached reason stays until the printer sends a new list**, so one that
+    /// has cleared keeps refusing until then; ask for a full report with
+    /// [`request_pushall()`](PrinterClient::request_pushall) if that seems to be the case.
+    /// [`block_reasons_unchecked()`](Self::block_reasons_unchecked) skips this check only.
+    ///
+    /// A returned handle, and the printer's `success`, still don't show that the unit dries. Check
+    /// [`AmsUnit::drying_start_result`] on the reports that follow.
     ///
     /// The unit-model gate reads the **cached** AMS snapshot, so a unit this client has never
     /// observed passes through — the rule [`skip_objects`](PrinterClient::skip_objects)
@@ -616,6 +655,14 @@ where
                 )
                 .into(),
             ));
+        }
+        if let Some(reason) = unit.and_then(|u| Self::block_reason(u, zoned, self.zone_id)) {
+            if !self.block_reasons_unchecked {
+                return Err(Error::DryingBlocked(reason));
+            }
+            log::warn!(
+                "sending AMS drying to a unit that says it won't dry: {reason} (block_reasons_unchecked)"
+            );
         }
         if let Some(hdt) = DryingMaterial::from_filament_type(&filament)
             .and_then(|m| m.heat_distortion_temp(assumed_model))

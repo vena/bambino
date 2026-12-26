@@ -7,7 +7,8 @@
 //! firmware answers `ams_filament_drying` with `success` and ignores it, so the reply is printed
 //! but proves nothing: only the unit's own drying state or a running countdown counts.
 //!
-//! `--override-printer-check` skips the printer-model rule and nothing else. The other checks are
+//! `--override-printer-check` skips the printer-model rule and nothing else. A unit's own reasons
+//! not to dry are shown in the prompt and don't stop the test. The other checks are
 //! the library's in `DryingCycle::send`, plus stricter ones in [`plan`] that a test wants: the
 //! unit must have reported its type, its loaded filament must stand the temperature, and the
 //! printer must be idle.
@@ -454,7 +455,9 @@ where
         .dry(id)
         .temp(plan.temp)
         .duration_hours(DURATION_HOURS)
-        .filament(&plan.filament);
+        .filament(&plan.filament)
+        // The prompt named the unit's reasons; whether the firmware obeys them is worth seeing.
+        .block_reasons_unchecked();
     if let Some(material) = plan.material {
         cycle = cycle.material(material, plan.unit);
     }
@@ -1056,6 +1059,17 @@ mod tests {
             );
             assert_eq!(mock.commands.lock().unwrap()[0]["filament"], sent);
         }
+    }
+
+    /// The unit's reasons not to dry are shown, and the start is sent all the same.
+    #[tokio::test]
+    async fn a_unit_with_reasons_not_to_dry_is_still_tested() {
+        let mut mock = mock(&[]);
+        mock.unit["dry_sf_reason"] = json!([2]);
+        let (result, prompt, modes) = mock.run(PrinterModel::X1C, &args(), true, never()).await;
+        assert!(prompt.unwrap().contains("AmsBusy"));
+        assert!(result.unwrap_err().to_string().contains("did not start"));
+        assert_eq!(modes, [1, 0]);
     }
 
     /// A printer bambino allows needs no override, and the flag is then not used.

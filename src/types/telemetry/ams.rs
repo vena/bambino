@@ -726,6 +726,29 @@ impl AmsZone {
     pub fn humidity_level(&self) -> Option<u8> {
         self.humidity.as_deref()?.trim().parse().ok()
     }
+
+    /// This zone's drying status, from bits 4–7 of its own `info`.
+    #[must_use]
+    pub fn dry_status(&self) -> Option<AmsDryStatus> {
+        let info = super::bits::hex_u64(self.info.as_deref()?)?;
+        let raw = (info >> AMS_UNIT_INFO_DRY_STATUS_SHIFT) & AMS_UNIT_INFO_DRY_STATUS_MASK;
+        Some(AmsDryStatus::from_wire(raw as u8))
+    }
+
+    /// Decodes [`dry_sf_reason`](Self::dry_sf_reason), as [`AmsUnit::dry_block_reasons`] does.
+    #[must_use]
+    pub fn dry_block_reasons(&self) -> Option<Vec<DryBlockReason>> {
+        self.dry_sf_reason.as_deref().map(decode_dry_block_reasons)
+    }
+
+    /// What this zone did with a drying start, as [`AmsUnit::drying_start_result`] for a unit.
+    ///
+    /// Use this one for a start that named a zone
+    /// ([`DryingCycle::with_zone`](crate::client::DryingCycle::with_zone)).
+    #[must_use]
+    pub fn drying_start_result(&self) -> DryingStartResult {
+        DryingStartResult::from_report(self.dry_status(), self.dry_block_reasons())
+    }
 }
 
 impl Mergeable for AmsUnit {
@@ -1581,13 +1604,7 @@ impl AmsUnit {
     /// survive as [`DryBlockReason::Other`].
     #[must_use]
     pub fn dry_block_reasons(&self) -> Option<Vec<DryBlockReason>> {
-        self.dry_sf_reason.as_ref().map(|codes| {
-            codes
-                .iter()
-                .copied()
-                .map(DryBlockReason::from_code)
-                .collect()
-        })
+        self.dry_sf_reason.as_deref().map(decode_dry_block_reasons)
     }
 
     /// The single reason worth showing a user when the firmware reports several at once.
@@ -1597,13 +1614,69 @@ impl AmsUnit {
     /// retrying silently. Ties break on reported order.
     #[must_use]
     pub fn primary_dry_block_reason(&self) -> Option<DryBlockReason> {
-        let reasons = self.dry_block_reasons()?;
-        reasons
-            .iter()
-            .find(|r| r.needs_user_action())
-            .or_else(|| reasons.first())
-            .copied()
+        DryBlockReason::primary(&self.dry_block_reasons()?)
     }
+
+    /// What this unit did with a drying start, going by the state it reports now.
+    ///
+    /// The ack of `ams_filament_drying` proves nothing, so call this on each report that arrives
+    /// after it. It keeps no state: a report from before the start describes the time before it,
+    /// and how long to wait on [`Pending`](DryingStartResult::Pending) is the caller's choice
+    /// (`reference/03_mqtt_telemetry.md`, "Reading the Result of a Drying Start"). For a start
+    /// that named a zone, use [`AmsZone::drying_start_result`].
+    #[must_use]
+    pub fn drying_start_result(&self) -> DryingStartResult {
+        DryingStartResult::from_report(self.dry_status(), self.dry_block_reasons())
+    }
+}
+
+/// What a unit or zone did with a drying start, from [`AmsUnit::drying_start_result`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DryingStartResult {
+    /// The start took effect: the status is [`Checking`](AmsDryStatus::Checking) or
+    /// [`Drying`](AmsDryStatus::Drying).
+    Started,
+    /// The unit reports a reason it won't dry, the one most worth showing if there are several.
+    ///
+    /// Never [`AlreadyStarting`](DryBlockReason::AlreadyStarting) or
+    /// [`AlreadyDrying`](DryBlockReason::AlreadyDrying): after a start those mean that it worked,
+    /// and that the unit can't take another one. That reading is inferred from the names, not from
+    /// a capture.
+    Refused(DryBlockReason),
+    /// Nothing reported yet shows either.
+    ///
+    /// [`Cooling`](AmsDryStatus::Cooling) and [`Stopping`](AmsDryStatus::Stopping) are here
+    /// because they belong to an earlier cycle that is ending. So is every status that isn't a
+    /// start, [`Error`](AmsDryStatus::Error) and
+    /// [`HeaterOutOfControl`](AmsDryStatus::HeaterOutOfControl) included: read
+    /// [`AmsUnit::dry_status`] for those. P1 firmware reports no reasons at all, so a refused start
+    /// stays here.
+    Pending,
+}
+
+impl DryingStartResult {
+    fn from_report(status: Option<AmsDryStatus>, reasons: Option<Vec<DryBlockReason>>) -> Self {
+        if matches!(status, Some(AmsDryStatus::Checking | AmsDryStatus::Drying)) {
+            return Self::Started;
+        }
+        let mut reasons = reasons.unwrap_or_default();
+        reasons.retain(|r| {
+            !matches!(
+                r,
+                DryBlockReason::AlreadyStarting | DryBlockReason::AlreadyDrying
+            )
+        });
+        DryBlockReason::primary(&reasons).map_or(Self::Pending, Self::Refused)
+    }
+}
+
+/// Decodes a raw `dry_sf_reason` list, in reported order.
+fn decode_dry_block_reasons(codes: &[i32]) -> Vec<DryBlockReason> {
+    codes
+        .iter()
+        .copied()
+        .map(DryBlockReason::from_code)
+        .collect()
 }
 
 /// Why the firmware will not, or did not, start a drying cycle — one entry of `dry_sf_reason`.
@@ -1613,9 +1686,9 @@ impl AmsUnit {
 /// a coincidence; the field is an enumerated code list, which is why it deserializes as
 /// `Vec<i32>`.
 ///
-/// Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has ten
+/// Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has eleven
 /// members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`)
-/// agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
+/// agrees on `0`-`8` and omits `9` and `10`. The user-action split is bambuddy's — see
 /// [`needs_user_action`](Self::needs_user_action).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DryBlockReason {
@@ -1638,6 +1711,11 @@ pub enum DryBlockReason {
     FirmwareUpgrading,
     /// `8` — the external AMS power adapter must be plugged in. Needs the user.
     ExternalPowerRequired,
+    /// `9` — a drying cycle is being ended.
+    ///
+    /// BambuStudio's `ClosingAmsDrying`. It has no message of its own there: the dialog falls back
+    /// to "System is busy" and asks to wait a few seconds (`AMSDryControl.cpp`).
+    StoppingDrying,
     /// `10` — filament is at the AMS outlet and must be unloaded by hand before drying.
     ///
     /// Needs the user. BambuStudio's `FilamentAtAmsOutletManualUnload`, whose message asks for a manual
@@ -1649,7 +1727,7 @@ pub enum DryBlockReason {
 }
 
 /// Wire code of every named [`DryBlockReason`], the single table both conversions read.
-const DRY_BLOCK_REASON_CODES: [(i32, DryBlockReason); 10] = [
+const DRY_BLOCK_REASON_CODES: [(i32, DryBlockReason); 11] = [
     (0, DryBlockReason::PrinterBusy),
     (1, DryBlockReason::InsufficientPower),
     (2, DryBlockReason::AmsBusy),
@@ -1659,6 +1737,7 @@ const DRY_BLOCK_REASON_CODES: [(i32, DryBlockReason); 10] = [
     (6, DryBlockReason::AlreadyDrying),
     (7, DryBlockReason::FirmwareUpgrading),
     (8, DryBlockReason::ExternalPowerRequired),
+    (9, DryBlockReason::StoppingDrying),
     (10, DryBlockReason::FilamentAtOutletManualUnload),
 ];
 
@@ -1707,6 +1786,38 @@ impl DryBlockReason {
                 | Self::FilamentAtOutlet
                 | Self::FilamentAtOutletManualUnload
         )
+    }
+
+    /// The reason worth showing out of several: the first that needs the user, else the first.
+    pub(crate) fn primary(reasons: &[Self]) -> Option<Self> {
+        reasons
+            .iter()
+            .find(|r| r.needs_user_action())
+            .or_else(|| reasons.first())
+            .copied()
+    }
+}
+
+impl core::fmt::Display for DryBlockReason {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::PrinterBusy => "the printer is busy",
+            Self::InsufficientPower => {
+                "insufficient power: too many AMS units are drying, or external power is needed"
+            }
+            Self::AmsBusy => "the AMS is busy",
+            Self::FilamentAtOutlet => "filament is at the AMS outlet; unload it first",
+            Self::AlreadyStarting => "the AMS is already starting a drying cycle",
+            Self::Unsupported2dMode => "drying isn't supported in 2D mode",
+            Self::AlreadyDrying => "the AMS is already drying",
+            Self::FirmwareUpgrading => "the AMS firmware is upgrading",
+            Self::ExternalPowerRequired => "the external AMS power adapter must be plugged in",
+            Self::StoppingDrying => "a drying cycle is still being ended",
+            Self::FilamentAtOutletManualUnload => {
+                "filament is at the AMS outlet; unload it by hand first"
+            }
+            Self::Other(code) => return write!(f, "unknown reason {code}"),
+        })
     }
 }
 

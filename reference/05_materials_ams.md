@@ -725,7 +725,7 @@ The P3C (`N11`) can carry an optional drying module that is not part of an AMS. 
 
 #### Dryer State Machine & Safety Interlocks
 *   **Heater Enablement**: The heater cannot be activated if any slot in the target unit reports a physical status code of `11` (Loaded). Filament must be fully retracted.
-*   **`dry_sf_reason` Codes**: an array of independent integer reason codes explaining why a drying cycle will not or did not start. **Not a bitmask** — this doc previously described it as one and listed only codes `1` and `8`, whose reading as bit positions was a coincidence. It is an enumerated code list, which is why this crate parses it as `Option<Vec<i32>>` (`src/types/telemetry/ams.rs`, decoded by `AmsUnit::dry_block_reasons`). BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`) is the authoritative enumeration and has ten members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`) agrees on `0`-`8` and omits `10`. `9` is unassigned in both:
+*   **`dry_sf_reason` Codes**: an array of independent integer reason codes explaining why a drying cycle will not or did not start. **Not a bitmask** — this doc previously described it as one and listed only codes `1` and `8`, whose reading as bit positions was a coincidence. It is an enumerated code list, which is why this crate parses it as `Option<Vec<i32>>` (`src/types/telemetry/ams.rs`, decoded by `AmsUnit::dry_block_reasons`). BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`) is the authoritative enumeration and has eleven members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`) agrees on `0`-`8` and omits `9` and `10`:
 
     | Code | Meaning | Clears |
     | :--- | :--- | :--- |
@@ -738,9 +738,12 @@ The P3C (`N11`) can carry an optional drying module that is not part of an AMS. 
     | `6` | AMS is already drying | on its own |
     | `7` | AMS firmware is upgrading | on its own |
     | `8` | Plug in the external AMS power adapter to start drying | **user** (power) |
+    | `9` | A drying cycle is being ended (BambuStudio `ClosingAmsDrying`, shown as "System is busy", wait a few seconds) | on its own |
     | `10` | Filament is at the AMS outlet and must be unloaded manually (BambuStudio `FilamentAtAmsOutletManualUnload`) | **user** (manual unload) |
 
     The "Clears" column is bambuddy's own split (`POWER_REASON_CODES = {1, 8}`, `RETRACT_REASON_CODE = 3`, everything else transient), extended to `10`, which BambuStudio words as requiring a manual unload (`AMSDryControl.cpp`). The split is the part that matters to a consumer: it decides between "retry in a moment" and "surface a message and stop". bambuddy also picks a single `primary_reason_code` to display when the firmware sets several at once.
+
+    **A start sent while the unit lists a reason is ignored without an error.** That is bambuddy's finding (its #971): its start route and its scheduler refuse beforehand. BambuStudio's dialog replaces the controls with the reasons, except for `6` alone (`AMSDryCtrWin::update_state`). `DryingCycle::send()` returns `Error::DryingBlocked`. How to read the reasons after a start is in `03_mqtt_telemetry.md`, "Reading the Result of a Drying Start".
 *   **Drying telemetry is capability-gated upstream.** BambuStudio reads `dry_status`, both dry-fan statuses, `dry_sub_status` and the whole `dry_setting` block only when the printer's own `is_support_remote_dry` bit is set (`DevFilaSystem.cpp`), and ha-bambulab restricts `dry_setting` to the P2 series and H2C (`Features.AMS_DRYING_SETTINGS`, `pybambu/models.py`). This crate parses them unconditionally as `Option`, which is the right shape — but a consumer must not expect them to be present on an X1 or P1.
 *   **Remote-drying firmware thresholds.** Whether `ams_filament_drying` is honored over MQTT depends on the host printer and its firmware (`ModelQuirks::ams_remote_drying_support`). Drying *while a print runs* is a separate, narrower capability with its own list (`ModelQuirks::ams_drying_while_printing_support`); the firmware lowers the drying temperature below the printed filament's softening point during a print (the vendor guide's examples: PETG dried while printing PLA clamps to 45 °C, ABS while printing PETG to 55 °C). This crate documents that clamp and does not reimplement it.
 

@@ -349,8 +349,8 @@ fn test_ams_unit_model_table() {
 
 #[test]
 fn test_dry_block_reason_code_roundtrip_and_user_action_split() {
-    // BambuStudio's CannotDryReason: 0-8 (which bambuddy also enumerates) and 10. 9 is unassigned.
-    for code in (0..=8).chain([10]) {
+    // BambuStudio's CannotDryReason: 0-10, of which bambuddy enumerates 0-8.
+    for code in 0..=10 {
         assert_eq!(DryBlockReason::from_code(code).code(), code);
         assert!(
             !matches!(DryBlockReason::from_code(code), DryBlockReason::Other(_)),
@@ -362,12 +362,12 @@ fn test_dry_block_reason_code_roundtrip_and_user_action_split() {
     // neighbouring variant, and round-trips.
     assert_eq!(DryBlockReason::from_code(42), DryBlockReason::Other(42));
     assert_eq!(DryBlockReason::Other(42).code(), 42);
-    assert_eq!(DryBlockReason::from_code(9), DryBlockReason::Other(9));
+    assert_eq!(DryBlockReason::from_code(11), DryBlockReason::Other(11));
 
     // bambuddy's POWER_REASON_CODES = {1, 8} plus RETRACT_REASON_CODE = 3, and BambuStudio's
     // manual-unload 10. Everything else, including an unknown code, reads as transient so a
     // caller keeps retrying.
-    for code in (0..=8).chain([10]) {
+    for code in 0..=10 {
         let expected = matches!(code, 1 | 3 | 8 | 10);
         assert_eq!(
             DryBlockReason::from_code(code).needs_user_action(),
@@ -409,6 +409,54 @@ fn test_dry_block_reasons_decode_from_unit() {
     assert_eq!(
         unit.primary_dry_block_reason(),
         Some(DryBlockReason::ExternalPowerRequired)
+    );
+}
+
+#[test]
+fn test_drying_start_result() {
+    use DryingStartResult::{Pending, Refused, Started};
+    // `info` of an AMS 2 Pro (type 3), its drying status in bits 4-7.
+    let result = |status: Option<u8>, reasons: Option<Vec<i32>>| {
+        let info = status.map(|s| format!("{s:x}3"));
+        let unit = AmsUnit {
+            info: info.clone(),
+            dry_sf_reason: reasons.clone(),
+            ..Default::default()
+        };
+        let zone = AmsZone {
+            info,
+            dry_sf_reason: reasons,
+            ..Default::default()
+        };
+        // A zone reads its own fields by the same rules.
+        assert_eq!(unit.drying_start_result(), zone.drying_start_result());
+        unit.drying_start_result()
+    };
+
+    // Checking (1) and Drying (2), whatever reasons stand next to them.
+    for status in [1, 2] {
+        for reasons in [None, Some(vec![]), Some(vec![6]), Some(vec![0, 6])] {
+            assert_eq!(result(Some(status), reasons), Started, "status {status}");
+        }
+    }
+    // Everything else without a reason, Cooling (3) and Stopping (4) of an earlier cycle included.
+    for status in [None, Some(0), Some(3), Some(4), Some(5), Some(6), Some(7)] {
+        assert_eq!(result(status, None), Pending, "status {status:?}");
+        assert_eq!(result(status, Some(vec![])), Pending, "status {status:?}");
+    }
+    // 4 and 6 say that the start worked, so they are no refusal.
+    for reasons in [vec![4], vec![6], vec![4, 6]] {
+        assert_eq!(result(Some(0), Some(reasons)), Pending);
+    }
+    for code in [0, 1, 2, 3, 5, 7, 8, 9, 10, 42] {
+        let refused = Refused(DryBlockReason::from_code(code));
+        assert_eq!(result(Some(0), Some(vec![code])), refused);
+        assert_eq!(result(None, Some(vec![6, code])), refused);
+    }
+    // As in `primary_dry_block_reason`, one that needs the user comes first.
+    assert_eq!(
+        result(Some(0), Some(vec![2, 8])),
+        Refused(DryBlockReason::ExternalPowerRequired)
     );
 }
 
