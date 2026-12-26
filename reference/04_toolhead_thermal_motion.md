@@ -24,9 +24,9 @@ Multiple G-code commands can be executed sequentially by separating distinct G-c
 | P1P, P1S, X1, X1 Carbon, X1E | 500 | 20 | 30000 | 1200 |
 | H2D, H2D Pro, H2C, H2S | 1000 | 30 | 60000 | 1800 |
 | P2S, X2D | 1000 | 20 | 60000 | 1200 |
-| H3C, P3C | 1000 | 30 | 60000 | 1800 |
+| H3C, P3C | 1400 | 35 | 84000 | 2100 |
 
-The H3C and P3C row is not the profile's value: both are deliberately capped below their profiles, which list 1400 mm/s X/Y and 35 mm/s Z.
+The H3C and P3C row is from their 0.4 mm nozzle profiles. The H3C's 0.2 mm nozzle profile alone lists 1000 X/Y and 30 Z; bambino's limit is per model and doesn't apply that. Bambu Lab's H3C and P3C spec sheets also give 1,400 mm/s as the toolhead maximum; they don't state a Z speed.
 
 The fallback row for an unrecognized model uses the lowest value of each column (30000 and 1200).
 

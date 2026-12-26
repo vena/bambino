@@ -3,13 +3,14 @@
 //! The H3C is a CoreXY tool changer with a nine-dock hotend rack and no fixed hotend, so every
 //! hotend is a rack position (ids `16..=24`, [`ModelQuirks::rack_nozzle_ids`]). Its facts come
 //! from BambuStudio's `resources/printers/N10.json` and its `Bambu Lab H3C 0.4 nozzle.json`
-//! machine profile, plus ha-bambulab's `MOCK-H3C.json` capture; see `MODEL_MATRIX.csv`.
+//! machine profile, plus ha-bambulab's `MOCK-H3C.json` capture. Bambu Lab's H3C spec sheet
+//! confirms the build volume, temperature ceilings and tool count; see `MODEL_MATRIX.csv`.
 
 use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
-    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits, SlicerModel,
+    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_35_MM_S,
+    FEEDRATE_1400_MM_S, ModelQuirks, NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// H3C build volume X (mm), `printable_area` of BambuStudio's `Bambu Lab H3C 0.4 nozzle.json`.
@@ -29,18 +30,21 @@ pub const H3C_RACK_DOCKS: u8 = 9;
 
 /// H3C: CoreXY tool changer with a nine-dock hotend rack and no fixed hotend.
 ///
-/// - **Feedrates** are the shared 1000 mm/s XY and 30 mm/s Z constants, below the machine
-///   profile's `machine_max_speed_x`/`_y` 1400 and `_z` 35, which are not adopted.
-/// - **`door`** is presumed `Stat` like the other newer models; no capture with the door open exists.
+/// - **Feedrates** are the 0.4 mm nozzle profile's `machine_max_speed_x`/`_y` 1400 (also the spec
+///   sheet's toolhead maximum), `_z` 35 and `_e` 30. The 0.2 mm nozzle profile lists 1000 and 30
+///   for X/Y and Z; the row is per model, so it doesn't apply that.
+/// - **`door`**: the spec sheet confirms the sensor. That it reports in `Stat` is presumed from the
+///   other newer models; no capture with the door open exists.
 /// - **AMS pool** is `Independent { 0, 0 }` because external AMS support on the H3C is unrecorded.
 ///   Its built-in AMS 3H (unit 32) is a separate matter.
 /// - **Drying** is `Unstated`: no vendor source states the H3C's drying release, so no firmware
 ///   version gates it. A reported `fun2` bit 5 decides; unreported, idle remote drying is assumed
 ///   allowed and drying while printing denied, as for any `Unstated` model.
 /// - **`buzzer`** is false: no source records one.
-/// - **Fans** are the two auxiliary fans (port 2 right, port 10 left, `N10.json`). `N10.json`
-///   has no port-3 fan, so `chamber_exhaust_fan` is false. Its port-15 "Chamber" fan has no
-///   `FanTarget`.
+/// - **Fans** are the two auxiliary fans (port 2 right, port 10 left, `N10.json`) and the port-3
+///   exhaust fan. `N10.json` doesn't name port 3, but the spec sheet lists an exhaust fan and
+///   `MOCK-H3C.json` reports it (`device.airduct.parts` id `48`, controllable in mode 0 only).
+///   The port-15 "Chamber" fan has no `FanTarget`.
 pub(crate) const H3C: ModelQuirks = ModelQuirks {
     sliced_for: &["N10"],
     slicer_models: &[SlicerModel {
@@ -59,7 +63,7 @@ pub(crate) const H3C: ModelQuirks = ModelQuirks {
     ai_monitoring: true,
     auxiliary_fan: true,
     auxiliary2_fan: true,
-    chamber_exhaust_fan: false,
+    chamber_exhaust_fan: true,
     auto_flow_calibration: true,
     filament_weight_edit: true,
     filament_weight_edit_rfid: true,
@@ -75,8 +79,8 @@ pub(crate) const H3C: ModelQuirks = ModelQuirks {
             bed_temp_max: BedMax::Flat(H3C_BED_TEMP_MAX),
             chamber_heater_temp_max: Some(H3C_CHAMBER_TEMP_MAX),
             bed_on_z: true,
-            max_feedrate_xy: FEEDRATE_1000_MM_S,
-            max_feedrate_z: FEEDRATE_30_MM_S,
+            max_feedrate_xy: FEEDRATE_1400_MM_S,
+            max_feedrate_z: FEEDRATE_35_MM_S,
             max_feedrate_e: FEEDRATE_30_MM_S,
         },
         CameraProtocol::Rtsps,

@@ -5,13 +5,14 @@
 //! BambuStudio's `resources/printers/N11.json` (a copy of the H3C's `N10.json` with the
 //! differences listed on `P3C`) and its `Bambu Lab P3C 0.4 nozzle.json` machine profile; see
 //! `MODEL_MATRIX.csv`. bambuddy records the model from a P3C support-package capture (firmware
-//! 01.01.00.00), and ha-bambulab has synthetic support.
+//! 01.01.00.00), and ha-bambulab has synthetic support. Bambu Lab's P3C spec sheet confirms the
+//! build volume, temperature ceilings, tool count and the lack of a chamber heater.
 
 use crate::ams::AmsPoolComposition;
 use crate::camera::CameraProtocol;
 use crate::quirks::{
-    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_1000_MM_S, ModelQuirks,
-    NozzleLayout, SafetyLimits, SlicerModel,
+    BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_35_MM_S,
+    FEEDRATE_1400_MM_S, ModelQuirks, NozzleLayout, SafetyLimits, SlicerModel,
 };
 
 /// P3C build volume X (mm), `printable_area` that `Bambu Lab P3C 0.4 nozzle.json` inherits from `fdm_bbl_3dp_001_common.json`.
@@ -46,9 +47,10 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 ///
 /// Decisions shared with the H3C:
 ///
-/// - **Feedrates** are the shared 1000 mm/s XY and 30 mm/s Z constants, below the machine
-///   profile's `machine_max_speed_x`/`_y` 1400 and `_z` 35, which are not adopted.
-/// - **`door`** is presumed `Stat` like the other newer models; no capture with the door open exists.
+/// - **Feedrates** are the 0.4 mm nozzle profile's `machine_max_speed_x`/`_y` 1400 (also the spec
+///   sheet's toolhead maximum), `_z` 35 and `_e` 30.
+/// - **`door`**: the spec sheet confirms the sensor. That it reports in `Stat` is presumed from the
+///   other newer models; no capture with the door open exists.
 /// - **Camera** is `Rtsps`, inferred: the `ipcam` block of `N11.json` is identical to the
 ///   H3C's, and no capture exists.
 /// - **AMS pool** is `Independent { 0, 0 }` because external AMS support is unrecorded. The
@@ -91,8 +93,8 @@ pub(crate) const P3C: ModelQuirks = ModelQuirks {
             bed_temp_max: BedMax::Flat(P3C_BED_TEMP_MAX),
             chamber_heater_temp_max: None,
             bed_on_z: true,
-            max_feedrate_xy: FEEDRATE_1000_MM_S,
-            max_feedrate_z: FEEDRATE_30_MM_S,
+            max_feedrate_xy: FEEDRATE_1400_MM_S,
+            max_feedrate_z: FEEDRATE_35_MM_S,
             max_feedrate_e: FEEDRATE_30_MM_S,
         },
         CameraProtocol::Rtsps,

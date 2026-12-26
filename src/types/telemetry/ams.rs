@@ -1089,8 +1089,8 @@ pub(crate) const AMS_STANDARD_DRY_TEMP_MAX: u32 = 65;
 
 /// Maximum drying temperature (°C) for an AMS 3H (`ZMULTI_A`) drying zone.
 ///
-/// BambuStudio's input validation (`AMSDryControl.cpp`, `ams_limits`: `ZMULTI_A` 45–85). Single
-/// source; no wiki page for the AMS 3H has been checked.
+/// Confirmed by Bambu Lab's H3C spec sheet (AMS 3H, "Max Drying Temperature" 85 °C) and
+/// BambuStudio's input validation (`AMSDryControl.cpp`, `ams_limits`: `ZMULTI_A` 45–85).
 pub(crate) const AMS_3H_DRY_TEMP_MAX: u32 = 85;
 
 /// Which physical AMS accessory is attached, decoded from `info` bits 0–3.

@@ -284,7 +284,7 @@ On-board cooling fan speeds are represented in telemetry via the following JSON 
 | H3C (`N10`) | Right (Aux; Heating in heating mode) | Left (Aux) |
 | P3C (`N11`) | Right (Aux) | Left (Aux) |
 
-The H3C file also names port 15 "Chamber". The P3C file has no port-15 fan but, unlike the H3C's, lists port 3: "Exhaust" in mode 0 and "Filter" in mode 1. The wire values are the same on every model; only the side differs. *(Verification sources: BambuStudio `resources/printers/N6.json`, `N7.json`, `N10.json`, `N11.json`; bambuddy commit `2e1868922`.)*
+The H3C file also names port 15 "Chamber". The P3C file has no port-15 fan but, unlike the H3C's, lists port 3: "Exhaust" in mode 0 and "Filter" in mode 1. **The H3C has the port-3 exhaust fan too, although its file doesn't name it:** Bambu Lab's H3C spec sheet lists an exhaust fan, and ha-bambulab's `MOCK-H3C.json` reports part `48`, listed in `ctrl` for mode 0 but not mode 1. BambuStudio's own default name for port 3 is "Exhaust" (`FanControlPopupNew::get_fan_func_name`, `Widgets/FanControl.cpp`). The wire values are the same on every model; only the side differs. *(Verification sources: BambuStudio `resources/printers/N6.json`, `N7.json`, `N10.json`, `N11.json`; bambuddy commit `2e1868922`.)*
 
 #### The Settings Bitmask (`cfg`)
 

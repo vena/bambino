@@ -369,15 +369,19 @@ pub(crate) const JOG_FEEDRATE_Z: u32 = 900;
 /// 500 mm/s in mm/min: the normal-mode `machine_max_speed_x`/`_y` of A1, A1 mini, A2L, P1P, P1S, X1, X1 Carbon and X1E.
 pub(crate) const FEEDRATE_500_MM_S: u32 = 500 * 60;
 /// 1000 mm/s in mm/min: the normal-mode `machine_max_speed_x`/`_y` of H2D, H2D Pro, H2C, H2S, P2S and X2D.
-///
-/// Also the H3C's and P3C's limit, deliberately below their profiles' 1400 mm/s.
 pub(crate) const FEEDRATE_1000_MM_S: u32 = 1000 * 60;
+/// 1400 mm/s in mm/min: the normal-mode `machine_max_speed_x`/`_y` of H3C and P3C.
+///
+/// From the 0.4 mm nozzle profiles. The H3C's 0.2 mm nozzle profile alone lists 1000.
+pub(crate) const FEEDRATE_1400_MM_S: u32 = 1400 * 60;
 /// 20 mm/s in mm/min: the normal-mode `machine_max_speed_z` of P1P, P1S, X1, X1 Carbon, X1E, P2S and X2D.
 pub(crate) const FEEDRATE_20_MM_S: u32 = 20 * 60;
 /// 30 mm/s in mm/min: the normal-mode `machine_max_speed_z` of A1, A1 mini, A2L, H2D, H2D Pro, H2C and H2S, and the normal-mode `machine_max_speed_e` of every model but H2D, H2D Pro and H2C.
-///
-/// Also the H3C's and P3C's Z limit, deliberately below their profiles' 35 mm/s.
 pub(crate) const FEEDRATE_30_MM_S: u32 = 30 * 60;
+/// 35 mm/s in mm/min: the normal-mode `machine_max_speed_z` of H3C and P3C.
+///
+/// From the 0.4 mm nozzle profiles. The H3C's 0.2 mm nozzle profile alone lists 30.
+pub(crate) const FEEDRATE_35_MM_S: u32 = 35 * 60;
 /// 50 mm/s in mm/min: the normal-mode `machine_max_speed_e` of H2D, H2D Pro and H2C.
 pub(crate) const FEEDRATE_50_MM_S: u32 = 50 * 60;
 
@@ -464,7 +468,7 @@ pub(crate) const SDCARD_MOUNT: Option<&str> = Some("/sdcard");
 /// (`01.02.00.00`) look for a bare `FILE_DOWNLOAD` name in `/media/usb0/timelapse/` (bambuddy
 /// issue 2910). No source shows a print started on an H2C with a `file:///media/usb0/` url; that
 /// it works is inferred from the mount. BambuStudio's `resources/printers/<id>.json` sets no
-/// `ftp_folder` for any of the three. The other USB-drive models (H2D Pro, H2S, H3C, P2S) probably
+/// `ftp_folder` for any of the three. The other USB-drive models (H2D Pro, H2S, H3C, P2S, P3C) probably
 /// share it, but no source shows it, so their rows leave the mount unknown.
 pub(crate) const MEDIA_USB0_MOUNT: Option<&str> = Some("/media/usb0");
 
@@ -677,11 +681,9 @@ impl ModelQuirks {
     /// Returns the fastest move on `axis` this model accepts, in mm/min [REF-MOTO-GCODE].
     ///
     /// The first element (normal mode; the second is silent mode) of `machine_max_speed_x`, `_y`
-    /// or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60. The
-    /// H3C and P3C are the exception: both are capped below their profiles (1400 mm/s X/Y,
-    /// 35 mm/s Z), at 1000 and 30. `PrinterClient::move_relative` refuses a faster explicit
-    /// feedrate. The fallback row for an unrecognized model uses the lowest value of every listed
-    /// model.
+    /// or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60.
+    /// `PrinterClient::move_relative` refuses a faster explicit feedrate. The fallback row for an
+    /// unrecognized model uses the lowest value of every listed model.
     #[must_use]
     pub fn max_feedrate(&self, axis: Axis) -> u32 {
         match axis {
@@ -958,7 +960,7 @@ impl ModelQuirks {
         self.auxiliary_fan
     }
 
-    /// Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, P3C, X2D [REF-CLIM-FANS].
+    /// Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, H3C, P3C, X2D [REF-CLIM-FANS].
     #[must_use]
     pub fn has_chamber_exhaust_fan(&self) -> bool {
         self.chamber_exhaust_fan
@@ -2905,9 +2907,9 @@ mod tests {
     #[test]
     fn test_h3c_quirks() {
         let q = PrinterModel::H3C.quirks();
-        assert_eq!(q.max_feedrate(Axis::X), 60000);
-        assert_eq!(q.max_feedrate(Axis::Y), 60000);
-        assert_eq!(q.max_feedrate(Axis::Z), 1800);
+        assert_eq!(q.max_feedrate(Axis::X), 84000);
+        assert_eq!(q.max_feedrate(Axis::Y), 84000);
+        assert_eq!(q.max_feedrate(Axis::Z), 2100);
         assert_eq!(q.chamber_heater_temp_max(), Some(65));
         assert_eq!(q.physical_nozzle_count(), 9);
         assert_eq!(
@@ -2927,7 +2929,7 @@ mod tests {
         assert_eq!(q.bed_temp_max(None), 120);
         assert!(q.has_auxiliary_fan());
         assert!(q.has_auxiliary2_fan());
-        assert!(!q.has_chamber_exhaust_fan());
+        assert!(q.has_chamber_exhaust_fan());
         assert!(q.supports_airduct_mode());
         assert!(q.has_chamber_temperature_sensor());
         assert_eq!(q.door_sensor(), DoorSensor::Stat);
@@ -2943,8 +2945,8 @@ mod tests {
     #[test]
     fn test_p3c_quirks() {
         let q = PrinterModel::P3C.quirks();
-        assert_eq!(q.max_feedrate(Axis::X), 60000);
-        assert_eq!(q.max_feedrate(Axis::Z), 1800);
+        assert_eq!(q.max_feedrate(Axis::X), 84000);
+        assert_eq!(q.max_feedrate(Axis::Z), 2100);
         assert_eq!(q.chamber_heater_temp_max(), None);
         assert!(q.has_chamber_temperature_sensor());
         assert_eq!(q.physical_nozzle_count(), 7);
