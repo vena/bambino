@@ -1,0 +1,25 @@
+{
+  "print": {
+    "command": "project_file",
+    "sequence_id": "0",
+    "param": "Metadata/plate_1.gcode",
+    "subtask_name": "bambino ack probe",
+    "subtask_id": "0",
+    "project_id": "0",
+    "task_id": "0",
+    "profile_id": "0",
+    "file": "__bambino_ack_probe_absent__.3mf",
+    "url": "ftp://__bambino_ack_probe_absent__.3mf",
+    "bed_type": "auto",
+    "bed_leveling": true,
+    "auto_bed_leveling": 1,
+    "flow_cali": true,
+    "extrude_cali_flag": 1,
+    "nozzle_offset_cali": 0,
+    "vibration_cali": false,
+    "layer_inspect": true,
+    "timelapse": false,
+    "use_ams": false,
+    "ams_mapping": ""
+  }
+}

@@ -191,6 +191,19 @@ mod tests {
     }
 
     #[test]
+    fn test_ack_probe_request_matches_from_config() {
+        // `bambino-cli ack-probe` can't build this crate-private request (#897), so it sends the
+        // JSON file. When this fails, update the file to what `from_config` now builds.
+        let expected: serde_json::Value =
+            serde_json::from_str(include_str!("ack_probe_project_file.json")).unwrap();
+        let config =
+            PrintJobConfig::new("__bambino_ack_probe_absent__.3mf", "Metadata/plate_1.gcode")
+                .subtask_name("bambino ack probe");
+        let request = ProjectFileRequest::from_config(&config, 0, PrinterModel::P1S);
+        assert_eq!(serde_json::to_value(request).unwrap(), expected);
+    }
+
+    #[test]
     fn test_ams_mapping_polymorphism_inactive() {
         let config = PrintJobConfig::new("job.3mf", "Metadata/plate_1.gcode");
         let req = ProjectFileRequest::from_config(&config, 5000, PrinterModel::P1S);

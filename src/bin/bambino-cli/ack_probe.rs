@@ -59,7 +59,7 @@ use crate::redact::redact_secrets;
 pub(crate) const DEFAULT_ACK_WINDOW_SECS: u64 = 5;
 /// Wire name of the print-start command, which the library sends only from `start_print`.
 const PROJECT_FILE_COMMAND: &str = "project_file";
-/// Filename used by the `project_file` test. `project_file` *starts a print job*, so the test
+/// The `project_file` test's request, with placeholder ids. `project_file` *starts a print job*, so it
 /// names a file that cannot exist on the SD card rather than a real one — nothing prints.
 ///
 /// This does **not** make the test consequence-free, and the original claim here that "the
@@ -69,7 +69,11 @@ const PROJECT_FILE_COMMAND: &str = "project_file";
 /// has closed — the same failure mode [REF-FTPS-FLUSH] documents for a file dispatched before
 /// its write buffers flushed. Observed on a real P1S. [`clear_project_file_error`] sends
 /// `clean_print_error` afterwards to clear it.
-const NONEXISTENT_PROJECT_FILE: &str = "__bambino_ack_probe_absent__.3mf";
+///
+/// The library doesn't expose this request, so it is kept as JSON.
+/// `test_ack_probe_request_matches_from_config` (`src/mqtt/commands/mod.rs`) fails when it differs
+/// from what `start_print` sends for a default job on a P1S.
+const PROJECT_FILE_REQUEST: &str = include_str!("../../mqtt/commands/ack_probe_project_file.json");
 /// How long to let `0500_C010` latch before clearing it. The error surfaces asynchronously,
 /// after the ack; clearing too eagerly leaves it to appear once the harness has already exited.
 const PROJECT_FILE_ERROR_SETTLE_SECS: u64 = 10;
@@ -331,7 +335,7 @@ impl AckTest {
                 seq,
             )),
             Self::SkipObjects => serde_json::to_value(SkipObjectsRequest::new(vec![1], seq)),
-            Self::ProjectFile => Ok(project_file_payload(seq)),
+            Self::ProjectFile => project_file_payload(seq),
             Self::SetAirduct => {
                 serde_json::to_value(AirductRequest::new(AirductMode::Cooling, seq))
             }
@@ -384,37 +388,16 @@ impl AckTest {
     }
 }
 
-/// The `project_file` test's request, written out here because the library doesn't expose one.
+/// [`PROJECT_FILE_REQUEST`] with `seq` as its `sequence_id` and as the job's shared task id.
 ///
-/// `start_print` can't serve the test, which has to choose the `sequence_id` it listens for. The
-/// fields are those `start_print` sends for a default job on a single-nozzle printer.
-fn project_file_payload(seq: u64) -> serde_json::Value {
+/// `start_print` can't serve the test, which has to choose the `sequence_id` it listens for.
+fn project_file_payload(seq: u64) -> serde_json::Result<serde_json::Value> {
+    let mut request: serde_json::Value = serde_json::from_str(PROJECT_FILE_REQUEST)?;
     let id = ClampedTaskId::from(seq).to_string();
-    serde_json::json!({
-        "print": {
-            "command": PROJECT_FILE_COMMAND,
-            "sequence_id": id,
-            "param": "Metadata/plate_1.gcode",
-            "subtask_name": "bambino ack probe",
-            "subtask_id": id,
-            "project_id": id,
-            "task_id": id,
-            "profile_id": "0",
-            "file": NONEXISTENT_PROJECT_FILE,
-            "url": format!("ftp://{NONEXISTENT_PROJECT_FILE}"),
-            "bed_type": "auto",
-            "bed_leveling": true,
-            "auto_bed_leveling": 1,
-            "flow_cali": true,
-            "extrude_cali_flag": 1,
-            "nozzle_offset_cali": 0,
-            "vibration_cali": false,
-            "layer_inspect": true,
-            "timelapse": false,
-            "use_ams": false,
-            "ams_mapping": "",
-        }
-    })
+    for key in ["sequence_id", "subtask_id", "project_id", "task_id"] {
+        request["print"][key] = id.as_str().into();
+    }
+    Ok(request)
 }
 
 /// Lets clap parse `-t` and list the tests, from the same name and description tables.
@@ -746,7 +729,7 @@ async fn refuse_if_busy(client: &mut Printer) -> Result<(), CliError> {
     }
 }
 
-/// Clears the `0500_C010` the `project_file` test induces (see [`NONEXISTENT_PROJECT_FILE`]).
+/// Clears the `0500_C010` the `project_file` test induces (see [`PROJECT_FILE_REQUEST`]).
 ///
 /// The error latches on the printer's panel asynchronously, after the ack the test correlates
 /// against — leaving it set would strand the operator with a hardware fault raised by a
