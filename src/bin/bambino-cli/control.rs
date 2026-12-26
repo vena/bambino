@@ -287,9 +287,6 @@ pub struct DryArgs {
     /// BambuStudio's own fallback. Pass explicitly to override.
     #[arg(long)]
     cooling_temp: Option<u32>,
-    /// Override the AMS unit's power-conflict interlock
-    #[arg(long, default_value_t = false)]
-    close_power_conflict: bool,
 }
 
 /// Requests a full status report and waits for it, so the library's cache-backed safety checks have something to read.
@@ -594,7 +591,6 @@ where
         filament,
         humidity,
         cooling_temp,
-        close_power_conflict,
     } = args;
 
     let resolved = match material.as_deref() {
@@ -647,9 +643,6 @@ where
     }
     if let Some(c) = cooling_temp {
         cycle = cycle.cooling_temp(c);
-    }
-    if close_power_conflict {
-        cycle = cycle.close_power_conflict(true);
     }
 
     let summary = match (resolved, temp, duration_hours) {
@@ -966,7 +959,6 @@ mod tests {
                 rotate: false,
                 humidity: None,
                 cooling_temp: None,
-                close_power_conflict: false,
             };
             let result = run_dry(&mut client, args).await;
             assert_eq!(result.is_ok(), sent, "info {info} fun2 {fun2}: {result:?}");

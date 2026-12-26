@@ -963,7 +963,13 @@ pub struct AmsFilamentDryingPayload {
     pub rotate_tray: bool,
     /// Cooling temperature applied after the drying cycle completes.
     pub cooling_temp: u32,
-    /// Whether to override the AMS unit's power-conflict interlock.
+    /// Always `false`: what `true` does is unknown, so nothing in this crate can set it.
+    ///
+    /// BambuStudio, bambuddy, ha-bambulab and bambu-printer-manager all send a constant `false`,
+    /// and only the name suggests that `true` skips the insufficient-power check
+    /// ([`DryBlockReason::InsufficientPower`](crate::types::telemetry::DryBlockReason::InsufficientPower)),
+    /// which could overload the supply. Don't expose it without evidence of what the firmware does
+    /// with it (`reference/05_materials_ams.md`, [REF-AMS-DRYER]).
     pub close_power_conflict: bool,
     /// The drying zone a start names; `None` (omitted from the wire) on a stop.
     ///
@@ -1017,8 +1023,6 @@ pub struct DryingParams {
     /// Cooling temperature applied after the cycle; BambuStudio sends the filament's
     /// softening temperature here.
     pub cooling_temp: u32,
-    /// Whether to override the AMS unit's power-conflict interlock.
-    pub close_power_conflict: bool,
     /// The zone to dry on a unit with several (the AMS 3H); `0` otherwise, as BambuStudio sends.
     pub zone_id: u8,
 }
@@ -1109,7 +1113,7 @@ impl AmsFilamentDryingRequest {
                 humidity: params.humidity,
                 rotate_tray: params.rotate_tray,
                 cooling_temp: params.cooling_temp,
-                close_power_conflict: params.close_power_conflict,
+                close_power_conflict: false,
                 zone_id,
                 is_ht,
                 sequence_id: sequence_id.into(),

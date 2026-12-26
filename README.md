@@ -310,7 +310,6 @@ printer.change_filament(0, 255, -1, -1, None).await?; // unload whatever AMS 0 h
 //   .humidity(%)              target %; 0 = firmware default
 //   .rotate_tray(bool)        rotate trays during the cycle
 //   .cooling_temp(°C)         cool down to this once drying finishes
-//   .close_power_conflict(b)  override the unit's power-conflict interlock
 //   .filament("PA-CF")        filament type string, for the unit's own display/logic
 //   .material(m, unit)        defaults temp/duration/cooling_temp/filament from the
 //                             material's row for that unit type (values differ per unit, so a

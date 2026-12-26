@@ -852,7 +852,6 @@ async fn test_drying_lifecycle_wire_payload() {
         .humidity(0)
         .rotate_tray(true)
         .cooling_temp(20)
-        .close_power_conflict(false)
         .filament("PA-CF")
         .send()
         .await

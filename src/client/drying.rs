@@ -2,10 +2,9 @@
 //!
 //! [`DryingCycle`] starts an AMS drying cycle without a nine-argument positional call.
 //!
-//! The wire command carries eight parameters, four of which most callers want defaulted
-//! (`humidity`, `rotate_tray`, `cooling_temp`, `close_power_conflict`), and two of which are
-//! adjacent `bool`s that nothing in the type system keeps in order. The builder names each one
-//! at the call site and defaults the rest to what BambuStudio itself sends.
+//! Most callers want several of the wire command's parameters defaulted (`humidity`,
+//! `rotate_tray`, `cooling_temp`, the zone). The builder names each one at the call site and
+//! defaults the rest to what BambuStudio itself sends.
 //!
 //! It also gives [`DryingMaterial`] a seam. The vendor publishes a temperature, a duration and a
 //! cooling temperature per material, and on a positional call a caller has to thread those into
@@ -175,7 +174,6 @@ pub struct DryingCycle<
     filament: Option<String>,
     humidity: u32,
     rotate_tray: bool,
-    close_power_conflict: bool,
     zone_id: u8,
     printer_model_unchecked: bool,
 }
@@ -249,7 +247,6 @@ where
             filament: None,
             humidity: 0,
             rotate_tray: false,
-            close_power_conflict: false,
             zone_id: 0,
             printer_model_unchecked: false,
         }
@@ -339,15 +336,6 @@ where
     /// other unit the value is sent as set.
     pub fn with_zone(mut self, zone_id: u8) -> Self {
         self.zone_id = zone_id;
-        self
-    }
-
-    /// Whether to override the AMS unit's power-conflict interlock. Defaults to `false`.
-    ///
-    /// The interlock exists because several drying units on one supply can exceed it; overriding
-    /// it is the caller asserting they know the power situation.
-    pub fn close_power_conflict(mut self, close: bool) -> Self {
-        self.close_power_conflict = close;
         self
     }
 
@@ -647,7 +635,6 @@ where
             humidity: self.humidity,
             rotate_tray: self.rotate_tray,
             cooling_temp,
-            close_power_conflict: self.close_power_conflict,
             zone_id: self.zone_id,
         };
         let ams_id = i32::from(wire_ams_id(self.ams_id));
