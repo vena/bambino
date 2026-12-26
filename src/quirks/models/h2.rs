@@ -140,8 +140,8 @@ pub(crate) const H2S: ModelQuirks = h2(
 );
 /// H2D: dual-nozzle (IDEX) CoreXY.
 ///
-/// The only H2 row with a card mount: `/media/usb0` is measured on the H2D (see
-/// `MEDIA_USB0_MOUNT`); no source shows it for the H2S, H2D Pro or H2C.
+/// `/media/usb0` is measured on the H2D and seen on the H2C (see `MEDIA_USB0_MOUNT`); no source
+/// shows a card mount for the H2S or H2D Pro.
 pub(crate) const H2D: ModelQuirks = ModelQuirks {
     card_mount_path: MEDIA_USB0_MOUNT,
     ..h2(
@@ -169,17 +169,20 @@ pub(crate) const H2D_PRO: ModelQuirks = h2(
     FEEDRATE_50_MM_S,
 );
 /// H2C: Vortek tool-changer platform (6 rack nozzles + 1 fixed nozzle).
-pub(crate) const H2C: ModelQuirks = h2(
-    H2_DUAL_VOLUME,
-    NozzleLayout::Rack {
-        docks: 6,
-        fixed_hotend: true,
-    },
-    H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
-    &["O1C", "O1C2"],
-    &[SlicerModel {
-        name: "Bambu Lab H2C",
-        printer_model_id: "O1C2",
-    }],
-    FEEDRATE_50_MM_S,
-);
+pub(crate) const H2C: ModelQuirks = ModelQuirks {
+    card_mount_path: MEDIA_USB0_MOUNT,
+    ..h2(
+        H2_DUAL_VOLUME,
+        NozzleLayout::Rack {
+            docks: 6,
+            fixed_hotend: true,
+        },
+        H2S_H2C_MIN_REMOTE_DRY_FIRMWARE,
+        &["O1C", "O1C2"],
+        &[SlicerModel {
+            name: "Bambu Lab H2C",
+            printer_model_id: "O1C2",
+        }],
+        FEEDRATE_50_MM_S,
+    )
+};

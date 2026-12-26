@@ -271,8 +271,9 @@ async fn test_job_file_from_a_file_url_under_the_card_mount() {
 
 #[tokio::test]
 async fn test_job_file_from_a_file_url_under_the_usb_mount() {
-    // #782: the H2D and X2D report a card file as `file:///media/usb0/<card path>`.
-    for model in [PrinterModel::H2D, PrinterModel::X2D] {
+    // #782: the H2D and X2D report a card file as `file:///media/usb0/<card path>`; the H2C has
+    // the same mount (#891), and its report is inferred from that.
+    for model in [PrinterModel::H2D, PrinterModel::H2C, PrinterModel::X2D] {
         let echo = format!(
             r#"{{"print":{{"command":"project_file","param":"Metadata/plate_2.gcode","file":"{FILE}","url":"file:///media/usb0/cache/{FILE}","subtask_name":"632-multiplate-test_plate_2","sequence_id":"20003","reason":"success","result":"success"}}}}"#
         )

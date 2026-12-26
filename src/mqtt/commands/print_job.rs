@@ -2023,9 +2023,9 @@ mod tests {
         config.job_filename = String::from("/x.3mf");
         let root = ProjectFileRequest::from_config(&config, 1u64, PrinterModel::P1S);
         assert_eq!(root.print.url, "file:///sdcard/x.3mf");
-        // #782: the H2D and X2D mount their USB drive at `/media/usb0`.
+        // #782, #891: the H2D, H2C and X2D mount their USB drive at `/media/usb0`.
         config.job_filename = String::from("/cache/x.3mf");
-        for model in [PrinterModel::H2D, PrinterModel::X2D] {
+        for model in [PrinterModel::H2D, PrinterModel::H2C, PrinterModel::X2D] {
             let request = ProjectFileRequest::from_config(&config, 1u64, model);
             assert_eq!(
                 request.print.url, "file:///media/usb0/cache/x.3mf",
