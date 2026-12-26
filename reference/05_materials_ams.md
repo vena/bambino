@@ -203,6 +203,8 @@ The `print.ams_status` field is a 32-bit integer encoding the combined operation
 
 **The main status is not idle during a print.** Every capture with `gcode_state: "RUNNING"` and this field reads `768` (main status `3`), on H2D, H2S, P2S and X2D (ha-bambulab's mocks), including an H2D printing from its external spool. Idle, finished and failed printers read `0`. Our P1S print sequence reads `258`–`262` (main status `1`) at the start and end of the print, `768` in between, and `0` just before `FINISH`.
 
+**A print can't be sent during a filament change or a cold pull.** `gcode_state` stays `IDLE` or `FINISH` during either one, so only this field shows it. BambuStudio disables Send while the main status is `7`, and while it is `1` or a print is running (`SelectMachineDialog::update_show_status`, `SelectMachine.cpp`). bambuddy holds a queued job while it is `1`, on every model (`_is_printer_idle`, `print_scheduler.py`); its issue #4051 reports a P3C refusing a job sent during a load. `start_print` refuses on `1` and `7` when the current connection reported them, and during a print (`reference/03_mqtt_telemetry.md`, "A Job Sent During a Print").
+
 This field provides a high-level summary of the AMS bus state (e.g. idle, feeding, retracting, error) without requiring inspection of individual unit or tray states.
 
 #### Filament-Change Telemetry (`ams.stat`, `cfs_m`, `csl`/`cs`, tray `print_status`)

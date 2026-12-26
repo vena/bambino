@@ -29,6 +29,13 @@ use crate::mqtt::{AmsSource, JobFileLocation, PrintJobConfig, SlicedFor, Standar
 use crate::quirks::{ModelQuirks, Support};
 use crate::types::control::{CalibrationOption, PrintSpeed, PrintStatus};
 
+/// Bit offset of the main status in `print.ams_status`, one byte wide (`MachineObject::_parse_ams_status`).
+const AMS_MAIN_STATUS_SHIFT: u32 = 8;
+/// Main status while filament loads or unloads, BambuStudio's `AMS_STATUS_MAIN_FILAMENT_CHANGE`.
+pub(super) const AMS_MAIN_STATUS_FILAMENT_CHANGE: u8 = 1;
+/// Main status during a cold pull, BambuStudio's `AMS_STATUS_MAIN_COLD_PULL`.
+const AMS_MAIN_STATUS_COLD_PULL: u8 = 7;
+
 /// What [`PrinterClient::start_print`] returns: the published command and what the material check found.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -586,6 +593,23 @@ where
     /// ([`sliced_for`](PrintJobConfig::sliced_for) and
     /// [`model_unchecked`](PrintJobConfig::model_unchecked)), and nothing is published.
     ///
+    /// [`Error::InvalidState`], before anything is read, while the printer is busy. Nothing is
+    /// published, and BambuStudio disables Send in each of these states:
+    ///
+    /// - A print is preparing, slicing, running or paused
+    ///   ([`PrintStatus::is_busy`](crate::types::PrintStatus::is_busy)). A printer answers a second
+    ///   job with error `0500_4004`, and **an A1 Mini cancelled the running print** (bambuddy issue
+    ///   #2598).
+    /// - Filament is loading or unloading, or a cold pull is running: main status `1` or `7` in
+    ///   bits 8-15 of [`PrinterTelemetry::ams_status`](crate::types::PrinterTelemetry::ams_status).
+    ///   The print state stays idle or finished meanwhile. A P3C refused a job sent during a load.
+    ///
+    /// Poll telemetry until the state changes, then call again. A state that hasn't been reported
+    /// doesn't refuse the job, and neither does one from before a reconnect, or held by a poisoned
+    /// session that the send is about to redial. **So this can't catch every second job:** poll
+    /// after connecting, and note that a printer can keep reporting `FINISH` for tens of seconds
+    /// after it accepted a job (same issue).
+    ///
     /// [`Error::InvalidState`], before anything is read, on a printer with a hotend rack (H3C,
     /// P3C, H2C) while the last report says the rack is reading its hotends
     /// (`device.nozzle.state` reading count above 0) or its status (`device.holder.stat`) is
@@ -682,6 +706,7 @@ where
             }
         }
         // Before the sliced-for check, which can read the file: what these refuse reads nothing.
+        self.check_not_busy()?;
         self.check_rack_allows_print()?;
         self.check_card_path_reachable(config)?;
         check_mapping_choice(config, self.quirks())?;
@@ -710,6 +735,52 @@ where
             .dispatch(|seq| crate::mqtt::ProjectFileRequest::from_config(config, seq, model))
             .await?;
         Ok(PrintStarted { handle, findings })
+    }
+
+    /// Refuses a print start during a print, a filament change or a cold pull.
+    ///
+    /// BambuStudio disables Send in all three (`SelectMachineDialog::update_show_status`). As in
+    /// [`check_rack_allows_print`](Self::check_rack_allows_print), a state that wasn't reported
+    /// on the live session passes: this runs before the send redials, so refusing on it would
+    /// never clear.
+    fn check_not_busy(&self) -> Result<(), Error> {
+        let telemetry = self.telemetry();
+        if telemetry.on_live_session(self.core.mqtt.cache.last_gcode_state_generation)
+            && let Some(status) = telemetry.print_status()
+            && status.is_busy()
+        {
+            return Err(Error::InvalidState(
+                format!(
+                    "a print is in progress (print state {status:?}); a second job could cancel \
+                     it, so refusing to start one until it has ended"
+                )
+                .into(),
+            ));
+        }
+        let activity = match self.ams_main_status() {
+            Some(AMS_MAIN_STATUS_FILAMENT_CHANGE) => "loading or unloading filament",
+            Some(AMS_MAIN_STATUS_COLD_PULL) => "doing a cold pull",
+            _ => return Ok(()),
+        };
+        Err(Error::InvalidState(
+            format!(
+                "the printer is {activity} (print.ams_status); refusing to start a print until it \
+                 has finished"
+            )
+            .into(),
+        ))
+    }
+
+    /// The main status of `print.ams_status`, `None` unless it was reported on the live session.
+    pub(super) fn ams_main_status(&self) -> Option<u8> {
+        let telemetry = self.telemetry();
+        let cache = &self.core.mqtt.cache;
+        if !telemetry.on_live_session(cache.last_ams_status_generation) {
+            return None;
+        }
+        cache
+            .last_ams_status
+            .map(|status| (status >> AMS_MAIN_STATUS_SHIFT) as u8)
     }
 
     /// Compares a job's AMS mapping with the plate's filaments and the cached trays, returning every finding.

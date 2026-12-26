@@ -192,7 +192,7 @@ bambuddy reports the same of the H3C: after a swap `nozzle_temper` keeps reporti
 
 **bambino is stricter than BambuStudio on the motion commands.** BambuStudio sends on an unknown rack status and on an unobserved print state. The client methods refuse unless, on the current connection, a full status report has arrived, the print state was reported and is not busy, and the rack reported `device.holder.stat` idle. Values cached from an earlier connection don't count, since a print may have started meanwhile (ha-bambulab also requires both again after a disconnect: `HotendRack.invalidate_control_state` in `pybambu/models.py`). They also apply the reading-count refusal to `nozzle_exchange` and the single `holder_nozzle_refresh`, whose BambuStudio handlers (`PageHotend.cpp`, `CtrlNozzleExchange`, `CrtlRackReadNozzle`) don't check it; a missing count passes. ha-bambulab's H3C, P3C and H2C captures all carry `device.holder` (the H2C's with `info` and no `info2`, so it reads as rack type AB); until it has been reported on the current connection, the methods refuse. `nozzle_info_confirm` is gated only on rack presence and dock range.
 
-bambino does not model the upgrade state or cache `ams_status`, so those two conditions of `CtrlCanReadAll` are not applied.
+bambino does not model the upgrade state, so that condition of `CtrlCanReadAll` is not applied.
 
 #### Fan Speed Telemetry Step-to-Percentage Conversions [REF-CLIM-FANS]
 The speed values for the cooling fans (excluding the X2D secondary auxiliary fan) are reported on the MQTTS status channel as discrete step integers on a scale of `0` to `15` (mapped in `[REF-CLIM-FANS]`). Receiving applications must map these steps (`S`) to standard percentage values:

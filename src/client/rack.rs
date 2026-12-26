@@ -42,6 +42,7 @@ use crate::types::control::PrintStatus;
 use crate::types::telemetry::{NozzleCollection, NozzleInfo, NozzleTool, RackStatus, WireWord};
 
 use super::hardware::require;
+use super::print::AMS_MAIN_STATUS_FILAMENT_CHANGE;
 use super::{CommandHandle, PrinterClient};
 
 /// Bit of `device.extruder.state` BambuStudio reads as `IsBusyLoading` (`ExtderSystemParser::ParseV2_0`).
@@ -269,12 +270,12 @@ where
     /// [`Error::InvalidState`] also, going by what this connection reported, while the print state
     /// is busy or missing, unless the rack status is idle (an absent or unknown status is refused
     /// here, as BambuStudio does), unless a hotend is reported on the rack or on the main extruder
-    /// (id 0; the H2C's fixed left hotend, id 1, doesn't count), while the extruder is busy loading
-    /// (`device.extruder.state` bit 19), or while the rack is already reading
-    /// (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
-    /// passes, as BambuStudio defaults them; one that was sent but can't be read is refused. Not applied: whether the printer is upgrading is not
-    /// modelled, and nor is BambuStudio's `ams_status` main state of filament change, which the
-    /// client does not cache.
+    /// (id 0; the H2C's fixed left hotend, id 1, doesn't count), during a filament change
+    /// (`ams_status` main status `1`, or `device.extruder.state` bit 19, busy loading), or while
+    /// the rack is already reading (`device.nozzle.state` reading count above 0). A missing
+    /// `ams_status`, reading count or extruder state passes, as BambuStudio defaults them; a
+    /// reading count or extruder state that was sent but can't be read is refused. Not applied:
+    /// whether the printer is upgrading, which is not modelled.
     pub async fn refresh_all_rack_hotends(&mut self) -> Result<CommandHandle, Error> {
         self.check_rack_present()?;
         self.check_state_is_current()?;
@@ -302,6 +303,9 @@ where
                 "no hotend is reported on the rack or the main extruder".into(),
             ));
         }
+        if self.ams_main_status() == Some(AMS_MAIN_STATUS_FILAMENT_CHANGE) {
+            return Err(filament_change_in_progress());
+        }
         let telemetry = self.telemetry();
         let busy_loading = telemetry
             .device()
@@ -320,9 +324,7 @@ where
                 ));
             }
             Some(WireWord::Read(state)) if (state >> EXTRUDER_STATE_BUSY_LOADING_BIT) & 1 != 0 => {
-                return Err(Error::InvalidState(
-                    "a filament change is in progress; refusing to read every hotend".into(),
-                ));
+                return Err(filament_change_in_progress());
             }
             _ => {}
         }
@@ -545,6 +547,11 @@ where
         }
         Ok(())
     }
+}
+
+/// The refusal of a read of every hotend during a filament change.
+fn filament_change_in_progress() -> Error {
+    Error::InvalidState("a filament change is in progress; refusing to read every hotend".into())
 }
 
 /// The refusal for a reading count that was sent but can't be read.

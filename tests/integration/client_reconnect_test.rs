@@ -430,27 +430,33 @@ async fn test_k_profile_prime_opt_out_holds_across_connects() {
     task.await.expect("third broker panicked");
 }
 
-/// A rack state reported before the session was lost must not refuse a print, since the check
-/// runs before anything redials (#880).
+/// A rack state, filament change or print reported before the session was lost must not refuse a
+/// print, since the checks run before anything redials (#880, #894).
 #[tokio::test]
-async fn test_start_print_ignores_a_rack_state_from_a_lost_session() {
+async fn test_start_print_ignores_a_busy_state_from_a_lost_session() {
     enum Lost {
         Poisoned,
         Disconnected,
-        /// Redialed, and only the rack status reported again: the old reading count stays cached.
+        /// Redialed, and only the rack status reported again: the old reading count, print state
+        /// and `ams_status` stay cached.
         Redialed,
     }
-    for (n, lost) in [Lost::Poisoned, Lost::Disconnected, Lost::Redialed]
+    // One at a time, so that no check hides another.
+    let busy_states = [
+        r#""device":{"holder":{"stat":11},"nozzle":{"state":16}}"#,
+        r#""ams_status":262"#,
+        r#""gcode_state":"RUNNING""#,
+    ];
+    for (n, (busy_fields, lost)) in busy_states
         .into_iter()
+        .flat_map(|busy| {
+            [Lost::Poisoned, Lost::Disconnected, Lost::Redialed].map(|lost| (busy, lost))
+        })
         .enumerate()
     {
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            let report = |device: &str| {
-                format!(
-                    r#"{{"print":{{"gcode_state":"IDLE","ams":{{"ams":[]}},"device":{device}}}}}"#
-                )
-            };
-            let busy = report(r#"{"holder":{"stat":11},"nozzle":{"state":16}}"#);
+            let report = |fields: &str| format!(r#"{{"print":{{"ams":{{"ams":[]}},{fields}}}}}"#);
+            let busy = report(busy_fields);
             let (stream_a, broker_a) = spawn_broker(move |mut server| async move {
                 handle_mqtt_handshake(&mut server).await;
                 read_publish_payload(&mut server).await; // the connect-time pushall
@@ -467,7 +473,7 @@ async fn test_start_print_ignores_a_rack_state_from_a_lost_session() {
             client.poll_telemetry().await.expect("report");
             broker_a.await.expect("first broker panicked");
 
-            let idle = report(r#"{"holder":{"stat":0}}"#);
+            let idle = report(r#""device":{"holder":{"stat":0}}"#);
             let publish_idle = matches!(lost, Lost::Redialed);
             let (stream_b, broker_b) = spawn_broker(move |mut server| async move {
                 handle_mqtt_handshake(&mut server).await;

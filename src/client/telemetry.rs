@@ -93,9 +93,15 @@ pub(crate) struct TelemetryCache {
     /// The same for `device.extruder.state`, whose bit 19 says the extruder is busy loading.
     pub(crate) last_extruder_state_generation: Option<u32>,
     pub(crate) last_gcode_state: Option<String>,
-    /// `connection_generation` when `last_gcode_state` was last reported. Only the rack motion
-    /// checks compare it; `Telemetry::print_status()` keeps the value across a reconnect.
+    /// `connection_generation` when `last_gcode_state` was last reported. Only `start_print` and
+    /// the rack motion checks compare it; `Telemetry::print_status()` keeps the value across a
+    /// reconnect.
     pub(crate) last_gcode_state_generation: Option<u32>,
+    /// `print.ams_status`, whose main status (bits 8-15) says a filament change or cold pull runs.
+    pub(crate) last_ams_status: Option<i32>,
+    /// `connection_generation` when `last_ams_status` was last reported. `start_print` must not
+    /// refuse on a value from an earlier connection.
+    pub(crate) last_ams_status_generation: Option<u32>,
     pub(crate) last_door_open: Option<bool>,
     /// Top cover state from `stat` bit 24; only written on models whose door sensor is `DoorSensor::Stat`.
     pub(crate) last_top_cover_open: Option<bool>,
@@ -1417,7 +1423,12 @@ where
     }
 
     fn update_ams_cache(&mut self, print: &PrinterTelemetry) {
+        let generation = Some(self.state.connection_generation);
         let cache = &mut self.state.cache;
+        if print.ams_status.is_some() {
+            cache.last_ams_status = print.ams_status;
+            cache.last_ams_status_generation = generation;
+        }
         // Merged field-by-field rather than replaced wholesale: a partial `print.ams` push
         // (confirmed via wire capture) can carry only a few fields with the unit/tray array
         // omitted entirely, and a partial id-only `vt_tray` push must not wipe cached

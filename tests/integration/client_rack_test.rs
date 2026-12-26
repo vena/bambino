@@ -366,6 +366,124 @@ async fn test_start_print_sent_with_an_idle_unreported_or_absent_rack() {
     }
 }
 
+/// A second job can cancel the running print (bambuddy #2598), so none is sent during one (#894).
+#[tokio::test]
+async fn test_start_print_refused_during_a_print() {
+    for state in ["PREPARE", "SLICING", "RUNNING", "PAUSE"] {
+        let report = format!(r#"{{"print":{{"gcode_state":"{state}","ams":{{"ams":[]}}}}}}"#);
+        let (mut client, broker) = polled(
+            PrinterModel::A1Mini,
+            report.into_bytes(),
+            |mut s| async move {
+                assert_nothing_published(&mut s).await;
+            },
+        )
+        .await;
+        let result = client.start_print(&print_job()).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidState(message)) if message.contains("in progress")),
+            "{state}: {result:?}"
+        );
+        broker.await.expect("broker task panicked");
+    }
+}
+
+#[tokio::test]
+async fn test_start_print_sent_after_a_print() {
+    for state in ["FINISH", "FAILED"] {
+        let report = format!(r#"{{"print":{{"gcode_state":"{state}","ams":{{"ams":[]}}}}}}"#);
+        let (mut client, broker) = polled(
+            PrinterModel::A1Mini,
+            report.into_bytes(),
+            |mut s| async move {
+                let json = read_publish_payload(&mut s).await;
+                assert_eq!(json["print"]["command"], "project_file");
+            },
+        )
+        .await;
+        client
+            .start_print(&print_job())
+            .await
+            .unwrap_or_else(|e| panic!("{state}: {e}"));
+        broker.await.expect("broker task panicked");
+    }
+}
+
+/// A report with an empty AMS list, an idle print state and `ams_status` as given.
+fn ams_status_report(ams_status: i32) -> Vec<u8> {
+    format!(r#"{{"print":{{"gcode_state":"IDLE","ams":{{"ams":[]}},"ams_status":{ams_status}}}}}"#)
+        .into_bytes()
+}
+
+/// BambuStudio disables Send during a filament change or a cold pull, on every model (#894).
+#[tokio::test]
+async fn test_start_print_refused_during_a_filament_change_or_cold_pull() {
+    for model in [PrinterModel::P1S, PrinterModel::P3C] {
+        // Main status 1 with and without a sub-status, then 7.
+        for ams_status in [0x100, 0x106, 0x700] {
+            let (mut client, broker) =
+                polled(model, ams_status_report(ams_status), |mut s| async move {
+                    assert_nothing_published(&mut s).await;
+                })
+                .await;
+            let result = client.start_print(&print_job()).await;
+            assert!(
+                matches!(&result, Err(Error::InvalidState(message)) if message.contains("ams_status")),
+                "{model} {ams_status}: {result:?}"
+            );
+            broker.await.expect("broker task panicked");
+        }
+    }
+}
+
+/// A sub-status of 1 or 7, and every other main status, is no filament change.
+#[tokio::test]
+async fn test_start_print_sent_with_another_ams_status() {
+    for ams_status in [0, 0x001, 0x007, 0x200, 0x300] {
+        let (mut client, broker) = polled(
+            PrinterModel::P1S,
+            ams_status_report(ams_status),
+            |mut s| async move {
+                let json = read_publish_payload(&mut s).await;
+                assert_eq!(json["print"]["command"], "project_file");
+            },
+        )
+        .await;
+        client
+            .start_print(&print_job())
+            .await
+            .unwrap_or_else(|e| panic!("{ams_status}: {e}"));
+        broker.await.expect("broker task panicked");
+    }
+}
+
+/// The refusal lasts through reports that omit `ams_status` and ends when it reads idle.
+#[tokio::test]
+async fn test_start_print_sent_once_the_filament_change_ends() {
+    let (mut client, broker) = with_broker(SERIAL, PrinterModel::P1S, |mut s| async move {
+        let mut reports = ReportPublisher::new(SERIAL);
+        handle_mqtt_handshake(&mut s).await;
+        for report in [
+            ams_status_report(0x106),
+            br#"{"print":{"gcode_state":"IDLE"}}"#.to_vec(),
+            ams_status_report(0),
+        ] {
+            reports.publish(&mut s, &report).await;
+        }
+        let json = read_publish_payload(&mut s).await;
+        assert_eq!(json["print"]["command"], "project_file");
+    })
+    .await;
+    for _ in 0..2 {
+        client.poll_telemetry().await.expect("report");
+        let result = client.start_print(&print_job()).await;
+        assert!(matches!(result, Err(Error::InvalidState(_))), "{result:?}");
+    }
+    client.poll_telemetry().await.expect("report");
+    client.start_print(&print_job()).await.expect("idle again");
+    broker.await.expect("broker task panicked");
+}
+
 #[tokio::test]
 async fn test_move_rack_refused_without_reported_rack_type() {
     // Nothing observed: the kind of rack is unknown, so the move's meaning is.
@@ -684,6 +802,19 @@ async fn test_refresh_all_refuses_reading_loading_and_unknown_state() {
     assert!(matches!(
         client.refresh_all_rack_hotends().await,
         Err(Error::InvalidState(_))
+    ));
+    drop(client);
+    broker.await.expect("broker task panicked");
+
+    // A filament change that only `ams_status` reports (#894).
+    let report = String::from_utf8(rack_report("IDLE", DIRECT_INFO2, 0, 0))
+        .expect("report is UTF-8")
+        .replacen(r#"{"print":{"#, r#"{"print":{"ams_status":262,"#, 1)
+        .into_bytes();
+    let (mut client, broker) = polled_h3c(report, |_s| async move {}).await;
+    assert!(matches!(
+        client.refresh_all_rack_hotends().await,
+        Err(Error::InvalidState(message)) if message.contains("filament change")
     ));
     drop(client);
     broker.await.expect("broker task panicked");
