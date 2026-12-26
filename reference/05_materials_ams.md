@@ -199,7 +199,9 @@ Both fields are optional — they are only present when the printer has external
 #### Combined AMS Status Bitmask (`ams_status`)
 The `print.ams_status` field is a 32-bit integer encoding the combined operational state of the AMS expansion bus:
 *   **Bits 0–7 (low byte)**: AMS sub-status code.
-*   **Bits 8–15**: AMS main status code.
+*   **Bits 8–15**: AMS main status code. BambuStudio's `AmsStatusMain` (`DeviceCore/DevDefs.h`) names `0` idle, `1` filament change, `2` RFID identifying, `3` assist, `4` calibration, `7` cold pull, `8` switch hotend, `16` self check, `32` debug, `255` unknown.
+
+**The main status is not idle during a print.** Every capture with `gcode_state: "RUNNING"` and this field reads `768` (main status `3`), on H2D, H2S, P2S and X2D (ha-bambulab's mocks), including an H2D printing from its external spool. Idle, finished and failed printers read `0`. Our P1S print sequence reads `258`–`262` (main status `1`) at the start and end of the print, `768` in between, and `0` just before `FINISH`.
 
 This field provides a high-level summary of the AMS bus state (e.g. idle, feeding, retracting, error) without requiring inspection of individual unit or tray states.
 
@@ -348,6 +350,26 @@ These are **two separate wire fields**, and conflating them is a real failure mo
 **A long id does not belong in `tray_info_idx`.** An A1 sent a 19-character `PFUS…` cloud id in that field and stored only its first 8 characters, uppercased, while acking the command as `"success"`; the slot then resolves to Generic and drops out of the calibration table, which is keyed on the same field (bambuddy issue #3003). This is the printer reacting to the wrong field, not a general width limit worth working around — put the long id in `setting_id` and the short code in `tray_info_idx`.
 
 **Verification source:** BambuStudio's `command_ams_filament_settings` (`DeviceManager.cpp`) assigns the two keys from separate arguments — `j["print"]["tray_info_idx"] = filament_id;` and `j["print"]["setting_id"] = setting_id;`. bambuddy's `ams_set_filament_setting` agrees independently, documenting its `tray_info_idx` parameter as "Filament ID short format (e.g. `GFL05`)" against a distinct optional `setting_id` it includes only when non-empty.
+
+#### When `ams_filament_setting` Is Refused
+The printer answers `result: "fail"`, with an empty or meaningless `reason`, in two situations where the same command is accepted later:
+
+| Situation | Seen on | Send again |
+| :--- | :--- | :--- |
+| A filament load or purge is running | P3C `01.01.00.00` only (bambuddy issue #4037), on several slots, `reason` empty. A retry 30 s later was refused too; one sent by hand about 40 s after that was accepted. | When the `ams_status` main status is back to `0`. It reads `1` for about a minute during such a load (bambuddy issue #4051). |
+| The slot is feeding the running print | P3C (#4037), `reason` empty; A1 Mini with an AMS Lite (bambuddy issue #3434), `reason: "error string"` | When the print is over |
+
+**The load case is single-source and P3C only.** That the load causes the refusal is bambuddy's reading of the timing. Whether other models refuse during a load is unknown.
+
+**Other slots during a print.** On the P3C, a slot not in use took a setting during the same print, but it was the preset that slot already had, so this doesn't show that a change is accepted.
+
+**Don't wait for main status `0` during a print**: it reads `3` while the print runs (see "Combined AMS Status Bitmask" above).
+
+**What the clients do:**
+*   bambuddy holds the setting until the main status is `0`, for at most 5 minutes, then sends it anyway (`tag_preset.py`, `_ams_busy`, `wait_until_ams_settled`). For the slot feeding a print it waits until the print is over (`hold_for_print`).
+*   BambuStudio disables its material dialog for every slot while a print runs or is paused, unless `flag3` bit 3 is set (`is_support_filament_setting_inprinting`; `AMSMaterialsSetting::update_filament_editing`, `MachineObject::parse_json`). The bit is set in the captures that carry `flag3` (A1, A2L, P1P, P1S). The H2, X2D, P2S, H3C and P3C captures have no `flag3`. The bit says nothing about the slot in use: the A1 Mini report above is a refusal on that slot. No BambuStudio source was found for the load case.
+
+bambino doesn't refuse either case itself. `set_tray_filament` sends the command, and the refusal arrives as `CommandOutcome::Refused`.
 
 #### Generic Presets per Material
 BambuStudio's AMS material dialog (`AMSMaterialsSetting::on_select_ok`, `AMSMaterialsSetting.cpp`) sends `tray_info_idx` = the chosen preset's `filament_id` (via `PresetBundle::get_filament_by_filament_id`) and that preset's `nozzle_temperature_range_low`/`_high`. For a plain material, the preset is `Generic <X> @base.json` in `resources/profiles/BBL/filament/`; `filament_type` and the temperature window resolve through `inherits` to `fdm_filament_<type>.json` (`Generic PETG @base` overrides only the high end). bambino exposes this as `DryingMaterial::generic_filament()`.

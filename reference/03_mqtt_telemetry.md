@@ -970,6 +970,8 @@ Modifies filament and preset attributes inside physical or virtual storage slots
 }
 ```
 
+The printer refuses this command for the slot feeding a running print, and a P3C also refuses it during a filament load. See "When `ams_filament_setting` Is Refused" in `05_materials_ams.md`.
+
 ###### Colour List (`cols`, `ctype`)
 A printer that sets `fun2` bit 23 keeps the slot's previous colour when the command carries `tray_color` alone, and still answers success (bambuddy #3767, seen on an H3C). It also needs:
 *   `cols`: the filament's colours, each `RRGGBBAA` like `tray_color`; `[tray_color]` for one colour.

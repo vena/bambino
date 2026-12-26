@@ -700,6 +700,18 @@ where
     /// [`AmsFilamentSettingRequest::with_color`](crate::mqtt::AmsFilamentSettingRequest::with_color)),
     /// and `reference/03_mqtt_telemetry.md` ("Effect Signals") lists this command's signal.
     ///
+    /// **The printer refuses this in two situations where sending it again later works.** The
+    /// refusal's `reason` is empty or meaningless, and this method doesn't check for either case:
+    ///
+    /// * The slot is feeding the running print (seen on a P3C and an A1 Mini). Send it again when
+    ///   the print is over.
+    /// * A filament load or purge is running (one report, P3C only). Outside a print, wait until
+    ///   the main status in bits 8-15 of
+    ///   [`PrinterTelemetry::ams_status`](crate::types::PrinterTelemetry::ams_status) is `0`, with
+    ///   a time limit, then send it again. During a print it reads `3`, not `0`.
+    ///
+    /// See `reference/05_materials_ams.md` ("When `ams_filament_setting` Is Refused").
+    ///
     /// **Poll a full status report before setting a colour.** A printer that reports `fun2` bit 23
     /// (the H3C does) keeps the slot's old colour unless the command also carries `cols`/`ctype`.
     /// They are added when
