@@ -115,7 +115,7 @@ Studio also uses some of these for its own client-side failures (`ERROR_PIPE`, `
 {"peer":"studio","api_version":2}
 ```
 
-Studio reads `reply.storage`, an array of storage labels. **(OBN only)**: a P2S answered `["emmc","udisk"]`. The stock upload path sends `{"api_version":3,"peer":"studio","peer_t":3}`, and an X2D answered `{"allow_internal_model_download":true,"api_version":3,"storage":["emmc","udisk"],"upload_storage":["emmc","udisk"]}`. ha-bambulab also accepts a bare array and the keys `upload_storage`/`storage_list`/`storages`, defensively. Probe this rather than guessing storages. **(OBN only)**: an H2C on `01.02.00.00` answers both the `api_version` 2 and 3 requests with the same reply, which has **no** `allow_internal_model_download` key. The key follows `fun2` bit 17 (see "Reading internal models" below).
+Studio reads `reply.storage`, an array of storage labels. **(OBN only)**: a P2S answered `["emmc","udisk"]`. The stock upload path sends `{"api_version":3,"peer":"studio","peer_t":3}`, and an X2D answered `{"allow_internal_model_download":true,"api_version":3,"storage":["emmc","udisk"],"upload_storage":["emmc","udisk"]}`. ha-bambulab also accepts a bare array and the keys `upload_storage`/`storage_list`/`storages`, defensively. Probe this rather than guessing storages. **(OBN only)**: an H2C on `01.02.00.00` answers both the `api_version` 2 and 3 requests with the same reply, which has **no** `allow_internal_model_download` key. The key follows `fun2` bit 17 (see "Reading internal models" below). An H3C on `01.01.03.00` gives the same reply as the X2D, and a P3C's also has `allow_internal_model_download: true` (owners' reports, bambuddy #3555).
 
 **Storage labels** seen in `storage` fields: `emmc`, `internal`, `udisk`, `sdcard`, `usb`, `external`, and an absent or empty value. Studio's file browser sends `storage` only when its panel has one selected (`m_file_storage`). **(OBN only)**: none for the External tab, `"internal"` for the Internal tab.
 
@@ -189,8 +189,10 @@ Each reply frame's `reply` carries `path`, `size`, an optional `mimetype` and `t
 | P2S `01.02.00.00` | `3973` | clear | not recorded | `FILE_DOWNLOAD` and `FILE_DEL` answer `2` |
 | H2C `01.02.00.00` | `2011FF` | clear | key absent | `SUB_FILE` and `FILE_DOWNLOAD` answer `2`, with or without Developer Mode |
 | H2D `01.03.00.00` | — | clear | — | `SUB_FILE` and `FILE_DOWNLOAD` answer `2` (third-party report OBN cites) |
+| H3C `01.01.03.00` | `19F833B7F` (ha-bambulab mock, same firmware) | set | `true` | `FILE_DOWNLOAD` served (bambuddy #3555) |
+| P3C, firmware not stated | `19F833B7F` (ha-bambulab mock, `01.01.03.00`) | set | `true` | `SUB_FILE` of `Metadata/plate_N.png` served; `FILE_DOWNLOAD` untested (bambuddy #3555) |
 
-The `2` comes back whether or not the file exists, so the firmware rejects the path itself. Internal *timelapses* (`/userdata/media/timelapse/…`) are still served on the P2S, so the refusal covers the model tree, not all of `/userdata`. BambuStudio shows its Internal tab for models only when bit 17 is set (`MediaFilePanel.cpp`), so stock Studio never reads internal models on these printers. ha-bambulab's mocks agree on which models set the bit (X2D set; H2C and P2S clear); its commit `28bec1f` independently reports an H2C refusing a download of an internal copy with `2`.
+The `2` comes back whether or not the file exists, so the firmware rejects the path itself. Internal *timelapses* (`/userdata/media/timelapse/…`) are still served on the P2S, so the refusal covers the model tree, not all of `/userdata`. BambuStudio shows its Internal tab for models only when bit 17 is set (`MediaFilePanel.cpp`), so stock Studio never reads internal models on these printers. ha-bambulab's mocks agree on which models set the bit (X2D, H3C and P3C set; H2C and P2S clear); its commit `28bec1f` independently reports an H2C refusing a download of an internal copy with `2`.
 
 This needs the file's `path`, so reaching the running job means first finding its file in `LIST_INFO`.
 
@@ -200,7 +202,9 @@ This needs the file's `path`, so reaching the running job means first finding it
 {"path":"<path>","offset":0}
 ```
 
-or `{"file":"<name>","offset":0}` when `LIST_INFO` gave no `path`. Each reply frame carries `reply.offset` (where this fragment starts), `reply.total`, `reply.size` (fragment length) and the fragment after `\n\n`. The last frame adds `reply.file_md5`, the hex MD5 of the whole file, compared case-insensitively. Studio checks both `total` and the MD5.
+or `{"file":"<name>","offset":0}` when `LIST_INFO` gave no `path`. Each reply frame carries `reply.offset` (where this fragment starts), `reply.total`, `reply.size` (fragment length) and the fragment after `\n\n`. The last frame adds `reply.file_md5`, the hex MD5 of the whole file, compared case-insensitively. Studio checks both `total` and the MD5. An H3C on `01.01.03.00` sends 20 KiB fragments with `result` 1 and the last with `result` 0 and a `file_md5` that matches the file (bambuddy #3555).
+
+**A missing file answers `15` (`FILE_CHECK_ERR`)**, not `10` (`FILE_NO_EXIST`): seen on the H3C (`01.01.03.00`, bambuddy #3555) and for a file on the X2D's stick, where the reply carries `reply.file` **(OBN only)**. `SUB_FILE` answers `14` for the same case (above).
 
 **The running job's `/data/Metadata/` isn't served**, although telemetry's `gcode_file` can name a path in it (`/data/Metadata/plate_1.gcode`). Every probe answered `2`:
 
@@ -210,7 +214,7 @@ or `{"file":"<name>","offset":0}` when `LIST_INFO` gave no `path`. Each reply fr
 | H2C, cloud mode, printing | `/data/Metadata/{slice_info.config, plate_4.png, plate_4.gcode.md5, project_settings.config}`, `/mnt/data/Metadata/slice_info.config`, relative `Metadata/slice_info.config`, and `mem:` followed by such a path | ha-bambulab #1520 |
 | H2D `01.04.20.00`, at print start | `/data/Metadata/plate_1.png` | ha-bambulab #2417 |
 
-A missing file on the X2D's stick answers `15` with `reply.file` instead, so `2` rejects the path itself. No X2D probe ran during a print. To read the running job's members, use `mem:/16` with `get_project_file` (next).
+A missing file answers `15` instead (above), so `2` rejects the path itself. No X2D probe ran during a print. To read the running job's members, use `mem:/16` with `get_project_file` (next).
 
 **`mem:/<index>`: in-memory files.** The same command with `path: "mem:/<index>"` reads a file the printer holds in memory, parameterised by a JSON blob after `\n\n`:
 
@@ -266,7 +270,12 @@ bambino follows them: `upload_file` never deletes, and reports a failure after t
 
 ### 8.5 Which Printers Serve It
 
-**Serves it:** P2S, X2D and H2C (open-bamboo-networking captures, X2D `01.02.00.00`; an H2C community report on `01.02.00.00` exercised ability, listing, upload and `SUB_FILE`). H2D and H2S are the printers ha-bambulab's client exists for, to reach internal storage FTPS doesn't show. The X1C, H2D Pro, H3C and P3C advertise it with `fun` bit 31 (below), but no source shows it exercised on them. On the H2C the service is reachable but refuses reads of internal model files (see `fun2` bit 17 in §8.4). **Unknown:** X1, X1E.
+**Serves it:** P2S, X2D and H2C (open-bamboo-networking captures, X2D `01.02.00.00`; an H2C community report on `01.02.00.00` exercised ability, listing, upload and `SUB_FILE`). H2D and H2S are the printers ha-bambulab's client exists for, to reach internal storage FTPS doesn't show. The H3C and P3C serve it too, by owners' reports on real printers (bambuddy #3555), which cover internal storage only, not uploads or files on a USB drive:
+
+- **H3C** `01.01.03.00`, LAN-only with Developer Mode, no card: `REQUEST_MEDIA_ABILITY`, `LIST_INFO` (`type:model`, `storage:emmc`, listing `/userdata/model/history/<name>` and `/userdata/model/bbl/`) and `FILE_DOWNLOAD` of internal models.
+- **P3C**, firmware not stated: `REQUEST_MEDIA_ABILITY`, `LIST_INFO` (`storage:internal`) and `SUB_FILE` of `Metadata/plate_N.png`. `FILE_DOWNLOAD` is untested there.
+
+The X1C and H2D Pro advertise it with `fun` bit 31 (below), but no source shows it exercised on them. On the H2C the service is reachable but refuses reads of internal model files (see `fun2` bit 17 in §8.4). **Unknown:** X1, X1E.
 
 **Doesn't serve it: every chamber-image printer (A1, A1 Mini, A2L, P1P, P1S).** On a P1S running `01.10.00.00` (2026-10-15), with no camera client attached:
 
@@ -286,11 +295,11 @@ The P1S's port 6000 is the chamber-image server only. It doesn't recognise the f
 - **Send to Printer** (`SendToPrinterDialog`). With the bit set, `update_show_status` opens an `ft_*` tunnel to `bambu:///local/<ip>?port=6000…` (`GetConnection`) and `on_ok` uploads through `CreateUploadFileJob`, the chunked `FILE_UPLOAD`. Without it, or once the tunnel fails, Studio uploads over FTPS (`SendJob`). The fallback works like this: `GetConnection` arms an 8 s timer that marks the connection failed, and on a LAN printer `ChangeConnectMethod` then switches straight to FTP.
 - **The skip-objects button.** `PrintingTaskPanel::enable_partskip_button` enables it only when `is_support_brtc` is set. The dialog then reads the pick image through `mem:/16`.
 
-With the bit absent, Studio never uses the service. P1 and A1 firmware send no `fun` at all (03 §3.2.1, "Capability Bitfields Are Absent on P1 and A1"), so the bit is false there, which matches the P1S probe. In the captures above, bit 31 is set on every RTSPS model with a `fun` field: X1C (`01.09.00.01`, `01.12.00.00`), H2C, H2D, H2D Pro, H2S, H3C, P2S, P3C and X2D. It is clear on the A2L, the one chamber-image capture that has `fun`. So the X1C, H2C, H2D Pro, H3C and P3C advertise the service too; the H2C has since been exercised (§8.4), the other four have not. The bit's meaning rests on BambuStudio alone. bambuddy doesn't parse it, though it independently records that H2-series, P2S and X2D firmware receive Studio's uploads over port 6000 (`print_storage.py`, `brtc://emmc/<name>` dispatch URLs).
+With the bit absent, Studio never uses the service. P1 and A1 firmware send no `fun` at all (03 §3.2.1, "Capability Bitfields Are Absent on P1 and A1"), so the bit is false there, which matches the P1S probe. In the captures above, bit 31 is set on every RTSPS model with a `fun` field: X1C (`01.09.00.01`, `01.12.00.00`), H2C, H2D, H2D Pro, H2S, H3C, P2S, P3C and X2D. It is clear on the A2L, the one chamber-image capture that has `fun`. So the X1C, H2C, H2D Pro, H3C and P3C advertise the service too. The H2C, H3C and P3C have since been exercised (above); the X1C and H2D Pro have not. The bit's meaning rests on BambuStudio alone. bambuddy doesn't parse it, though it independently records that H2-series, P2S and X2D firmware receive Studio's uploads over port 6000 (`print_storage.py`, `brtc://emmc/<name>` dispatch URLs).
 
 **`ipcam.brtc_service` is not the gate.** ha-bambulab's X1C, H2 and P2S mocks report `"brtc_service": "enable"`, but no source says what it gates. open-bamboo-networking (`research/12.01.05-fields-camera-ai.md`) records two unranked readings. One is an off-LAN "Bambu WebRTC" camera transport, from third-party X1C telemetry seen alongside `DevSignal.bambu.com` signalling. The other is this port-6000 storage service. What "brtc" stands for is unknown. Whatever it means, the port-6000 service is plain TLS over TCP with JSON frames: it has no SDP, ICE, STUN or DTLS-SRTP, so it isn't WebRTC.
 
-The other file-adjacent bits Studio decodes describe features, not the service: `fun` bit 28 (internal timelapse), `fun2` bit 0 (print with eMMC), `fun2` bit 17 (internal model storage) and `cfg` bit 42 (preview image, `mem:/26`). They are set mainly on the X2D. The P2S and H2C serve the service with `fun2` bit 17 clear, but then refuse reads of internal model files (§8.4).
+The other file-adjacent bits Studio decodes describe features, not the service: `fun` bit 28 (internal timelapse), `fun2` bit 0 (print with eMMC), `fun2` bit 17 (internal model storage) and `cfg` bit 42 (preview image, `mem:/26`). In ha-bambulab's mocks all four are set on the X2D, H3C and P3C, and only `fun2` bit 0 on the P2S. The P2S and H2C serve the service with `fun2` bit 17 clear, but then refuse reads of internal model files (§8.4).
 
 **Skip objects** doesn't consult `ipcam.file`. Once the button is enabled (above), `PartSkipDialog::fetchUrl` dials port 6000 in LAN mode and falls back to TUTK on failure. Studio also parses `fun` bit 49 as `is_support_partskip`.
 
