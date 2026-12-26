@@ -242,6 +242,21 @@ Created by `Telemetry::capabilities()`. See the
   `Assumed(false)`. Informational: `start_print` sends
   [`PrintJobConfig::timelapse`](../../mqtt/commands/index.md) as given.
 
+- <span id="capabilities-filament-setting-while-printing-support"></span>`fn filament_setting_while_printing_support(&self) -> Support` — [`Support`](../../quirks/index.md#support)
+
+  Whether filament settings can be edited while a print runs, with its provenance.
+
+  Reported by `flag3` bit 3 only, BambuStudio's `is_support_filament_setting_inprinting`
+  (`DeviceManager.cpp`). Without it, its material dialog is disabled for every slot, external
+  spools included, while a print runs or is paused. No `flag3` reported means
+  `Assumed(false)`, BambuStudio's default. Single-source.
+
+  Informational: it doesn't predict the printer's answer for a given slot, and
+  [`PrinterClient::set_tray_filament`](../index.md#printerclient)
+  doesn't check it. The slot feeding the running print can still refuse a setting when this
+  is supported, and `Assumed(false)` doesn't show that a setting would be refused. See
+  `reference/05_materials_ams.md` ("When `ams_filament_setting` Is Refused").
+
 - <span id="capabilities-xcam-module-support"></span>`fn xcam_module_support(&self, module: XcamModule) -> Support` — [`XcamModule`](../../types/control/index.md#xcammodule), [`Support`](../../quirks/index.md#support)
 
   Camera detector support — see [`ModelQuirks::xcam_module_support`](../../quirks/index.md#modelquirks).

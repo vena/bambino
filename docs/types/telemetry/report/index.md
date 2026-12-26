@@ -699,7 +699,8 @@ raw field and re-implementing the decode:
   
   Bit 9 is BambuStudio's `is_enable_ams_np`, the AMS-side "np" flag
   (`DeviceManager.cpp`), read alongside the `cfg`/`fun`/`aux`/`stat` probe — see
-  [`Self::reports_np_format`](#printertelemetry). Bit 20 is timelapse memory, see
+  [`Self::reports_np_format`](#printertelemetry). Bit 3 is editing filament settings during a print, see
+  `Capabilities::filament_setting_while_printing_support`. Bit 20 is timelapse memory, see
   `Capabilities::timelapse_memory_support`. Masked into `u32` like
   [`home_flag`](#printertelemetry).
 
