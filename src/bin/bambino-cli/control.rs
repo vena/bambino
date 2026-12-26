@@ -270,7 +270,7 @@ pub struct DryArgs {
     /// Drying temperature in °C. Overrides --material.
     #[arg(long)]
     temp: Option<u32>,
-    /// Cycle duration in whole hours. Overrides --material.
+    /// Cycle duration in whole hours, 1 to 72. Overrides --material.
     #[arg(long)]
     duration_hours: Option<u32>,
     /// Filament type string sent on the wire. Defaults to --material's name; set this for a

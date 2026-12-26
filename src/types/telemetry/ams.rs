@@ -809,13 +809,13 @@ pub struct AmsDrySetting {
     /// Target drying temperature in degrees Celsius.
     #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_temperature: Option<i32>,
-    /// Configured drying duration in hours (firmware range 1-24), not minutes.
+    /// Configured drying duration in hours, not minutes.
     ///
     /// Confirmed against BambuStudio, which declares the same field as `dry_hour`
     /// (`DeviceCore/DevFilaSystem.h`, comment "hours") and parses it unscaled
-    /// (`DevFilaSystem.cpp`), with a "1-24 h" UI input hint (`AMSDryControl.cpp`);
-    /// ha-bambulab likewise exposes it as a `UnitOfTime.HOURS` sensor with the value
-    /// taken unmodified off the wire.
+    /// (`DevFilaSystem.cpp`); ha-bambulab likewise exposes it as a `UnitOfTime.HOURS` sensor
+    /// with the value taken unmodified off the wire. The range a start accepts is
+    /// [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`].
     #[serde(default, deserialize_with = "deserialize_permissive_opt_int")]
     pub dry_duration: Option<i32>,
     /// Filament type string for the active drying profile (e.g. "PA-CF").
@@ -1181,6 +1181,14 @@ impl AmsUnitModel {
             | Self::Ams3P => false,
         }
     }
+
+    /// Inclusive `(min, max)` drying duration in whole hours, the same for every unit and material.
+    ///
+    /// BambuStudio's own input limits (`AMS_DRY_MIN_HOUR` and `AMS_DRY_MAX_HOUR` in
+    /// `AMSDryControl.cpp`): it won't start a cycle outside them. The maximum was 24 until
+    /// BambuStudio raised it to 72 on 2026-10-31. What the firmware does with a value outside
+    /// the range is not known.
+    pub const DRY_DURATION_HOURS_RANGE: (u32, u32) = (1, 72);
 
     /// Inclusive `(min, max)` drying-chamber temperature range in °C, or `None` if this unit
     /// cannot dry.

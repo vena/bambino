@@ -85,7 +85,7 @@ where
     ///
     /// Nothing is published until [`send()`](crate::client::DryingCycle::send), which is where
     /// every gate runs — host capability, AMS addressing, the external-spool sentinels, the
-    /// attached unit's model, and the temperature range [REF-AMS-DRYER].
+    /// attached unit's model, and the temperature and duration ranges [REF-AMS-DRYER].
     pub fn dry(
         &mut self,
         ams_id: u8,
@@ -117,7 +117,7 @@ where
 /// A drying cycle being configured, returned by [`PrinterClient::dry`].
 ///
 /// Nothing is sent until [`send()`](Self::send), which runs the same validation the command
-/// always did — host capability, unit model, temperature range — and publishes.
+/// always did — host capability, unit model, temperature and duration ranges — and publishes.
 ///
 /// ```rust,ignore
 /// client
@@ -293,6 +293,8 @@ where
     }
 
     /// Sets the cycle duration in whole hours, overriding any material default.
+    ///
+    /// [`send()`](Self::send) refuses one outside [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`].
     pub fn duration_hours(mut self, hours: u32) -> Self {
         self.duration_hours = Some(hours);
         self
@@ -481,6 +483,10 @@ where
     /// above the ceiling (`AMSDryControl.cpp`), and silently rewriting a caller's value
     /// would start a heating cycle they did not ask for.
     ///
+    /// [`Error::InvalidArgument`] when the duration falls outside
+    /// [`AmsUnitModel::DRY_DURATION_HOURS_RANGE`], rejected rather than clamped for the same
+    /// reason.
+    ///
     /// [`Error::DryingBlocked`] when the cached unit, or on an AMS 3H the zone being started,
     /// reports a reason it won't dry ([`dry_block_reasons`](AmsUnit::dry_block_reasons)): the
     /// firmware ignores such a start without saying so. It is checked last, so a permanent refusal
@@ -525,7 +531,6 @@ where
         let duration_hours = self
             .duration_hours
             .or_else(|| default(DryingMaterial::default_duration_hours))
-            .filter(|&h| h != 0)
             .ok_or_else(|| {
                 Error::InvalidArgument(
                     "drying duration not set — call .material(..) or .duration_hours(..)".into(),
@@ -652,6 +657,15 @@ where
             return Err(Error::InvalidArgument(
                 format!(
                     "AMS dry temperature {temp}°C outside this unit's {min_temp}-{max_temp}°C range"
+                )
+                .into(),
+            ));
+        }
+        let (min_hours, max_hours) = AmsUnitModel::DRY_DURATION_HOURS_RANGE;
+        if duration_hours < min_hours || duration_hours > max_hours {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "AMS dry duration {duration_hours} h outside the {min_hours}-{max_hours} h range"
                 )
                 .into(),
             ));

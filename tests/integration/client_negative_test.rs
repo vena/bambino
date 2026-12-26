@@ -897,6 +897,73 @@ async fn test_start_drying_rejects_temperature_outside_ams_unit_range() {
     broker_task.await.expect("Broker task panicked");
 }
 
+/// Both duration limits are sent as given, on each kind of address (#899).
+#[tokio::test]
+async fn test_start_drying_sends_the_duration_limits() {
+    let cycles = [(0, 1), (0, 72), (128, 1), (128, 72)];
+    let (mut client, broker_task) = with_broker(
+        SERIAL,
+        PrinterModel::X1E,
+        move |mut server_stream| async move {
+            handle_mqtt_handshake(&mut server_stream).await;
+            for (ams_id, hours) in cycles {
+                let json = read_publish_payload(&mut server_stream).await;
+                assert_eq!(json["print"]["command"], "ams_filament_drying");
+                assert_eq!(json["print"]["ams_id"], ams_id);
+                assert_eq!(json["print"]["duration"], hours);
+            }
+        },
+    )
+    .await;
+    for (ams_id, hours) in cycles {
+        client
+            .dry(ams_id)
+            .temp(55)
+            .duration_hours(hours)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("ams_id {ams_id}, {hours} h: {e:?}"));
+    }
+    broker_task.await.expect("Broker task panicked");
+}
+
+/// A duration outside the range is refused, not clamped, and ahead of the unit's own reasons (#899).
+#[tokio::test]
+async fn test_start_drying_rejects_duration_outside_the_range() {
+    let (mut client, broker_task) =
+        with_broker(SERIAL, PrinterModel::X1E, |mut server_stream| async move {
+            let mut reports = ReportPublisher::new(SERIAL);
+            handle_mqtt_handshake(&mut server_stream).await;
+            reports
+                .publish(
+                    &mut server_stream,
+                    &dry_reasons_snapshot(&[(0, Some("[2]"))]),
+                )
+                .await;
+            server_stream
+        })
+        .await;
+    client
+        .poll_telemetry()
+        .await
+        .expect("poll_telemetry failed");
+    // Unit 0 reports a reason; 128 is unobserved.
+    for (ams_id, hours) in [(0, 0), (0, 73), (128, 0), (128, 73), (128, 200)] {
+        let err = client
+            .dry(ams_id)
+            .temp(55)
+            .duration_hours(hours)
+            .send()
+            .await
+            .expect_err("an out-of-range duration must be refused");
+        assert!(
+            matches!(&err, Error::InvalidArgument(m) if m.contains("duration")),
+            "ams_id {ams_id}, {hours} h gave {err:?}"
+        );
+    }
+    assert_nothing_published(&mut broker_task.await.expect("Broker task panicked")).await;
+}
+
 /// Builds an AMS telemetry report with one unit at `id`, its type in `info` bits 0-3.
 ///
 /// `fun2`, when given, rides along in the same frame.

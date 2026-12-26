@@ -306,7 +306,7 @@ printer.change_filament(0, 255, -1, -1, None).await?; // unload whatever AMS 0 h
 //                             Out-of-range is REJECTED with Error::InvalidArgument, not
 //                             clamped — silently rewriting the value would start a heating
 //                             cycle the caller did not ask for.
-//   .duration_hours(h)        hours, not minutes
+//   .duration_hours(h)        1..=72, in hours, not minutes. Out-of-range is rejected too.
 //   .humidity(%)              target %; 0 = firmware default
 //   .rotate_tray(bool)        rotate trays during the cycle
 //   .cooling_temp(°C)         cool down to this once drying finishes

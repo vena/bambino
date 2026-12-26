@@ -656,6 +656,25 @@ mod tests {
         }
     }
 
+    /// The same for the durations, whose range is one for every unit (#899).
+    #[test]
+    fn test_every_default_duration_is_inside_the_range() {
+        let (min, max) = AmsUnitModel::DRY_DURATION_HOURS_RANGE;
+        for material in DryingMaterial::all() {
+            for unit in PROFILE_UNITS {
+                for printing in [false, true] {
+                    let hours = material
+                        .default_duration_hours(unit, printing)
+                        .expect("drying unit has a default");
+                    assert!(
+                        hours >= min && hours <= max,
+                        "{material:?} on {unit:?} (printing={printing}) is {hours} h, outside {min}-{max}"
+                    );
+                }
+            }
+        }
+    }
+
     /// A unit with no drying chamber has no column in the table at all.
     #[test]
     fn test_heaterless_units_have_no_defaults() {
