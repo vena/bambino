@@ -1550,6 +1550,9 @@ defaults for calibration flags.
   [`check_ams_mapping`](../../client/index.md#printerclient) first; both resolve a
   flat channel to its tray where it names one.
 
+  At most 32 entries are sent. Unmapped entries past the 32nd are cut, and `start_print`
+  refuses a mapping that names a tray there.
+
   Replaces any mapping set by [`with_ams_mapping2`](print_job/index.md#printjobconfig).
 
 - <span id="printjobconfig-with-ams-mapping2"></span>`fn with_ams_mapping2(self, mapping2: Vec<AmsMapping2Entry>) -> Self` — [`AmsMapping2Entry`](../../ams/mapping/index.md#amsmapping2entry)
@@ -1557,9 +1560,10 @@ defaults for calibration flags.
   Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
   derived from them.
 
-  This is the hand-picked path, and it gets only two checks:
+  This is the hand-picked path, and it gets only three checks:
   [`start_print`](../../client/index.md#printerclient) refuses a mapping with nothing
-  mapped, or one naming a tray the printer doesn't report. **An entry left
+  mapped, one naming a tray the printer doesn't report, or one naming a tray past the 32nd
+  entry (unmapped entries past it are cut). **An entry left
   [`UNMAPPED`](../../ams/mapping/index.md#amsmapping2entry) is sent**: it can't be told from a filament index
   the plate doesn't use, so you are responsible for mapping every filament the plate uses,
   each to a tray of the file's material. [`require_matching_materials`](print_job/index.md#printjobconfig)
@@ -2397,6 +2401,13 @@ The `print` namespace envelope a command payload is published in.
   platforms when the caller left it `None`, and forced off on every
   single-nozzle model even when the caller explicitly asked for it — the printer has no
   second carriage to calibrate.
+
+  `ams_mapping` and `ams_mapping2` are cut to 32 entries when every later one is unmapped: an
+  H3C or H2D sent a longer array hangs at the start of the print
+  (`reference/05_materials_ams.md`, "At most 32 entries"). A mapping that names a tray past
+  the 32nd entry is **not** cut, since that would drop a filament;
+  [`start_print`](../../client/index.md#printerclient) refuses it, so a caller that
+  builds the request itself must check for it.
 
   **Polymorphic Warning [REF-MQTT-LIFECYCLE]:**
   `use_ams` is serialized strictly as a JSON boolean. On dual-nozzle IDEX systems,

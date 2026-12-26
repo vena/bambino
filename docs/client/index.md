@@ -4630,11 +4630,14 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - a [`with_ams_mapping_result`](../mqtt/commands/print_job/index.md#printjobconfig) mapping left a
     filament unmatched, while `config.ams` is still that mapping (no override: a mapping
     the user chose goes through [`with_ams_mapping2`](../mqtt/commands/print_job/index.md#printjobconfig));
+  - a mapping, from any source, names a tray past its 32nd entry. An H3C or H2D sent more
+    than 32 entries hangs at the start of the print. Unmapped entries past the 32nd are cut
+    and the job is sent;
   - a mapping, from any source, maps nothing (every entry unmapped, or empty). The external
     spool is chosen with [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig).
 
-  **A hand-picked mapping gets only the nothing-mapped check and the slot-exists check
-  below. One with some entries unmapped is sent:** an unmapped entry can't be told from a
+  **A hand-picked mapping gets only the 32-entry and nothing-mapped checks and the
+  slot-exists check below. One with some entries unmapped is sent:** an unmapped entry can't be told from a
   filament index the plate doesn't use, so the caller is responsible for covering every
   filament the plate uses.
 
@@ -4648,8 +4651,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - [`external_spool`](../mqtt/commands/print_job/index.md#printjobconfig) was chosen and the printer reports
     no external spool.
 
-  A flat [`with_ams`](../mqtt/commands/print_job/index.md#printjobconfig) mapping gets the first and the "nothing
-  mapped" check only: a flat channel is a bare local slot with no unit, so this check can't
+  A flat [`with_ams`](../mqtt/commands/print_job/index.md#printjobconfig) mapping gets the first, the 32-entry and the
+  "nothing mapped" checks only: a flat channel is a bare local slot with no unit, so this check can't
   match it to a reported tray.
 
   **Materials are checked only when the config asks.** A mapping that feeds a PETG filament
