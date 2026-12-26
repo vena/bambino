@@ -4568,6 +4568,23 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   ([`sliced_for`](../mqtt/commands/print_job/index.md#printjobconfig) and
   [`model_unchecked`](../mqtt/commands/print_job/index.md#printjobconfig)), and nothing is published.
 
+  [`Error::InvalidState`](../error/index.md#error), before anything is read, while the printer is busy. Nothing is
+  published, and BambuStudio disables Send in each of these states:
+
+  - A print is preparing, slicing, running or paused
+    (`PrintStatus::is_busy`). A printer answers a second
+    job with error `0500_4004`, and **an A1 Mini cancelled the running print** (bambuddy issue
+    #2598).
+  - Filament is loading or unloading, or a cold pull is running: main status `1` or `7` in
+    bits 8-15 of `PrinterTelemetry::ams_status`.
+    The print state stays idle or finished meanwhile. A P3C refused a job sent during a load.
+
+  Poll telemetry until the state changes, then call again. A state that hasn't been reported
+  doesn't refuse the job, and neither does one from before a reconnect, or held by a poisoned
+  session that the send is about to redial. **So this can't catch every second job:** poll
+  after connecting, and note that a printer can keep reporting `FINISH` for tens of seconds
+  after it accepted a job (same issue).
+
   [`Error::InvalidState`](../error/index.md#error), before anything is read, on a printer with a hotend rack (H3C,
   P3C, H2C) while the last report says the rack is reading its hotends
   (`device.nozzle.state` reading count above 0) or its status (`device.holder.stat`) is
@@ -5061,12 +5078,12 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::InvalidState`](../error/index.md#error) also, going by what this connection reported, while the print state
   is busy or missing, unless the rack status is idle (an absent or unknown status is refused
   here, as BambuStudio does), unless a hotend is reported on the rack or on the main extruder
-  (id 0; the H2C's fixed left hotend, id 1, doesn't count), while the extruder is busy loading
-  (`device.extruder.state` bit 19), or while the rack is already reading
-  (`device.nozzle.state` reading count above 0). A missing reading count or extruder state
-  passes, as BambuStudio defaults them; one that was sent but can't be read is refused. Not applied: whether the printer is upgrading is not
-  modelled, and nor is BambuStudio's `ams_status` main state of filament change, which the
-  client does not cache.
+  (id 0; the H2C's fixed left hotend, id 1, doesn't count), during a filament change
+  (`ams_status` main status `1`, or `device.extruder.state` bit 19, busy loading), or while
+  the rack is already reading (`device.nozzle.state` reading count above 0). A missing
+  `ams_status`, reading count or extruder state passes, as BambuStudio defaults them; a
+  reading count or extruder state that was sent but can't be read is refused. Not applied:
+  whether the printer is upgrading, which is not modelled.
 
 - <span id="superprinterclient-refill-query"></span>`async fn refill_query(&mut self) -> Result<RefillQueryResult, Error>` — [`RefillQueryResult`](../mqtt/commands/ams/index.md#refillqueryresult), [`Error`](../error/index.md#error)
 
