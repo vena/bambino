@@ -878,6 +878,16 @@ Modular standard expansion unit managing up to 4 physical spool slots.
   that clears on its own, because that is the only case where showing a message beats
   retrying silently. Ties break on reported order.
 
+- <span id="amsunit-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](ams/index.md#dryingstartresult)
+
+  What this unit did with a drying start, going by the state it reports now.
+
+  The ack of `ams_filament_drying` proves nothing, so call this on each report that arrives
+  after it. It keeps no state: a report from before the start describes the time before it,
+  and how long to wait on [`Pending`](ams/index.md#dryingstartresult) is the caller's choice
+  (`reference/03_mqtt_telemetry.md`, "Reading the Result of a Drying Start"). For a start
+  that named a zone, use [`AmsZone::drying_start_result`](ams/index.md#amszone).
+
 #### Trait Implementations
 
 ##### `impl Clone for AmsUnit`
@@ -993,6 +1003,21 @@ Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parse
 - <span id="amszone-humidity-level"></span>`fn humidity_level(&self) -> Option<u8>`
 
   Coarse humidity level `1..=5` from `humidity`, `1` wettest.
+
+- <span id="amszone-dry-status"></span>`fn dry_status(&self) -> Option<AmsDryStatus>` — [`AmsDryStatus`](ams/index.md#amsdrystatus)
+
+  This zone's drying status, from bits 4–7 of its own `info`.
+
+- <span id="amszone-dry-block-reasons"></span>`fn dry_block_reasons(&self) -> Option<Vec<DryBlockReason>>` — [`DryBlockReason`](ams/index.md#dryblockreason)
+
+  Decodes [`dry_sf_reason`](ams/index.md#amszone), as [`AmsUnit::dry_block_reasons`](ams/index.md#amsunit) does.
+
+- <span id="amszone-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](ams/index.md#dryingstartresult)
+
+  What this zone did with a drying start, as [`AmsUnit::drying_start_result`](ams/index.md#amsunit) for a unit.
+
+  Use this one for a start that named a zone
+  (`DryingCycle::with_zone`).
 
 #### Trait Implementations
 
@@ -5103,6 +5128,7 @@ enum DryBlockReason {
     AlreadyDrying,
     FirmwareUpgrading,
     ExternalPowerRequired,
+    StoppingDrying,
     FilamentAtOutletManualUnload,
     Other(i32),
 }
@@ -5115,9 +5141,9 @@ described it as one for a while and listed only `1` and `8`, whose reading as bi
 a coincidence; the field is an enumerated code list, which is why it deserializes as
 `Vec<i32>`.
 
-Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has ten
+Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has eleven
 members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`)
-agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
+agrees on `0`-`8` and omits `9` and `10`. The user-action split is bambuddy's — see
 [`needs_user_action`](ams/index.md#dryblockreason).
 
 #### Variants
@@ -5158,6 +5184,13 @@ agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
 - **`ExternalPowerRequired`**
 
   `8` — the external AMS power adapter must be plugged in. Needs the user.
+
+- **`StoppingDrying`**
+
+  `9` — a drying cycle is being ended.
+  
+  BambuStudio's `ClosingAmsDrying`. It has no message of its own there: the dialog falls back
+  to "System is busy" and asks to wait a few seconds (`AMSDryControl.cpp`).
 
 - **`FilamentAtOutletManualUnload`**
 
@@ -5209,11 +5242,76 @@ agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
 
 - <span id="dryblockreason-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
+##### `impl Display for DryBlockReason`
+
+- <span id="dryblockreason-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
 ##### `impl Eq for DryBlockReason`
 
 ##### `impl PartialEq for DryBlockReason`
 
 - <span id="dryblockreason-partialeq-eq"></span>`fn eq(&self, other: &DryBlockReason) -> bool` — [`DryBlockReason`](ams/index.md#dryblockreason)
+
+##### `impl ToString for DryBlockReason`
+
+- <span id="dryblockreason-tostring-to-string"></span>`fn to_string(&self) -> String`
+
+### `DryingStartResult`
+
+```rust
+enum DryingStartResult {
+    Started,
+    Refused(DryBlockReason),
+    Pending,
+}
+```
+
+What a unit or zone did with a drying start, from [`AmsUnit::drying_start_result`](ams/index.md#amsunit).
+
+#### Variants
+
+- **`Started`**
+
+  The start took effect: the status is [`Checking`](ams/index.md#amsdrystatus) or
+  [`Drying`](ams/index.md#amsdrystatus).
+
+- **`Refused`**
+
+  The unit reports a reason it won't dry, the one most worth showing if there are several.
+  
+  Never [`AlreadyStarting`](ams/index.md#dryblockreason) or
+  [`AlreadyDrying`](ams/index.md#dryblockreason): after a start those mean that it worked,
+  and that the unit can't take another one. That reading is inferred from the names, not from
+  a capture.
+
+- **`Pending`**
+
+  Nothing reported yet shows either.
+  
+  [`Cooling`](ams/index.md#amsdrystatus) and [`Stopping`](ams/index.md#amsdrystatus) are here
+  because they belong to an earlier cycle that is ending. So is every status that isn't a
+  start, [`Error`](ams/index.md#amsdrystatus) and
+  [`HeaterOutOfControl`](ams/index.md#amsdrystatus) included: read
+  [`AmsUnit::dry_status`](ams/index.md#amsunit) for those. P1 firmware reports no reasons at all, so a refused start
+  stays here.
+
+#### Trait Implementations
+
+##### `impl Clone for DryingStartResult`
+
+- <span id="dryingstartresult-clone"></span>`fn clone(&self) -> DryingStartResult` — [`DryingStartResult`](ams/index.md#dryingstartresult)
+
+##### `impl Copy for DryingStartResult`
+
+##### `impl Debug for DryingStartResult`
+
+- <span id="dryingstartresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for DryingStartResult`
+
+##### `impl PartialEq for DryingStartResult`
+
+- <span id="dryingstartresult-partialeq-eq"></span>`fn eq(&self, other: &DryingStartResult) -> bool` — [`DryingStartResult`](ams/index.md#dryingstartresult)
 
 ### `FilamentSwitchInlet`
 

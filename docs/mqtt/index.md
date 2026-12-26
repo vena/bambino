@@ -287,7 +287,6 @@ struct DryingParams {
     pub humidity: u32,
     pub rotate_tray: bool,
     pub cooling_temp: u32,
-    pub close_power_conflict: bool,
     pub zone_id: u8,
 }
 ```
@@ -323,10 +322,6 @@ least `temp` and `duration_hours`.
 
   Cooling temperature applied after the cycle; BambuStudio sends the filament's
   softening temperature here.
-
-- **`close_power_conflict`**: `bool`
-
-  Whether to override the AMS unit's power-conflict interlock.
 
 - **`zone_id`**: `u8`
 

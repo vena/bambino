@@ -265,6 +265,7 @@ enum Error {
     InvalidProjectFile(std::borrow::Cow<'static, str>),
     MappingMismatch(Vec<crate::ams::MappingFinding>),
     InvalidState(std::borrow::Cow<'static, str>),
+    DryingBlocked(crate::types::telemetry::DryBlockReason),
     Cancelled,
     UploadIncomplete {
         path: String,
@@ -424,6 +425,17 @@ breaking change (#769).
   These gates read `PrinterClient`'s *cached* telemetry, so they are only as fresh as
   the last `poll_telemetry()`. A caller that has not polled recently can be refused on a
   stale reading; poll and retry rather than treating it as final.
+
+- **`DryingBlocked`**
+
+  A drying start was refused because the AMS unit reports a reason it won't dry.
+  
+  Returned by `DryingCycle::send`; nothing was published.
+  Holds the reason most worth showing;
+  [`AmsUnit::dry_block_reasons`](types/telemetry/index.md) has them
+  all. [`needs_user_action`](types/telemetry/index.md) tells
+  one that clears on its own from one that needs the user. Like [`Error::InvalidState`](error/index.md#error), it
+  rests on cached telemetry, so poll before retrying.
 
 - **`Cancelled`**
 

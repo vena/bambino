@@ -22,6 +22,7 @@ AMS telemetry types (tray slots, units, dry settings, virtual trays).
   - [`AmsTrayPrintStatus`](#amstrayprintstatus)
   - [`AmsUnitModel`](#amsunitmodel)
   - [`DryBlockReason`](#dryblockreason)
+  - [`DryingStartResult`](#dryingstartresult)
   - [`FilamentSwitchInlet`](#filamentswitchinlet)
   - [`VirtualTray`](#virtualtray)
 
@@ -42,6 +43,7 @@ AMS telemetry types (tray slots, units, dry settings, virtual trays).
 | [`AmsTrayPrintStatus`](#amstrayprintstatus) | enum | What the AMS is doing with a tray, from the tray's `print_status`. |
 | [`AmsUnitModel`](#amsunitmodel) | enum | Which physical AMS accessory is attached, decoded from `info` bits 0–3. |
 | [`DryBlockReason`](#dryblockreason) | enum | Why the firmware will not, or did not, start a drying cycle — one entry of `dry_sf_reason`. |
+| [`DryingStartResult`](#dryingstartresult) | enum | What a unit or zone did with a drying start, from [`AmsUnit::drying_start_result`](#amsunit). |
 | [`FilamentSwitchInlet`](#filamentswitchinlet) | enum | Which Filament Track Switch inlet an AMS unit feeds through. |
 | [`VirtualTray`](#virtualtray) | type | External spool holder: `vt_tray` on single-nozzle models, each `vir_slot` entry on IDEX. |
 
@@ -862,6 +864,16 @@ Modular standard expansion unit managing up to 4 physical spool slots.
   that clears on its own, because that is the only case where showing a message beats
   retrying silently. Ties break on reported order.
 
+- <span id="amsunit-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](#dryingstartresult)
+
+  What this unit did with a drying start, going by the state it reports now.
+
+  The ack of `ams_filament_drying` proves nothing, so call this on each report that arrives
+  after it. It keeps no state: a report from before the start describes the time before it,
+  and how long to wait on [`Pending`](#dryingstartresult) is the caller's choice
+  (`reference/03_mqtt_telemetry.md`, "Reading the Result of a Drying Start"). For a start
+  that named a zone, use [`AmsZone::drying_start_result`](#amszone).
+
 #### Trait Implementations
 
 ##### `impl Clone for AmsUnit`
@@ -977,6 +989,21 @@ Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parse
 - <span id="amszone-humidity-level"></span>`fn humidity_level(&self) -> Option<u8>`
 
   Coarse humidity level `1..=5` from `humidity`, `1` wettest.
+
+- <span id="amszone-dry-status"></span>`fn dry_status(&self) -> Option<AmsDryStatus>` — [`AmsDryStatus`](#amsdrystatus)
+
+  This zone's drying status, from bits 4–7 of its own `info`.
+
+- <span id="amszone-dry-block-reasons"></span>`fn dry_block_reasons(&self) -> Option<Vec<DryBlockReason>>` — [`DryBlockReason`](#dryblockreason)
+
+  Decodes [`dry_sf_reason`](#amszone), as [`AmsUnit::dry_block_reasons`](#amsunit) does.
+
+- <span id="amszone-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](#dryingstartresult)
+
+  What this zone did with a drying start, as [`AmsUnit::drying_start_result`](#amsunit) for a unit.
+
+  Use this one for a start that named a zone
+  (`DryingCycle::with_zone`).
 
 #### Trait Implementations
 
@@ -1592,6 +1619,7 @@ enum DryBlockReason {
     AlreadyDrying,
     FirmwareUpgrading,
     ExternalPowerRequired,
+    StoppingDrying,
     FilamentAtOutletManualUnload,
     Other(i32),
 }
@@ -1604,9 +1632,9 @@ described it as one for a while and listed only `1` and `8`, whose reading as bi
 a coincidence; the field is an enumerated code list, which is why it deserializes as
 `Vec<i32>`.
 
-Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has ten
+Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has eleven
 members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`)
-agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
+agrees on `0`-`8` and omits `9` and `10`. The user-action split is bambuddy's — see
 [`needs_user_action`](#dryblockreason).
 
 #### Variants
@@ -1647,6 +1675,13 @@ agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
 - **`ExternalPowerRequired`**
 
   `8` — the external AMS power adapter must be plugged in. Needs the user.
+
+- **`StoppingDrying`**
+
+  `9` — a drying cycle is being ended.
+  
+  BambuStudio's `ClosingAmsDrying`. It has no message of its own there: the dialog falls back
+  to "System is busy" and asks to wait a few seconds (`AMSDryControl.cpp`).
 
 - **`FilamentAtOutletManualUnload`**
 
@@ -1698,11 +1733,76 @@ agrees on `0`-`8` and omits `10`. The user-action split is bambuddy's — see
 
 - <span id="dryblockreason-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
 
+##### `impl Display for DryBlockReason`
+
+- <span id="dryblockreason-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
 ##### `impl Eq for DryBlockReason`
 
 ##### `impl PartialEq for DryBlockReason`
 
 - <span id="dryblockreason-partialeq-eq"></span>`fn eq(&self, other: &DryBlockReason) -> bool` — [`DryBlockReason`](#dryblockreason)
+
+##### `impl ToString for DryBlockReason`
+
+- <span id="dryblockreason-tostring-to-string"></span>`fn to_string(&self) -> String`
+
+### `DryingStartResult`
+
+```rust
+enum DryingStartResult {
+    Started,
+    Refused(DryBlockReason),
+    Pending,
+}
+```
+
+What a unit or zone did with a drying start, from [`AmsUnit::drying_start_result`](#amsunit).
+
+#### Variants
+
+- **`Started`**
+
+  The start took effect: the status is [`Checking`](#amsdrystatus) or
+  [`Drying`](#amsdrystatus).
+
+- **`Refused`**
+
+  The unit reports a reason it won't dry, the one most worth showing if there are several.
+  
+  Never [`AlreadyStarting`](#dryblockreason) or
+  [`AlreadyDrying`](#dryblockreason): after a start those mean that it worked,
+  and that the unit can't take another one. That reading is inferred from the names, not from
+  a capture.
+
+- **`Pending`**
+
+  Nothing reported yet shows either.
+  
+  [`Cooling`](#amsdrystatus) and [`Stopping`](#amsdrystatus) are here
+  because they belong to an earlier cycle that is ending. So is every status that isn't a
+  start, [`Error`](#amsdrystatus) and
+  [`HeaterOutOfControl`](#amsdrystatus) included: read
+  [`AmsUnit::dry_status`](#amsunit) for those. P1 firmware reports no reasons at all, so a refused start
+  stays here.
+
+#### Trait Implementations
+
+##### `impl Clone for DryingStartResult`
+
+- <span id="dryingstartresult-clone"></span>`fn clone(&self) -> DryingStartResult` — [`DryingStartResult`](#dryingstartresult)
+
+##### `impl Copy for DryingStartResult`
+
+##### `impl Debug for DryingStartResult`
+
+- <span id="dryingstartresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for DryingStartResult`
+
+##### `impl PartialEq for DryingStartResult`
+
+- <span id="dryingstartresult-partialeq-eq"></span>`fn eq(&self, other: &DryingStartResult) -> bool` — [`DryingStartResult`](#dryingstartresult)
 
 ### `FilamentSwitchInlet`
 

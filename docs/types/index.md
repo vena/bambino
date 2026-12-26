@@ -1245,6 +1245,16 @@ Modular standard expansion unit managing up to 4 physical spool slots.
   that clears on its own, because that is the only case where showing a message beats
   retrying silently. Ties break on reported order.
 
+- <span id="amsunit-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](telemetry/ams/index.md#dryingstartresult)
+
+  What this unit did with a drying start, going by the state it reports now.
+
+  The ack of `ams_filament_drying` proves nothing, so call this on each report that arrives
+  after it. It keeps no state: a report from before the start describes the time before it,
+  and how long to wait on [`Pending`](telemetry/ams/index.md#dryingstartresult) is the caller's choice
+  (`reference/03_mqtt_telemetry.md`, "Reading the Result of a Drying Start"). For a start
+  that named a zone, use [`AmsZone::drying_start_result`](telemetry/ams/index.md#amszone).
+
 #### Trait Implementations
 
 ##### `impl Clone for AmsUnit`
@@ -1360,6 +1370,21 @@ Mirrors BambuStudio's `DevAms::DevAmsZone` (`DeviceCore/DevFilaSystem.h`), parse
 - <span id="amszone-humidity-level"></span>`fn humidity_level(&self) -> Option<u8>`
 
   Coarse humidity level `1..=5` from `humidity`, `1` wettest.
+
+- <span id="amszone-dry-status"></span>`fn dry_status(&self) -> Option<AmsDryStatus>` — [`AmsDryStatus`](telemetry/ams/index.md#amsdrystatus)
+
+  This zone's drying status, from bits 4–7 of its own `info`.
+
+- <span id="amszone-dry-block-reasons"></span>`fn dry_block_reasons(&self) -> Option<Vec<DryBlockReason>>` — [`DryBlockReason`](telemetry/ams/index.md#dryblockreason)
+
+  Decodes [`dry_sf_reason`](telemetry/ams/index.md#amszone), as [`AmsUnit::dry_block_reasons`](telemetry/ams/index.md#amsunit) does.
+
+- <span id="amszone-drying-start-result"></span>`fn drying_start_result(&self) -> DryingStartResult` — [`DryingStartResult`](telemetry/ams/index.md#dryingstartresult)
+
+  What this zone did with a drying start, as [`AmsUnit::drying_start_result`](telemetry/ams/index.md#amsunit) for a unit.
+
+  Use this one for a start that named a zone
+  (`DryingCycle::with_zone`).
 
 #### Trait Implementations
 
@@ -5978,6 +6003,204 @@ independent route — the `info` module-name prefix, `"ams"`/`"n3f"`/`"n3s"`
 ##### `impl PartialEq for AmsUnitModel`
 
 - <span id="amsunitmodel-partialeq-eq"></span>`fn eq(&self, other: &AmsUnitModel) -> bool` — [`AmsUnitModel`](telemetry/ams/index.md#amsunitmodel)
+
+### `DryBlockReason`
+
+```rust
+enum DryBlockReason {
+    PrinterBusy,
+    InsufficientPower,
+    AmsBusy,
+    FilamentAtOutlet,
+    AlreadyStarting,
+    Unsupported2dMode,
+    AlreadyDrying,
+    FirmwareUpgrading,
+    ExternalPowerRequired,
+    StoppingDrying,
+    FilamentAtOutletManualUnload,
+    Other(i32),
+}
+```
+
+Why the firmware will not, or did not, start a drying cycle — one entry of `dry_sf_reason`.
+
+**`dry_sf_reason` is a list of independent codes, not a bitmask.** `reference/05_materials_ams.md`
+described it as one for a while and listed only `1` and `8`, whose reading as bit positions was
+a coincidence; the field is an enumerated code list, which is why it deserializes as
+`Vec<i32>`.
+
+Codes from BambuStudio's `DevAms::CannotDryReason` (`DevFilaSystem.h`), which has eleven
+members; bambuddy's `DRY_SF_REASON_MESSAGES` (`backend/app/services/drying_preflight.py`)
+agrees on `0`-`8` and omits `9` and `10`. The user-action split is bambuddy's — see
+[`needs_user_action`](telemetry/ams/index.md#dryblockreason).
+
+#### Variants
+
+- **`PrinterBusy`**
+
+  `0` — the printer is busy.
+
+- **`InsufficientPower`**
+
+  `1` — insufficient power: too many AMS units drying at once, or an external PSU is
+  required. Needs the user to change something.
+
+- **`AmsBusy`**
+
+  `2` — the AMS is busy.
+
+- **`FilamentAtOutlet`**
+
+  `3` — filament is sitting at the AMS outlet and must be retracted first. Needs the user.
+
+- **`AlreadyStarting`**
+
+  `4` — a drying cycle on this AMS is already starting.
+
+- **`Unsupported2dMode`**
+
+  `5` — not supported in 2D mode.
+
+- **`AlreadyDrying`**
+
+  `6` — the AMS is already drying.
+
+- **`FirmwareUpgrading`**
+
+  `7` — the AMS firmware is upgrading.
+
+- **`ExternalPowerRequired`**
+
+  `8` — the external AMS power adapter must be plugged in. Needs the user.
+
+- **`StoppingDrying`**
+
+  `9` — a drying cycle is being ended.
+  
+  BambuStudio's `ClosingAmsDrying`. It has no message of its own there: the dialog falls back
+  to "System is busy" and asks to wait a few seconds (`AMSDryControl.cpp`).
+
+- **`FilamentAtOutletManualUnload`**
+
+  `10` — filament is at the AMS outlet and must be unloaded by hand before drying.
+  
+  Needs the user. BambuStudio's `FilamentAtAmsOutletManualUnload`, whose message asks for a manual
+  unload (`AMSDryControl.cpp`), unlike `3`, where Studio offers an unload button.
+
+- **`Other`**
+
+  A code this crate doesn't know — newer firmware may add reasons, and folding one onto a
+  neighbouring variant would report a wrong cause with full confidence.
+
+#### Implementations
+
+- <span id="dryblockreason-from-code"></span>`fn from_code(code: i32) -> Self`
+
+  Decodes one raw `dry_sf_reason` entry.
+
+- <span id="dryblockreason-code"></span>`fn code(self) -> i32`
+
+  The raw wire code this reason decodes from.
+
+- <span id="dryblockreason-needs-user-action"></span>`fn needs_user_action(self) -> bool`
+
+  Returns true if clearing this needs the user to physically do something.
+
+  This is the distinction that decides a caller's behavior: retry in a moment, or stop and
+  surface a message. True for [`InsufficientPower`](telemetry/ams/index.md#dryblockreason) and
+  [`ExternalPowerRequired`](telemetry/ams/index.md#dryblockreason) (bambuddy's
+  `POWER_REASON_CODES = {1, 8}`), for [`FilamentAtOutlet`](telemetry/ams/index.md#dryblockreason)
+  (`RETRACT_REASON_CODE = 3`), and for
+  [`FilamentAtOutletManualUnload`](telemetry/ams/index.md#dryblockreason), which bambuddy doesn't
+  know; every other known reason clears on its own.
+
+  [`Other`](telemetry/ams/index.md#dryblockreason) returns `false` — an unknown reason is reported as transient
+  because that is the reading that keeps a caller retrying rather than permanently refusing
+  on a code that may be benign.
+
+#### Trait Implementations
+
+##### `impl Clone for DryBlockReason`
+
+- <span id="dryblockreason-clone"></span>`fn clone(&self) -> DryBlockReason` — [`DryBlockReason`](telemetry/ams/index.md#dryblockreason)
+
+##### `impl Copy for DryBlockReason`
+
+##### `impl Debug for DryBlockReason`
+
+- <span id="dryblockreason-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for DryBlockReason`
+
+- <span id="dryblockreason-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for DryBlockReason`
+
+##### `impl PartialEq for DryBlockReason`
+
+- <span id="dryblockreason-partialeq-eq"></span>`fn eq(&self, other: &DryBlockReason) -> bool` — [`DryBlockReason`](telemetry/ams/index.md#dryblockreason)
+
+##### `impl ToString for DryBlockReason`
+
+- <span id="dryblockreason-tostring-to-string"></span>`fn to_string(&self) -> String`
+
+### `DryingStartResult`
+
+```rust
+enum DryingStartResult {
+    Started,
+    Refused(DryBlockReason),
+    Pending,
+}
+```
+
+What a unit or zone did with a drying start, from [`AmsUnit::drying_start_result`](telemetry/ams/index.md#amsunit).
+
+#### Variants
+
+- **`Started`**
+
+  The start took effect: the status is [`Checking`](telemetry/ams/index.md#amsdrystatus) or
+  [`Drying`](telemetry/ams/index.md#amsdrystatus).
+
+- **`Refused`**
+
+  The unit reports a reason it won't dry, the one most worth showing if there are several.
+  
+  Never [`AlreadyStarting`](telemetry/ams/index.md#dryblockreason) or
+  [`AlreadyDrying`](telemetry/ams/index.md#dryblockreason): after a start those mean that it worked,
+  and that the unit can't take another one. That reading is inferred from the names, not from
+  a capture.
+
+- **`Pending`**
+
+  Nothing reported yet shows either.
+  
+  [`Cooling`](telemetry/ams/index.md#amsdrystatus) and [`Stopping`](telemetry/ams/index.md#amsdrystatus) are here
+  because they belong to an earlier cycle that is ending. So is every status that isn't a
+  start, [`Error`](telemetry/ams/index.md#amsdrystatus) and
+  [`HeaterOutOfControl`](telemetry/ams/index.md#amsdrystatus) included: read
+  [`AmsUnit::dry_status`](telemetry/ams/index.md#amsunit) for those. P1 firmware reports no reasons at all, so a refused start
+  stays here.
+
+#### Trait Implementations
+
+##### `impl Clone for DryingStartResult`
+
+- <span id="dryingstartresult-clone"></span>`fn clone(&self) -> DryingStartResult` — [`DryingStartResult`](telemetry/ams/index.md#dryingstartresult)
+
+##### `impl Copy for DryingStartResult`
+
+##### `impl Debug for DryingStartResult`
+
+- <span id="dryingstartresult-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for DryingStartResult`
+
+##### `impl PartialEq for DryingStartResult`
+
+- <span id="dryingstartresult-partialeq-eq"></span>`fn eq(&self, other: &DryingStartResult) -> bool` — [`DryingStartResult`](telemetry/ams/index.md#dryingstartresult)
 
 ### `ExtrusionDirection`
 

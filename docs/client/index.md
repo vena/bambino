@@ -930,13 +930,6 @@ client
   with [`Error::ModelMismatch`](../error/index.md#error), because no temperature range is recorded for it. On any
   other unit the value is sent as set.
 
-- <span id="dryingcycle-close-power-conflict"></span>`fn close_power_conflict(self, close: bool) -> Self`
-
-  Whether to override the AMS unit's power-conflict interlock. Defaults to `false`.
-
-  The interlock exists because several drying units on one supply can exceed it; overriding
-  it is the caller asserting they know the power situation.
-
 - <span id="dryingcycle-printer-model-unchecked"></span>`fn printer_model_unchecked(self) -> Self`
 
   Sends the cycle even when `supports_ams_remote_drying()` says that this printer ignores the command.
@@ -949,6 +942,15 @@ client
   unit's [`dry_status`](../types/telemetry/ams/index.md#amsunit) and whether `dry_time` counts down, and be ready
   to call [`stop_drying`](#printerclient). `bambino-cli control <IP> <SERIAL> ams
   dry-test` does all of that.
+
+- <span id="dryingcycle-block-reasons-unchecked"></span>`fn block_reasons_unchecked(self) -> Self`
+
+  Sends the cycle even when the unit reports a reason it won't dry.
+
+  Skips that check and no other. The firmware is expected to ignore such a start, so this is
+  for testing that (`bambino-cli control <IP> <SERIAL> ams dry-test`), or for a cached reason
+  known to be out of date. Check
+  [`drying_start_result`](../types/telemetry/ams/index.md#amsunit) afterwards.
 
 - <span id="dryingcycle-send"></span>`async fn send(self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -1001,6 +1003,18 @@ client
   clamped**: BambuStudio refuses a temperature below the floor exactly as it refuses one
   above the ceiling (`AMSDryControl.cpp`), and silently rewriting a caller's value
   would start a heating cycle they did not ask for.
+
+  [`Error::DryingBlocked`](../error/index.md#error) when the cached unit, or on an AMS 3H the zone being started,
+  reports a reason it won't dry ([`dry_block_reasons`](../types/telemetry/ams/index.md#amsunit)): the
+  firmware ignores such a start without saying so. It is checked last, so a permanent refusal
+  is reported before one that may clear. An empty list, or none (P1 firmware sends none), lets
+  the start through. **A cached reason stays until the printer sends a new list**, so one that
+  has cleared keeps refusing until then; ask for a full report with
+  [`request_pushall()`](#printerclient) if that seems to be the case.
+  [`block_reasons_unchecked()`](drying/index.md#dryingcycle) skips this check only.
+
+  A returned handle, and the printer's `success`, still don't show that the unit dries. Check
+  [`AmsUnit::drying_start_result`](../types/telemetry/ams/index.md#amsunit) on the reports that follow.
 
   The unit-model gate reads the **cached** AMS snapshot, so a unit this client has never
   observed passes through — the rule [`skip_objects`](#printerclient)
