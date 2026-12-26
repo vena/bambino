@@ -18,8 +18,6 @@ Print job dispatch (file selection, AMS material mapping, plate/timelapse config
   - [`NozzleGroupInfo`](#nozzlegroupinfo)
   - [`NozzleRack`](#nozzlerack)
   - [`PrintJobConfig`](#printjobconfig)
-  - [`ProjectFilePayload`](#projectfilepayload)
-  - [`AmsMappingTable`](#amsmappingtable)
   - [`AmsSource`](#amssource)
   - [`BedType`](#bedtype)
   - [`CalibrationMode`](#calibrationmode)
@@ -27,7 +25,6 @@ Print job dispatch (file selection, AMS material mapping, plate/timelapse config
   - [`NozzleRouting`](#nozzlerouting)
   - [`SlicedFor`](#slicedfor)
   - [`AutoNozzleMappingRequest`](#autonozzlemappingrequest)
-  - [`ProjectFileRequest`](#projectfilerequest)
 - [Functions](#functions)
   - [`resolve_rack_nozzle_mapping`](#resolve-rack-nozzle-mapping)
 
@@ -44,8 +41,6 @@ Print job dispatch (file selection, AMS material mapping, plate/timelapse config
 | [`NozzleGroupInfo`](#nozzlegroupinfo) | struct | One `group_info` entry of a version 1 request: a logical nozzle group the slice used. |
 | [`NozzleRack`](#nozzlerack) | struct | Tool-changer rack routing for a print job: both inputs [`resolve_rack_nozzle_mapping`](#resolve-rack-nozzle-mapping) needs. |
 | [`PrintJobConfig`](#printjobconfig) | struct | Structured configuration for submitting a print job [REF-MQTT-LIFECYCLE]. |
-| [`ProjectFilePayload`](#projectfilepayload) | struct | Payload layout to submit and execute a physical `.3mf` print from MicroSD card storage. |
-| [`AmsMappingTable`](#amsmappingtable) | enum | Represents the conditional, polymorphic typing needed for the `ams_mapping` key [REF-MQTT-LIFECYCLE]. |
 | [`AmsSource`](#amssource) | enum | Where a print job's AMS routing comes from: one mapping form or the other, never both. |
 | [`BedType`](#bedtype) | enum | The bed plate type a job sends as `bed_type`. |
 | [`CalibrationMode`](#calibrationmode) | enum | Tri-state calibration setting: force every print, skip entirely, or let the firmware decide based on whether the relevant calibration ran recently [REF-MQTT-LIFECYCLE]. |
@@ -54,7 +49,6 @@ Print job dispatch (file selection, AMS material mapping, plate/timelapse config
 | [`SlicedFor`](#slicedfor) | enum | Which printer model a job's `.3mf` was sliced for, as [`PrinterClient::start_print`](../../../client/index.md#printerclient) checks it. |
 | [`resolve_rack_nozzle_mapping`](#resolve-rack-nozzle-mapping) | fn | Translates a per-slot extruder mapping into an H2C `nozzle_mapping` of physical nozzle IDs. |
 | [`AutoNozzleMappingRequest`](#autonozzlemappingrequest) | type | Asks the printer's firmware which nozzle each filament should use [REF-MQTT-LIFECYCLE]. |
-| [`ProjectFileRequest`](#projectfilerequest) | type | Submits a `.3mf` print job from the SD card for execution. |
 
 ## Types
 
@@ -598,7 +592,7 @@ defaults for calibration flags.
   
   `None` (the default) uses the start request's own sequence id, which is fresh per
   submission. Set it with [`subtask_id`](#printjobconfig). It stays an unclamped `u64`
-  until `ProjectFileRequest::from_config` converts it.
+  until `start_print` builds the request.
 
 - **`bed_type`**: `BedType`
 
@@ -846,15 +840,14 @@ defaults for calibration flags.
   with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
   Spool Flat-Mapping Restrictions").
 
-  A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
-  on a model that has that input, and sends `-1` elsewhere (#698).
+  A rack printer's external input `247..=253` is kept here. `start_print` sends it only
+  to a model that has that input, and sends `-1` elsewhere (#698).
   The `with_ams_mapping2`-derived path
   already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
   (issue #56).
 
   This is a convenience, not the enforcement point: `ams` is a public field, so
-  `ProjectFileRequest::from_config` re-runs the same sanitization at serialization time
-  (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
+  `start_print` re-runs the same sanitization when it builds the request (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
   wire.
 
   A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
@@ -1005,219 +998,6 @@ defaults for calibration flags.
 ##### `impl Debug for PrintJobConfig`
 
 - <span id="printjobconfig-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-### `ProjectFilePayload`
-
-```rust
-struct ProjectFilePayload {
-    pub command: &'static str,
-    pub sequence_id: super::ClampedTaskId,
-    pub param: String,
-    pub subtask_name: String,
-    pub subtask_id: String,
-    pub flow_cali: bool,
-    pub profile_id: &'static str,
-    pub project_id: String,
-    pub task_id: String,
-    pub file: String,
-    pub url: String,
-    pub timelapse: bool,
-    pub bed_type: String,
-    pub bed_leveling: bool,
-    pub auto_bed_leveling: i32,
-    pub extrude_cali_flag: i32,
-    pub nozzle_offset_cali: i32,
-    pub vibration_cali: bool,
-    pub nozzle_mapping: Option<Vec<i32>>,
-    pub layer_inspect: bool,
-    pub use_ams: bool,
-    pub ams_mapping: AmsMappingTable,
-    pub ams_mapping2: Option<Vec<crate::ams::mapping::AmsMapping2Entry>>,
-    pub extrude_cali_manual_mode: Option<i32>,
-}
-```
-
-Payload layout to submit and execute a physical `.3mf` print from MicroSD card storage.
-
-#### Fields
-
-- **`command`**: `&'static str`
-
-  Wire command name, always `"project_file"`.
-
-- **`sequence_id`**: `super::ClampedTaskId`
-
-  Request sequence ID, serialized as a string on the wire.
-
-- **`param`**: `String`
-
-  Target file path of the internal sliced plate payload (e.g. "Metadata/plate_1.gcode").
-
-- **`subtask_name`**: `String`
-
-  User-friendly label associated with the print queue task.
-
-- **`subtask_id`**: `String`
-
-  Unique 32-bit tracking identifier (Clamped to prevent overflow lockups).
-
-- **`flow_cali`**: `bool`
-
-  Dynamic flow (pressure advance) calibration flag, duplicating `extrude_cali_flag` under
-  its own key. bambuddy cites a real production incident (#1478) where a
-  consumer relying on the wrong one of these two calibration flags silently skipped
-  calibration — both are sent so no observer can pick the wrong field.
-
-- **`profile_id`**: `&'static str`
-
-  Slicer preset profile ID. Always `"0"` — confirmed against bambuddy and pybambu, both
-  of which hardcode this value; no observed non-zero case.
-
-- **`project_id`**: `String`
-
-  Per-submission project tracking ID. Set equal to `subtask_id` — bambuddy's
-  `send_start_print_command` (`bambu_mqtt.py`) mints one fresh ID per
-  submission and reuses it for `subtask_id`/`project_id`/`task_id` alike; bambino's
-  `subtask_id` already carries the same "fresh per submission" contract via its own doc
-  comment, so reusing it here satisfies the same invariant bambuddy's fix relies on
-  (avoiding the task-continuation firmware bug, #1042/#1011) without inventing a second
-  ID-minting mechanism.
-
-- **`task_id`**: `String`
-
-  Per-submission task tracking ID. See `project_id`'s doc comment — same value, same
-  reasoning.
-
-- **`file`**: `String`
-
-  The job's `.3mf` file name (e.g., "job.3mf"); `url` says where it is stored.
-
-- **`url`**: `String`
-
-  Where the printer finds the file: `ftp://<name>` at the card root, `file://<path>` at a path, or `brtc://emmc/<name>` on internal storage ([`JobFileLocation`](#jobfilelocation)) [REF-MQTT-LIFECYCLE].
-
-- **`timelapse`**: `bool`
-
-  Whether timelapse capture is enabled for this job.
-
-- **`bed_type`**: `String`
-
-  Bed plate type used for the print; see [`PrintJobConfig::bed_type`](#printjobconfig) for the values.
-
-- **`bed_leveling`**: `bool`
-
-  Whether to run automatic bed leveling before the print. `true` only for `CalibrationMode::On`
-  — `Auto` is carried by the companion `auto_bed_leveling` int, not by setting this `true`.
-
-- **`auto_bed_leveling`**: `i32`
-
-  Tri-state companion to `bed_leveling`: `0`=off, `1`=on, `2`=auto (skip if leveled recently).
-  bed_leveling itself must stay a strict JSON bool on every model — real captures showed
-  integer-encoding it disrupts flow calibration on H2S (see reference/03_mqtt_telemetry.md);
-  this separate int field is how BambuStudio expresses Auto instead
-  (`bambu_networking.hpp`'s `auto_bed_leveling` member, confirmed against bambuddy's wire capture).
-
-- **`extrude_cali_flag`**: `i32`
-
-  Controls dynamic flow calibration: `0`=off, `1`=on, `2`=auto (skip if calibrated recently).
-
-- **`nozzle_offset_cali`**: `i32`
-
-  Active nozzle offset verification flag (Used primarily on IDEX and tool-changers):
-  `0`=off, `1`=on, `2`=auto (skip if calibrated recently).
-
-- **`vibration_cali`**: `bool`
-
-  Whether vibration compensation calibration ran as part of this job.
-
-- **`nozzle_mapping`**: `Option<Vec<i32>>`
-
-  Physical nozzle ID per filament slot on tool-changer models, `-1` for unprinted slots.
-  
-  Omitted from the wire entirely when `None`, which is the case for every non-rack model and
-  for a rack model whose routing could not be resolved with confidence — firmware then picks
-  the nozzle itself. See [`resolve_rack_nozzle_mapping`](#resolve-rack-nozzle-mapping) for why omission beats guessing.
-
-- **`layer_inspect`**: `bool`
-
-  Whether layer inspection (first-layer scan) ran as part of this job.
-
-- **`use_ams`**: `bool`
-
-  Triggers physical AMS multiplexer material routing. Must strictly be serialized as a boolean.
-
-- **`ams_mapping`**: `AmsMappingTable`
-
-  Polymorphic representation enforcing empty strings on external spools vs integer arrays on standard channels.
-
-- **`ams_mapping2`**: `Option<Vec<crate::ams::mapping::AmsMapping2Entry>>`
-
-  Structured sub-mappings for advanced material and multi-AMS routing.
-
-- **`extrude_cali_manual_mode`**: `Option<i32>`
-
-  PA profile switch: `0` = same-type nozzles and filaments share one PA profile, `1` = they don't.
-  
-  Omitted unless [`PrintJobConfig::pa_profile_sharing`](#printjobconfig) set it.
-
-#### Trait Implementations
-
-##### `impl Clone for ProjectFilePayload`
-
-- <span id="projectfilepayload-clone"></span>`fn clone(&self) -> ProjectFilePayload` — [`ProjectFilePayload`](#projectfilepayload)
-
-##### `impl Debug for ProjectFilePayload`
-
-- <span id="projectfilepayload-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Serialize for ProjectFilePayload`
-
-- <span id="projectfilepayload-serialize"></span>`fn serialize<__S>(&self, __serializer: __S) -> _serde::__private228::Result<<__S as >::Ok, <__S as >::Error>`
-
-### `AmsMappingTable`
-
-```rust
-enum AmsMappingTable {
-    Inactive,
-    Active(Vec<i32>),
-}
-```
-
-Represents the conditional, polymorphic typing needed for the `ams_mapping` key [REF-MQTT-LIFECYCLE].
-
-**The Polymorphic Mapping Rule:**
-* When `use_ams` is `false` (external spool mode), the key must serialize to an empty string `""`.
-* When `use_ams` is `true` (AMS active mode), the key must serialize as an integer array (e.g. `[0, -1, 1]`).
-
-#### Variants
-
-- **`Inactive`**
-
-  External-spool mode: serializes to an empty string.
-
-- **`Active`**
-
-  AMS active mode: serializes to an integer slot-mapping array.
-
-#### Trait Implementations
-
-##### `impl Clone for AmsMappingTable`
-
-- <span id="amsmappingtable-clone"></span>`fn clone(&self) -> AmsMappingTable` — [`AmsMappingTable`](#amsmappingtable)
-
-##### `impl Debug for AmsMappingTable`
-
-- <span id="amsmappingtable-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Eq for AmsMappingTable`
-
-##### `impl PartialEq for AmsMappingTable`
-
-- <span id="amsmappingtable-partialeq-eq"></span>`fn eq(&self, other: &AmsMappingTable) -> bool` — [`AmsMappingTable`](#amsmappingtable)
-
-##### `impl Serialize for AmsMappingTable`
-
-- <span id="amsmappingtable-serialize"></span>`fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
 
 ### `AmsSource`
 
@@ -1623,14 +1403,6 @@ Single-source (BambuStudio) and unverified on hardware: no reply was ever captur
 decode it with [`AutoNozzleMappingReply::from_reply`](#autonozzlemappingreply), not the event's outcome.
 [`PrinterClient::get_auto_nozzle_mapping`](../../../client/index.md#printerclient)
 matches it by `sequence_id`.
-
-### `ProjectFileRequest`
-
-```rust
-type ProjectFileRequest = super::Print<ProjectFilePayload>;
-```
-
-Submits a `.3mf` print job from the SD card for execution.
 
 
 ---

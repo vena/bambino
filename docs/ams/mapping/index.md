@@ -402,7 +402,7 @@ Enumeration of possible physical feed locations for loaded spools.
   `247..=253` carries its own id when the job is built for a model that has it (#698,
   BambuStudio `get_ams_mapping_result`). [`flat_channel_id`](#materialsource) has no
   model, so it answers `-1`.
-  `ProjectFileRequest::from_config` applies the model's rule.
+  `start_print` applies the model's rule when it builds the request.
 
 - **`Unmapped`**
 

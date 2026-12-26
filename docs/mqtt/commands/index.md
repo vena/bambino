@@ -1285,7 +1285,7 @@ defaults for calibration flags.
   
   `None` (the default) uses the start request's own sequence id, which is fresh per
   submission. Set it with [`subtask_id`](print_job/index.md#printjobconfig). It stays an unclamped `u64`
-  until `ProjectFileRequest::from_config` converts it.
+  until `start_print` builds the request.
 
 - **`bed_type`**: `BedType`
 
@@ -1533,15 +1533,14 @@ defaults for calibration flags.
   with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
   Spool Flat-Mapping Restrictions").
 
-  A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
-  on a model that has that input, and sends `-1` elsewhere (#698).
+  A rack printer's external input `247..=253` is kept here. `start_print` sends it only
+  to a model that has that input, and sends `-1` elsewhere (#698).
   The `with_ams_mapping2`-derived path
   already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
   (issue #56).
 
   This is a convenience, not the enforcement point: `ams` is a public field, so
-  `ProjectFileRequest::from_config` re-runs the same sanitization at serialization time
-  (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
+  `start_print` re-runs the same sanitization when it builds the request (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
   wire.
 
   A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
@@ -2389,31 +2388,6 @@ The `print` namespace envelope a command payload is published in.
 - <span id="print-air-purifier"></span>`fn air_purifier(gear: PurifierGear, sequence_id: impl Into<ClampedTaskId>) -> Self` — [`PurifierGear`](hardware/index.md#purifiergear), [`ClampedTaskId`](#clampedtaskid)
 
   Builds a `part_control` request setting the air purifier's gear.
-
-- <span id="print-const-command"></span>`const COMMAND: &'static str`
-
-- <span id="print-from-config"></span>`fn from_config(config: &PrintJobConfig, sequence_id: impl Into<ClampedTaskId>, model: PrinterModel) -> Self` — [`PrintJobConfig`](print_job/index.md#printjobconfig), [`ClampedTaskId`](#clampedtaskid), [`PrinterModel`](../../models/index.md#printermodel)
-
-  Constructs a print job request from a `PrintJobConfig`, model, and sequence ID.
-
-  `nozzle_offset_cali` is gated on the model's `supports_nozzle_offset_calibration()`
-  quirk as a hard ceiling, not a default: it is `Auto` on IDEX and tool-changer
-  platforms when the caller left it `None`, and forced off on every
-  single-nozzle model even when the caller explicitly asked for it — the printer has no
-  second carriage to calibrate.
-
-  `ams_mapping` and `ams_mapping2` are cut to 32 entries when every later one is unmapped: an
-  H3C or H2D sent a longer array hangs at the start of the print
-  (`reference/05_materials_ams.md`, "At most 32 entries"). A mapping that names a tray past
-  the 32nd entry is **not** cut, since that would drop a filament;
-  [`start_print`](../../client/index.md#printerclient) refuses it, so a caller that
-  builds the request itself must check for it.
-
-  **Polymorphic Warning [REF-MQTT-LIFECYCLE]:**
-  `use_ams` is serialized strictly as a JSON boolean. On dual-nozzle IDEX systems,
-  serializing this field as an integer (e.g., `1` / `0`) causes the printer's JSON engine
-  to treat the value as the physical carriage index (Target nozzle 1) instead of material
-  routing parameters.
 
 - <span id="print-const-command"></span>`const COMMAND: &'static str`
 
@@ -3358,51 +3332,6 @@ ha-bambulab's `pybambu/air_purifier.py` sends the same codes.
 
 - <span id="purifiergear-partialeq-eq"></span>`fn eq(&self, other: &PurifierGear) -> bool` — [`PurifierGear`](hardware/index.md#purifiergear)
 
-### `AmsMappingTable`
-
-```rust
-enum AmsMappingTable {
-    Inactive,
-    Active(Vec<i32>),
-}
-```
-
-Represents the conditional, polymorphic typing needed for the `ams_mapping` key [REF-MQTT-LIFECYCLE].
-
-**The Polymorphic Mapping Rule:**
-* When `use_ams` is `false` (external spool mode), the key must serialize to an empty string `""`.
-* When `use_ams` is `true` (AMS active mode), the key must serialize as an integer array (e.g. `[0, -1, 1]`).
-
-#### Variants
-
-- **`Inactive`**
-
-  External-spool mode: serializes to an empty string.
-
-- **`Active`**
-
-  AMS active mode: serializes to an integer slot-mapping array.
-
-#### Trait Implementations
-
-##### `impl Clone for AmsMappingTable`
-
-- <span id="amsmappingtable-clone"></span>`fn clone(&self) -> AmsMappingTable` — [`AmsMappingTable`](print_job/index.md#amsmappingtable)
-
-##### `impl Debug for AmsMappingTable`
-
-- <span id="amsmappingtable-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Eq for AmsMappingTable`
-
-##### `impl PartialEq for AmsMappingTable`
-
-- <span id="amsmappingtable-partialeq-eq"></span>`fn eq(&self, other: &AmsMappingTable) -> bool` — [`AmsMappingTable`](print_job/index.md#amsmappingtable)
-
-##### `impl Serialize for AmsMappingTable`
-
-- <span id="amsmappingtable-serialize"></span>`fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
-
 ### `AmsSource`
 
 ```rust
@@ -4323,14 +4252,6 @@ Single-source (BambuStudio) and unverified on hardware: no reply was ever captur
 decode it with [`AutoNozzleMappingReply::from_reply`](print_job/index.md#autonozzlemappingreply), not the event's outcome.
 [`PrinterClient::get_auto_nozzle_mapping`](../../client/index.md#printerclient)
 matches it by `sequence_id`.
-
-### `ProjectFileRequest`
-
-```rust
-type ProjectFileRequest = super::Print<ProjectFilePayload>;
-```
-
-Submits a `.3mf` print job from the SD card for execution.
 
 ### `HolderNozzleRefreshRequest`
 

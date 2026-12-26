@@ -489,7 +489,7 @@ defaults for calibration flags.
   
   `None` (the default) uses the start request's own sequence id, which is fresh per
   submission. Set it with [`subtask_id`](commands/print_job/index.md#printjobconfig). It stays an unclamped `u64`
-  until `ProjectFileRequest::from_config` converts it.
+  until `start_print` builds the request.
 
 - **`bed_type`**: `BedType`
 
@@ -737,15 +737,14 @@ defaults for calibration flags.
   with a visible error (`0700_8012`/`07FF_8012`; `reference/05_materials_ams.md`, "External
   Spool Flat-Mapping Restrictions").
 
-  A rack printer's external input `247..=253` is kept here. `from_config` keeps it only
-  on a model that has that input, and sends `-1` elsewhere (#698).
+  A rack printer's external input `247..=253` is kept here. `start_print` sends it only
+  to a model that has that input, and sends `-1` elsewhere (#698).
   The `with_ams_mapping2`-derived path
   already sanitizes via `flat_channel_id_for_entry`; this mirrors it for the raw path
   (issue #56).
 
   This is a convenience, not the enforcement point: `ams` is a public field, so
-  `ProjectFileRequest::from_config` re-runs the same sanitization at serialization time
-  (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
+  `start_print` re-runs the same sanitization when it builds the request (issue #120). Bypassing this builder cannot produce an out-of-range flat channel on the
   wire.
 
   A flat mapping has no unit, so `start_print` can't confirm that its channels name reported
@@ -1008,51 +1007,6 @@ offers in `device.airduct.modeList`.
 ##### `impl PartialEq for AirductMode`
 
 - <span id="airductmode-partialeq-eq"></span>`fn eq(&self, other: &AirductMode) -> bool` — [`AirductMode`](commands/hardware/index.md#airductmode)
-
-### `AmsMappingTable`
-
-```rust
-enum AmsMappingTable {
-    Inactive,
-    Active(Vec<i32>),
-}
-```
-
-Represents the conditional, polymorphic typing needed for the `ams_mapping` key [REF-MQTT-LIFECYCLE].
-
-**The Polymorphic Mapping Rule:**
-* When `use_ams` is `false` (external spool mode), the key must serialize to an empty string `""`.
-* When `use_ams` is `true` (AMS active mode), the key must serialize as an integer array (e.g. `[0, -1, 1]`).
-
-#### Variants
-
-- **`Inactive`**
-
-  External-spool mode: serializes to an empty string.
-
-- **`Active`**
-
-  AMS active mode: serializes to an integer slot-mapping array.
-
-#### Trait Implementations
-
-##### `impl Clone for AmsMappingTable`
-
-- <span id="amsmappingtable-clone"></span>`fn clone(&self) -> AmsMappingTable` — [`AmsMappingTable`](commands/print_job/index.md#amsmappingtable)
-
-##### `impl Debug for AmsMappingTable`
-
-- <span id="amsmappingtable-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
-
-##### `impl Eq for AmsMappingTable`
-
-##### `impl PartialEq for AmsMappingTable`
-
-- <span id="amsmappingtable-partialeq-eq"></span>`fn eq(&self, other: &AmsMappingTable) -> bool` — [`AmsMappingTable`](commands/print_job/index.md#amsmappingtable)
-
-##### `impl Serialize for AmsMappingTable`
-
-- <span id="amsmappingtable-serialize"></span>`fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<<S as >::Ok, <S as >::Error>`
 
 ### `AmsSource`
 
@@ -1547,14 +1501,6 @@ type PrintSpeedRequest = super::Print<PrintSpeedPayload>;
 ```
 
 Changes the active print speed profile (silent, standard, sport, ludicrous).
-
-### `ProjectFileRequest`
-
-```rust
-type ProjectFileRequest = super::Print<ProjectFilePayload>;
-```
-
-Submits a `.3mf` print job from the SD card for execution.
 
 ### `PromptSoundRequest`
 
