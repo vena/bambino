@@ -4211,8 +4211,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   device-panel jog speed, 3000 for X and Y and 900 for Z. `Some(f)` is sent as given, bounded
   by [`max_feedrate(axis)`](../quirks/index.md#modelquirks), the first (normal-mode)
-  `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60,
-  except that the H3C and P3C are capped below their profiles.
+  `machine_max_speed_x`/`_y`/`_z` of the model's BambuStudio machine profile times 60.
 
   # Errors
 

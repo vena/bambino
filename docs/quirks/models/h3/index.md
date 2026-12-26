@@ -9,7 +9,8 @@
 The H3C is a CoreXY tool changer with a nine-dock hotend rack and no fixed hotend, so every
 hotend is a rack position (ids `16..=24`, [`ModelQuirks::rack_nozzle_ids`](../../index.md#modelquirks)). Its facts come
 from BambuStudio's `resources/printers/N10.json` and its `Bambu Lab H3C 0.4 nozzle.json`
-machine profile, plus ha-bambulab's `MOCK-H3C.json` capture; see `MODEL_MATRIX.csv`.
+machine profile, plus ha-bambulab's `MOCK-H3C.json` capture. Bambu Lab's H3C spec sheet
+confirms the build volume, temperature ceilings and tool count; see `MODEL_MATRIX.csv`.
 
 ## Quick Reference
 

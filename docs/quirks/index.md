@@ -393,11 +393,9 @@ must adapt to.
   Returns the fastest move on `axis` this model accepts, in mm/min [REF-MOTO-GCODE].
 
   The first element (normal mode; the second is silent mode) of `machine_max_speed_x`, `_y`
-  or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60. The
-  H3C and P3C are the exception: both are capped below their profiles (1400 mm/s X/Y,
-  35 mm/s Z), at 1000 and 30. `PrinterClient::move_relative` refuses a faster explicit
-  feedrate. The fallback row for an unrecognized model uses the lowest value of every listed
-  model.
+  or `_z` in BambuStudio's `resources/profiles/BBL/machine/*.json`, in mm/s, times 60.
+  `PrinterClient::move_relative` refuses a faster explicit feedrate. The fallback row for an
+  unrecognized model uses the lowest value of every listed model.
 
 - <span id="modelquirks-max-extrude-feedrate"></span>`fn max_extrude_feedrate(&self) -> u32`
 
@@ -590,7 +588,7 @@ must adapt to.
 
 - <span id="modelquirks-has-chamber-exhaust-fan"></span>`fn has_chamber_exhaust_fan(&self) -> bool`
 
-  Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, P3C, X2D [REF-CLIM-FANS].
+  Returns true if the model has a chamber exhaust/filtration fan (port 3): H2S, H2D, H2D Pro, H2C, H3C, P3C, X2D [REF-CLIM-FANS].
 
 - <span id="modelquirks-supports-airduct-mode"></span>`fn supports_airduct_mode(&self) -> bool`
 

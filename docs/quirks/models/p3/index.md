@@ -11,7 +11,8 @@ is a rack position (ids `16..=22`, [`ModelQuirks::rack_nozzle_ids`](../../index.
 BambuStudio's `resources/printers/N11.json` (a copy of the H3C's `N10.json` with the
 differences listed on `P3C`) and its `Bambu Lab P3C 0.4 nozzle.json` machine profile; see
 `MODEL_MATRIX.csv`. bambuddy records the model from a P3C support-package capture (firmware
-01.01.00.00), and ha-bambulab has synthetic support.
+01.01.00.00), and ha-bambulab has synthetic support. Bambu Lab's P3C spec sheet confirms the
+build volume, temperature ceilings, tool count and the lack of a chamber heater.
 
 ## Quick Reference
 
