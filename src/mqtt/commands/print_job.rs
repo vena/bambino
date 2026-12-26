@@ -19,7 +19,9 @@ use crate::ams::ids::{
     AMS_EXTERNAL_INPUT_ID_MIN, AMS_EXTERNAL_SPOOL_DEPUTY_ID, AMS_EXTERNAL_SPOOL_MAIN_ID,
     is_external_spool_id, normalize_ams_unit_id,
 };
-use crate::ams::mapping::{AmsMapping2Entry, MaterialSource, flat_channel_id_for_entry};
+use crate::ams::mapping::{
+    AMS_MAX_PROJECT_FILAMENTS, AmsMapping2Entry, MaterialSource, flat_channel_id_for_entry,
+};
 use crate::ams::{
     AmsMappingResult, is_external_spool_safety_valid, is_external_spool_safety_valid_flat,
 };
@@ -338,6 +340,26 @@ pub enum AmsSource {
     /// Structured `ams_mapping2` entries. The flat array is derived from them, so the two
     /// wire arrays always agree index for index [REF-AMS-MAP].
     Structured(Vec<AmsMapping2Entry>),
+}
+
+impl AmsSource {
+    /// The first filament (1-based) past the 32-entry limit that this mapping feeds from a tray on `quirks`'s model.
+    ///
+    /// `None` means [`ProjectFileRequest::from_config`] can cut the array without losing a
+    /// filament. A flat channel the command would send as `-1` feeds nothing.
+    pub(crate) fn mapped_past_limit(&self, quirks: &crate::quirks::ModelQuirks) -> Option<usize> {
+        let past_limit = match self {
+            Self::Flat(flat) => flat
+                .iter()
+                .skip(AMS_MAX_PROJECT_FILAMENTS)
+                .position(|&v| is_sent_flat_channel(v, |id| quirks.is_external_spool_id(id))),
+            Self::Structured(entries) => entries
+                .iter()
+                .skip(AMS_MAX_PROJECT_FILAMENTS)
+                .position(|entry| *entry != AmsMapping2Entry::UNMAPPED),
+        };
+        past_limit.map(|index| AMS_MAX_PROJECT_FILAMENTS + index + 1)
+    }
 }
 
 /// Tool-changer rack routing for a print job: both inputs [`resolve_rack_nozzle_mapping`] needs.
@@ -817,6 +839,9 @@ impl PrintJobConfig {
     /// [`check_ams_mapping`](crate::client::PrinterClient::check_ams_mapping) first; both resolve a
     /// flat channel to its tray where it names one.
     ///
+    /// At most 32 entries are sent. Unmapped entries past the 32nd are cut, and `start_print`
+    /// refuses a mapping that names a tray there.
+    ///
     /// Replaces any mapping set by [`with_ams_mapping2`](Self::with_ams_mapping2).
     #[must_use]
     pub fn with_ams(mut self, mapping: Vec<i32>) -> Self {
@@ -834,9 +859,10 @@ impl PrintJobConfig {
     /// Enables AMS with structured per-nozzle sub-mappings (`ams_mapping2`); the flat array is
     /// derived from them.
     ///
-    /// This is the hand-picked path, and it gets only two checks:
+    /// This is the hand-picked path, and it gets only three checks:
     /// [`start_print`](crate::client::PrinterClient::start_print) refuses a mapping with nothing
-    /// mapped, or one naming a tray the printer doesn't report. **An entry left
+    /// mapped, one naming a tray the printer doesn't report, or one naming a tray past the 32nd
+    /// entry (unmapped entries past it are cut). **An entry left
     /// [`UNMAPPED`](AmsMapping2Entry::UNMAPPED) is sent**: it can't be told from a filament index
     /// the plate doesn't use, so you are responsible for mapping every filament the plate uses,
     /// each to a tray of the file's material. [`require_matching_materials`](Self::require_matching_materials)
@@ -1158,6 +1184,13 @@ impl ProjectFileRequest {
     /// single-nozzle model even when the caller explicitly asked for it — the printer has no
     /// second carriage to calibrate.
     ///
+    /// `ams_mapping` and `ams_mapping2` are cut to 32 entries when every later one is unmapped: an
+    /// H3C or H2D sent a longer array hangs at the start of the print
+    /// (`reference/05_materials_ams.md`, "At most 32 entries"). A mapping that names a tray past
+    /// the 32nd entry is **not** cut, since that would drop a filament;
+    /// [`start_print`](crate::client::PrinterClient::start_print) refuses it, so a caller that
+    /// builds the request itself must check for it.
+    ///
     /// **Polymorphic Warning [REF-MQTT-LIFECYCLE]:**
     /// `use_ams` is serialized strictly as a JSON boolean. On dual-nozzle IDEX systems,
     /// serializing this field as an integer (e.g., `1` / `0`) causes the printer's JSON engine
@@ -1206,6 +1239,20 @@ impl ProjectFileRequest {
         let quirks = model.quirks();
         let is_single_nozzle = quirks.physical_nozzle_count() == 1;
 
+        let max_entries = match config
+            .ams
+            .as_ref()
+            .and_then(|ams| ams.mapped_past_limit(quirks))
+        {
+            Some(filament) => {
+                log::warn!(
+                    "from_config: filament {filament} is mapped past the {AMS_MAX_PROJECT_FILAMENTS}-entry limit; sending the mapping uncut"
+                );
+                usize::MAX
+            }
+            None => AMS_MAX_PROJECT_FILAMENTS,
+        };
+
         // Normalize before anything reads it. `ams` is a public field, so a caller can set
         // `MaterialSource::ExternalSpoolLeft`'s `{254, 0}` — documented IDEX-only — on a
         // single-nozzle printer, where `reference/05_materials_ams.md` ("Virtual Slot Remapping on
@@ -1215,6 +1262,7 @@ impl ProjectFileRequest {
         let mapping2 = match &config.ams {
             Some(AmsSource::Structured(mapping2)) => {
                 let mut mapping2 = mapping2.clone();
+                mapping2.truncate(max_entries);
                 if is_single_nozzle {
                     for entry in mapping2
                         .iter_mut()
@@ -1254,7 +1302,9 @@ impl ProjectFileRequest {
                     .collect(),
             ),
             (Some(AmsSource::Flat(flat)), _) => {
-                AmsMappingTable::Active(sanitize_flat_mapping(flat.clone(), "from_config", |id| {
+                let mut flat = flat.clone();
+                flat.truncate(max_entries);
+                AmsMappingTable::Active(sanitize_flat_mapping(flat, "from_config", |id| {
                     quirks.is_external_spool_id(id)
                 }))
             }
@@ -2088,6 +2138,53 @@ mod tests {
         assert!(config.ams.is_none() && config.external_spool_chosen);
         let config = config.with_ams(vec![0]);
         assert!(!config.external_spool_chosen);
+    }
+
+    #[test]
+    fn an_unmapped_tail_past_32_entries_is_cut_and_a_mapped_one_is_not() {
+        let wire_lengths = |ams: AmsSource| {
+            let mut config = PrintJobConfig::new("a.3mf", "p");
+            config.ams = Some(ams);
+            let json = serde_json::to_value(ProjectFileRequest::from_config(
+                &config,
+                9u64,
+                PrinterModel::H2D,
+            ))
+            .unwrap();
+            let len = |key: &str| json["print"][key].as_array().map(Vec::len);
+            (len("ams_mapping"), len("ams_mapping2"))
+        };
+        let structured = |len: usize, mapped_at: usize| {
+            let mut entries = vec![AmsMapping2Entry::UNMAPPED; len];
+            entries[mapped_at] = AmsMapping2Entry {
+                ams_id: 0,
+                slot_id: 1,
+            };
+            AmsSource::Structured(entries)
+        };
+        let flat = |len: usize, mapped_at: usize| {
+            let mut channels = vec![-1; len];
+            channels[mapped_at] = 1;
+            AmsSource::Flat(channels)
+        };
+
+        for (len, mapped_at, sent) in [(32, 31, 32), (35, 31, 32), (33, 32, 33)] {
+            assert_eq!(
+                wire_lengths(structured(len, mapped_at)),
+                (Some(sent), Some(sent)),
+                "structured, {len} entries, index {mapped_at} mapped"
+            );
+            assert_eq!(
+                wire_lengths(flat(len, mapped_at)),
+                (Some(sent), None),
+                "flat, {len} entries, index {mapped_at} mapped"
+            );
+        }
+
+        // 255 goes out as `-1`, so a tail of it is unmapped too.
+        let mut channels = vec![1; 32];
+        channels.push(255);
+        assert_eq!(wire_lengths(AmsSource::Flat(channels)), (Some(32), None));
     }
 
     #[test]

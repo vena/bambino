@@ -3800,6 +3800,43 @@ async fn test_start_print_refuses_a_mapping_that_maps_nothing() {
     }
 }
 
+/// More than 32 entries hang an H3C or H2D at the start of the print (#893).
+#[tokio::test]
+async fn test_start_print_cuts_an_unmapped_tail_and_refuses_a_mapped_one() {
+    let unmapped = bambino::ams::AmsMapping2Entry::UNMAPPED;
+    let mut entries = vec![unmapped; 35];
+    entries[0] = entry(0, 1);
+    let mut channels = vec![-1; 35];
+    channels[0] = 1;
+
+    for config in [
+        routing_job().with_ams_mapping2(entries.clone()),
+        routing_job().with_ams(channels.clone()),
+    ] {
+        let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+        result.expect("only unmapped entries are past the limit");
+        let json = sent.expect("published");
+        assert_eq!(json["print"]["ams_mapping"].as_array().unwrap().len(), 32);
+        if let Some(mapping2) = json["print"]["ams_mapping2"].as_array() {
+            assert_eq!(mapping2.len(), 32);
+        }
+    }
+
+    entries[33] = entry(0, 0);
+    channels[33] = 0;
+    for config in [
+        routing_job().with_ams_mapping2(entries),
+        routing_job().with_ams(channels),
+    ] {
+        let (result, sent) = start_after_report(PrinterModel::P1S, ROUTING_REPORT, &config).await;
+        assert!(
+            matches!(&result, Err(Error::InvalidArgument(m)) if m.contains("filament 34")),
+            "{result:?}"
+        );
+        assert!(sent.is_none(), "nothing is published: {sent:?}");
+    }
+}
+
 #[tokio::test]
 async fn test_start_print_refuses_without_telemetry() {
     for config in [

@@ -11,7 +11,7 @@ use super::files::{INTERNAL_STORAGE_LABEL, no_progress, project_over_tunnel};
 use super::transfer_keepalive::NoHook;
 use super::{CommandHandle, PrinterClient};
 use crate::ams::ids::normalize_ams_unit_id;
-use crate::ams::mapping::AmsMapping2Entry;
+use crate::ams::mapping::{AMS_MAX_PROJECT_FILAMENTS, AmsMapping2Entry};
 use crate::ams::mapping_check::{ExternalSpools, check_filament_mapping};
 use crate::ams::{AmsMappingResult, MappingFinding};
 use crate::error::Error;
@@ -67,6 +67,20 @@ fn check_mapping_choice(config: &PrintJobConfig, quirks: &ModelQuirks) -> Result
                  such a mapping. Report them and ask for a mapping, send the user's own with \
                  PrintJobConfig::with_ams_mapping2, or choose PrintJobConfig::external_spool()",
                 config.unmatched_filaments
+            )
+            .into(),
+        ));
+    }
+    if let Some(filament) = config
+        .ams
+        .as_ref()
+        .and_then(|ams| ams.mapped_past_limit(quirks))
+    {
+        return Err(Error::InvalidArgument(
+            format!(
+                "the AMS mapping names a tray for filament {filament}, but a printer takes at most \
+                 {AMS_MAX_PROJECT_FILAMENTS} entries: an H3C or H2D hangs at the start of the \
+                 print on a longer mapping, and cutting it would drop the filament"
             )
             .into(),
         ));
@@ -640,11 +654,14 @@ where
     /// - a [`with_ams_mapping_result`](PrintJobConfig::with_ams_mapping_result) mapping left a
     ///   filament unmatched, while `config.ams` is still that mapping (no override: a mapping
     ///   the user chose goes through [`with_ams_mapping2`](PrintJobConfig::with_ams_mapping2));
+    /// - a mapping, from any source, names a tray past its 32nd entry. An H3C or H2D sent more
+    ///   than 32 entries hangs at the start of the print. Unmapped entries past the 32nd are cut
+    ///   and the job is sent;
     /// - a mapping, from any source, maps nothing (every entry unmapped, or empty). The external
     ///   spool is chosen with [`external_spool`](PrintJobConfig::external_spool).
     ///
-    /// **A hand-picked mapping gets only the nothing-mapped check and the slot-exists check
-    /// below. One with some entries unmapped is sent:** an unmapped entry can't be told from a
+    /// **A hand-picked mapping gets only the 32-entry and nothing-mapped checks and the
+    /// slot-exists check below. One with some entries unmapped is sent:** an unmapped entry can't be told from a
     /// filament index the plate doesn't use, so the caller is responsible for covering every
     /// filament the plate uses.
     ///
@@ -658,8 +675,8 @@ where
     /// - [`external_spool`](PrintJobConfig::external_spool) was chosen and the printer reports
     ///   no external spool.
     ///
-    /// A flat [`with_ams`](PrintJobConfig::with_ams) mapping gets the first and the "nothing
-    /// mapped" check only: a flat channel is a bare local slot with no unit, so this check can't
+    /// A flat [`with_ams`](PrintJobConfig::with_ams) mapping gets the first, the 32-entry and the
+    /// "nothing mapped" checks only: a flat channel is a bare local slot with no unit, so this check can't
     /// match it to a reported tray.
     ///
     /// **Materials are checked only when the config asks.** A mapping that feeds a PETG filament

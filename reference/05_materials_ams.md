@@ -441,7 +441,19 @@ The integer values within the flat `ams_mapping` array represent absolute physic
 *   **`512` to `540` (inbound only)**: in telemetry, `print.ams_mapping` of a print started on the printer's own screen names an AMS-HT tray as `ams_id * 4`, `512` for unit `128`. Never send it; the outbound value is `128` to `135` above. bambino's `PrinterTelemetry::ams_mapping` is the raw array. *(Verification source: bambuddy `ams_ht_from_flat_mapping`, `tray_ids.py`, issue #3947. Single-source.)*
 *   **`-1`**: Omit/Unmapped. Mandatory marker for any unused project filament slot or any slot routed to an **External Spool** (non-bus tray).
 
-**At most 32 entries.** BambuStudio caps `ams_mapping`, `ams_mapping2` and `nozzle_mapping` at 32 entries (`MAX_PHYSICAL_FILAMENT_COUNT`; commit `b2a10986e`, whose message says the mappings sent to the printer are limited to 32 entries). This is BambuStudio's own limit; no source records what the printer does with a longer array. A project can now hold up to 64 further *mixed* (virtual colour-blend) filaments, but they come after the 32 physical ones in the filament list and never appear in a mapping. bambino's `AMS_MAX_PROJECT_FILAMENTS` is 32.
+**At most 32 entries.** BambuStudio caps `ams_mapping`, `ams_mapping2` and `nozzle_mapping` at 32 entries (`MAX_PHYSICAL_FILAMENT_COUNT`; commit `b2a10986e`, whose message says the mappings sent to the printer are limited to 32 entries). A project can hold up to 64 further *mixed* (virtual colour-blend) filaments. They come after the physical ones in the filament list and are never mapped to a tray: BambuStudio sends `-1` for each, up to the limit (bambuddy captured 31 entries for a P3C print with 5 physical filaments and 26 mixes).
+
+**An H3C or H2D hangs on a longer array.** It reports `RUNNING` ("Homing toolhead" on the H3C) but never moves or heats. bambuddy tested it on real printers, restarting the printer before each H3C and H2D run:
+
+| Printer | Firmware | 35 entries | 32 entries |
+|---|---|---|---|
+| H3C | `01.01.03.00` | hung for 5 minutes | started |
+| H2D | `01.04.20.00` | hung for over 6 minutes | started |
+| P1S | `01.10.00.00` | printed | not run |
+
+The H3C runs used the same file, and apart from the task ids only the two mapping arrays differed. *(Verification source: bambuddy issue #4089 and PR #4106.)*
+
+bambino's limit is `AMS_MAX_PROJECT_FILAMENTS` (32), on every model. `ProjectFileRequest::from_config` cuts both arrays to it when every later entry is unmapped, as bambuddy's `pad_mapping_for_mixed_slots` does. When a later entry names a tray, cutting would drop a filament, so `start_print` refuses the job; bambuddy sends that mapping unchanged.
 
 ##### External Spool Flat-Mapping Restrictions
 The flat `ams_mapping` array cannot accept absolute external spool IDs (`254` or `255`). To print from an external spool, the flat array must assign `-1` (unmapped) to the respective index, and let the structured `ams_mapping2` array handle specific external routing. Passing virtual external spool IDs directly into the flat array triggers a `"Failed to get AMS mapping table"` exception (such as error `0700_8012` or `07FF_8012`) on the motion board.

@@ -342,6 +342,9 @@ pub fn flat_channel_id_for_entry(entry: &AmsMapping2Entry) -> i32 {
 ///
 /// Allocations above it are dropped through the same `log::warn!` path as any other
 /// out-of-range filament id.
+///
+/// It is also the longest mapping `ProjectFileRequest::from_config` sends and `start_print`
+/// accepts, because an H3C or H2D hangs on a longer one (#893).
 pub(crate) const AMS_MAX_PROJECT_FILAMENTS: usize = 32;
 
 /// Builds the flat `ams_mapping` integer array from raw project allocations.
