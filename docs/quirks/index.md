@@ -886,8 +886,10 @@ must adapt to.
   (`/cache/x.3mf` is `/sdcard/cache/x.3mf` on a P1S, `/media/usb0/cache/x.3mf` on an H2D).
   `/sdcard` is BambuStudio's `"ftp_folder": "sdcard/"` in `resources/printers/<id>.json`
   (P1P, P1S, A1, A1 mini, A2L), measured on a P1S (#765), and ha-bambulab's url for the X1,
-  X1C and X1E, unmeasured. `/media/usb0` is observed on the H2D and X2D only. Every other model is `None` until a source shows its mount;
-  `MODEL_MATRIX.csv`'s "Card Mount Path" row records what was searched.
+  X1C and X1E, unmeasured. `/media/usb0` is observed on the H2D, H2C and X2D only; on the H2C
+  it is seen in file listings and downloads, not yet in a print start. Every other model is
+  `None` until a source shows its mount; `MODEL_MATRIX.csv`'s "Card Mount Path" row records
+  what was searched.
 
   [`PrintJobConfig::for_file`](../mqtt/index.md) starts a card file
   listed over FTPS as `file://` + this + the listed path, because `ftp://<path>` reaches only

@@ -3435,7 +3435,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   mount ([`ModelQuirks::card_mount_path`](../quirks/index.md#modelquirks)) and
   the file tunnel is usable. The tunnel path is the mount followed by
   the FTPS path (`/media/usb0` + `/cache/x.3mf`). That rule was measured on an H2D by
-  bambuddy (`services/print_storage.py`, `_LOCAL_FILE_SCHEME`) and is unverified elsewhere; no
+  bambuddy (`services/print_storage.py`, `_LOCAL_FILE_SCHEME`) and on an H2C, where the same
+  file was listed over both services (ha-bambulab PR 2152). It is unverified elsewhere; no
   tunnel printer is on the project (#637).
 
   **A wrong path can't give a wrong answer.** The tunnel answers `14` for a missing file and a
