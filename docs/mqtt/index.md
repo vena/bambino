@@ -150,7 +150,8 @@ Lightweight MQTT client session running over an established `AsyncIo` stream.
   (`.claude/rules/transfer-keepalive.md`).
 
   `timer` drives the keepalive PINGREQ the CONNECT keepalive obliges this client to send,
-  and the 30s per-read deadline. Pass a real platform
+  and the 30s limit on a silent link: [`Error::Network`](../error/index.md#error) (`TimedOut`) once calls have waited
+  that long in total since the last packet, cancelled calls included. Pass a real platform
   timer: with one that has no real clock ([`TimerProvider::has_real_clock`](../io/index.md#timerprovider)) no keepalive
   is sent, so the broker drops the connection after about 45s of outbound silence, and a
   stalled read blocks forever.

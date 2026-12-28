@@ -5322,12 +5322,15 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - [`Report`](https://docs.rs/std/latest/std/error/struct.Report.html) if the payload deserializes as telemetry, else `Unknown`.
 
   Drains any internally buffered messages (from command-response round-trips) before
-  reading from the wire. A timeout is noticed on the next call, so it is delivered late by
-  however long this call blocks on the wire — at most `MQTT_READ_TIMEOUT_SECS` (30s) on a
-  completely silent link, and in practice far sooner, since the printer pushes telemetry
-  continuously. A link that answers this call's keepalives but publishes nothing holds the
-  call for as long as that lasts; use
-  [`poll_telemetry_until()`](#printerclient) for a bounded wait.
+  reading from the wire. A command that reaches its deadline while this call waits on the
+  wire is returned then, whether or not anything arrives.
+
+  A link that delivers nothing at all, not even ping replies, fails with
+  [`Error::Network`](../error/index.md#error) (`TimedOut`) once polls have waited 30 s since the last packet. Polls
+  cancelled in a `select!` count towards that; time spent not polling doesn't. A link that
+  answers this call's keepalives but publishes nothing holds the call for as long as that
+  lasts; use [`poll_telemetry_until()`](#printerclient) for a bounded wait.
+  Both limits need a real clock ([`with_timer()`](#printerclient)).
 
   Cancellation-safe in a `select!`: outcome bookkeeping happens only after the wire read
   has returned, never across an await.
@@ -5402,7 +5405,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `timeout` is measured on this client's timer, and each read is raced against the time
   left, so the wait doesn't run past `timeout` on a link that has stopped publishing. A link
   that delivers nothing at all, not even ping replies, fails the read with
-  [`Error::Network`](../error/index.md#error) (`TimedOut`) after about 30 s, even if `timeout` has not passed. A read
+  [`Error::Network`](../error/index.md#error) (`TimedOut`) after about 30 s of waiting, earlier polls since the last
+  packet included, even if `timeout` has not passed. A read
   cut off mid-frame resumes on the next poll, as for any cancelled
   [`poll_telemetry()`](#printerclient). A connect this needs (a client not yet
   connected, or a poisoned session) is not raced: it runs to completion under the connect
@@ -5597,8 +5601,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   Keeps the MQTT connection alive and checks its liveness; call every [`KEEPALIVE_TICK_SECS`](#keepalive-tick-secs).
 
   For a loop that races [`poll_telemetry()`](#printerclient) against other events
-  in `select!`, where a cancelled poll can't be relied on to notice a dead link: sends a
-  PINGREQ if one is due, then advances
+  in `select!`, where a branch that runs long can keep the poll from sending its pings:
+  sends a PINGREQ if one is due, then advances
   [`tick_zombie_check()`](../mqtt/client/index.md#mqttclient) by `KEEPALIVE_TICK_SECS`.
 
   An `Err` from either step means the connection is unusable — a failed write poisons
