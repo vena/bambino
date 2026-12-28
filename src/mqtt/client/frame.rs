@@ -37,9 +37,10 @@ pub(crate) const MQTT_MAX_PAYLOAD_BYTES: usize = 1_048_576; // 1 MiB
 #[cfg(any(not(feature = "std"), feature = "esp-idf"))]
 pub(crate) const MQTT_MAX_PAYLOAD_BYTES: usize = 65_536; // 64 KiB
 
-/// Per-call deadline for `read_exact_packet` when a genuine wall-clock [`TimerProvider`] is available (see [`TimerProvider::has_real_clock`]).
+/// How long `poll_wire()` waits for a packet before reporting the link dead, when a genuine wall-clock [`TimerProvider`] is available (see [`TimerProvider::has_real_clock`]).
 ///
-/// Bounds a single `poll_wire()` invocation's total wait for *new* bytes to arrive —
+/// Counted over all the reads since the last packet, across `poll_wire()` calls and cancelled
+/// ones too (`MqttClient::silent_wait_ms`) —
 /// independent of, and strictly lower-level than, `PrinterClient::poll_until`'s
 /// command timeout (`src/client/mod.rs`), which races the whole `poll_wire()` call and
 /// ends the wait first when it is shorter [REF-MQTT-STALL]. A connection that stalls with

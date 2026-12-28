@@ -379,6 +379,11 @@ impl CommandTracker {
         })
     }
 
+    /// Returns the earliest deadline among the pending commands, or `None` when none has one.
+    pub(crate) fn next_deadline_ms(&self) -> Option<u64> {
+        self.pending.iter().filter_map(|p| p.deadline_ms).min()
+    }
+
     /// Resolves every pending command as [`CommandOutcome::ConnectionLost`].
     pub(crate) fn connection_ended(&mut self) {
         for lost in core::mem::take(&mut self.pending) {

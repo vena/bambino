@@ -170,6 +170,13 @@ pub struct MqttClient<IO: AsyncIo> {
     secs_since_last_message: u32,
     /// Byte-level progress of an in-flight frame read, preserved across a timed-out `read_exact_packet` call so `poll_wire()` resumes correctly instead of desyncing the stream — see `FrameReadState`'s doc comment.
     read_state: FrameReadState,
+    /// Milliseconds [`poll_wire`](Self::poll_wire) has spent blocked in reads since the last packet arrived, for the `MQTT_READ_TIMEOUT_SECS` limit.
+    ///
+    /// Kept here, and added to by [`SilentWait`] even when a read is cancelled, so a caller that
+    /// cuts its polls short still reaches the limit on a dead link (#900). It counts waiting, not
+    /// the time since the last packet: a caller that didn't poll for a minute has learned nothing
+    /// about the link, and must not be told it is dead before the next ping can be answered.
+    silent_wait_ms: u64,
     /// Monotonic timestamp of the last frame this client wrote, driving the keepalive PINGREQ
     /// in `poll_telemetry` (see [`MQTT_PING_INTERVAL_SECS`]).
     ///
@@ -189,6 +196,30 @@ pub struct MqttClient<IO: AsyncIo> {
     /// via `FrameReadState`), a write has no resumable partial-progress state, so every later
     /// write fails fast instead of writing again into a desynced stream.
     write_unfinished: bool,
+}
+
+/// Adds the time it lives to a [`MqttClient::silent_wait_ms`] when dropped, so a cancelled read is counted too.
+struct SilentWait<'a, T: TimerProvider> {
+    timer: &'a T,
+    total_ms: &'a mut u64,
+    started_ms: u64,
+}
+
+impl<'a, T: TimerProvider> SilentWait<'a, T> {
+    fn start(timer: &'a T, total_ms: &'a mut u64) -> Self {
+        Self {
+            timer,
+            total_ms,
+            started_ms: timer.now_millis(),
+        }
+    }
+}
+
+impl<T: TimerProvider> Drop for SilentWait<'_, T> {
+    fn drop(&mut self) {
+        let waited_ms = self.timer.now_millis().saturating_sub(self.started_ms);
+        *self.total_ms = self.total_ms.saturating_add(waited_ms);
+    }
 }
 
 /// Advances an MQTT packet identifier, skipping 0 (reserved) on wraparound.
@@ -681,6 +712,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
             last_outbound_ms: None,
             secs_since_last_message: 0,
             read_state: FrameReadState::default(),
+            silent_wait_ms: 0,
             write_unfinished: false,
         }
     }
@@ -799,7 +831,8 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// (`.claude/rules/transfer-keepalive.md`).
     ///
     /// `timer` drives the keepalive PINGREQ the CONNECT keepalive obliges this client to send,
-    /// and the 30s per-read deadline. Pass a real platform
+    /// and the 30s limit on a silent link: [`Error::Network`] (`TimedOut`) once calls have waited
+    /// that long in total since the last packet, cancelled calls included. Pass a real platform
     /// timer: with one that has no real clock ([`TimerProvider::has_real_clock`]) no keepalive
     /// is sent, so the broker drops the connection after about 45s of outbound silence, and a
     /// stalled read blocks forever.
@@ -909,66 +942,89 @@ impl<IO: AsyncIo> MqttClient<IO> {
     /// than at each call site because the previous arrangement had exactly one consumer
     /// (`poll_telemetry`) remembering to do it and another (`poll_until`) not.
     ///
-    /// Bounds each individual low-level read step to
-    /// [`MQTT_READ_TIMEOUT_SECS`] when `timer` has a real wall-clock (see
+    /// Fails with `TimedOut` once reads have waited [`MQTT_READ_TIMEOUT_SECS`] in total since the
+    /// last packet, when `timer` has a real wall-clock (see
     /// [`TimerProvider::has_real_clock`]) — closes the "connection stalls with zero
     /// incoming bytes" hang for a caller with no deadline of its own, or one longer than this
     /// (see `read_exact_packet`'s doc comment for the
     /// mechanism, and the resumability invariant that makes retrying after a timeout
-    /// safe rather than stream-corrupting).
+    /// safe rather than stream-corrupting). Cancelled calls count towards the total
+    /// (`silent_wait_ms`); reporting the error starts it again, so a caller may retry.
     pub(crate) async fn poll_wire<T: TimerProvider>(
         &mut self,
         timer: &T,
     ) -> Result<MqttMessage, Error> {
+        loop {
+            // Without a wake time it never returns `None`.
+            if let Some(message) = self.poll_wire_until(timer, None).await? {
+                return Ok(message);
+            }
+        }
+    }
+
+    /// [`poll_wire`](Self::poll_wire) that returns `None` once `timer` reaches `wake_at_ms` with no message read.
+    ///
+    /// Built for a caller with something to do at a known time (a command's deadline, #900).
+    /// Only the read is cut short, as for a due ping; racing the whole call instead could cancel
+    /// a PINGREQ or PUBACK write part-way, which poisons the session. A frame already arriving is
+    /// kept in `read_state`. Without a real clock `wake_at_ms` has no effect.
+    pub(crate) async fn poll_wire_until<T: TimerProvider>(
+        &mut self,
+        timer: &T,
+        wake_at_ms: Option<u64>,
+    ) -> Result<Option<MqttMessage>, Error> {
         // A message parked by a cancelled PUBACK write goes behind anything buffered before it.
         self.settle_parked();
-        // Start of the current wait for the next frame. The caller-visible deadline is
-        // `MQTT_READ_TIMEOUT_SECS` from here, restarted after each packet, as when each
-        // iteration made one `MQTT_READ_TIMEOUT_SECS` read.
-        let mut wait_started_ms = timer.now_millis();
         loop {
             // Per iteration, not once per call: a burst of non-message packets can keep this
             // loop spinning past the broker's deadline without ever returning to the caller.
             self.send_keepalive_if_due(timer).await?;
-            let budget_ms = self.read_budget_ms(timer, wait_started_ms);
-            match read_exact_packet(&mut self.stream, &mut self.read_state, timer, budget_ms).await
-            {
+            let budget_ms = self.read_budget_ms(timer, wake_at_ms);
+            let read = {
+                let _waiting = SilentWait::start(timer, &mut self.silent_wait_ms);
+                read_exact_packet(&mut self.stream, &mut self.read_state, timer, budget_ms).await
+            };
+            match read {
                 Ok((header, payload_buf)) => {
                     if let Some(message) = self.handle_packet(header, payload_buf, timer).await? {
-                        return Ok(message);
+                        return Ok(Some(message));
                     }
-                    wait_started_ms = timer.now_millis();
                 }
-                // The read was cut short so a ping could go out, not because the full wait
-                // elapsed. `read_state` keeps any partial frame; go round and send the ping.
-                Err(SocketError::TimedOut)
-                    if timer.has_real_clock()
-                        && timer.now_millis().saturating_sub(wait_started_ms)
-                            < MQTT_READ_TIMEOUT_SECS * 1000 =>
-                {
-                    continue;
+                Err(SocketError::TimedOut) if timer.has_real_clock() => {
+                    // Before the silence check: when both fall due together the caller hears of
+                    // its own deadline first, and the next call reports the dead link.
+                    if wake_at_ms.is_some_and(|wake_at_ms| timer.now_millis() >= wake_at_ms) {
+                        return Ok(None);
+                    }
+                    if self.silent_wait_ms >= MQTT_READ_TIMEOUT_SECS * 1000 {
+                        self.silent_wait_ms = 0;
+                        return Err(SocketError::TimedOut.into());
+                    }
+                    // The read was cut short so a ping could go out. `read_state` keeps any
+                    // partial frame; go round and send the ping.
                 }
                 Err(e) => return Err(e.into()),
             }
         }
     }
 
-    /// Returns how long the next read in [`poll_wire`](Self::poll_wire) may block, in milliseconds.
+    /// Returns how long the next read in [`poll_wire_until`](Self::poll_wire_until) may block, in milliseconds.
     ///
-    /// The lesser of what is left of the `MQTT_READ_TIMEOUT_SECS` wait that began at
-    /// `wait_started_ms` and the time until a keep-alive ping falls due, so a ping is never
-    /// held back behind a read (#734). At least 1 ms. Without a real clock the value is unused:
+    /// The least of what is left of the `MQTT_READ_TIMEOUT_SECS` wait after `silent_wait_ms`, the
+    /// time until a keep-alive ping falls due, so a ping is never held back behind a read (#734),
+    /// and the time until `wake_at_ms`. At least 1 ms. Without a real clock the value is unused:
     /// the read is unbounded.
-    fn read_budget_ms<T: TimerProvider>(&self, timer: &T, wait_started_ms: u64) -> u64 {
+    fn read_budget_ms<T: TimerProvider>(&self, timer: &T, wake_at_ms: Option<u64>) -> u64 {
         let now_ms = timer.now_millis();
-        let remaining_ms =
-            (MQTT_READ_TIMEOUT_SECS * 1000).saturating_sub(now_ms.saturating_sub(wait_started_ms));
+        let remaining_ms = (MQTT_READ_TIMEOUT_SECS * 1000).saturating_sub(self.silent_wait_ms);
+        let until_wake_ms =
+            wake_at_ms.map_or(u64::MAX, |wake_at_ms| wake_at_ms.saturating_sub(now_ms));
         let until_ping_ms = match self.last_outbound_ms {
             Some(last_outbound_ms) if timer.has_real_clock() => (MQTT_PING_INTERVAL_SECS * 1000)
                 .saturating_sub(now_ms.saturating_sub(last_outbound_ms)),
             _ => u64::MAX,
         };
-        remaining_ms.min(until_ping_ms).max(1)
+        remaining_ms.min(until_ping_ms).min(until_wake_ms).max(1)
     }
 
     /// Handles one complete wire packet, returning the application message it carried, if any.
@@ -984,6 +1040,7 @@ impl<IO: AsyncIo> MqttClient<IO> {
         timer: &T,
     ) -> Result<Option<MqttMessage>, Error> {
         self.secs_since_last_message = 0;
+        self.silent_wait_ms = 0;
 
         let packet_type = header >> 4;
 
@@ -1881,6 +1938,43 @@ mod tests {
                 assert!(at_ms - last_ms < 45_000);
                 last_ms = at_ms;
             }
+        }
+
+        #[tokio::test]
+        async fn test_wake_time_ends_the_read_without_restarting_the_silence_limit() {
+            // #900: a wake cuts the read short, and the waiting done before it still counts
+            // towards the 30 s after which the link is reported dead.
+            let clock = VirtualClock {
+                now_ms: core::cell::Cell::new(0),
+            };
+            let io = ScriptedIo {
+                steps: std::collections::VecDeque::new(),
+                clock: &clock,
+                writes: Vec::new(),
+            };
+            let mut client = MqttClient::with_stream(io, "01P000000000000");
+            client.last_outbound_ms = Some(0);
+
+            for wake_at_ms in [10_000, 25_000] {
+                let woken = client.poll_wire_until(&clock, Some(wake_at_ms)).await;
+                assert!(matches!(woken, Ok(None)), "got {woken:?}");
+                assert_eq!(clock.now_ms.get(), wake_at_ms);
+            }
+            let limit_ms = MQTT_READ_TIMEOUT_SECS * 1000;
+            // Both due at once: the wake first, the dead link on the next call.
+            let woken = client.poll_wire_until(&clock, Some(limit_ms)).await;
+            assert!(matches!(woken, Ok(None)), "got {woken:?}");
+            assert_eq!(clock.now_ms.get(), limit_ms);
+
+            let dead = client.poll_wire(&clock).await;
+            assert!(matches!(dead, Err(Error::Network(SocketError::TimedOut))));
+            // The least a read waits, not another 30 s.
+            assert_eq!(clock.now_ms.get(), limit_ms + 1);
+
+            // Reporting it starts the count again, so a retry gets a full wait.
+            let dead = client.poll_wire(&clock).await;
+            assert!(matches!(dead, Err(Error::Network(SocketError::TimedOut))));
+            assert_eq!(clock.now_ms.get(), 2 * limit_ms + 1);
         }
 
         #[tokio::test]

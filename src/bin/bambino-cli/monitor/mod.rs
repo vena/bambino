@@ -202,13 +202,10 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
         dashboard::draw_dashboard(printer, warning);
     };
 
-    // NOTE: racing `poll_telemetry()` against `ping_timer.tick()` here means a silently
-    // dropped connection is caught by `tick_zombie_check`'s 60s `secs_since_last_message`
-    // counter below, not by `poll_wire`'s 30s per-read deadline (`mqtt/client/frame.rs`) —
-    // every time this select drops the in-flight telemetry future (every KEEPALIVE_TICK_SECS),
-    // that deadline resets before it can fire. Confirmed on real hardware 2026-07-06; see
-    // `.claude/rules/wire-read-deadline.md` (select!-multiplexed consumers) for why this is
-    // expected, not a bug.
+    // On a silently dropped connection, `poll_telemetry()` first fails with `TimedOut` after 30 s
+    // of waiting, polls this select cancelled included, which only warns; `tick_zombie_check`'s
+    // 60s `secs_since_last_message` counter then ends the loop
+    // (`.claude/rules/wire-read-deadline.md`).
     let result = loop {
         tokio::select! {
             telemetry_res = printer.poll_telemetry() => {
@@ -221,8 +218,8 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
                             warning = None;
                         }
                     }
-                    // A `TimedOut` from `poll_wire`'s per-read deadline means the wire went
-                    // quiet, not that the session is gone — that deadline exists precisely so
+                    // A `TimedOut` from `poll_wire`'s silence limit means the wire went
+                    // quiet, not that the session is gone — that limit exists precisely so
                     // a caller can retry, and `FrameReadState` resumes a partial frame rather
                     // than discarding it. Tearing the monitor down here throws away a
                     // recoverable connection. A genuinely dead one is still caught, by

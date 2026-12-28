@@ -311,12 +311,15 @@ where
     /// - [`TelemetryEvent::Report`] if the payload deserializes as telemetry, else `Unknown`.
     ///
     /// Drains any internally buffered messages (from command-response round-trips) before
-    /// reading from the wire. A timeout is noticed on the next call, so it is delivered late by
-    /// however long this call blocks on the wire — at most `MQTT_READ_TIMEOUT_SECS` (30s) on a
-    /// completely silent link, and in practice far sooner, since the printer pushes telemetry
-    /// continuously. A link that answers this call's keepalives but publishes nothing holds the
-    /// call for as long as that lasts; use
-    /// [`poll_telemetry_until()`](Self::poll_telemetry_until) for a bounded wait.
+    /// reading from the wire. A command that reaches its deadline while this call waits on the
+    /// wire is returned then, whether or not anything arrives.
+    ///
+    /// A link that delivers nothing at all, not even ping replies, fails with
+    /// [`Error::Network`] (`TimedOut`) once polls have waited 30 s since the last packet. Polls
+    /// cancelled in a `select!` count towards that; time spent not polling doesn't. A link that
+    /// answers this call's keepalives but publishes nothing holds the call for as long as that
+    /// lasts; use [`poll_telemetry_until()`](Self::poll_telemetry_until) for a bounded wait.
+    /// Both limits need a real clock ([`with_timer()`](Self::with_timer)).
     ///
     /// Cancellation-safe in a `select!`: outcome bookkeeping happens only after the wire read
     /// has returned, never across an await.
@@ -401,7 +404,8 @@ where
     /// `timeout` is measured on this client's timer, and each read is raced against the time
     /// left, so the wait doesn't run past `timeout` on a link that has stopped publishing. A link
     /// that delivers nothing at all, not even ping replies, fails the read with
-    /// [`Error::Network`] (`TimedOut`) after about 30 s, even if `timeout` has not passed. A read
+    /// [`Error::Network`] (`TimedOut`) after about 30 s of waiting, earlier polls since the last
+    /// packet included, even if `timeout` has not passed. A read
     /// cut off mid-frame resumes on the next poll, as for any cancelled
     /// [`poll_telemetry()`](Self::poll_telemetry). A connect this needs (a client not yet
     /// connected, or a poisoned session) is not raced: it runs to completion under the connect
@@ -459,6 +463,7 @@ where
             let timer = view.timer;
             let deadline = timer.sleep(core::time::Duration::from_millis(remaining));
             match race(view.read_event(), deadline).await {
+                // A command's deadline (`None`) needs nothing here: the next pass resolves it.
                 Raced::Left(event) => {
                     event?;
                 }
@@ -933,10 +938,15 @@ where
 {
     /// Same as [`PrinterClient::poll_telemetry`](super::PrinterClient::poll_telemetry).
     pub async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error> {
-        if let Some(event) = self.event_before_read().await? {
-            return Ok(event);
+        loop {
+            if let Some(event) = self.event_before_read().await? {
+                return Ok(event);
+            }
+            // `None`: a command reached its deadline, and `event_before_read` returns its outcome.
+            if let Some(event) = self.read_event().await? {
+                return Ok(event);
+            }
         }
-        self.read_event().await
     }
 
     /// Runs everything `poll_telemetry` does before reading the wire: returns an event that needs no read, or connects.
@@ -963,16 +973,27 @@ where
 
     /// Reads the next event off the wire; call only after [`event_before_read`](Self::event_before_read) returned `None`.
     ///
+    /// `None` means a pending command reached its deadline first; `event_before_read` then returns
+    /// its outcome (#900).
+    ///
     /// Safe to cancel: a frame cut off part-way resumes on the next read (`FrameReadState`).
-    pub(crate) async fn read_event(&mut self) -> Result<TelemetryEvent, Error> {
+    pub(crate) async fn read_event(&mut self) -> Result<Option<TelemetryEvent>, Error> {
+        let wake_at_ms = self.state.commands.next_deadline_ms();
         let Some(mqtt) = self.client.as_mut() else {
             return Err(Error::Network(crate::io::SocketError::NotConnected));
         };
-        let message = mqtt.poll_telemetry(self.timer).await?;
-        Ok(self.classify_message(PendingMessage {
-            message,
-            cached: false,
-        }))
+        // A connect in `event_before_read` may have buffered what arrived before the SUBACK.
+        let entry = match mqtt.take_pending() {
+            Some(entry) => entry,
+            None => match mqtt.poll_wire_until(self.timer, wake_at_ms).await? {
+                Some(message) => PendingMessage {
+                    message,
+                    cached: false,
+                },
+                None => return Ok(None),
+            },
+        };
+        Ok(Some(self.classify_message(entry)))
     }
 
     /// Same as [`PrinterClient::await_ack`](super::PrinterClient::await_ack).

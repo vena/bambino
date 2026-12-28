@@ -8,10 +8,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bambino::client::{
-    AckExpectation, CommandOutcome, CommandRefusal, PrinterClient, TelemetryEvent,
+    AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, PrinterClient, TelemetryEvent,
 };
 use bambino::error::Error;
-use bambino::io::{TimerError, TimerProvider, TokioIo};
+use bambino::io::{SocketError, TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
 use tokio::io::{AsyncWriteExt, DuplexStream};
 
@@ -191,6 +191,173 @@ async fn test_unanswered_command_times_out_at_its_deadline() {
         CommandOutcome::TimedOut,
         "await_ack answers from the outcome the event loop already received"
     );
+}
+
+/// A printer that lost power after the handshake: it takes what the client sends and answers nothing.
+async fn dead_printer(mut server: DuplexStream) {
+    handle_mqtt_handshake(&mut server).await;
+    let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+}
+
+/// Asserts `event` is `handle`'s timeout.
+fn assert_timed_out(event: Result<TelemetryEvent, Error>, handle: &CommandHandle) {
+    match event {
+        Ok(TelemetryEvent::Command(resolution, None)) => {
+            assert_eq!(resolution.handle, *handle);
+            assert_eq!(resolution.outcome, CommandOutcome::TimedOut);
+        }
+        other => panic!("expected {handle:?} to time out, got {other:?}"),
+    }
+}
+
+/// Regression (#900): the deadline was checked only before a read that could block for 30 s and
+/// then fail, so a dead link reported the timeout late or not at all.
+#[tokio::test]
+async fn test_command_deadlines_are_reported_on_time_on_a_dead_link() {
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, dead_printer).await;
+    let mut client = client.with_timer(FastClock::new());
+
+    client.set_command_timeout(Some(std::time::Duration::from_secs(20)));
+    let slow = client.pause_print().await.expect("pause_print failed");
+    client.set_command_timeout(Some(std::time::Duration::from_secs(10)));
+    let clock = FastClock::new();
+    let quick = client.resume_print().await.expect("resume_print failed");
+
+    let event = client.poll_telemetry().await;
+    let at_ms = clock.now_millis();
+    assert_timed_out(event, &quick);
+    assert!((10_000..20_000).contains(&at_ms), "reported at {at_ms} ms");
+
+    let event = client.poll_telemetry().await;
+    let at_ms = clock.now_millis();
+    assert_timed_out(event, &slow);
+    assert!((19_000..30_000).contains(&at_ms), "reported at {at_ms} ms");
+
+    // The reads the deadlines cut short still count towards the dead link's 30 s.
+    let event = client.poll_telemetry().await;
+    let at_ms = clock.now_millis();
+    assert!(
+        matches!(event, Err(Error::Network(SocketError::TimedOut))),
+        "got {event:?}"
+    );
+    assert!((29_000..45_000).contains(&at_ms), "reported at {at_ms} ms");
+    broker_task.abort();
+}
+
+/// A reply that arrives while the read waits on the command's deadline is the answer, and the
+/// deadline then produces nothing.
+#[tokio::test]
+async fn test_reply_before_the_deadline_is_the_only_outcome() {
+    let (client, broker_task) =
+        with_broker(SERIAL, PrinterModel::P1S, |mut server| async move {
+            handle_mqtt_handshake(&mut server).await;
+            let (_, command, seq) = read_command(&mut server).await;
+            tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+            ReportPublisher::new(SERIAL)
+                .publish(
+                    &mut server,
+                    format!(r#"{{"print":{{"command":"{command}","sequence_id":"{seq}","result":"success"}}}}"#).as_bytes(),
+                )
+                .await;
+            let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+        })
+        .await;
+    let mut client = client.with_timer(FastClock::new());
+    client.set_command_timeout(Some(std::time::Duration::from_secs(15)));
+
+    let handle = client.pause_print().await.expect("pause_print failed");
+    match client.poll_telemetry().await {
+        Ok(TelemetryEvent::Command(resolution, Some(_))) => {
+            assert_eq!(resolution.handle, handle);
+            assert_eq!(resolution.outcome, CommandOutcome::Accepted);
+        }
+        other => panic!("expected the pause outcome, got {other:?}"),
+    }
+    let next = client.poll_telemetry().await;
+    assert!(
+        matches!(next, Err(Error::Network(SocketError::TimedOut))),
+        "the deadline produced a second outcome: {next:?}"
+    );
+    broker_task.abort();
+}
+
+/// Cancelling each poll must not restart the 30 s after which a dead link is reported (#900).
+#[tokio::test]
+async fn test_dead_link_is_reported_to_a_caller_that_cancels_its_polls() {
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, dead_printer).await;
+    let mut client = client.with_timer(FastClock::new());
+
+    let clock = FastClock::new();
+    let mut cancelled = 0;
+    let event = loop {
+        // 5 s on the client's clock.
+        let poll = client.poll_telemetry();
+        match tokio::time::timeout(std::time::Duration::from_millis(50), poll).await {
+            Ok(event) => break event,
+            Err(_) => cancelled += 1,
+        }
+        assert!(cancelled < 20, "the dead link was never reported");
+    };
+    let at_ms = clock.now_millis();
+    assert!(
+        matches!(event, Err(Error::Network(SocketError::TimedOut))),
+        "got {event:?}"
+    );
+    assert!(cancelled >= 2, "no poll was cancelled before the report");
+    assert!(at_ms >= 29_000, "reported at {at_ms} ms");
+    broker_task.abort();
+}
+
+/// Time spent not polling says nothing about the link: a caller that resumes after a minute on a
+/// quiet but healthy one must not be told it is dead (#900).
+#[tokio::test]
+async fn test_resuming_after_a_pause_does_not_report_a_healthy_link_dead() {
+    // Kept alive: the broker stops once its injection channel closes.
+    let (inject, inject_rx) = tokio::sync::mpsc::channel(1);
+    let (acked, _) = tokio::sync::oneshot::channel();
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, |server| {
+        run_mock_mqtt_broker(server, SERIAL.to_string(), inject_rx, acked)
+    })
+    .await;
+    let mut client = client.with_timer(FastClock::new());
+
+    // Polls, 60 s without polling, then polls past the 30 s limit: only pings are answered.
+    for (poll_ms, pause_ms) in [(100, 600), (500, 0)] {
+        let polled = tokio::time::timeout(
+            std::time::Duration::from_millis(poll_ms),
+            client.poll_telemetry(),
+        )
+        .await;
+        assert!(polled.is_err(), "a quiet link returned {polled:?}");
+        tokio::time::sleep(std::time::Duration::from_millis(pause_ms)).await;
+    }
+
+    drop(inject);
+    broker_task.abort();
+}
+
+/// `poll_telemetry_until` keeps to its own timeout when a command's deadline passes inside it.
+#[tokio::test]
+async fn test_poll_telemetry_until_waits_on_past_a_command_deadline() {
+    let (client, broker_task) = with_broker(SERIAL, PrinterModel::P1S, dead_printer).await;
+    let mut client = client.with_timer(FastClock::new());
+    client.set_command_timeout(Some(std::time::Duration::from_secs(5)));
+    let handle = client.pause_print().await.expect("pause_print failed");
+
+    let clock = FastClock::new();
+    let done = client
+        .poll_telemetry_until(std::time::Duration::from_secs(15), |_| false)
+        .await
+        .expect("poll_telemetry_until failed");
+    let at_ms = clock.now_millis();
+    assert!(!done);
+    assert!(at_ms >= 14_000, "ended at {at_ms} ms");
+    // Resolved along the way, as for any event this method reads.
+    assert_eq!(
+        client.await_ack(&handle).await.expect("outcome is held"),
+        CommandOutcome::TimedOut
+    );
+    broker_task.abort();
 }
 
 #[tokio::test]

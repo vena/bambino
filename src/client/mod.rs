@@ -659,8 +659,8 @@ where
     /// Keeps the MQTT connection alive and checks its liveness; call every [`KEEPALIVE_TICK_SECS`].
     ///
     /// For a loop that races [`poll_telemetry()`](Self::poll_telemetry) against other events
-    /// in `select!`, where a cancelled poll can't be relied on to notice a dead link: sends a
-    /// PINGREQ if one is due, then advances
+    /// in `select!`, where a branch that runs long can keep the poll from sending its pings:
+    /// sends a PINGREQ if one is due, then advances
     /// [`tick_zombie_check()`](MqttClient::tick_zombie_check) by `KEEPALIVE_TICK_SECS`.
     ///
     /// An `Err` from either step means the connection is unusable — a failed write poisons
