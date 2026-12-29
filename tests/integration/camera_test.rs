@@ -7,17 +7,17 @@
 //! in-memory duplex stream, ensuring that JPEG magic marker bounds and payload
 //! length descriptors are accurately translated.
 
-use tokio::io::DuplexStream;
+use tokio::io::{AsyncWriteExt, DuplexStream};
 
 use bambino::camera::binary::BinaryCameraStream;
 use bambino::client::{DummyFactory, DummyTls, PrinterClient};
 use bambino::error::Error;
-use bambino::io::TokioIo;
+use bambino::io::{SocketError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
 
 use crate::common::client::{ACCESS_CODE, spawn_broker, test_identity};
 use crate::common::io::{
-    CloseCountingTlsConnector, DummyTlsConnector, FastTimer, MockDataStreamFactory,
+    CloseCountingTlsConnector, DummyTlsConnector, FastClock, FastTimer, MockDataStreamFactory,
     StallingCloseTlsConnector,
 };
 use crate::common::mock_camera::{
@@ -256,4 +256,68 @@ async fn test_disconnect_camera_gives_up_on_a_stalled_close() {
     assert!(!client.is_camera_connected());
 
     server_handle.abort();
+}
+
+/// Cancelling each read must not restart the 30 s after which a dead camera link is reported (#901).
+///
+/// Time not spent reading doesn't count, and a frame starts the 30 s again.
+#[tokio::test]
+async fn test_cancelled_camera_reads_count_towards_the_silence_limit() {
+    /// Cancels a read after `secs` on the client's 100-times-fast clock; `None` if it was cancelled.
+    macro_rules! read_for {
+        ($client:expr, $secs:expr) => {
+            tokio::time::timeout(
+                std::time::Duration::from_millis($secs * 10),
+                $client.read_camera_frame(),
+            )
+            .await
+            .ok()
+        };
+    }
+
+    let (client_stream, mut server) = tokio::io::duplex(8192);
+    let mut client = PrinterClient::new(
+        DummyTlsConnector,
+        DummyFactory,
+        test_identity(PrinterModel::P1S),
+    )
+    .with_timer(FastClock::new())
+    .with_camera(DummyTlsConnector, MockDataStreamFactory::empty());
+    client
+        .attach_camera(BinaryCameraStream::new(TokioIo::new(client_stream)))
+        .await;
+
+    // 15 s of reading, 60 s of not reading, then a frame: the link was never dead.
+    let read = read_for!(client, 15);
+    assert!(read.is_none(), "a silent link returned {read:?}");
+    tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+    let frame = mock_frame(0);
+    let mut packet = vec![0u8; 16];
+    packet[..4].copy_from_slice(&(frame.len() as u32).to_le_bytes());
+    packet.extend_from_slice(&frame);
+    server.write_all(&packet).await.unwrap();
+    let read = client.read_camera_frame().await;
+    assert_eq!(read.expect("the frame was there to read"), frame);
+
+    // Nothing more: 5 s at a time, it takes 30 s from here, not the 15 s left before the frame.
+    let clock = FastClock::new();
+    let mut cancelled = 0;
+    let read = loop {
+        if let Some(read) = read_for!(client, 5) {
+            break read;
+        }
+        cancelled += 1;
+        assert!(cancelled < 20, "the dead link was never reported");
+    };
+    let at_ms = clock.now_millis();
+    assert!(
+        matches!(read, Err(Error::Network(SocketError::TimedOut))),
+        "got {read:?}"
+    );
+    assert!(cancelled >= 2, "no read was cancelled before the report");
+    assert!(at_ms >= 29_000, "reported at {at_ms} ms");
+
+    // Reported once; a retry gets the full 30 s again.
+    let read = read_for!(client, 10);
+    assert!(read.is_none(), "the retry returned {read:?}");
 }

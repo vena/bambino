@@ -26,7 +26,9 @@ use alloc::vec::Vec;
 use crate::client::dummy::DummyTimer;
 use crate::error::Error;
 use crate::identity::{ACCESS_CODE_LEN, validate_access_code};
-use crate::io::{AsyncIo, TimerProvider, map_embedded_io_error_kind, read_chunk, with_deadline};
+use crate::io::{
+    AsyncIo, SilentWait, TimerProvider, map_embedded_io_error_kind, read_chunk, with_deadline,
+};
 
 pub(crate) const CAMERA_HANDSHAKE_SIZE: usize = 80;
 pub(crate) const CAMERA_HANDSHAKE_MAGIC: u32 = 64;
@@ -45,7 +47,7 @@ pub(crate) const JPEG_EOI: [u8; 2] = [0xFF, 0xD9];
 /// Shortest payload that can carry both markers without them overlapping (`FF D8 D9` can't).
 const JPEG_MIN_LEN: usize = JPEG_SOI.len() + JPEG_EOI.len();
 
-/// Per-read wall-clock deadline for [`BinaryCameraStream::read_next_frame_with_timer`] when a real timer is available (see [`TimerProvider::has_real_clock`]) — same value and rationale as `MQTT_READ_TIMEOUT_SECS` (`src/mqtt/client/frame.rs`): a 30s gap between frames on an otherwise-live connection indicates a genuine stall, not normal frame-pacing jitter.
+/// How long [`BinaryCameraStream::read_next_frame_with_timer`] waits for one frame, over all its calls, when a real timer is available (see [`TimerProvider::has_real_clock`]) — same value and rationale as `MQTT_READ_TIMEOUT_SECS` (`src/mqtt/client/frame.rs`): a 30s gap between frames on an otherwise-live connection indicates a genuine stall, not normal frame-pacing jitter.
 pub(crate) const CAMERA_READ_TIMEOUT_SECS: u64 = 30;
 
 /// Chunk size for draining an oversized frame's declared-but-rejected payload off the wire
@@ -119,6 +121,11 @@ pub struct BinaryCameraStream<IO: AsyncIo> {
     stream: IO,
     max_frame_size: usize,
     read_state: CameraFrameReadState,
+    /// Milliseconds cancelled [`read_next_frame_with_timer`](Self::read_next_frame_with_timer) calls have waited for the current frame.
+    ///
+    /// Added to by [`SilentWait`], so a caller that cancels every call still reaches the limit on
+    /// a dead link (#901). A call that runs to its end resets it, whatever its result.
+    silent_wait_ms: u64,
 }
 
 impl<IO: AsyncIo> BinaryCameraStream<IO> {
@@ -134,6 +141,7 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
             stream,
             max_frame_size: CAMERA_FRAME_MAX_SIZE,
             read_state: CameraFrameReadState::default(),
+            silent_wait_ms: 0,
         }
     }
 
@@ -210,7 +218,7 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
             .map_err(Error::Network)?
     }
 
-    /// Asynchronously extracts the next complete frame from the stream, bounding each low-level read step against `timer` when a real wall-clock is available (see [`TimerProvider::has_real_clock`]).
+    /// Asynchronously extracts the next complete frame from the stream, bounding the wait for it against `timer` when a real wall-clock is available (see [`TimerProvider::has_real_clock`]).
     /// Resumable: if a prior call on this stream timed out partway through a frame, the next call picks
     /// up from `self.read_state` instead of re-reading a fresh header — losing already-read bytes here
     /// would permanently desync the stream, the same failure class documented for MQTT's
@@ -218,30 +226,56 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
     ///
     /// `budget_ms` is an explicit parameter (not a hardcoded constant) so tests can pass a
     /// small budget instead of waiting out [`CAMERA_READ_TIMEOUT_SECS`] for real; production
-    /// callers should pass `CAMERA_READ_TIMEOUT_SECS * 1000`. A fresh deadline is computed
-    /// every call from `budget_ms`, mirroring `read_exact_packet`'s behavior (not once per
-    /// logical frame).
+    /// callers should pass `CAMERA_READ_TIMEOUT_SECS * 1000`. It covers one frame, however many
+    /// calls that takes: the time a cancelled call waited comes off the next call's budget
+    /// (`silent_wait_ms`), while time between calls doesn't count. The budget starts again once a
+    /// call returns, with a frame, a rejected one or an error, so a caller may retry after
+    /// `TimedOut`.
     pub(crate) async fn read_next_frame_with_timer<T: TimerProvider>(
         &mut self,
         timer: &T,
         budget_ms: u64,
     ) -> Result<Vec<u8>, Error> {
-        let deadline_ms = if timer.has_real_clock() {
-            Some(timer.now_millis().saturating_add(budget_ms))
-        } else {
-            None
+        let deadline_ms = timer.has_real_clock().then(|| {
+            // At least 1 ms, so that data already there is still read.
+            let left_ms = budget_ms.saturating_sub(self.silent_wait_ms).max(1);
+            timer.now_millis().saturating_add(left_ms)
+        });
+        let result = {
+            let _waiting = SilentWait::start(timer, &mut self.silent_wait_ms);
+            Self::read_frame_before(
+                &mut self.stream,
+                &mut self.read_state,
+                self.max_frame_size,
+                timer,
+                deadline_ms,
+            )
+            .await
         };
+        self.silent_wait_ms = 0;
+        result
+    }
 
+    /// The body of [`read_next_frame_with_timer`](Self::read_next_frame_with_timer), run against one absolute deadline.
+    ///
+    /// Takes the fields it needs one by one, because its caller holds a borrow of `silent_wait_ms`.
+    async fn read_frame_before<T: TimerProvider>(
+        stream: &mut IO,
+        read_state: &mut CameraFrameReadState,
+        max_frame_size: usize,
+        timer: &T,
+        deadline_ms: Option<u64>,
+    ) -> Result<Vec<u8>, Error> {
         loop {
-            match &mut self.read_state {
+            match read_state {
                 CameraFrameReadState::Idle => {
-                    self.read_state = CameraFrameReadState::ReadingHeader {
+                    *read_state = CameraFrameReadState::ReadingHeader {
                         buf: [0u8; CAMERA_FRAME_HEADER_SIZE],
                         filled: 0,
                     };
                 }
                 CameraFrameReadState::ReadingHeader { buf, filled } => {
-                    fill(&mut self.stream, buf, filled, timer, deadline_ms).await?;
+                    fill(stream, buf, filled, timer, deadline_ms).await?;
 
                     // Extract little-endian payload size N from first 4 bytes. Use a fallible
                     // conversion rather than `as usize` — on a hypothetical <32-bit `usize`
@@ -259,12 +293,12 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
                     // (never allocating `size` bytes) before returning: a caller that keeps
                     // polling the same instance instead of reconnecting must not be desynced.
                     if size == 0 {
-                        self.read_state = CameraFrameReadState::Idle;
+                        *read_state = CameraFrameReadState::Idle;
                         return Err(Error::ProtocolViolation(
                             "Acquired empty frame payload descriptor".into(),
                         ));
                     }
-                    self.read_state = if size > self.max_frame_size {
+                    *read_state = if size > max_frame_size {
                         CameraFrameReadState::DiscardingOversizedPayload { remaining: size }
                     } else {
                         CameraFrameReadState::ReadingPayload {
@@ -274,9 +308,9 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
                     };
                 }
                 CameraFrameReadState::ReadingPayload { buf, filled } => {
-                    fill(&mut self.stream, buf, filled, timer, deadline_ms).await?;
+                    fill(stream, buf, filled, timer, deadline_ms).await?;
                     let payload = core::mem::take(buf);
-                    self.read_state = CameraFrameReadState::Idle;
+                    *read_state = CameraFrameReadState::Idle;
 
                     // Validate frame bounds to protect downstream graphic engines against
                     // decoding crashes. Pure post-processing on a fully consumed payload, so it
@@ -296,18 +330,17 @@ impl<IO: AsyncIo> BinaryCameraStream<IO> {
                 // `CAMERA_DISCARD_CHUNK_SIZE` chunks (never allocating `remaining` bytes, which
                 // can be attacker/corruption-controlled up to `u32::MAX`), keeping the stream in
                 // sync so a retry on this instance reads the *next* real frame's header.
-                // Resumable: on a mid-drain timeout `remaining` persists in `self.read_state`.
+                // Resumable: on a mid-drain timeout `remaining` persists in `read_state`.
                 CameraFrameReadState::DiscardingOversizedPayload { remaining } => {
                     let mut scratch = [0u8; CAMERA_DISCARD_CHUNK_SIZE];
                     while *remaining > 0 {
                         let want = core::cmp::min(*remaining, scratch.len());
-                        let n =
-                            read_chunk(&mut self.stream, &mut scratch[..want], timer, deadline_ms)
-                                .await
-                                .map_err(Error::Network)?;
+                        let n = read_chunk(stream, &mut scratch[..want], timer, deadline_ms)
+                            .await
+                            .map_err(Error::Network)?;
                         *remaining -= n;
                     }
-                    self.read_state = CameraFrameReadState::Idle;
+                    *read_state = CameraFrameReadState::Idle;
                     return Err(Error::ProtocolViolation(
                         "Extracted JPEG frame size exceeds configured safety allocation limit"
                             .into(),

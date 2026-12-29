@@ -77,10 +77,10 @@ where
 
     /// Reads and returns the next camera frame, auto-connecting (and authenticating) if needed.
     ///
-    /// Bounds the read against `self.timer` (see
-    /// `BinaryCameraStream::read_next_frame_with_timer`), mirroring
-    /// [`poll_telemetry()`](Self::poll_telemetry)'s relationship to
-    /// [`.mqtt()`](Self::mqtt).
+    /// Fails with [`Error::Network`] (`TimedOut`) once this client has waited 30 s for a frame,
+    /// which needs a real clock ([`with_timer()`](Self::with_timer)). Calls cancelled in a
+    /// `select!` count towards that; time spent not reading doesn't. Reading again starts a new
+    /// 30 s. Safe to cancel: a frame cut off part-way resumes on the next call.
     pub async fn read_camera_frame(&mut self) -> Result<Vec<u8>, Error> {
         self.ensure_camera().await?;
         self.camera

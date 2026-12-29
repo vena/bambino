@@ -28,7 +28,7 @@ use core::sync::atomic::{AtomicU32, Ordering as AtomicOrdering};
 
 use crate::client::dummy::DummyTimer;
 use crate::error::Error;
-use crate::io::{AsyncIo, Raced, SocketError, TimerProvider, race};
+use crate::io::{AsyncIo, Raced, SilentWait, SocketError, TimerProvider, race};
 
 mod codec;
 use codec::{
@@ -196,30 +196,6 @@ pub struct MqttClient<IO: AsyncIo> {
     /// via `FrameReadState`), a write has no resumable partial-progress state, so every later
     /// write fails fast instead of writing again into a desynced stream.
     write_unfinished: bool,
-}
-
-/// Adds the time it lives to a [`MqttClient::silent_wait_ms`] when dropped, so a cancelled read is counted too.
-struct SilentWait<'a, T: TimerProvider> {
-    timer: &'a T,
-    total_ms: &'a mut u64,
-    started_ms: u64,
-}
-
-impl<'a, T: TimerProvider> SilentWait<'a, T> {
-    fn start(timer: &'a T, total_ms: &'a mut u64) -> Self {
-        Self {
-            timer,
-            total_ms,
-            started_ms: timer.now_millis(),
-        }
-    }
-}
-
-impl<T: TimerProvider> Drop for SilentWait<'_, T> {
-    fn drop(&mut self) {
-        let waited_ms = self.timer.now_millis().saturating_sub(self.started_ms);
-        *self.total_ms = self.total_ms.saturating_add(waited_ms);
-    }
 }
 
 /// Advances an MQTT packet identifier, skipping 0 (reserved) on wraparound.

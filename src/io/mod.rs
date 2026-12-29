@@ -1206,6 +1206,35 @@ pub(crate) async fn read_chunk<IO: AsyncIo, T: TimerProvider>(
     }
 }
 
+/// Adds the time it lives to a counter when dropped, so a cancelled read is counted too.
+///
+/// For a read whose limit has to hold across calls, because a caller may keep cancelling it:
+/// hold one of these while the read waits, and take the counter off the next read's budget. It
+/// counts waiting, not the time since the last data, since a caller that wasn't reading has
+/// learned nothing about the link (`.claude/rules/wire-read-deadline.md`).
+pub(crate) struct SilentWait<'a, T: TimerProvider> {
+    timer: &'a T,
+    total_ms: &'a mut u64,
+    started_ms: u64,
+}
+
+impl<'a, T: TimerProvider> SilentWait<'a, T> {
+    pub(crate) fn start(timer: &'a T, total_ms: &'a mut u64) -> Self {
+        Self {
+            timer,
+            total_ms,
+            started_ms: timer.now_millis(),
+        }
+    }
+}
+
+impl<T: TimerProvider> Drop for SilentWait<'_, T> {
+    fn drop(&mut self) {
+        let waited_ms = self.timer.now_millis().saturating_sub(self.started_ms);
+        *self.total_ms = self.total_ms.saturating_add(waited_ms);
+    }
+}
+
 /// Classifies the deadline side of a [`race`] against a `TimerProvider::sleep`.
 ///
 /// A failing timer is not a timeout. `EspIdfTimer::sleep` returns `Err(TimerError)` *before
