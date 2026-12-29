@@ -2212,8 +2212,8 @@ async fn test_telemetry_handle_references_outlive_the_temporary() {
     broker_task.await.expect("Broker task panicked");
 }
 
-/// A silent link must not hold `poll_telemetry_until` past its timeout: the read is raced
-/// against the time left, not checked only between messages (#796).
+/// A silent link must not hold `poll_telemetry_until` past its timeout: the timeout cuts the
+/// read short, and isn't checked only between messages (#796).
 #[tokio::test]
 async fn test_poll_telemetry_until_ends_at_its_timeout_on_a_silent_link() {
     let (client, broker_task) = connect_idle_client(PrinterModel::P1S).await;
@@ -2244,7 +2244,7 @@ async fn test_poll_telemetry_until_ends_at_its_timeout_on_a_silent_link() {
     );
 }
 
-/// The deadline races only the read, never the connect: a cold client whose handshake takes
+/// The deadline cuts short only the read, never the connect: a cold client whose handshake takes
 /// longer than the timeout still ends up connected, instead of dropping a half-open session.
 #[tokio::test]
 async fn test_poll_telemetry_until_finishes_a_connect_longer_than_its_timeout() {

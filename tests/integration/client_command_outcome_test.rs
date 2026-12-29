@@ -8,9 +8,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bambino::client::{
-    AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, PrinterClient, TelemetryEvent,
+    AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, DummyTimer, PrinterClient,
+    TelemetryEvent,
 };
 use bambino::error::Error;
+use bambino::io::tokio::TokioTimer;
 use bambino::io::{SocketError, TimerError, TimerProvider, TokioIo};
 use bambino::models::PrinterModel;
 use tokio::io::{AsyncWriteExt, DuplexStream};
@@ -18,8 +20,8 @@ use tokio::io::{AsyncWriteExt, DuplexStream};
 use crate::common::client::{SERIAL, spawn_broker, test_identity, with_broker};
 use crate::common::io::{DummyTlsConnector, FastClock, MockDataStreamFactory};
 use crate::common::mock_mqtt::{
-    ReportPublisher, build_publish, handle_mqtt_handshake, read_publish_payload,
-    run_mock_mqtt_broker,
+    PACKET_TYPE_PINGREQ, PACKET_TYPE_PUBACK, ReportPublisher, build_publish, handle_mqtt_handshake,
+    read_packet, read_publish_payload, run_mock_mqtt_broker,
 };
 
 /// A real-clock timer whose `now_millis()` only moves when a test advances it, so a deadline
@@ -358,6 +360,102 @@ async fn test_poll_telemetry_until_waits_on_past_a_command_deadline() {
         CommandOutcome::TimedOut
     );
     broker_task.abort();
+}
+
+/// A wait whose timeout passes while it is sending a PINGREQ or a PUBACK must not cut the write
+/// off: that poisoned the session and lost every other pending command (#902).
+#[tokio::test]
+async fn test_timeout_during_a_blocked_write_keeps_the_session() {
+    /// `with_broker`'s duplex size.
+    const BUFFER: usize = 8192;
+    const TIMEOUT: std::time::Duration = std::time::Duration::from_millis(100);
+    /// How long the peer reads nothing: well past `TIMEOUT`, far below the 30 s write limit.
+    const BLOCKED: std::time::Duration = std::time::Duration::from_millis(400);
+
+    for (ping, await_ack) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("ping: {ping}, await_ack: {await_ack}");
+        let (commands, commands_read) = tokio::sync::oneshot::channel::<()>();
+        let (filled, writes_blocked) = tokio::sync::oneshot::channel::<()>();
+        let (mut client, broker_task) =
+            with_broker(SERIAL, PrinterModel::P1S, move |mut server| async move {
+                handle_mqtt_handshake(&mut server).await;
+                read_command(&mut server).await; // pause
+                let (_, command, seq) = read_command(&mut server).await;
+                commands.send(()).unwrap();
+                writes_blocked.await.unwrap();
+                let topic = bambino::mqtt::report_topic(SERIAL);
+                if !ping {
+                    let report = br#"{"print":{"command":"push_status","gcode_state":"RUNNING"}}"#;
+                    server
+                        .write_all(&build_publish(&topic, 1, report))
+                        .await
+                        .unwrap();
+                }
+                tokio::time::sleep(BLOCKED).await;
+
+                read_packet(&mut server).await.expect("the filler");
+                let (header, _) = read_packet(&mut server).await.expect("the blocked write");
+                let expected = if ping {
+                    PACKET_TYPE_PINGREQ
+                } else {
+                    PACKET_TYPE_PUBACK
+                };
+                assert_eq!(header >> 4, expected);
+                let echo = format!(
+                    r#"{{"print":{{"command":"{command}","sequence_id":"{seq}","result":"success"}}}}"#
+                );
+                server
+                    .write_all(&build_publish(&topic, 2, echo.as_bytes()))
+                    .await
+                    .unwrap();
+                let _ = tokio::io::copy(&mut server, &mut tokio::io::sink()).await;
+            })
+            .await;
+
+        // Sent without a clock, so neither command has a deadline that could pass here.
+        let pause = client.pause_print().await.expect("pause_print failed");
+        let resume = client.resume_print().await.expect("resume_print failed");
+        commands_read.await.unwrap();
+
+        // One frame of exactly the buffer's size: fixed header (1 + 2), topic (2 + n), packet id
+        // (2). Sent without a clock it leaves a ping due at once; with one, no ping is due.
+        let filler = vec![b' '; BUFFER - 7 - bambino::mqtt::request_topic(SERIAL).len()];
+        let mqtt = client.mqtt().await.unwrap();
+        if ping {
+            mqtt.publish_command(&filler, &DummyTimer).await
+        } else {
+            mqtt.publish_command(&filler, &TokioTimer::new()).await
+        }
+        .expect("the filler must fit the buffer");
+        filled.send(()).unwrap();
+
+        let mut client = client.with_timer(TokioTimer::new());
+        let started = std::time::Instant::now();
+        if await_ack {
+            client.set_command_timeout(Some(TIMEOUT));
+            let outcome = client.await_ack(&pause).await;
+            assert!(
+                matches!(outcome, Ok(CommandOutcome::TimedOut)),
+                "{case}: got {outcome:?}"
+            );
+        } else {
+            let done = client.poll_telemetry_until(TIMEOUT, |_| false).await;
+            assert!(matches!(done, Ok(false)), "{case}: got {done:?}");
+        }
+        assert!(
+            started.elapsed() > TIMEOUT * 2,
+            "{case}: the wait ended before the peer read again, so no write was blocked"
+        );
+
+        // This `from_mqtt()` client can't redial, so the echo can only come over the old session.
+        client.set_command_timeout(Some(std::time::Duration::from_secs(5)));
+        let outcome = client.await_ack(&resume).await;
+        assert!(
+            matches!(outcome, Ok(CommandOutcome::Accepted)),
+            "{case}: got {outcome:?}"
+        );
+        broker_task.abort();
+    }
 }
 
 #[tokio::test]

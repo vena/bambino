@@ -933,8 +933,8 @@ impl<IO: AsyncIo> MqttClient<IO> {
 
     /// Reads the next message directly from the wire, bypassing the pending buffer.
     ///
-    /// Used by `PrinterClient::poll_until()` which manages its own buffer stashing
-    /// and must not re-read messages it just pushed.
+    /// For a wait with no deadline of its own; one with a deadline uses
+    /// [`poll_wire_until`](Self::poll_wire_until).
     ///
     /// Issues a keepalive first when one is due ([`send_keepalive_if_due`](Self::send_keepalive_if_due)),
     /// so a long wait on a printer sending no QoS1 traffic — whose PUBACKs would otherwise keep
@@ -964,9 +964,12 @@ impl<IO: AsyncIo> MqttClient<IO> {
 
     /// [`poll_wire`](Self::poll_wire) that returns `None` once `timer` reaches `wake_at_ms` with no message read.
     ///
-    /// Built for a caller with something to do at a known time (a command's deadline, #900).
-    /// Only the read is cut short, as for a due ping; racing the whole call instead could cancel
-    /// a PINGREQ or PUBACK write part-way, which poisons the session. A frame already arriving is
+    /// Built for a caller with something to do at a known time: a command's deadline (#900), or the
+    /// end of a wait such as `MqttView::poll_until` (#902), which buffers messages itself and must
+    /// not be handed back the ones it just pushed.
+    ///
+    /// Only the read is cut short, as for a due ping; racing the whole call instead could cancel a
+    /// PINGREQ or PUBACK write part-way, which poisons the session. A frame already arriving is
     /// kept in `read_state`. Without a real clock `wake_at_ms` has no effect.
     pub(crate) async fn poll_wire_until<T: TimerProvider>(
         &mut self,

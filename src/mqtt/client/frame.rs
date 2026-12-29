@@ -42,8 +42,8 @@ pub(crate) const MQTT_MAX_PAYLOAD_BYTES: usize = 65_536; // 64 KiB
 /// Counted over all the reads since the last packet, across `poll_wire()` calls and cancelled
 /// ones too (`MqttClient::silent_wait_ms`) —
 /// independent of, and strictly lower-level than, `PrinterClient::poll_until`'s
-/// command timeout (`src/client/mod.rs`), which races the whole `poll_wire()` call and
-/// ends the wait first when it is shorter [REF-MQTT-STALL]. A connection that stalls with
+/// command timeout (`src/client/mod.rs`), which cuts the read short and ends the wait first
+/// when it is shorter [REF-MQTT-STALL]. A connection that stalls with
 /// zero incoming bytes takes up to this long to surface as
 /// `Error::Network(SocketError::TimedOut)` to a caller with no shorter deadline.
 pub(crate) const MQTT_READ_TIMEOUT_SECS: u64 = 30;

@@ -568,7 +568,6 @@ async fn client_with_blocked_writes(
     let mut client =
         PrinterClient::new(DummyTlsConnector, factory, test_identity(PrinterModel::P1S))
             .with_timer(TokioTimer::new());
-    client.set_command_timeout(Some(CANCEL_AFTER));
     let handle = client.pause_print().await.expect("pause_print failed");
     pause_read.await.unwrap();
 
@@ -623,13 +622,13 @@ async fn test_command_after_a_cancelled_send_redials() {
 }
 
 #[tokio::test]
-async fn test_await_ack_timeout_during_a_blocked_puback_keeps_the_message_and_redials() {
-    // The command timeout cancels the read `await_ack` is making, which here is a PUBACK write
-    // (#834). What it had read must still be delivered, across a keepalive tick too.
+async fn test_await_ack_cancelled_during_a_blocked_puback_keeps_the_message_and_redials() {
+    // What the cancelled wait had read must still be delivered, across a keepalive tick too (#834).
     let (mut client, pause, container, broker) = client_with_blocked_writes(running_report).await;
-    assert_eq!(
-        client.await_ack(&pause).await.unwrap(),
-        CommandOutcome::TimedOut
+    let cancelled = tokio::time::timeout(CANCEL_AFTER, client.await_ack(&pause)).await;
+    assert!(
+        cancelled.is_err(),
+        "the PUBACK write must have been pending"
     );
 
     client
