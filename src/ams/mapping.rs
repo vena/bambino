@@ -481,7 +481,7 @@ pub enum AmsLiteSlot {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AmsPoolComposition {
     /// Standard AMS and AMS-HT units draw from one combined pool of `max_units` total
-    /// (X1C, X1E, P1P, P1S, A1, A1 Mini, A2L).
+    /// (X1, X1C, X1E, P1P, P1S, A1, A1 Mini, A2L, H3C, P3C).
     Shared {
         /// Maximum combined standard + AMS-HT unit count, not counting an AMS Lite.
         max_units: u8,
@@ -499,7 +499,10 @@ pub enum AmsPoolComposition {
 }
 
 impl AmsPoolComposition {
-    /// Returns the most units of every kind the model can have attached at once — the number to size a per-unit UI to.
+    /// Returns the most external AMS units the model can have attached at once, of every kind together.
+    ///
+    /// Size a per-unit UI to this, plus one on an H3C or P3C: their built-in AMS 3H or AMS 3P is
+    /// outside the pool and not counted.
     ///
     /// An A2L's additive AMS Lite counts, so it answers 5. An A1's exclusive AMS Lite does not
     /// raise the total, since it replaces the pool rather than joining it.
@@ -546,11 +549,10 @@ pub fn is_ams_pool_composition_valid(
             // One physical id, so at most one unit however many slots reference it.
             AmsEntryKind::AmsLite => uses_ams_lite = true,
             AmsEntryKind::Ht => ht_ids |= 1 << (entry.ams_id - super::ids::AMS_HT_ID_MIN),
-            // The AMS 3H is built into the H3C, so it is outside both pools: counting it would
-            // refuse a print from the one unit every H3C has (`max_standard`/`max_ht` describe
-            // the *external* AMS units, and are 0 for it today).
+            // The AMS 3H is built into the H3C and the caps describe *external* units, so counting
+            // it would refuse a print that uses it beside the four external units it allows.
             AmsEntryKind::Ams3H => {}
-            // The AMS 3P is the P3C's own rack unit, likewise outside both pools.
+            // The AMS 3P is the P3C's own rack unit, likewise outside the pool.
             AmsEntryKind::Ams3P => {}
             // External/unmapped sentinels don't occupy a physical unit slot; anything else is a
             // malformed ams_id/slot_id pair — reject exhaustively rather than silently ignoring
@@ -667,10 +669,9 @@ mod tests {
 
     #[test]
     fn test_rack_external_input_classifies_external_and_passes_pool_check() {
-        let h3c_pool = AmsPoolComposition::Independent {
-            max_standard: 0,
-            max_ht: 0,
-        };
+        let h3c_pool = crate::models::PrinterModel::H3C
+            .quirks()
+            .ams_pool_composition();
         let allocations = [
             (1, MaterialSource::Ams3H { slot_id: 0 }),
             (2, MaterialSource::ExternalInput { ams_id: 247 }),
@@ -698,22 +699,19 @@ mod tests {
 
     #[test]
     fn test_ams_3h_3p_are_physical_and_outside_the_pool_caps() {
-        // The H3C's and P3C's quirks rows are `Independent { max_standard: 0, max_ht: 0 }`; the
-        // built-in unit is in neither pool.
-        let pool = AmsPoolComposition::Independent {
-            max_standard: 0,
-            max_ht: 0,
-        };
-        // (label, source, its flat channels, a flat mapping using it)
-        for (label, source, flat, flat_mapping) in [
+        use crate::models::PrinterModel;
+        // (label, model, source, its flat channels, a flat mapping using it)
+        for (label, model, source, flat, flat_mapping) in [
             (
                 "3H",
+                PrinterModel::H3C,
                 MaterialSource::Ams3H { slot_id: 4 },
                 28..=36,
                 [-1, 28],
             ),
             (
                 "3P",
+                PrinterModel::P3C,
                 MaterialSource::Ams3P { slot_id: 4 },
                 37..=43,
                 [-1, 37],
@@ -722,7 +720,15 @@ mod tests {
             let entry = [source.to_mapping2_entry()];
             // Counts as a physical feed for the single-nozzle `use_ams` interlock.
             assert!(is_external_spool_safety_valid(true, &entry), "{label}");
-            assert!(is_ams_pool_composition_valid(&entry, pool), "{label}");
+            // The built-in unit fits beside a full pool of four external units, standard and
+            // AMS-HT together; a fifth external unit doesn't.
+            let pool = model.quirks().ams_pool_composition();
+            let external =
+                [0u8, 1, 128, 129, 130].map(|ams_id| AmsMapping2Entry { ams_id, slot_id: 0 });
+            let full = [&entry[..], &external[..4]].concat();
+            assert!(is_ams_pool_composition_valid(&full, pool), "{label}");
+            let over = [&entry[..], &external[..]].concat();
+            assert!(!is_ams_pool_composition_valid(&over, pool), "{label}");
             for v in flat {
                 assert!(is_physical_flat_channel(v), "{label} {v}");
             }
@@ -734,15 +740,6 @@ mod tests {
         for v in [16, 24, 27, 44, 127] {
             assert!(!is_physical_flat_channel(v), "{v}");
         }
-        // But an external standard unit still counts against the cap.
-        let with_standard = [
-            MaterialSource::Ams3H { slot_id: 4 }.to_mapping2_entry(),
-            AmsMapping2Entry {
-                ams_id: 0,
-                slot_id: 0,
-            },
-        ];
-        assert!(!is_ams_pool_composition_valid(&with_standard, pool));
     }
 
     #[test]

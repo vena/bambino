@@ -49,12 +49,10 @@ fn test_remote_drying_truth_table() {
         (PrinterModel::H2S, None, None, true),
         (PrinterModel::H2C, None, None, true),
         (PrinterModel::X2D, None, None, true),
-        // Every published release has it.
-        (PrinterModel::A2L, None, None, true),
-        // `DryRule::Unstated`: no vendor source states the release, so an unread version
-        // assumes it.
         (PrinterModel::H3C, None, None, true),
         (PrinterModel::P3C, None, None, true),
+        // Every published release has it.
+        (PrinterModel::A2L, None, None, true),
         // No source either way.
         (PrinterModel::X1E, None, None, true),
         (PrinterModel::Unknown, None, None, true),
@@ -65,6 +63,15 @@ fn test_remote_drying_truth_table() {
         (PrinterModel::H2S, None, Some("01.01.99.99"), false),
         (PrinterModel::H2C, None, Some("01.01.99.99"), false),
         (PrinterModel::X2D, None, Some("01.00.99.99"), false),
+        (PrinterModel::H3C, None, Some("01.01.02.99"), false),
+        (PrinterModel::P3C, None, Some("01.00.99.99"), false),
+        // The H3C capture's `fun2` has bit 5 set, which outranks an older version.
+        (
+            PrinterModel::H3C,
+            Some("19F833B7F"),
+            Some("01.01.02.99"),
+            true,
+        ),
         // Ungated models ignore the version entirely.
         (PrinterModel::X1E, None, Some("00.00.00.01"), true),
         (PrinterModel::A2L, None, Some("00.00.00.01"), true),

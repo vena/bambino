@@ -8,7 +8,7 @@ Firmware-version thresholds in `src/quirks/` must be sourced from Bambu Lab's ow
 
 **Source order, strongest first** (extends the two-upstream bar in `.claude/skills/backlog/evidence.md` for version numbers only):
 
-1. The model's firmware release history — `https://wiki.bambulab.com/en/<model>/manual/<model>-firmware-release-history`. Exceptions: `h2d-pro/manual/firmware-release-history`, `x1/manual/X1-X1C-firmware-release-history`, `x1/manual/X1E-firmware-release-history`.
+1. The model's firmware release history — `https://wiki.bambulab.com/en/<model>/manual/<model>-firmware-release-history`. Exceptions: `h2d-pro/manual/firmware-release-history`, `h3c/manual/firmware-release-history`, `p3c/manual/firmware-release-history`, `x1/manual/X1-X1C-firmware-release-history`, `x1/manual/X1E-firmware-release-history`.
 2. A Bambu feature wiki page with a minimum-firmware table (e.g. *Filament drying guide for AMS 2 Pro and AMS HT*). The only source that states non-support outright; can lag the per-model notes.
 3. BambuStudio release notes — corroborating; they name builds absent from the public history.
 4. BambuStudio and bambuddy source agreeing.

@@ -9,13 +9,14 @@ The physical printer monitors modular material expansion units connected to its 
 #### Per-Model AMS Pool Composition (BUG-122)
 The wire-decode boundary constants (`AMS_MAX_STANDARD_ID`, `AMS_HT_ID_MIN`/`AMS_HT_ID_MAX`) are protocol-wide, not model-dependent — every model uses the same bit addressing. What *is* model-dependent is how many units of each type a given machine physically supports, confirmed against `MODEL_MATRIX.csv`'s "AMS Unit Limits" row (user-supplied official Bambu documentation):
 
-*   **Shared pool** (X1, X1C, X1E, P1P, P1S, A1, A1 Mini, A2L): standard AMS and AMS-HT units draw from one combined pool of up to 4 units total.
+*   **Shared pool** (X1, X1C, X1E, P1P, P1S, A1, A1 Mini, A2L, H3C, P3C): standard AMS and AMS-HT units draw from one combined pool of up to 4 units total.
     *   **A2L**: one AMS Lite attaches *in addition* to the full pool (5 units). It reports its own unit id (16), so it is counted separately.
     *   **A1, A1 Mini**: one AMS Lite attaches *instead of* the pool, never combined with it. It uses the standard ids `0..=3`, so an `ams_mapping2` cannot say which unit is the Lite; only the unit type in telemetry (`AmsUnitModel`) can.
+    *   **H3C, P3C**: the 4 units all feed PrintTool 1. The built-in AMS 3H (unit 32) or AMS 3P (unit 33) is outside the pool. *(Bambu Lab wiki, H3C and P3C "Connecting Multiple AMS Guide", updated 2026-12-22.)*
 *   **Independent pools** (H2C, H2D, H2D Pro, H2S, X2D): up to 4 standard AMS units *and* up to 8 AMS-HT units simultaneously, capped separately.
 *   **Independent pools, narrower HT cap** (P2S): up to 4 standard AMS units *and* up to 4 AMS-HT units simultaneously (8 units / 20 slots total).
 
-`ModelQuirks::ams_pool_composition()` exposes this per model as `AmsPoolComposition` (the AMS Lite rule is its `AmsLiteSlot`: `None`, `Additive`, `Exclusive`), and `AmsPoolComposition::max_units()` gives the total to size a per-unit UI to. `ams::is_ams_pool_composition_valid()` checks a constructed `ams_mapping2` against it, rejecting configs no real hardware combination could serve (e.g. 4 standard + 8 AMS-HT units on a P2S, which only has independent pools of 4 and 4, or an id-16 AMS Lite entry on any model but the A2L). The A1's exclusivity cannot be checked from a mapping, for the reason above.
+`ModelQuirks::ams_pool_composition()` exposes this per model as `AmsPoolComposition` (the AMS Lite rule is its `AmsLiteSlot`: `None`, `Additive`, `Exclusive`), and `AmsPoolComposition::max_units()` gives the total to size a per-unit UI to, not counting an H3C's or P3C's built-in unit. `ams::is_ams_pool_composition_valid()` checks a constructed `ams_mapping2` against it, rejecting configs no real hardware combination could serve (e.g. 4 standard + 8 AMS-HT units on a P2S, which only has independent pools of 4 and 4, or an id-16 AMS Lite entry on any model but the A2L). The A1's exclusivity cannot be checked from a mapping, for the reason above.
 
 #### Spool Presence Masking
 The physical presence of loaded spools across standard expansion units is tracked via a hexadecimal bitmask string:
@@ -756,12 +757,16 @@ The P3C (`N11`) can carry an optional drying module that is not part of an AMS. 
     | P2S | `01.02.00.00` (2026-04-09) | `01.02.00.00` | P2S firmware release history; drying guide |
     | X2D | `01.01.00.00` (2026-04-14, earliest release) | `01.01.00.00` | X2D firmware release history; drying guide |
     | A2L | `01.01.00.00` (2026-06-01, earliest release) | `01.01.00.00` | A2L firmware release history; drying guide |
-    | X1, X1C | never | never | drying guide: "P1S/P1P/X1C/A1/A1mini are not supported yet"; X1 `01.09.00.00` is screen-only; the X1 shares the X1C's firmware line |
+    | H3C | `01.01.03.00` | `01.01.03.00` | drying guide (updated 2026-12-28); H3C firmware release history |
+    | P3C | `01.01.00.00` (2026-11-24) | `01.01.00.00` | P3C firmware release history; drying guide |
+    | X1, X1C | never | never | drying guide: "P1S/P1P/X1C/A1/A1mini are not supported yet"; X1 `01.09.00.00` is screen-only, and no release through `01.12.01.00` (2026-10-21) mentions remote drying; the X1 shares the X1C's firmware line |
     | P1P / P1S | never | never | P1 `01.08.00.00` is screen-only; drying guide |
     | A1 / A1 Mini | never | never | drying guide |
-    | X1E | not stated — allowed | not stated — denied | no entry in any X1E release |
+    | X1E | not stated — allowed | not stated — denied | no entry in any X1E release through `01.03.01.00` (2026-10-21) |
 
-    Firmware release histories live at `https://wiki.bambulab.com/en/<model>/manual/<model>-firmware-release-history`, with three exceptions: H2D Pro is `h2d-pro/manual/firmware-release-history`, and X1/X1C and X1E live under `x1/manual/` as `X1-X1C-firmware-release-history` and `X1E-firmware-release-history`. The drying guide is the wiki page *Filament drying guide for AMS 2 Pro and AMS HT*; its two minimum-firmware lists ("Drying Workflow on Bambu Studio" and "Introduction to Simultaneous Drying and Printing Function") omit H2C and H2D Pro, whose own release notes announce both features — the per-model notes are more specific and more recent.
+    **The H3C's number may be too high for its built-in AMS 3H.** The release notes for `01.01.03.00` announce drying for *auxiliary* AMS units connected through PrintTool 1, and no source says when the AMS 3H's remote drying began. A reported `fun2` bit 5 overrides the version for idle drying, and ha-bambulab's `MOCK-H3C.json` has it set.
+
+    Firmware release histories live at `https://wiki.bambulab.com/en/<model>/manual/<model>-firmware-release-history`, with exceptions: H2D Pro, H3C and P3C use `<model>/manual/firmware-release-history` (`h2d-pro`, `h3c`, `p3c`), and X1/X1C and X1E live under `x1/manual/` as `X1-X1C-firmware-release-history` and `X1E-firmware-release-history`. The drying guide is the wiki page *Filament drying guide for AMS 2 Pro and AMS HT*; its two minimum-firmware lists ("Drying Workflow on Bambu Studio" and "Introduction to Simultaneous Drying and Printing Function") omit H2C and H2D Pro, whose own release notes announce both features — the per-model notes are more specific and more recent.
 
     **Source order for a firmware threshold**, strongest first: (1) the model's firmware release history, (2) a Bambu feature wiki page with a minimum-firmware table, (3) BambuStudio release notes, (4) BambuStudio and bambuddy source agreeing, (5) a single upstream table. Numbers that failed this check, recorded so they are not reintroduced:
 

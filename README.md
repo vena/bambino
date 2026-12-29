@@ -343,7 +343,7 @@ printer.stop_drying(128).await?;                // ams_id only—every other fie
 
 `DryingCycle::send()` returns `Error::ModelMismatch` in two cases:
 
-- **The printer can't dry remotely:** A1/A1 Mini, P1P/P1S and X1/X1C, and H2D/H2D Pro/H2S/H2C/P2S/X2D
+- **The printer can't dry remotely:** A1/A1 Mini, P1P/P1S and X1/X1C, and H2D/H2D Pro/H2S/H2C/H3C/P2S/P3C/X2D
   below their minimum firmware. That firmware acks the command and then silently discards it instead of
   driving the AMS heater. `printer.telemetry().supports_ams_remote_drying()` gives the same answer up front.
   `.printer_model_unchecked()` sends the command anyway, for testing such a printer.

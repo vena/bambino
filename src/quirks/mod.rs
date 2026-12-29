@@ -1497,9 +1497,9 @@ impl ModelQuirks {
     ///   crate's own drying command was tested against a P1S directly.
     /// * **X1, X1C — never.** The drying guide names the X1C alongside P1 and A1 as "not supported
     ///   yet"; X1 `01.09.00.00` (2025-04-29) carries the same screen-only sentence as P1
-    ///   `01.08.00.00`, and no X1/X1C release through `01.12.00.00` mentions remote drying.
-    /// * **H2D, H2D Pro, H2S, H2C, P2S, X2D — firmware-gated.** The capability shipped in a
-    ///   specific release; see each model's constant for the version and its release history.
+    ///   `01.08.00.00`, and no X1/X1C release through `01.12.01.00` mentions remote drying.
+    /// * **H2D, H2D Pro, H2S, H2C, H3C, P2S, P3C, X2D — firmware-gated.** The vendor states a
+    ///   minimum release; see each model's constant for the version and its source.
     /// * **A2L — always.** Its earliest published release, `01.01.00.00`, already has it.
     /// * **Everything else (X1E, unrecognized models) — assumed allowed.** No vendor source states
     ///   either way; the printer answers `result: "fail"` if it can't.
@@ -1878,6 +1878,8 @@ mod tests {
 
         // Firmware-gated: at the threshold allows, just below refuses, unread is assumed yes.
         for (model, min, below) in [
+            (PrinterModel::H3C, "01.01.03.00", "01.01.02.99"),
+            (PrinterModel::P3C, "01.01.00.00", "01.00.99.99"),
             (PrinterModel::P2S, "01.02.00.00", "01.01.99.99"),
             (PrinterModel::H2D, "01.03.00.00", "01.02.99.99"),
             (PrinterModel::H2DPro, "01.02.00.00", "01.01.99.99"),
@@ -1954,6 +1956,8 @@ mod tests {
         }
 
         for (model, min, below) in [
+            (PrinterModel::H3C, "01.01.03.00", "01.01.02.99"),
+            (PrinterModel::P3C, "01.01.00.00", "01.00.99.99"),
             (PrinterModel::P2S, "01.02.00.00", "01.01.99.99"),
             (PrinterModel::H2D, "01.03.00.00", "01.02.99.99"),
             (PrinterModel::H2DPro, "01.02.00.00", "01.01.99.99"),

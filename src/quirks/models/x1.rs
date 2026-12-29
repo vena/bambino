@@ -42,7 +42,7 @@ const X1C_BED_TEMP_MAX: BedMax = BedMax::Voltage {
 /// Studio remote-drying firmware list and names it outright in its simultaneous-drying list:
 /// "P1S/P1P/X1C/A1/A1mini are not supported yet". No release in the X1/X1C firmware release
 /// history (<https://wiki.bambulab.com/en/x1/manual/X1-X1C-firmware-release-history>) through
-/// `01.12.00.00` mentions remote drying, and Bambu Lab has stated drying while printing needs
+/// `01.12.01.00` (2026-10-21) mentions remote drying, and Bambu Lab has stated drying while printing needs
 /// hardware the X1 Carbon lacks.
 ///
 /// bambuddy's `_DRYING_MIN_FIRMWARE` lists `01.09.00.00` for X1/X1C. That is the X1's AMS 2 Pro/HT
@@ -120,8 +120,8 @@ pub(crate) const X1: ModelQuirks = ModelQuirks {
 /// X1E: active chamber heater, higher nozzle ceiling than X1C, flat bed ceiling.
 ///
 /// Drying is deliberately **not** firmware-gated. No release in the X1E firmware release history
-/// (<https://wiki.bambulab.com/en/x1/manual/X1E-firmware-release-history>) through `01.02.00.00`
-/// mentions remote drying, but the drying guide doesn't name the X1E as unsupported either, and
+/// (<https://wiki.bambulab.com/en/x1/manual/X1E-firmware-release-history>) through `01.03.01.00`
+/// (2026-10-21) mentions remote drying, but the drying guide doesn't name the X1E as unsupported either, and
 /// bambuddy's docstring names X1E among the models that fall through to "allowed"
 /// (`printer_manager.py`). Extrapolating the X1C rule onto the X1E would invent a restriction
 /// no source states.

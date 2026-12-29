@@ -8,7 +8,7 @@
 //! 01.01.00.00), and ha-bambulab has synthetic support. Bambu Lab's P3C spec sheet confirms the
 //! build volume, temperature ceilings, tool count and the lack of a chamber heater.
 
-use crate::ams::AmsPoolComposition;
+use crate::ams::{AmsLiteSlot, AmsPoolComposition};
 use crate::camera::CameraProtocol;
 use crate::quirks::{
     BedMax, BuildVolume, DoorSensor, DryRule, FEEDRATE_30_MM_S, FEEDRATE_35_MM_S,
@@ -28,6 +28,16 @@ pub const P3C_BED_TEMP_MAX: u16 = 110;
 /// Rack docks on the P3C, `default_nozzle_count` in BambuStudio's `N11.json`.
 pub const P3C_RACK_DOCKS: u8 = 7;
 
+/// Minimum firmware Bambu Lab states for remote AMS drying, and drying while printing, on the P3C.
+///
+/// P3C `01.01.00.00` (2026-11-24, <https://wiki.bambulab.com/en/p3c/manual/firmware-release-history>)
+/// adds the optional dryer module and drying in auxiliary AMS units. Bambu Lab's *Filament drying
+/// guide for AMS 2 Pro and AMS HT*
+/// (<https://wiki.bambulab.com/en/ams-2-pro/manual/drying-function>, updated 2026-12-28) gives the
+/// same minimum in both of its lists. It is the oldest release listed but not the first firmware:
+/// its notes describe upgrading from the factory version.
+pub const P3C_MIN_REMOTE_DRY_FIRMWARE: &str = "01.01.00.00";
+
 /// P3C: tool changer with a seven-dock hotend rack and no fixed hotend.
 ///
 /// Differs from the H3C (`N10.json`) in `N11.json` as follows:
@@ -43,7 +53,9 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 ///   range), so `chamber_heater_temp_max` is `None`. The chamber temperature sensor stays.
 /// - **Fans** are port 2 right auxiliary, port 10 left auxiliary and port 3 exhaust (`Exhaust`
 ///   in fan mode 0, `Filter` in mode 1), so `chamber_exhaust_fan` is true. There is no port-15
-///   "Chamber" fan.
+///   "Chamber" fan. The left auxiliary fan is an optional purchase (Bambu Lab's P3C FAQ,
+///   <https://wiki.bambulab.com/en/p3c/manual/faq>), so `auxiliary2_fan` means the printer has
+///   the port, not that a fan is fitted.
 ///
 /// Decisions shared with the H3C:
 ///
@@ -53,11 +65,10 @@ pub const P3C_RACK_DOCKS: u8 = 7;
 ///   other newer models; no capture with the door open exists.
 /// - **Camera** is `Rtsps`, inferred: the `ipcam` block of `N11.json` is identical to the
 ///   H3C's, and no capture exists.
-/// - **AMS pool** is `Independent { 0, 0 }` because external AMS support is unrecorded. The
-///   built-in AMS 3P is unit `33`.
-/// - **Drying** is `Unstated`: no vendor source states the P3C's drying release, so no firmware
-///   version gates it. A reported `fun2` bit 5 decides; unreported, idle remote drying is assumed
-///   allowed and drying while printing denied, as for any `Unstated` model.
+/// - **AMS pool** is 4 external AMS, AMS 2 Pro or AMS-HT units in total, all feeding PrintTool 1
+///   (<https://wiki.bambulab.com/en/p3c/manual/ams-connection-guide>). The built-in AMS 3P
+///   (unit `33`) is outside the pool.
+/// - **Drying** is gated on [`P3C_MIN_REMOTE_DRY_FIRMWARE`].
 /// - **`buzzer`** is false: no source records one.
 pub(crate) const P3C: ModelQuirks = ModelQuirks {
     sliced_for: &["N11"],
@@ -98,10 +109,13 @@ pub(crate) const P3C: ModelQuirks = ModelQuirks {
             max_feedrate_e: FEEDRATE_30_MM_S,
         },
         CameraProtocol::Rtsps,
-        AmsPoolComposition::Independent {
-            max_standard: 0,
-            max_ht: 0,
+        AmsPoolComposition::Shared {
+            max_units: 4,
+            ams_lite: AmsLiteSlot::NotSupported,
         },
-        DryRule::Unstated,
+        DryRule::Firmware {
+            min: P3C_MIN_REMOTE_DRY_FIRMWARE,
+            in_first_release: false,
+        },
     )
 };
