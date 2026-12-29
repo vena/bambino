@@ -86,7 +86,10 @@ Normalized device details extracted directly from SSDP UDP datagram payloads.
 
 - **`connect_type`**: `String`
 
-  Network connection medium (e.g. "lan", "wlan").
+  Connection mode set on the printer: `"lan"` in LAN-only mode, `"cloud"` otherwise, empty if not reported.
+  
+  Doesn't say whether Developer Mode is on, and `"cloud"` doesn't mean the printer is
+  unreachable over the LAN.
 
 - **`raw_model_str`**: `String`
 

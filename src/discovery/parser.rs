@@ -48,7 +48,10 @@ pub struct SsdpDevice {
     pub discovery_port: Option<u16>,
     /// Device firmware target version.
     pub version: String,
-    /// Network connection medium (e.g. "lan", "wlan").
+    /// Connection mode set on the printer: `"lan"` in LAN-only mode, `"cloud"` otherwise, empty if not reported.
+    ///
+    /// Doesn't say whether Developer Mode is on, and `"cloud"` doesn't mean the printer is
+    /// unreachable over the LAN.
     pub connect_type: String,
     /// Hardware identifier from the `DevModel.bambu.com` header, or the NT/ST URN-derived fallback string when that header is absent/empty (see `effective_dev_model`).
     pub raw_model_str: String,
