@@ -123,6 +123,11 @@ pub enum ControlAction {
     /// Abort active print job
     #[command(override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] stop")]
     Stop,
+    /// Abort a calibration run, refusing if the printer reports a print running instead
+    #[command(
+        override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] cancel-calibration"
+    )]
+    CancelCalibration,
     /// Send G-code with model safety checks
     #[command(
         override_usage = "bambino-cli control <IP> <SERIAL> [ACCESS_CODE] gcode <GCODE_LINE>"
@@ -529,6 +534,49 @@ where
     Ok(())
 }
 
+/// Starts a calibration, once the printer's report lets the library refuse one during another job.
+async fn run_calibration<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+    options: CalibrationOption,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    wait_for_full_report(client).await?;
+    client.start_calibration(options).await?;
+    Ok(())
+}
+
+/// Cancels a calibration, once the printer's report lets the library tell it from a print.
+///
+/// Without a full report it warns and lets the library decide, rather than leave a calibration running.
+async fn run_cancel_calibration<Raw, Tls, Factory, Timer>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
+) -> Result<(), CliError>
+where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+{
+    if !poll_full_report(client).await? {
+        eprintln!(
+            "warning: the printer sent no full status report, so a running print may not be \
+             recognized; cancelling anyway."
+        );
+    }
+    dispatch(
+        "Aborting calibration...",
+        "Stop command published successfully.",
+        client.cancel_calibration(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Resolves the attached AMS unit so a material's parameters can be read from the right column.
 ///
 /// Bambu publishes different values per unit type — PA is 65 °C on an AMS 2 Pro and 85 °C on an
@@ -743,6 +791,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             )
             .await?;
         }
+        ControlAction::CancelCalibration => run_cancel_calibration(&mut client).await?,
         ControlAction::Gcode { gcode_line } => run_gcode(&mut client, &gcode_line).await?,
         ControlAction::GcodeRaw {
             bypass_safety,
@@ -810,7 +859,7 @@ pub async fn run(target: &Target, action: ControlAction) -> Result<(), CliError>
             // The client subscribes to the report topic during connect, before it publishes
             // anything (mqtt/client/mod.rs), so the subscription is already live by the time
             // this command lands — no push can be missed between trigger and follow loop.
-            client.start_calibration(options).await?;
+            run_calibration(&mut client, options).await?;
             if watch {
                 eprintln!(
                     "Calibration command published. Following telemetry pushes as NDJSON — Ctrl+C to stop."
@@ -849,11 +898,11 @@ mod tests {
     use serde_json::{Value, json};
     use tokio::io::{AsyncWriteExt, DuplexStream};
 
-    /// A report holding `fields`, padded past the size that marks a full status report.
+    /// A report holding `fields`, idle unless they say otherwise, padded past the size that marks a full status report.
     fn full_report(mut fields: Value) -> Vec<u8> {
         let print = fields.as_object_mut().expect("an object of print fields");
         print.insert("command".into(), json!("push_status"));
-        print.insert("gcode_state".into(), json!("IDLE"));
+        print.entry("gcode_state").or_insert(json!("IDLE"));
         for i in 0..40 {
             print.insert(format!("filler_{i}"), json!(0));
         }
@@ -937,6 +986,30 @@ mod tests {
             drop(client);
             let command = broker.await.expect("broker");
             assert_eq!(command.is_some(), sent, "{fields}: {command:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn calibration_commands_read_the_running_job_before_sending() {
+        for (state, print_type, starts, cancels) in [
+            ("IDLE", "idle", true, true),
+            ("RUNNING", "local", false, false),
+            ("RUNNING", "system", false, true),
+        ] {
+            for (cancel, sent) in [(false, starts), (true, cancels)] {
+                let full = full_report(json!({"gcode_state": state, "print_type": print_type}));
+                let (mut client, broker) =
+                    with_broker(SERIAL, PrinterModel::P1S, move |s| serve(s, full)).await;
+                let result = if cancel {
+                    run_cancel_calibration(&mut client).await
+                } else {
+                    run_calibration(&mut client, CalibrationOption::BED_LEVELING).await
+                };
+                assert_eq!(result.is_ok(), sent, "{state} {print_type}: {result:?}");
+                drop(client);
+                let command = broker.await.expect("broker");
+                assert_eq!(command.is_some(), sent, "{state} {print_type}: {command:?}");
+            }
         }
     }
 

@@ -1080,6 +1080,7 @@ The command is acknowledged on the report topic before the run starts:
 During the run the printer reports as if executing a print job, with these distinguishing marks:
 
 *   `print_type` becomes `"system"` (not `"local"`/`"idle"`), and `subtask_name` is `"auto_cali_for_user_param.gcode"`. Together these are the reliable way to tell a calibration sweep from a user print.
+*   **`print_type` never lags `gcode_state` in the P1S captures** (three calibrations and four prints seen starting, checked 2026-12-29). At the start of a job it arrives in the same report as the busy state (`RUNNING` for a calibration, `PREPARE` for a print) or an earlier one, and it returns to `"idle"` in the report that says `FINISH`. `cancel_calibration` relies on this. Other models are unchecked.
 *   `gcode_state` walks `IDLE` → `RUNNING` → `FINISH`; `mc_print_stage` is `"2"` during the run and `"1"` at finish.
 *   `layer_num`/`total_layer_num` are `0` — meaningless here, do not surface them.
 
@@ -1295,7 +1296,7 @@ Because an ack confirms receipt only, whether a command took effect has to be re
 
 | Command (bambino method) | Effect signal | Refusal signal |
 | :--- | :--- | :--- |
-| `pause`/`resume`/`stop` (`pause_print`, `resume_print`, `stop_print`) | `print.gcode_state` (`Telemetry::print_status`) | `print_error`, HMS |
+| `pause`/`resume`/`stop` (`pause_print`, `resume_print`, `stop_print`, `cancel_calibration`) | `print.gcode_state` (`Telemetry::print_status`) | `print_error`, HMS |
 | `project_file` (`start_print`) | `gcode_state` leaving `IDLE`/`FINISH`, `subtask_name` | `print_error` (e.g. `0500_4003` on replay, §3.4), HMS |
 | `gcode_line` homing (`home_axes`) | `home_flag` bits 0-2 (`is_all_axes_homed`, `wait_for_homing`) | HMS |
 | `gcode_line` motion (`move_relative`, `extrude`) | none reported — no absolute position over MQTT | HMS |

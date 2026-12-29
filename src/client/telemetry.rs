@@ -93,10 +93,15 @@ pub(crate) struct TelemetryCache {
     /// The same for `device.extruder.state`, whose bit 19 says the extruder is busy loading.
     pub(crate) last_extruder_state_generation: Option<u32>,
     pub(crate) last_gcode_state: Option<String>,
-    /// `connection_generation` when `last_gcode_state` was last reported. Only `start_print` and
-    /// the rack motion checks compare it; `Telemetry::print_status()` keeps the value across a
-    /// reconnect.
+    /// `connection_generation` when `last_gcode_state` was last reported. Only the job start,
+    /// calibration cancel and rack motion checks compare it; `Telemetry::print_status()` keeps the
+    /// value across a reconnect.
     pub(crate) last_gcode_state_generation: Option<u32>,
+    /// `print.print_type`, which tells a calibration (`"system"`) from a print.
+    pub(crate) last_print_type: Option<String>,
+    /// `connection_generation` when `last_print_type` was last reported. `cancel_calibration`
+    /// must not refuse on a value from an earlier connection.
+    pub(crate) last_print_type_generation: Option<u32>,
     /// `print.ams_status`, whose main status (bits 8-15) says a filament change or cold pull runs.
     pub(crate) last_ams_status: Option<i32>,
     /// `connection_generation` when `last_ams_status` was last reported. `start_print` must not
@@ -251,6 +256,22 @@ impl Telemetry<'_> {
     /// The generation alone doesn't say so: a poisoned session keeps it until the redial.
     pub(crate) fn on_live_session(&self, generation: Option<u32>) -> bool {
         self.session_live && generation == Some(self.state.connection_generation)
+    }
+
+    /// The print state when this session reported it and it is busy, `None` otherwise.
+    pub(crate) fn live_busy_status(&self) -> Option<PrintStatus> {
+        self.print_status().filter(|status| {
+            status.is_busy() && self.on_live_session(self.state.cache.last_gcode_state_generation)
+        })
+    }
+
+    /// `print.print_type`, `None` unless it was reported on the live session.
+    pub(crate) fn live_print_type(&self) -> Option<&str> {
+        let cache = &self.state.cache;
+        cache
+            .last_print_type
+            .as_deref()
+            .filter(|_| self.on_live_session(cache.last_print_type_generation))
     }
 
     /// Returns the model quirks row, as [`PrinterClient::quirks()`] does.
@@ -1346,6 +1367,10 @@ where
         if print.gcode_state.is_some() {
             keep_new(&mut self.state.cache.last_gcode_state, &print.gcode_state);
             self.state.cache.last_gcode_state_generation = Some(self.state.connection_generation);
+        }
+        if print.print_type.is_some() {
+            keep_new(&mut self.state.cache.last_print_type, &print.print_type);
+            self.state.cache.last_print_type_generation = Some(self.state.connection_generation);
         }
         keep_new(&mut self.state.cache.last_cfg, &print.cfg);
         keep_new(&mut self.state.cache.last_aux, &print.aux);

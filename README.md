@@ -278,6 +278,11 @@ The call returns when the command is published, not when the routine finishes. T
 
 `print_type` reads `"system"` during a calibration run, which is how you tell one from a print.
 
+The call fails with `Error::InvalidState`, and sends nothing, while the printer reports a print,
+another calibration, a filament change or a cold pull. To stop a run, use `cancel_calibration()`:
+it sends what `stop_print()` sends, but refuses when the printer reports that a print is running
+instead. Both checks read the telemetry received on the current connection, so poll first.
+
 Stage IDs, per-model capture notes, and the rest of the wire detail are in
 `reference/03_mqtt_telemetry.md`. To capture a run yourself,
 `bambino-cli control <IP> <SERIAL> calibrate <ROUTINES>... --watch` publishes the command and then
@@ -818,7 +823,8 @@ BAMBINO_ACCESS_CODE environment variable.
 Run 'bambino-cli <COMMAND> --help' for full argument details.
 
 Control actions:  home  move  extrude  fan  temp  led  speed  clear-error
-                  airduct  calibrate  gcode  gcode-raw  pause  resume  stop
+                  airduct  calibrate  cancel-calibration  gcode  gcode-raw
+                  pause  resume  stop
                   gcode-raw prompts for interactive confirmation unless --unsafe is
                   passed, and bypasses all model safety checks; see its --help.
                   ams (dry | dry-stop | dry-test)

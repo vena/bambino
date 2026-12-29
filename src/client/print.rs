@@ -36,6 +36,11 @@ pub(super) const AMS_MAIN_STATUS_FILAMENT_CHANGE: u8 = 1;
 /// Main status during a cold pull, BambuStudio's `AMS_STATUS_MAIN_COLD_PULL`.
 const AMS_MAIN_STATUS_COLD_PULL: u8 = 7;
 
+/// `print.print_type` of a job the printer runs for itself, which is a calibration.
+const PRINT_TYPE_SYSTEM: &str = "system";
+/// `print.print_type` between jobs. It names no job, so with a busy print state it is left over.
+const PRINT_TYPE_IDLE: &str = "idle";
+
 /// What [`PrinterClient::start_print`] returns: the published command and what the material check found.
 #[derive(Debug)]
 #[non_exhaustive]
@@ -297,8 +302,40 @@ where
     /// from [`channels()`](Self::channels) and send the stop through the view you read
     /// telemetry from. Await the send in full: a publish cancelled part-way may not go out, so
     /// put any timeout on [`await_ack()`](Self::await_ack) instead.
+    ///
+    /// It stops whatever is running. To stop a calibration and nothing else, use
+    /// [`cancel_calibration`](Self::cancel_calibration).
     pub async fn stop_print(&mut self) -> Result<CommandHandle, Error> {
         self.mqtt_view().stop_print().await
+    }
+
+    /// Stops a calibration run, refusing when the printer reports that a print is running instead.
+    ///
+    /// Publishes the same `stop` as [`stop_print`](Self::stop_print), since the printer has no
+    /// separate command. The difference is the refusal: a calibration can finish, and a print can
+    /// start from elsewhere, while a "Cancel calibration" prompt is up. A calibration reports
+    /// `print_type` `"system"`; a print reports `"local"` or `"cloud"`. [REF-MQTT-LIFECYCLE]
+    ///
+    /// Anything unknown still sends the stop, so a running calibration is not left going on
+    /// missing telemetry. That covers a print state or `print_type` not reported on the current
+    /// connection, and a `print_type` of `"idle"` with a busy print state: the printer goes back
+    /// to `"idle"` between jobs, so it says nothing about the new one. **So this can't protect
+    /// every print:** poll telemetry first, until
+    /// [`has_full_report()`](crate::client::Telemetry::has_full_report).
+    ///
+    /// A calibration would be refused by mistake if its busy print state arrived before its
+    /// `print_type` while the cache still held `"local"` or `"cloud"` from the previous job. No
+    /// P1S capture shows that: `print_type` arrived with the busy state or before it, and went
+    /// back to `"idle"` in the report that ended the job. Other models are unchecked. If it
+    /// happens, the next report carrying `print_type` clears it, and `stop_print` always sends.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::InvalidState`] when the current connection reported both a busy print state
+    /// ([`PrintStatus::is_busy`](crate::types::PrintStatus::is_busy)) and the `print_type` of
+    /// another job. Nothing is published.
+    pub async fn cancel_calibration(&mut self) -> Result<CommandHandle, Error> {
+        self.mqtt_view().cancel_calibration().await
     }
 
     /// Clears active error codes from the printer's diagnostic fault register [REF-MQTT-LIFECYCLE].
@@ -514,6 +551,20 @@ where
     /// model, since that request would otherwise be a silent no-op reported as success. A
     /// partially-supported request is not an error — it proceeds with whatever the model runs.
     ///
+    /// [`Error::InvalidState`] while the printer is busy. Nothing is published:
+    ///
+    /// - A job is preparing, slicing, running or paused
+    ///   ([`PrintStatus::is_busy`](crate::types::PrintStatus::is_busy)), another calibration
+    ///   included. BambuStudio disables its Calibration button then (`StatusPanel::update_cali`);
+    ///   what the firmware does with a calibration sent during a print is not known.
+    /// - Filament is loading or unloading, or a cold pull is running, as for
+    ///   [`start_print`](Self::start_print). BambuStudio doesn't check this one: bambino refuses
+    ///   because a calibration moves the toolhead.
+    ///
+    /// A state that hasn't been reported on the current connection doesn't refuse the run, so
+    /// poll telemetry after connecting. To stop a run, use
+    /// [`cancel_calibration`](Self::cancel_calibration).
+    ///
     /// Wire observations are P1S firmware `01.10.00.00`. See `reference/03_mqtt_telemetry.md`
     /// for the wire detail and stage-ID mapping.
     pub async fn start_calibration(
@@ -533,6 +584,7 @@ where
                 "no requested calibration routine is supported on this model".into(),
             ));
         }
+        self.check_not_busy("start a calibration")?;
         if effective != options {
             log::warn!(
                 "dropping calibration option bits unsupported on this model: {:#08b} (requested {:#08b}, running {:#08b})",
@@ -723,7 +775,7 @@ where
             }
         }
         // Before the sliced-for check, which can read the file: what these refuse reads nothing.
-        self.check_not_busy()?;
+        self.check_not_busy("start a print")?;
         self.check_rack_allows_print()?;
         self.check_card_path_reachable(config)?;
         check_mapping_choice(config, self.quirks())?;
@@ -756,22 +808,19 @@ where
         Ok(PrintStarted { handle, findings })
     }
 
-    /// Refuses a print start during a print, a filament change or a cold pull.
+    /// Refuses to start a job during another job, a filament change or a cold pull.
     ///
-    /// BambuStudio disables Send in all three (`SelectMachineDialog::update_show_status`). As in
+    /// `action` names the refused job in the error. BambuStudio disables Send in all three
+    /// (`SelectMachineDialog::update_show_status`), and Calibration in the first. As in
     /// [`check_rack_allows_print`](Self::check_rack_allows_print), a state that wasn't reported
     /// on the live session passes: this runs before the send redials, so refusing on it would
     /// never clear.
-    fn check_not_busy(&self) -> Result<(), Error> {
-        let telemetry = self.telemetry();
-        if telemetry.on_live_session(self.core.mqtt.cache.last_gcode_state_generation)
-            && let Some(status) = telemetry.print_status()
-            && status.is_busy()
-        {
+    fn check_not_busy(&self, action: &str) -> Result<(), Error> {
+        if let Some(status) = self.telemetry().live_busy_status() {
             return Err(Error::InvalidState(
                 format!(
-                    "a print is in progress (print state {status:?}); a second job could cancel \
-                     it, so refusing to start one until it has ended"
+                    "a print or calibration is in progress (print state {status:?}); a second \
+                     job could cancel it, so refusing to {action} until it has ended"
                 )
                 .into(),
             ));
@@ -783,8 +832,8 @@ where
         };
         Err(Error::InvalidState(
             format!(
-                "the printer is {activity} (print.ams_status); refusing to start a print until it \
-                 has finished"
+                "the printer is {activity} (print.ams_status); refusing to {action} until it has \
+                 finished"
             )
             .into(),
         ))
@@ -1262,6 +1311,25 @@ where
 
     /// Same as [`PrinterClient::stop_print`](super::PrinterClient::stop_print).
     pub async fn stop_print(&mut self) -> Result<CommandHandle, Error> {
+        self.dispatch(StandardControlRequest::stop).await
+    }
+
+    /// Same as [`PrinterClient::cancel_calibration`](super::PrinterClient::cancel_calibration).
+    pub async fn cancel_calibration(&mut self) -> Result<CommandHandle, Error> {
+        let telemetry = self.telemetry();
+        // Only a job the live session names as another one refuses; anything unknown sends.
+        if let Some(status) = telemetry.live_busy_status()
+            && let Some(print_type) = telemetry.live_print_type()
+            && !matches!(print_type, PRINT_TYPE_SYSTEM | PRINT_TYPE_IDLE | "")
+        {
+            return Err(Error::InvalidState(
+                format!(
+                    "the running job is not a calibration (print_type {print_type:?}, print state \
+                     {status:?}); use stop_print to end it"
+                )
+                .into(),
+            ));
+        }
         self.dispatch(StandardControlRequest::stop).await
     }
 
