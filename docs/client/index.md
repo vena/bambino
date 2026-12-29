@@ -1577,6 +1577,10 @@ timeout on waiting for the outcome ([`await_ack()`](mqtt_view/index.md#mqttview)
 
   Same as [`PrinterClient::stop_print`](#printerclient).
 
+- <span id="supermqttview-cancel-calibration"></span>`async fn cancel_calibration(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Same as [`PrinterClient::cancel_calibration`](#printerclient).
+
 - <span id="supermqttview-ignore-error-and-resume"></span>`async fn ignore_error_and_resume(&mut self, error_code: impl Into<u32>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Same as [`PrinterClient::ignore_error_and_resume`](#printerclient).
@@ -4380,6 +4384,37 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   telemetry from. Await the send in full: a publish cancelled part-way may not go out, so
   put any timeout on [`await_ack()`](#printerclient) instead.
 
+  It stops whatever is running. To stop a calibration and nothing else, use
+  [`cancel_calibration`](#printerclient).
+
+- <span id="superprinterclient-cancel-calibration"></span>`async fn cancel_calibration(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
+
+  Stops a calibration run, refusing when the printer reports that a print is running instead.
+
+  Publishes the same `stop` as [`stop_print`](#printerclient), since the printer has no
+  separate command. The difference is the refusal: a calibration can finish, and a print can
+  start from elsewhere, while a "Cancel calibration" prompt is up. A calibration reports
+  `print_type` `"system"`; a print reports `"local"` or `"cloud"`. [REF-MQTT-LIFECYCLE]
+
+  Anything unknown still sends the stop, so a running calibration is not left going on
+  missing telemetry. That covers a print state or `print_type` not reported on the current
+  connection, and a `print_type` of `"idle"` with a busy print state: the printer goes back
+  to `"idle"` between jobs, so it says nothing about the new one. **So this can't protect
+  every print:** poll telemetry first, until
+  `has_full_report()`.
+
+  A calibration would be refused by mistake if its busy print state arrived before its
+  `print_type` while the cache still held `"local"` or `"cloud"` from the previous job. No
+  P1S capture shows that: `print_type` arrived with the busy state or before it, and went
+  back to `"idle"` in the report that ended the job. Other models are unchecked. If it
+  happens, the next report carrying `print_type` clears it, and `stop_print` always sends.
+
+  # Errors
+
+  [`Error::InvalidState`](../error/index.md#error) when the current connection reported both a busy print state
+  (`PrintStatus::is_busy`) and the `print_type` of
+  another job. Nothing is published.
+
 - <span id="superprinterclient-clear-print-error"></span>`async fn clear_print_error(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
   Clears active error codes from the printer's diagnostic fault register [REF-MQTT-LIFECYCLE].
@@ -4536,6 +4571,20 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   [`Error::ModelMismatch`](../error/index.md#error) when *none* of the requested routines are supported on this
   model, since that request would otherwise be a silent no-op reported as success. A
   partially-supported request is not an error — it proceeds with whatever the model runs.
+
+  [`Error::InvalidState`](../error/index.md#error) while the printer is busy. Nothing is published:
+
+  - A job is preparing, slicing, running or paused
+    (`PrintStatus::is_busy`), another calibration
+    included. BambuStudio disables its Calibration button then (`StatusPanel::update_cali`);
+    what the firmware does with a calibration sent during a print is not known.
+  - Filament is loading or unloading, or a cold pull is running, as for
+    [`start_print`](#printerclient). BambuStudio doesn't check this one: bambino refuses
+    because a calibration moves the toolhead.
+
+  A state that hasn't been reported on the current connection doesn't refuse the run, so
+  poll telemetry after connecting. To stop a run, use
+  [`cancel_calibration`](#printerclient).
 
   Wire observations are P1S firmware `01.10.00.00`. See `reference/03_mqtt_telemetry.md`
   for the wire detail and stage-ID mapping.
