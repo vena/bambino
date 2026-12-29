@@ -37,7 +37,9 @@ impl<'de> serde::Deserialize<'de> for IgnoredAnyDefault {
 /// (`SendToPrinterDialog::GetConnection`). A printer that doesn't serve the tunnel sends nothing at
 /// all, so this timeout is what detects it; the P1S would otherwise hold the connection 60 s.
 pub(crate) const FILE_TUNNEL_HANDSHAKE_TIMEOUT_SECS: u64 = 8;
-/// Wall-clock budget for each frame read after the handshake, matching the other channels' 30 s.
+/// Wall-clock budget for a request's reply after the handshake, matching the other channels' 30 s.
+///
+/// It covers the whole wait for a single reply, and each frame of a streamed one (`FrameDeadline`).
 pub(crate) const FILE_TUNNEL_READ_TIMEOUT_SECS: u64 = 30;
 /// Wall-clock budget for the whole wait between an upload's last chunk and its final reply.
 ///
@@ -396,28 +398,17 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         Ok(sequence)
     }
 
-    /// Reads frames until one answers `cmdtype`/`sequence`, skipping notifies and stale replies.
+    /// Reads frames until one answers `cmdtype`/`sequence`, skipping notifies and stale replies; `deadline` bounds the wait.
     ///
     /// Matches on both, as ha-bambulab and open-bamboo-networking do; Studio matches on
     /// `sequence` alone. A reply that omits `cmdtype` is accepted on its `sequence`.
     ///
     /// Reading a request's final reply records that nothing is owed any more; a failed or dropped
     /// read leaves the session poisoned.
-    async fn read_reply_frame<T: TimerProvider>(
-        &mut self,
-        timer: &T,
-        cmdtype: u32,
-        sequence: u32,
-    ) -> Result<Vec<u8>, Error> {
-        self.read_reply_frame_within(timer, cmdtype, sequence, FrameDeadline::PerFrame)
-            .await
-    }
-
-    /// [`read_reply_frame`](Self::read_reply_frame) with a choice of how the wait is bounded.
     ///
     /// A frame whose `sequence` is in `stale_sequences` is skipped against a separate budget of
     /// [`CANCEL_MAX_SKIPPED_FRAMES`]; a terminal one (any `result` but `CONTINUE`) retires its sequence.
-    async fn read_reply_frame_within<T: TimerProvider>(
+    async fn read_reply_frame<T: TimerProvider>(
         &mut self,
         timer: &T,
         cmdtype: u32,
@@ -426,11 +417,12 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     ) -> Result<Vec<u8>, Error> {
         let mut skipped = 0usize;
         let mut stale_skipped = 0usize;
+        let fresh_deadline_ms = || ftps_deadline_ms(timer, FILE_TUNNEL_READ_TIMEOUT_SECS);
+        let mut deadline_ms = match deadline {
+            FrameDeadline::PerFrame | FrameDeadline::Reply => fresh_deadline_ms(),
+            FrameDeadline::Until(deadline_ms) => deadline_ms,
+        };
         loop {
-            let deadline_ms = match deadline {
-                FrameDeadline::PerFrame => ftps_deadline_ms(timer, FILE_TUNNEL_READ_TIMEOUT_SECS),
-                FrameDeadline::Until(deadline_ms) => deadline_ms,
-            };
             let (header, payload) =
                 read_frame(&mut self.stream, timer, deadline_ms, self.max_frame_payload).await?;
             match header.magic {
@@ -452,6 +444,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                         .into(),
                     ));
                 }
+                if matches!(deadline, FrameDeadline::PerFrame) {
+                    deadline_ms = fresh_deadline_ms();
+                }
                 continue;
             }
             if head.sequence == Some(sequence) && head.cmdtype.is_none_or(|c| c == cmdtype) {
@@ -472,6 +467,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                         .into(),
                     ));
                 }
+                if !matches!(deadline, FrameDeadline::Until(_)) {
+                    deadline_ms = fresh_deadline_ms();
+                }
                 continue;
             }
             log::debug!(
@@ -487,6 +485,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
                     )
                     .into(),
                 ));
+            }
+            if matches!(deadline, FrameDeadline::PerFrame) {
+                deadline_ms = fresh_deadline_ms();
             }
         }
     }
@@ -535,7 +536,9 @@ impl<S: AsyncIo> FileTunnelClient<S> {
     ) -> Result<B, Error> {
         self.check_poisoned()?;
         let sequence = self.send_request(timer, cmdtype, req, &[]).await?;
-        let payload = self.read_reply_frame(timer, cmdtype, sequence).await?;
+        let payload = self
+            .read_reply_frame(timer, cmdtype, sequence, FrameDeadline::Reply)
+            .await?;
         let (json, _) = p::split_payload(&payload);
         let env: Envelope<B> = p::parse_envelope(json, command)?;
         if env.result == Some(result::CONTINUE) {
@@ -799,7 +802,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let mut out = Vec::new();
         loop {
             let payload = self
-                .read_reply_frame(timer, cmd::SUB_FILE, sequence)
+                .read_reply_frame(timer, cmd::SUB_FILE, sequence, FrameDeadline::PerFrame)
                 .await?;
             let (json, binary) = p::split_payload(&payload);
             let env: Envelope<SubFileReply> = p::parse_envelope(json, "SUB_FILE")?;
@@ -1042,7 +1045,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
             )
             .await?;
         let payload = self
-            .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence)
+            .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence, FrameDeadline::Reply)
             .await?;
         let (json, _) = p::split_payload(&payload);
         let env: Envelope<UploadInitReply> = p::parse_envelope(json, "FILE_UPLOAD init")?;
@@ -1159,7 +1162,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         ));
         for _ in 0..=last as usize + MAX_SKIPPED_FRAMES {
             let payload = self
-                .read_reply_frame_within(timer, cmd::FILE_UPLOAD, sequence, deadline)
+                .read_reply_frame(timer, cmd::FILE_UPLOAD, sequence, deadline)
                 .await?;
             let (json, _) = p::split_payload(&payload);
             let env: Envelope<IgnoredAny> = p::parse_envelope(json, "FILE_UPLOAD")?;
@@ -1192,7 +1195,7 @@ impl<S: AsyncIo> FileTunnelClient<S> {
         let mut received: u64 = 0;
         loop {
             let payload = self
-                .read_reply_frame(timer, cmd::FILE_DOWNLOAD, sequence)
+                .read_reply_frame(timer, cmd::FILE_DOWNLOAD, sequence, FrameDeadline::PerFrame)
                 .await?;
             let (json, binary) = p::split_payload(&payload);
             let env: Envelope<DownloadReply> = p::parse_envelope(json, command)?;
@@ -1465,8 +1468,15 @@ impl<S: AsyncIo, T: TimerProvider> FileTunnel<'_, S, T> {
 /// How long a wait for a reply lasts, given that other frames may arrive before it.
 #[derive(Debug, Clone, Copy)]
 enum FrameDeadline {
-    /// Each frame gets a fresh [`FILE_TUNNEL_READ_TIMEOUT_SECS`].
+    /// Each frame gets a fresh [`FILE_TUNNEL_READ_TIMEOUT_SECS`], for a streamed reply that may run longer than that.
     PerFrame,
+    /// One [`FILE_TUNNEL_READ_TIMEOUT_SECS`] from the start of the wait, for a request with a single reply.
+    ///
+    /// Notifies and unrelated replies don't extend it, or a printer that keeps sending them and
+    /// never answers would hold the wait for up to [`MAX_SKIPPED_FRAMES`] times as long (#903).
+    /// Only a frame of a cancelled stream starts it again: those are still on their way before the
+    /// reply, and there can be many on a slow link. They have their own count limit.
+    Reply,
     /// One absolute deadline from [`ftps_deadline_ms`] covers every frame of the wait.
     Until(Option<u64>),
 }
@@ -2592,17 +2602,17 @@ mod tests {
         }
     }
 
-    /// Uploads a one-chunk file to a printer that sends each frame at its time, in seconds.
-    ///
-    /// Returns the result, whether the session is poisoned, and the time it took, in seconds.
-    async fn upload_against(frames: &[(u64, &str)]) -> (Result<(), Error>, bool, u64) {
-        let clock = LateClock::default();
-        let mut client = FileTunnelClient {
+    /// A connected session with a printer that sends each frame at its time, in seconds.
+    fn late_session<'a>(
+        clock: &'a LateClock,
+        frames: &[(u64, Vec<u8>)],
+    ) -> FileTunnelClient<LateIo<'a>> {
+        FileTunnelClient {
             stream: LateIo {
-                clock: &clock,
+                clock,
                 frames: frames
                     .iter()
-                    .map(|(secs, json)| (secs * 1000, reply(json)))
+                    .map(|(secs, frame)| (secs * 1000, frame.clone()))
                     .collect(),
             },
             max_frame_payload: crate::file_tunnel::DEFAULT_MAX_FRAME_PAYLOAD,
@@ -2610,7 +2620,16 @@ mod tests {
             next_sequence: 1,
             stale_sequences: Vec::new(),
             reply_owed: false,
-        };
+        }
+    }
+
+    /// Uploads a one-chunk file to a printer that sends each frame at its time, in seconds.
+    ///
+    /// Returns the result, whether the session is poisoned, and the time it took, in seconds.
+    async fn upload_against(frames: &[(u64, &str)]) -> (Result<(), Error>, bool, u64) {
+        let clock = LateClock::default();
+        let frames: Vec<_> = frames.iter().map(|(at, json)| (*at, reply(json))).collect();
+        let mut client = late_session(&clock, &frames);
         let result = client.upload(&clock, "emmc", "a.3mf", &b"data"[..]).await;
         (result, client.is_poisoned(), clock.now_millis() / 1000)
     }
@@ -2671,6 +2690,112 @@ mod tests {
         );
         assert!(poisoned);
         assert_eq!(secs, 30);
+    }
+
+    #[tokio::test]
+    async fn a_notify_does_not_extend_the_wait_for_the_upload_init_reply() {
+        let (result, poisoned, secs) = upload_against(&[(20, NOTIFY), (31, UPLOAD_INIT)]).await;
+        assert!(
+            matches!(result, Err(Error::Network(SocketError::TimedOut))),
+            "{result:?}"
+        );
+        assert!(poisoned);
+        assert_eq!(secs, 30);
+    }
+
+    /// A reply to some other request, neither ours nor a cancelled stream's.
+    const UNRELATED: &str = r#"{"cmdtype":3,"sequence":99,"result":0}"#;
+    /// The reply to a [`FileTunnelClient::media_ability`] sent as sequence 1.
+    const STORAGES: &str = r#"{"cmdtype":7,"result":0,"sequence":1,"reply":{"storage":["emmc"]}}"#;
+
+    /// Regression (#903): each skipped frame used to start the 30 s again.
+    #[tokio::test]
+    async fn unrelated_frames_do_not_extend_the_wait_for_a_single_reply() {
+        for other in [NOTIFY, UNRELATED] {
+            let clock = LateClock::default();
+            let frames: Vec<_> = (1..=5).map(|i| (i * 20, reply(other))).collect();
+            let mut client = late_session(&clock, &frames);
+            let result = client.media_ability(&clock).await;
+            assert!(
+                matches!(result, Err(Error::Network(SocketError::TimedOut))),
+                "{other}: {result:?}"
+            );
+            assert!(client.is_poisoned(), "{other}");
+            assert_eq!(clock.now_millis(), 30_000, "{other}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_single_reply_after_other_frames_but_in_time_is_returned() {
+        let clock = LateClock::default();
+        let mut client = late_session(
+            &clock,
+            &[
+                (10, reply(NOTIFY)),
+                (20, reply(UNRELATED)),
+                (29, reply(STORAGES)),
+            ],
+        );
+        assert_eq!(client.media_ability(&clock).await.unwrap(), ["emmc"]);
+        assert!(!client.is_poisoned());
+    }
+
+    /// Frames of a cancelled stream restart the wait for the next reply; other frames still don't.
+    #[tokio::test]
+    async fn late_frames_of_a_cancelled_stream_extend_the_wait_for_a_single_reply() {
+        const FRAGMENT: &str =
+            r#"{"cmdtype":4,"result":1,"sequence":50,"reply":{"offset":4,"total":8,"size":4}}"#;
+        let stream = [
+            (20, reply_with(FRAGMENT, b"efgh")),
+            (40, reply_with(FRAGMENT, b"efgh")),
+        ];
+
+        let clock = LateClock::default();
+        let mut client = late_session(&clock, &[&stream[..], &[(69, reply(STORAGES))]].concat());
+        client.mark_stale(50);
+        assert_eq!(client.media_ability(&clock).await.unwrap(), ["emmc"]);
+        assert!(!client.is_poisoned());
+
+        let clock = LateClock::default();
+        let then = [(60, reply(NOTIFY)), (71, reply(STORAGES))];
+        let mut client = late_session(&clock, &[&stream[..], &then[..]].concat());
+        client.mark_stale(50);
+        let result = client.media_ability(&clock).await;
+        assert!(
+            matches!(result, Err(Error::Network(SocketError::TimedOut))),
+            "{result:?}"
+        );
+        assert_eq!(clock.now_millis(), 70_000);
+    }
+
+    /// A streamed reply keeps 30 s per frame, whatever kind of frame it is.
+    #[tokio::test]
+    async fn a_download_may_run_longer_than_one_reply() {
+        let last = format!(
+            r#"{{"cmdtype":4,"result":0,"sequence":1,"reply":{{"offset":4,"total":8,"size":4,"file_md5":"{}"}}}}"#,
+            md5_hex(b"abcdefgh")
+        );
+        let clock = LateClock::default();
+        let mut client = late_session(
+            &clock,
+            &[
+                (
+                    25,
+                    reply_with(
+                        r#"{"cmdtype":4,"result":1,"sequence":1,"reply":{"offset":0,"total":8,"size":4}}"#,
+                        b"abcd",
+                    ),
+                ),
+                (50, reply(NOTIFY)),
+                (75, reply_with(&last, b"efgh")),
+            ],
+        );
+        let size = client
+            .download(&clock, &listed(Some("/a"), None), |_| Ok(()))
+            .await
+            .unwrap();
+        assert_eq!(size, 8);
+        assert!(!client.is_poisoned());
     }
 
     /// The request is over once its final frame is read, whether or not the body makes sense (#882).

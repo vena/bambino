@@ -4,6 +4,7 @@ paths:
   - "src/mqtt/client/frame.rs"
   - "src/camera/binary.rs"
   - "src/ftps/protocol.rs"
+  - "src/file_tunnel/client.rs"
   - "src/bin/bambino-cli/monitor/**"
 ---
 
@@ -14,6 +15,8 @@ paths:
 **If a read can resume after a cancel, its silence limit must carry over too.** Otherwise a caller that cancels more often than the limit never learns the link is dead. The camera does it like MQTT, with its own `BinaryCameraStream::silent_wait_ms` (#901), but its limit covers a whole frame, so partial data doesn't reset it; any call that returns does. A new resumable read takes a `SilentWait` and a counter.
 
 **Never race a call that may write; shorten its read instead** (#900, #902). `poll_wire` also sends: a due PINGREQ, and a PUBACK per QoS 1 message. Racing it against a timeout can cancel either part-way, which poisons the session. `poll_wire_until(timer, wake_at_ms)` treats the wake time as one more limit in `read_budget_ms`, beside the due ping, and returns `None` when it passes. The `None` never reaches a caller: `MqttView::poll_telemetry` and `poll_telemetry_until` go round again (`event_before_read` returns a command's outcome), and `poll_until` turns it into `Error::Timeout`. The cost: only `MQTT_WRITE_TIMEOUT_SECS` (30 s) cuts off a blocked write, so a wait can end that much late.
+
+**A wait's deadline must limit the blocking read itself, and unrelated traffic must not extend it.** Take it once, when the wait starts, and pass it to every read. A deadline computed inside the loop that skips other frames restarts with each one: a file-tunnel request got up to 64 times its 30 s that way (#903, `FrameDeadline` in `src/file_tunnel/client.rs`).
 
 **`poll_wire`'s own deadline does not bound a wait:** it restarts after every packet, so a link that answers pings and publishes nothing keeps one call going forever. A wait with a timeout therefore passes its deadline down as the wake time (`poll_until`, `poll_telemetry_until`), never checks it only between messages, and leaves the connect out of it, bounded by the connect timeout (#796, #864).
 
