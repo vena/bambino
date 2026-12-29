@@ -547,7 +547,7 @@ An A2L-attached AMS Lite reports physical unit id 16, which
 - **`Shared`**
 
   Standard AMS and AMS-HT units draw from one combined pool of `max_units` total
-  (X1C, X1E, P1P, P1S, A1, A1 Mini, A2L).
+  (X1, X1C, X1E, P1P, P1S, A1, A1 Mini, A2L, H3C, P3C).
 
 - **`Independent`**
 
@@ -558,7 +558,10 @@ An A2L-attached AMS Lite reports physical unit id 16, which
 
 - <span id="amspoolcomposition-max-units"></span>`fn max_units(self) -> u8`
 
-  Returns the most units of every kind the model can have attached at once — the number to size a per-unit UI to.
+  Returns the most external AMS units the model can have attached at once, of every kind together.
+
+  Size a per-unit UI to this, plus one on an H3C or P3C: their built-in AMS 3H or AMS 3P is
+  outside the pool and not counted.
 
   An A2L's additive AMS Lite counts, so it answers 5. An A1's exclusive AMS Lite does not
   raise the total, since it replaces the pool rather than joining it.

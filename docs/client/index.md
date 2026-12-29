@@ -364,7 +364,8 @@ Created by `Telemetry::capabilities()`. See the
   Whether this printer honors `ams_filament_drying` sent over MQTT.
 
   Resolves the printer's reported `fun2` bit 5 against the model's own rules — never
-  supported on A1/A1 Mini, P1P/P1S and X1/X1C, firmware-gated on H2D/H2D Pro/H2S/H2C/P2S/X2D,
+  supported on A1/A1 Mini, P1P/P1S and X1/X1C, firmware-gated on
+  H2D/H2D Pro/H2S/H2C/H3C/P2S/P3C/X2D,
   always on A2L, assumed allowed elsewhere. See
   [`ModelQuirks::ams_remote_drying_support`](../quirks/index.md#modelquirks)
   for the sourcing.
@@ -971,7 +972,7 @@ client
   `supports_ams_remote_drying()` is `false` —
   the printer's own `fun2` bit 5 where it reported one, else the model's rule: never on
   A1/A1 Mini, P1P/P1S or X1/X1C, and below the minimum firmware on
-  H2D/H2D Pro/H2S/H2C/P2S/X2D. Such
+  H2D/H2D Pro/H2S/H2C/H3C/P2S/P3C/X2D. Such
   firmware acks this command `result: success` and silently discards it rather than driving
   the AMS heater. [`printer_model_unchecked()`](drying/index.md#dryingcycle) skips this
   check only.
