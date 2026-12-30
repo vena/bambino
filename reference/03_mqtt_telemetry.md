@@ -388,7 +388,7 @@ The client then monitors the report topic for the response payload bearing the c
 *   **No `result`**: Look at `err_code`. `84033543` means **OFF**; a bare `{command, sequence_id}` proves nothing. bambuddy #2732 records a P1S on `01.10.00.00` refusing commands with the bare form; the same firmware sent `err_code` in the runs below.
 
 ##### Unsigned Commands with Developer Mode Off
-Measured on one P1S (firmware `01.10.00.00`, LAN-only mode on throughout) with `ack-probe` (#907):
+Measured on one P1S (firmware `01.10.00.00`) with `ack-probe` (#907). The table is from runs with LAN-only mode on. With LAN-only mode off as well, every command retested gave the same result as in the "off" column; `ams_filament_setting` was not retested.
 
 | Command | Wrapper | Developer Mode off | Developer Mode on |
 | :--- | :--- | :--- | :--- |
@@ -398,7 +398,8 @@ Measured on one P1S (firmware `01.10.00.00`, LAN-only mode on throughout) with `
 | `get_access_code`, `ledctrl` | `system` | works | works |
 | `get_version` | `info` | works | works |
 
-*   **A refusal is `err_code` `84033543` with no `result`.** `reason` is absent, except where the table shows it empty. Telemetry, SSDP discovery and the camera also work with Developer Mode off.
+*   **A refusal is `err_code` `84033543` with no `result`.** `reason` is absent, except where the table shows it empty. Telemetry, SSDP discovery and the camera also work with Developer Mode off, with LAN-only mode on or off.
+*   Turning LAN-only mode off changed the printer's access code, and the owner had to bind the printer to a Bambu account to see the new one. LAN MQTT and the camera then worked with that code.
 *   HMS `0500_0500_0001_0007` does not follow the mode; see `07_diagnostics_hms.md`.
 
 **What bambino does** (`src/client/access.rs`). `fun` bit 29 decides where it is sent. Otherwise the latest reply to one of its own commands does: a refusal as above means off, and an accepted `print` command means on. When it connects explicitly to a P1 or A1 it sends `extrusion_cali_get` to get such a reply, because the query changes nothing on the printer. It does not send the `ams_filament_setting` probe above.

@@ -58,7 +58,7 @@ DevCap.bambu.com: 1
 #### `DevConnect` Is the Connection Mode
 `DevConnect.bambu.com` carries the mode chosen on the printer's screen: `lan` in LAN-only mode, `cloud` in normal cloud-connected mode. It is not the network medium (`DevInf.bambu.com` names the interface, e.g. `wlan0`), and `cloud` does not mean the printer is unreachable over the LAN. BambuStudio stores it as the printer's connection type and also accepts `farm`, which it treats as `lan` (`DeviceCore/DevManager.cpp`, the SSDP handler that reads `connect_type`).
 
-It does not report Developer Mode. For that, see `fun` bit 29 and "Unsigned Commands with Developer Mode Off" in `03_mqtt_telemetry.md`. A P1S (firmware `01.10.00.00`, LAN-only mode on) is still discovered with Developer Mode off.
+It does not report Developer Mode. For that, see `fun` bit 29 and "Unsigned Commands with Developer Mode Off" in `03_mqtt_telemetry.md`. A P1S (firmware `01.10.00.00`) is still discovered with Developer Mode off, with LAN-only mode on or off.
 
 A printer in cloud mode still advertises itself. open-bamboo-networking's `research/06.01-ssdp.md` shows a P2S (firmware `01.02.00.00`) sending a normal NOTIFY with `DevConnect: cloud` and `DevBind: occupied`. bambino's own capture (below) is of a printer in LAN/Developer mode only.
 
