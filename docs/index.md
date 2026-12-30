@@ -52,6 +52,8 @@ async fn example() -> Result<(), bambino::Error> {
             TelemetryEvent::Command(resolution, _raw) => {
                 println!("{}: {:?}", resolution.handle.command(), resolution.outcome);
             }
+            // Whether the printer accepts commands; read-only with Developer Mode off
+            TelemetryEvent::ControlAccess(access) => println!("{access}"),
             TelemetryEvent::Unknown(_) => {}
         }
     }

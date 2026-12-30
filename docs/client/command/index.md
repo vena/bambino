@@ -34,6 +34,7 @@ table.
 | [`CommandResolution`](#commandresolution) | struct | A command paired with its terminal outcome. |
 | [`AckExpectation`](#ackexpectation) | enum | Whether the printer answers a command with an echo of its `sequence_id`. |
 | [`CommandOutcome`](#commandoutcome) | enum | The terminal outcome of one published command. |
+| [`SigningRefusal`](#signingrefusal) | enum | Why the printer refused a command over its signature. |
 
 ## Types
 
@@ -128,6 +129,15 @@ the generic pair, `err_code` a device error code, and `errno` a per-command code
   in °C (BambuStudio `DeviceManager.cpp`).
 
 #### Implementations
+
+- <span id="commandrefusal-signing-refusal"></span>`fn signing_refusal(&self) -> Option<SigningRefusal>` — [`SigningRefusal`](#signingrefusal)
+
+  Returns why the printer refused the command over its signature, or `None` for any other refusal.
+
+  Decided by the [`err_code`](#commandrefusal), unless the printer gave a
+  [`reason`](#commandrefusal) that isn't about verification: BambuStudio's H2D catalog
+  (`hms_en_094.json`) gives the same code an unrelated filament-loading text. A P1S refuses
+  an unsigned command with the code alone, and no reason or an empty one.
 
 - <span id="commandrefusal-decoded-error"></span>`fn decoded_error(&self) -> Option<DecodedPrintError>` — [`DecodedPrintError`](../../diagnostics/hms/index.md#decodedprinterror)
 
@@ -266,8 +276,8 @@ The terminal outcome of one published command.
 
   The printer echoed the command without any verdict.
   
-  P1S firmware 01.10.00.00 answers some commands with a bare `{command, sequence_id}` and
-  no `result`, while refusing them through HMS instead (bambuddy #2732). Receipt is all
+  bambuddy #2732 records a P1S (01.10.00.00) answering commands it refused with a bare
+  `{command, sequence_id}` and neither `result` nor `err_code`. Receipt is all
   this proves; it is not success.
 
 - **`TimedOut`**
@@ -306,4 +316,50 @@ The terminal outcome of one published command.
 ##### `impl PartialEq for CommandOutcome`
 
 - <span id="commandoutcome-partialeq-eq"></span>`fn eq(&self, other: &CommandOutcome) -> bool` — [`CommandOutcome`](#commandoutcome)
+
+### `SigningRefusal`
+
+```rust
+enum SigningRefusal {
+    NotSigned,
+}
+```
+
+Why the printer refused a command over its signature.
+
+#### Variants
+
+- **`NotSigned`**
+
+  The command wasn't signed, and with Developer Mode off the printer requires it.
+
+#### Trait Implementations
+
+##### `impl Clone for SigningRefusal`
+
+- <span id="signingrefusal-clone"></span>`fn clone(&self) -> SigningRefusal` — [`SigningRefusal`](#signingrefusal)
+
+##### `impl Copy for SigningRefusal`
+
+##### `impl Debug for SigningRefusal`
+
+- <span id="signingrefusal-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for SigningRefusal`
+
+- <span id="signingrefusal-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for SigningRefusal`
+
+##### `impl Hash for SigningRefusal`
+
+- <span id="signingrefusal-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for SigningRefusal`
+
+- <span id="signingrefusal-partialeq-eq"></span>`fn eq(&self, other: &SigningRefusal) -> bool` — [`SigningRefusal`](#signingrefusal)
+
+##### `impl ToString for SigningRefusal`
+
+- <span id="signingrefusal-tostring-to-string"></span>`fn to_string(&self) -> String`
 

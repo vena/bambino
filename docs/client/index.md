@@ -702,6 +702,15 @@ the generic pair, `err_code` a device error code, and `errno` a per-command code
 
 #### Implementations
 
+- <span id="commandrefusal-signing-refusal"></span>`fn signing_refusal(&self) -> Option<SigningRefusal>` — [`SigningRefusal`](command/index.md#signingrefusal)
+
+  Returns why the printer refused the command over its signature, or `None` for any other refusal.
+
+  Decided by the [`err_code`](command/index.md#commandrefusal), unless the printer gave a
+  [`reason`](command/index.md#commandrefusal) that isn't about verification: BambuStudio's H2D catalog
+  (`hms_en_094.json`) gives the same code an unrelated filament-loading text. A P1S refuses
+  an unsigned command with the code alone, and no reason or an empty one.
+
 - <span id="commandrefusal-decoded-error"></span>`fn decoded_error(&self) -> Option<DecodedPrintError>` — [`DecodedPrintError`](../diagnostics/hms/index.md#decodedprinterror)
 
   Decodes [`err_code`](command/index.md#commandrefusal) into its `MMMM_CCCC` short code.
@@ -763,7 +772,7 @@ A command paired with its terminal outcome.
 
 ```rust
 struct ConnectAllOutcome {
-    pub mqtt: Option<Result<(), crate::error::Error>>,
+    pub mqtt: Option<Result<super::ControlAccess, crate::error::Error>>,
     pub ftps: Option<Result<(), crate::error::Error>>,
     pub camera: Option<Result<(), crate::error::Error>>,
 }
@@ -778,7 +787,8 @@ than a plain `Result`:
   never configured (no `.with_ftps()`/`.with_camera()`), or it cannot apply to this
   printer at all (the camera on an RTSPS model). Not an error, and not a failure to
   report to a user.
-- `Some(Ok(()))` — connected, and the session is installed on the client.
+- `Some(Ok(..))` — connected, and the session is installed on the client. For MQTT it carries
+  the [`ControlAccess`](#controlaccess), as [`connect_mqtt()`](#printerclient) returns it.
 - `Some(Err(e))` — that channel's own error, including its own
   [`SocketError::TimedOut`](../io/index.md#socketerror) if it alone exceeded the connect timeout.
 
@@ -789,7 +799,7 @@ camera error is still visible instead of being swallowed or masking the success.
 
 #### Fields
 
-- **`mqtt`**: `Option<Result<(), crate::error::Error>>`
+- **`mqtt`**: `Option<Result<super::ControlAccess, crate::error::Error>>`
 
   MQTT channel result — see the struct docs for what each state means.
 
@@ -816,6 +826,10 @@ camera error is still visible instead of being swallowed or masking the success.
 
   For callers that treat a partial connect as a failed one. The per-channel fields stay
   available for those that don't.
+
+  **This drops the [`ControlAccess`](#controlaccess) in [`mqtt`](connect/index.md#connectalloutcome).** `connect_all()` counts it as
+  delivered, so `poll_telemetry()` reports only later changes: read the field first if a
+  read-only printer matters to you.
 
 #### Trait Implementations
 
@@ -1551,7 +1565,7 @@ timeout on waiting for the outcome ([`await_ack()`](mqtt_view/index.md#mqttview)
 
 #### Implementations
 
-- <span id="supermqttview-connect"></span>`async fn connect(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+- <span id="supermqttview-connect"></span>`async fn connect(&mut self) -> Result<ControlAccess, Error>` — [`ControlAccess`](#controlaccess), [`Error`](../error/index.md#error)
 
   Same as [`PrinterClient::connect_mqtt`](#printerclient).
 
@@ -2865,7 +2879,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   # Errors
 
   [`Timeout`](https://docs.rs/tokio/latest/tokio/time/timeout/struct.Timeout.html) when no reply arrives; [`Error::Serialization`](../error/index.md#error) when the reply matches
-  the request but doesn't parse.
+  the request but doesn't parse; [`Error::ProtocolViolation`](../error/index.md#error) when the printer refuses the
+  query because it isn't signed, which a printer with Developer Mode off does.
 
 - <span id="superprinterclient-request-k-profiles"></span>`async fn request_k_profiles(&mut self, filament_id: Option<&str>, nozzle_diameter: Option<&str>) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -3051,11 +3066,19 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   join(download, watch).await;
   ```
 
-- <span id="superprinterclient-connect-mqtt"></span>`async fn connect_mqtt(&mut self) -> Result<(), Error>` — [`Error`](../error/index.md#error)
+- <span id="superprinterclient-connect-mqtt"></span>`async fn connect_mqtt(&mut self) -> Result<ControlAccess, Error>` — [`ControlAccess`](#controlaccess), [`Error`](../error/index.md#error)
 
-  Eagerly establishes the MQTT connection.
+  Eagerly establishes the MQTT connection, and returns whether the printer accepts this client's commands.
 
-  Idempotent — returns `Ok(())` if already connected.
+  Idempotent: on a client already connected it returns the current [`ControlAccess`](#controlaccess).
+
+  Most printers report the mode only in their first full report, so for them this is usually
+  [`ControlAccess::Unknown`](access/index.md#controlaccess). P1 and A1 printers never report it, so with a real clock
+  ([`with_timer()`](#printerclient)) this asks them with a harmless K-profile query, which
+  adds about a second if the printer doesn't answer. A later change arrives from
+  [`poll_telemetry()`](#printerclient) as
+  [`TelemetryEvent::ControlAccess`](types/index.md#telemetryevent). A read-only
+  printer is not an error: status, files and the camera still work.
 
 - <span id="superprinterclient-is-mqtt-connected"></span>`fn is_mqtt_connected(&self) -> bool`
 
@@ -3208,7 +3231,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   only when it is configured and applicable, and is otherwise reported as `None`
   (not attempted) rather than as an error:
 
-  - **MQTT** — attempted unless already connected. A poisoned session counts as not
+  - **MQTT** — attempted unless already connected, and carries the [`ControlAccess`](#controlaccess) as
+    `connect_mqtt()` returns it. A poisoned session counts as not
     connected: it is disconnected and redialed. A session that was already connected still
     has its firmware version fetched if none is cached, as `connect_mqtt()` does.
   - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
@@ -3241,7 +3265,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   - Without one, as on a `from_mqtt()` client by default, it lasts until 200 other
     messages have been read, or indefinitely on a silent link that doesn't fail.
 
-  The failure is only logged at debug level and doesn't change the outcome, even if the
+  A P1 or A1 is then asked whether Developer Mode is on, as
+  [`connect_mqtt()`](#printerclient) does, which adds about a second if it doesn't answer.
+
+  A fetch that fails is only logged at debug level and doesn't change the outcome, even if the
   fetch found the link dead. It isn't remembered, so a later `connect_all()` tries, and
   can wait, again.
 
@@ -5360,6 +5387,10 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 
   Returns, in order of precedence:
 
+  - [`ControlAccess`](#controlaccess) when whether the printer accepts this client's
+    commands changed since the client last said so, right after the event that changed it.
+    It needs no connection. A change made by a reply that a waiting method such as
+    [`await_ack()`](#printerclient) read comes after the messages that arrived before it.
   - [`Command`](https://docs.rs/std/latest/std/process/struct.Command.html) for a command outcome that needs no message — a command
     past its deadline, or one lost to a disconnect — before touching the wire.
   - [`Command`](https://docs.rs/std/latest/std/process/struct.Command.html) for an echo answering a command this client published,
@@ -5400,6 +5431,7 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
           TelemetryEvent::Command(resolution, _raw) => {
               println!("{}: {:?}", resolution.handle.command(), resolution.outcome);
           }
+          TelemetryEvent::ControlAccess(access) => println!("{access}"),
           TelemetryEvent::Unknown(_) => {}
       }
   }
@@ -5451,7 +5483,8 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
   `done` is checked before each poll, so an already-satisfied condition returns at once
   without touching the wire. Events read along the way update the cache as
   [`poll_telemetry()`](#printerclient) always does, and are otherwise dropped — use
-  `poll_telemetry()` directly to see them.
+  `poll_telemetry()` directly to see them. Only a changed
+  [`ControlAccess`](access/index.md#controlaccess) is kept, for the next `poll_telemetry()`.
 
   `timeout` is measured on this client's timer and cuts the read itself short, so the wait
   ends on time on a link that has stopped publishing. It doesn't cut short a keep-alive or an
@@ -5628,6 +5661,21 @@ platform's `TlsConnector`+`RawStreamFactory` pair (e.g. `TokioTlsConnector`+
 - <span id="printerclient-with-command-timeout"></span>`fn with_command_timeout(self, timeout: Option<Duration>) -> Self`
 
   Builder form of [`set_command_timeout()`](#printerclient).
+
+- <span id="printerclient-set-developer-mode-override"></span>`fn set_developer_mode_override(&mut self, developer_mode: Option<bool>)`
+
+  Tells the client whether the printer's Developer Mode is on, instead of having it detected; `None` detects it.
+
+  Changes nothing on the printer. It decides the [`ControlAccess`](#controlaccess) the client reports, over
+  anything the printer shows, until it is set again; it survives a reconnect. Useful for a P1
+  or A1, which don't report the mode: it also saves the query the connect otherwise sends
+  them to find out. If this changes the access, the next
+  [`poll_telemetry()`](#printerclient) returns it as
+  [`ControlAccess`](#controlaccess).
+
+- <span id="printerclient-with-developer-mode-override"></span>`fn with_developer_mode_override(self, developer_mode: Option<bool>) -> Self`
+
+  Builder form of [`set_developer_mode_override()`](#printerclient).
 
 - <span id="printerclient-request-pushall"></span>`async fn request_pushall(&mut self) -> Result<CommandHandle, Error>` — [`CommandHandle`](command/index.md#commandhandle), [`Error`](../error/index.md#error)
 
@@ -6963,6 +7011,116 @@ A camera detector `xcam_control_set` addresses by `module_name` (BambuStudio `De
 
 - <span id="xcammodule-tostring-to-string"></span>`fn to_string(&self) -> String`
 
+### `ControlAccess`
+
+```rust
+enum ControlAccess {
+    Full,
+    ReadOnly(ReadOnlyReason),
+    Unknown,
+}
+```
+
+Whether the printer accepts this client's control commands.
+
+Returned by [`connect_mqtt()`](#printerclient) and delivered by
+[`poll_telemetry()`](#printerclient) as
+[`TelemetryEvent::ControlAccess`](types/index.md#telemetryevent) when it changes. It is
+information only: commands are sent whatever it says, and a printer that refuses one answers
+with a [`CommandRefusal`](command/index.md#commandrefusal).
+
+The [`Display`](fmt::Display) text is written for a user to read.
+
+#### Variants
+
+- **`Full`**
+
+  Developer Mode is on, so the printer accepts commands.
+
+- **`ReadOnly`**
+
+  The printer refuses most control commands; status, files and the camera still work.
+
+- **`Unknown`**
+
+  The printer hasn't shown yet whether Developer Mode is on.
+  
+  Usual right after connecting to a printer that reports the mode, since that comes with its
+  first full report. P1 and A1 printers never report it. On those, `connect_mqtt()` and
+  `connect_all()` ask with a harmless query, which needs a real clock
+  ([`with_timer()`](#printerclient)). A client that connects lazily, or
+  gets no answer, learns it from the printer's reply to a command, or from the caller
+  ([`with_developer_mode_override()`](#printerclient)).
+  Don't read it as [`Full`](access/index.md#controlaccess).
+
+#### Trait Implementations
+
+##### `impl Clone for ControlAccess`
+
+- <span id="controlaccess-clone"></span>`fn clone(&self) -> ControlAccess` — [`ControlAccess`](#controlaccess)
+
+##### `impl Debug for ControlAccess`
+
+- <span id="controlaccess-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Default for ControlAccess`
+
+- <span id="controlaccess-default"></span>`fn default() -> ControlAccess` — [`ControlAccess`](#controlaccess)
+
+##### `impl Display for ControlAccess`
+
+- <span id="controlaccess-display-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for ControlAccess`
+
+##### `impl PartialEq for ControlAccess`
+
+- <span id="controlaccess-partialeq-eq"></span>`fn eq(&self, other: &ControlAccess) -> bool` — [`ControlAccess`](#controlaccess)
+
+##### `impl ToString for ControlAccess`
+
+- <span id="controlaccess-tostring-to-string"></span>`fn to_string(&self) -> String`
+
+### `ReadOnlyReason`
+
+```rust
+enum ReadOnlyReason {
+    SigningKeyRequired,
+}
+```
+
+Why a printer is read-only for this client.
+
+#### Variants
+
+- **`SigningKeyRequired`**
+
+  Developer Mode is off, so the printer wants commands signed, and this client doesn't sign them.
+
+#### Trait Implementations
+
+##### `impl Clone for ReadOnlyReason`
+
+- <span id="readonlyreason-clone"></span>`fn clone(&self) -> ReadOnlyReason` — [`ReadOnlyReason`](#readonlyreason)
+
+##### `impl Debug for ReadOnlyReason`
+
+- <span id="readonlyreason-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for ReadOnlyReason`
+
+- <span id="readonlyreason-display-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Eq for ReadOnlyReason`
+
+##### `impl PartialEq for ReadOnlyReason`
+
+- <span id="readonlyreason-partialeq-eq"></span>`fn eq(&self, other: &ReadOnlyReason) -> bool` — [`ReadOnlyReason`](#readonlyreason)
+
+##### `impl ToString for ReadOnlyReason`
+
+- <span id="readonlyreason-tostring-to-string"></span>`fn to_string(&self) -> String`
+
 ### `AckExpectation`
 
 ```rust
@@ -7043,8 +7201,8 @@ The terminal outcome of one published command.
 
   The printer echoed the command without any verdict.
   
-  P1S firmware 01.10.00.00 answers some commands with a bare `{command, sequence_id}` and
-  no `result`, while refusing them through HMS instead (bambuddy #2732). Receipt is all
+  bambuddy #2732 records a P1S (01.10.00.00) answering commands it refused with a bare
+  `{command, sequence_id}` and neither `result` nor `err_code`. Receipt is all
   this proves; it is not success.
 
 - **`TimedOut`**
@@ -7083,6 +7241,52 @@ The terminal outcome of one published command.
 ##### `impl PartialEq for CommandOutcome`
 
 - <span id="commandoutcome-partialeq-eq"></span>`fn eq(&self, other: &CommandOutcome) -> bool` — [`CommandOutcome`](command/index.md#commandoutcome)
+
+### `SigningRefusal`
+
+```rust
+enum SigningRefusal {
+    NotSigned,
+}
+```
+
+Why the printer refused a command over its signature.
+
+#### Variants
+
+- **`NotSigned`**
+
+  The command wasn't signed, and with Developer Mode off the printer requires it.
+
+#### Trait Implementations
+
+##### `impl Clone for SigningRefusal`
+
+- <span id="signingrefusal-clone"></span>`fn clone(&self) -> SigningRefusal` — [`SigningRefusal`](command/index.md#signingrefusal)
+
+##### `impl Copy for SigningRefusal`
+
+##### `impl Debug for SigningRefusal`
+
+- <span id="signingrefusal-debug-fmt"></span>`fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result`
+
+##### `impl Display for SigningRefusal`
+
+- <span id="signingrefusal-display-fmt"></span>`fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result`
+
+##### `impl Eq for SigningRefusal`
+
+##### `impl Hash for SigningRefusal`
+
+- <span id="signingrefusal-hash"></span>`fn hash<__H: hash::Hasher>(&self, state: &mut __H)`
+
+##### `impl PartialEq for SigningRefusal`
+
+- <span id="signingrefusal-partialeq-eq"></span>`fn eq(&self, other: &SigningRefusal) -> bool` — [`SigningRefusal`](command/index.md#signingrefusal)
+
+##### `impl ToString for SigningRefusal`
+
+- <span id="signingrefusal-tostring-to-string"></span>`fn to_string(&self) -> String`
 
 ### `Channel`
 
@@ -7403,6 +7607,7 @@ enum TelemetryEvent {
     Report(Box<crate::types::TelemetryReport>, crate::mqtt::MqttMessage),
     Command(super::command::CommandResolution, Option<crate::mqtt::MqttMessage>),
     Unknown(crate::mqtt::MqttMessage),
+    ControlAccess(super::access::ControlAccess),
 }
 ```
 
@@ -7430,19 +7635,29 @@ available via [`into_raw`](types/index.md#telemetryevent).
   Payload that didn't match any known telemetry structure, including command echoes for
   `sequence_id`s this client did not send (other clients share the report topic).
 
+- **`ControlAccess`**
+
+  Whether the printer accepts this client's commands, when that changed since the client last said.
+  
+  [`connect_mqtt()`](#printerclient) returns the first value.
+  The access is [`ControlAccess::Unknown`](access/index.md#controlaccess) on a new connection until the printer shows it,
+  so a reconnect can deliver that and then the value again.
+
 #### Implementations
 
 - <span id="telemetryevent-into-raw"></span>`fn into_raw(self) -> Option<MqttMessage>` — [`MqttMessage`](../mqtt/client/index.md#mqttmessage)
 
   Consumes the event and returns the underlying raw MQTT message, if one produced it.
 
-  `None` only for a [`Command`](types/index.md#telemetryevent) outcome that no message produced.
+  `None` for a [`Command`](types/index.md#telemetryevent) outcome that no message produced, and for
+  [`ControlAccess`](types/index.md#telemetryevent).
 
 - <span id="telemetryevent-raw"></span>`fn raw(&self) -> Option<&MqttMessage>` — [`MqttMessage`](../mqtt/client/index.md#mqttmessage)
 
   Returns a reference to the underlying raw MQTT message, if one produced it.
 
-  `None` only for a [`Command`](types/index.md#telemetryevent) outcome that no message produced.
+  `None` for a [`Command`](types/index.md#telemetryevent) outcome that no message produced, and for
+  [`ControlAccess`](types/index.md#telemetryevent).
 
 - <span id="telemetryevent-report"></span>`fn report(&self) -> Option<&TelemetryReport>` — [`TelemetryReport`](../types/telemetry/index.md#telemetryreport)
 

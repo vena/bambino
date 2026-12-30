@@ -87,6 +87,7 @@ enum TelemetryEvent {
     Report(Box<crate::types::TelemetryReport>, crate::mqtt::MqttMessage),
     Command(super::command::CommandResolution, Option<crate::mqtt::MqttMessage>),
     Unknown(crate::mqtt::MqttMessage),
+    ControlAccess(super::access::ControlAccess),
 }
 ```
 
@@ -114,19 +115,29 @@ available via [`into_raw`](#telemetryevent).
   Payload that didn't match any known telemetry structure, including command echoes for
   `sequence_id`s this client did not send (other clients share the report topic).
 
+- **`ControlAccess`**
+
+  Whether the printer accepts this client's commands, when that changed since the client last said.
+  
+  [`connect_mqtt()`](../index.md#printerclient) returns the first value.
+  The access is [`ControlAccess::Unknown`](../access/index.md#controlaccess) on a new connection until the printer shows it,
+  so a reconnect can deliver that and then the value again.
+
 #### Implementations
 
 - <span id="telemetryevent-into-raw"></span>`fn into_raw(self) -> Option<MqttMessage>` — [`MqttMessage`](../../mqtt/client/index.md#mqttmessage)
 
   Consumes the event and returns the underlying raw MQTT message, if one produced it.
 
-  `None` only for a [`Command`](#telemetryevent) outcome that no message produced.
+  `None` for a [`Command`](#telemetryevent) outcome that no message produced, and for
+  [`ControlAccess`](#telemetryevent).
 
 - <span id="telemetryevent-raw"></span>`fn raw(&self) -> Option<&MqttMessage>` — [`MqttMessage`](../../mqtt/client/index.md#mqttmessage)
 
   Returns a reference to the underlying raw MQTT message, if one produced it.
 
-  `None` only for a [`Command`](#telemetryevent) outcome that no message produced.
+  `None` for a [`Command`](#telemetryevent) outcome that no message produced, and for
+  [`ControlAccess`](#telemetryevent).
 
 - <span id="telemetryevent-report"></span>`fn report(&self) -> Option<&TelemetryReport>` — [`TelemetryReport`](../../types/telemetry/index.md#telemetryreport)
 

@@ -270,7 +270,11 @@ JSON response wrapper containing the printer's stored calibration profile databa
   - `None`: the payload is not an `extrusion_cali_get` reply (another or no `command`, or
     not JSON).
   - `Some(Err(Error::Serialization(_)))`: it names `extrusion_cali_get` but doesn't parse.
-  - `Some(Ok(_))`: parsed.
+  - `Some(Err(Error::ProtocolViolation(_)))`: the printer refused the query because it wasn't
+    signed (`CommandRefusal::signing_refusal`),
+    as a P1S with Developer Mode off does.
+  - `Some(Ok(_))`: parsed. A P1S with no profiles stored answers `result: "fail"` with an
+    empty `reason`; that is an empty table, not an error.
 
   The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
 
