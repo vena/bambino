@@ -21,14 +21,16 @@ use std::time::{Duration, Instant};
 use bambino::Error;
 use bambino::camera::CameraProtocol;
 use bambino::client::dummy::{DummyFactory, DummyRawIo, DummyTls};
-use bambino::client::{CommandOutcome, LedNode, LightMode, MqttView, PrinterClient, Telemetry};
+use bambino::client::{
+    CommandOutcome, LedNode, LightMode, MqttView, PrinterClient, Telemetry, TelemetryEvent,
+};
 use bambino::io::tokio::TokioRawStreamFactory;
 use bambino::io::{
     AsyncIo, RawStreamFactory, SocketError, TimerProvider, TlsConnector, TlsVersion, TlsVersions,
 };
 use bambino::types::TelemetryReport;
 
-use crate::connection::{RESPONSE_TIMEOUT_SECS, Target, is_full_report};
+use crate::connection::{RESPONSE_TIMEOUT_SECS, Target, is_full_report, warn_if_read_only};
 use crate::error::CliError;
 use crate::trust::build_cli_tls_connector;
 
@@ -212,6 +214,9 @@ where
     let wait = async {
         loop {
             let event = mqtt.poll_telemetry().await?;
+            if let TelemetryEvent::ControlAccess(access) = &event {
+                warn_if_read_only(access);
+            }
             if let Some(report) = event.report()
                 && done(mqtt.telemetry(), report, is_full_report(&event))
             {
@@ -289,7 +294,9 @@ where
 
         let started = Instant::now();
         let result = client.connect_mqtt().await;
-        let result = result.map(|()| String::new()).map_err(|e| e.to_string());
+        let result = result
+            .map(|access| access.to_string())
+            .map_err(|e| e.to_string());
         if tally.step("connect_mqtt", started, result) {
             mqtt_steps(client, &mut tally, &mut light).await;
             let started = Instant::now();
@@ -553,6 +560,7 @@ mod tests {
     async fn broker(mut stream: DuplexStream, lights: Lights, diameter: &str, mute_led: bool) {
         handle_mqtt_handshake(&mut stream).await;
         let topic = format!("device/{SERIAL}/report");
+        let mut queries = 0;
         while let Ok((header, packet)) = read_packet(&mut stream).await {
             if header >> 4 != 3 {
                 continue;
@@ -577,11 +585,14 @@ mod tests {
                 }
                 json!({ "print": print })
             } else if sent["print"]["command"] == "extrusion_cali_get" {
-                assert_eq!(sent["print"]["nozzle_diameter"], "0.6");
+                let asked = &sent["print"]["nozzle_diameter"];
+                // The first two are the connect asking a P1S about Developer Mode.
+                queries += 1;
+                assert!(asked == "0.6" || queries <= 2, "{sent}");
                 json!({"print": {
                     "command": "extrusion_cali_get",
                     "sequence_id": sent["print"]["sequence_id"],
-                    "nozzle_diameter": "0.6",
+                    "nozzle_diameter": asked,
                     "filaments": [],
                 }})
             } else {

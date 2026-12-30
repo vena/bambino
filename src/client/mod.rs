@@ -15,6 +15,7 @@
 //! - **Fan routing** — Fan commands are directed to the correct controller, including
 //!   the second auxiliary fan (port 10) on models that have one (P2S, X2D, etc.).
 
+mod access;
 mod ams;
 mod camera;
 mod camera_control;
@@ -55,11 +56,13 @@ pub use crate::types::control::{
 pub use crate::types::telemetry::{HeaterTemps, NozzleTemps};
 #[doc(inline)]
 pub use crate::upload::UploadSource;
+pub use access::{ControlAccess, ReadOnlyReason};
 pub use ams::TrayFilamentWithKProfile;
 pub use capabilities::Capabilities;
 pub use channels::Channels;
 pub use command::{
     AckExpectation, CommandHandle, CommandOutcome, CommandRefusal, CommandResolution,
+    SigningRefusal,
 };
 pub use connect::{Channel, ConnectAllOutcome};
 pub use drying::DryingCycle;
@@ -119,6 +122,9 @@ pub(crate) fn sequence_id_from_seed(seed: u64) -> u64 {
     use crate::mqtt::commands::TASK_ID_MAX;
     SEQUENCE_ID_FLOOR + seed % (TASK_ID_MAX - SEQUENCE_ID_FLOOR)
 }
+
+/// How a serialized request in the `print` wrapper starts.
+const PRINT_WRAPPER: &[u8] = br#"{"print":"#;
 
 /// Default command timeout; override with [`PrinterClient::with_command_timeout`].
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
@@ -246,6 +252,8 @@ pub(crate) struct ClientConfig {
     pub(crate) file_tunnel_max_frame_size: Option<usize>,
     /// Whether the caller primes K-profile queries itself; see `set_k_profile_primed`.
     pub(crate) k_profile_caller_primes: bool,
+    /// Whether Developer Mode is on, as the caller says; `None` detects it. See `set_developer_mode_override`.
+    pub(crate) developer_mode: Option<bool>,
 }
 
 /// The state the MQTT session writes: sequence ids, command tracking and the telemetry cache.
@@ -260,6 +268,8 @@ pub(crate) struct MqttState {
     /// under is stamped with this value — see `TelemetryCache::last_home_flag_generation`.
     pub(crate) connection_generation: u32,
     pub(crate) cache: telemetry::TelemetryCache,
+    /// Whether the printer accepts our commands, and what the consumer was last told about it.
+    pub(crate) access: access::AccessTracker,
 }
 
 impl MqttState {
@@ -355,6 +365,7 @@ impl ClientCore {
                 camera_max_frame_size: None,
                 file_tunnel_max_frame_size: None,
                 k_profile_caller_primes: false,
+                developer_mode: None,
             },
             mqtt: MqttState {
                 sequence_counter: SEQUENCE_ID_FLOOR,
@@ -362,6 +373,7 @@ impl ClientCore {
                 k_profile_primed: false,
                 connection_generation: 0,
                 cache: telemetry::TelemetryCache::default(),
+                access: access::AccessTracker::default(),
             },
             tunnel: TunnelState {
                 file_tunnel_failed_generation: None,
@@ -612,13 +624,23 @@ where
         self
     }
 
-    /// Runs `MqttView::publish_payload`.
-    pub(crate) async fn publish_payload(
-        &mut self,
-        payload: &[u8],
-        echo: Option<crate::mqtt::client::EchoKey>,
-    ) -> Result<(), Error> {
-        self.mqtt_view().publish_payload(payload, echo).await
+    /// Tells the client whether the printer's Developer Mode is on, instead of having it detected; `None` detects it.
+    ///
+    /// Changes nothing on the printer. It decides the [`ControlAccess`] the client reports, over
+    /// anything the printer shows, until it is set again; it survives a reconnect. Useful for a P1
+    /// or A1, which don't report the mode: it also saves the query the connect otherwise sends
+    /// them to find out. If this changes the access, the next
+    /// [`poll_telemetry()`](Self::poll_telemetry) returns it as
+    /// [`TelemetryEvent::ControlAccess`].
+    pub fn set_developer_mode_override(&mut self, developer_mode: Option<bool>) {
+        self.core.config.developer_mode = developer_mode;
+    }
+
+    /// Builder form of [`set_developer_mode_override()`](Self::set_developer_mode_override).
+    #[must_use]
+    pub fn with_developer_mode_override(mut self, developer_mode: Option<bool>) -> Self {
+        self.core.config.developer_mode = developer_mode;
+        self
     }
 
     /// Runs `MqttView::dispatch`.
@@ -924,7 +946,8 @@ where
         // `next_sequence_id` keeps the counter below `TASK_ID_MAX` (`i32::MAX`), so this is lossless.
         let handle = CommandHandle::new(command, seq as u32, ack);
         let deadline_ms = self.command_deadline_ms();
-        self.state.commands.track(&handle, deadline_ms);
+        let in_print = payload.starts_with(PRINT_WRAPPER);
+        self.state.commands.track(&handle, deadline_ms, in_print);
         Ok(handle)
     }
 

@@ -797,7 +797,7 @@ async fn stage_h(ctx: &mut Ctx) -> Result<String, String> {
         outcome.ftps,
         outcome.camera
     );
-    let all_ok = matches!(outcome.mqtt, Some(Ok(()))) && matches!(outcome.ftps, Some(Ok(())));
+    let all_ok = matches!(outcome.mqtt, Some(Ok(_))) && matches!(outcome.ftps, Some(Ok(())));
     let _ = call_unit("disconnect_ftps", p.disconnect_ftps()).await;
     let _ = call_unit("disconnect_mqtt", p.disconnect_mqtt()).await;
     drop(p);

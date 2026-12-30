@@ -12,7 +12,7 @@ use crate::ams::ids::{
     wire_ams_id,
 };
 use crate::ams::{LoadExtruderRequirement, load_extruder_requirement};
-use crate::diagnostics::{ExtrusionCaliGetResponse, KProfileEntry};
+use crate::diagnostics::{ExtrusionCaliGetRequest, ExtrusionCaliGetResponse, KProfileEntry};
 use crate::error::Error;
 use crate::io::{AsyncIo, RawStreamFactory, TimerProvider, TlsConnector};
 use crate::mqtt::commands::{
@@ -23,10 +23,20 @@ use crate::types::VersionInfo;
 use crate::types::telemetry::bits::{AMS_FILAMENT_TAB_AUTO_READ_RFID, hex_bit};
 
 use super::MqttView;
-use super::{CommandHandle, CommandOutcome, PrinterClient, Telemetry};
+use super::{
+    AckExpectation, CommandHandle, CommandOutcome, ControlAccess, PrinterClient, Telemetry,
+};
 
 use crate::quirks::Support;
 use crate::types::telemetry::{AmsTray, AmsUnitModel, NozzleInfo};
+
+/// Diameter the Developer Mode test asks about when the printer has reported none.
+///
+/// BambuStudio falls back to the same one for a model that lists no diameters [REF-DIAG-KPROF].
+const DEFAULT_NOZZLE_DIAMETER: &str = "0.4";
+
+/// How long the Developer Mode test waits for its reply; a P1S answers other commands in 13-57 ms.
+const DEVELOPER_MODE_TEST_TIMEOUT: core::time::Duration = core::time::Duration::from_secs(1);
 
 /// `change_filament` slot meaning "load from the single-nozzle external spool".
 const SLOT_EXTERNAL_LOAD: u8 = 254;
@@ -1063,7 +1073,8 @@ where
     /// # Errors
     ///
     /// [`Error::Timeout`] when no reply arrives; [`Error::Serialization`] when the reply matches
-    /// the request but doesn't parse.
+    /// the request but doesn't parse; [`Error::ProtocolViolation`] when the printer refuses the
+    /// query because it isn't signed, which a printer with Developer Mode off does.
     pub async fn get_k_profiles(
         &mut self,
         filament_id: Option<&str>,
@@ -1097,17 +1108,11 @@ where
     ) -> Result<CommandHandle, Error> {
         self.ensure_mqtt().await?;
         if !self.core.config.k_profile_caller_primes && !self.core.mqtt.k_profile_primed {
-            let prime_seq = self.next_sequence_id();
-            let prime_req = crate::diagnostics::ExtrusionCaliGetRequest::new(
-                filament_id,
-                nozzle_diameter,
-                prime_seq,
-            );
-            let payload = super::serialize(&prime_req)?;
-            // No echo key: the firmware ignores this request, so an armed write-zombie timer
-            // would never be answered (#718).
-            self.publish_payload(&payload, None).await?;
-            self.core.mqtt.k_profile_primed = true;
+            let mut view = self.mqtt_view();
+            let prime_seq = view.next_sequence_id();
+            view.publish_k_profile_query(filament_id, nozzle_diameter, prime_seq)
+                .await?;
+            view.state.k_profile_primed = true;
         }
         self.dispatch(|seq| {
             crate::diagnostics::ExtrusionCaliGetRequest::new(filament_id, nozzle_diameter, seq)
@@ -1314,6 +1319,87 @@ where
     MqttFactory: RawStreamFactory<MqttRawIO>,
     Timer: TimerProvider,
 {
+    /// Publishes an `extrusion_cali_get` that arms no write-zombie detection and gets no handle.
+    ///
+    /// No echo key: the firmware ignores a connection's first one, so an armed write-zombie timer
+    /// would never be answered (#718).
+    async fn publish_k_profile_query(
+        &mut self,
+        filament_id: Option<&str>,
+        nozzle_diameter: Option<&str>,
+        seq: u64,
+    ) -> Result<(), Error> {
+        let request = ExtrusionCaliGetRequest::new(filament_id, nozzle_diameter, seq);
+        let payload = super::serialize(&request)?;
+        self.publish_payload(&payload, None).await
+    }
+
+    /// Publishes an `extrusion_cali_get` whose reply the caller must never see, and returns the handle that matches it.
+    async fn publish_silent_k_profile_query(
+        &mut self,
+        nozzle_diameter: &str,
+    ) -> Result<CommandHandle, Error> {
+        let seq = self.next_sequence_id();
+        // `next_sequence_id` stays below `i32::MAX`, so the cast is lossless.
+        let handle = CommandHandle::new(
+            ExtrusionCaliGetRequest::COMMAND.to_string(),
+            seq as u32,
+            AckExpectation::Echoes,
+        );
+        self.state.commands.track_silent(handle.clone());
+        self.publish_k_profile_query(None, Some(nozzle_diameter), seq)
+            .await?;
+        Ok(handle)
+    }
+
+    /// Asks a printer that never sends `fun` whether Developer Mode is on, ignoring failure.
+    ///
+    /// Sends the read-only K-profile query, which a P1S refuses as unsigned with Developer Mode
+    /// off and answers otherwise, and waits up to `DEVELOPER_MODE_TEST_TIMEOUT` for the reply. A
+    /// reply that comes later still counts. Sends nothing when the mode is already known or set by
+    /// the caller, or without a real clock to bound the wait.
+    ///
+    /// Primes the connection's K-profile queries as `request_k_profiles` does. When the caller
+    /// primes them itself, only the one query goes out, and firmware that ignores it leaves the
+    /// mode unknown.
+    ///
+    /// Only the explicit connects call this, for the reasons `prime_firmware_version` gives.
+    pub(crate) async fn test_developer_mode(&mut self) {
+        let unknown = self
+            .state
+            .access
+            .current(self.state.connection_generation, self.config.developer_mode)
+            == ControlAccess::Unknown;
+        // A session `prime_firmware_version` found broken is left for the next command to redial.
+        if !unknown
+            || !self.quirks().omits_fun()
+            || !self.timer.has_real_clock()
+            || !super::telemetry::session_is_live(self.client)
+        {
+            return;
+        }
+        if let Err(e) = self.query_developer_mode().await {
+            log::debug!("Developer Mode test got no answer ({e:?}); control access stays unknown");
+        }
+    }
+
+    async fn query_developer_mode(&mut self) -> Result<(), Error> {
+        let diameter = self
+            .telemetry()
+            .legacy_nozzle()
+            .0
+            .filter(|diameter| !diameter.is_empty())
+            .unwrap_or(DEFAULT_NOZZLE_DIAMETER)
+            .to_string();
+        if !self.config.k_profile_caller_primes && !self.state.k_profile_primed {
+            self.publish_silent_k_profile_query(&diameter).await?;
+            self.state.k_profile_primed = true;
+        }
+        let handle = self.publish_silent_k_profile_query(&diameter).await?;
+        self.claim_silent_reply(&handle, DEVELOPER_MODE_TEST_TIMEOUT)
+            .await
+    }
+
     /// Same as [`PrinterClient::get_version`](super::PrinterClient::get_version).
     pub(crate) async fn get_version(&mut self) -> Result<VersionInfo, Error> {
         let handle = self.request_version().await?;

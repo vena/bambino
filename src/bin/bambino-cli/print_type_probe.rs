@@ -21,7 +21,7 @@ use std::io::{self, Write};
 use std::time::Duration;
 
 use bambino::Error;
-use bambino::client::PrintStatus;
+use bambino::client::{PrintStatus, TelemetryEvent};
 use bambino::io::SocketError;
 use serde::Serialize;
 use serde_json::Value;
@@ -30,7 +30,7 @@ use tokio::time::{Instant, Interval, sleep_until, timeout};
 
 use crate::connection::{
     FULL_REPORT_MIN_KEYS, Printer, RESPONSE_TIMEOUT_SECS, Target, poll_events_for, unix_now_secs,
-    write_report,
+    warn_if_read_only, write_report,
 };
 use crate::error::CliError;
 use crate::redact::redact_secrets;
@@ -210,6 +210,7 @@ impl Session {
         loop {
             tokio::select! {
                 res = self.client.poll_telemetry() => match res {
+                    Ok(TelemetryEvent::ControlAccess(access)) => warn_if_read_only(&access),
                     Ok(event) => {
                         if let Some(raw) = event.raw()
                             && let Ok(v) = serde_json::from_slice::<Value>(&raw.payload)

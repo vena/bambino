@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use bambino::Error;
-use bambino::client::KEEPALIVE_TICK_SECS;
+use bambino::client::{ControlAccess, KEEPALIVE_TICK_SECS, TelemetryEvent};
 use bambino::io::SocketError;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
 use crossterm::terminal;
@@ -198,8 +198,10 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
     // the dashboard otherwise redraws only on telemetry, so a stall warning would surface only
     // after the stall ended, and a push that draws nothing would clear it unseen.
     let mut warning: Option<String> = None;
-    let redraw = |printer: &Printer, warning: Option<&str>| {
-        dashboard::draw_dashboard(printer, warning);
+    // Stays in the footer while it holds, unlike `warning`.
+    let mut read_only: Option<String> = None;
+    let redraw = |printer: &Printer, read_only: Option<&str>, warning: Option<&str>| {
+        dashboard::draw_dashboard(printer, read_only, warning);
     };
 
     // On a silently dropped connection, `poll_telemetry()` first fails with `TimedOut` after 30 s
@@ -210,11 +212,17 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
         tokio::select! {
             telemetry_res = printer.poll_telemetry() => {
                 match telemetry_res {
+                    Ok(TelemetryEvent::ControlAccess(access)) => {
+                        read_only = matches!(access, ControlAccess::ReadOnly(_))
+                            .then(|| format!("The printer is {access}."));
+                        redraw(&printer, read_only.as_deref(), warning.as_deref());
+                        warning = None;
+                    }
                     Ok(event) => {
                         // Only a telemetry report changes what is drawn; the dashboard reads the
                         // client cache, which `poll_telemetry()` has already updated.
                         if event.report().is_some() {
-                            redraw(&printer, warning.as_deref());
+                            redraw(&printer, read_only.as_deref(), warning.as_deref());
                             warning = None;
                         }
                     }
@@ -230,7 +238,7 @@ pub async fn run(target: &Target) -> Result<(), CliError> {
                             "Connection stalled (no telemetry within the read deadline) — retrying"
                                 .to_string(),
                         );
-                        redraw(&printer, warning.as_deref());
+                        redraw(&printer, read_only.as_deref(), warning.as_deref());
                     }
                     Err(e) => break Err(e),
                 }

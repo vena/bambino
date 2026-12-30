@@ -104,6 +104,12 @@ async fn test_echo_resolves_its_command_with_the_decoded_verdict() {
         other => panic!("expected the gcode_line outcome, got {other:?}"),
     }
 
+    // An accepted `print` command shows that Developer Mode is on, which is an event of its own.
+    assert!(matches!(
+        client.poll_telemetry().await.expect("control access"),
+        TelemetryEvent::ControlAccess(_)
+    ));
+
     let led = client
         .set_led(bambino::client::LedNode::Chamber, true)
         .await
@@ -275,6 +281,11 @@ async fn test_reply_before_the_deadline_is_the_only_outcome() {
         }
         other => panic!("expected the pause outcome, got {other:?}"),
     }
+    // An accepted `print` command shows that Developer Mode is on, which is an event of its own.
+    assert!(matches!(
+        client.poll_telemetry().await.expect("control access"),
+        TelemetryEvent::ControlAccess(_)
+    ));
     let next = client.poll_telemetry().await;
     assert!(
         matches!(next, Err(Error::Network(SocketError::TimedOut))),

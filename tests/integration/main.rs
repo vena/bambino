@@ -32,6 +32,7 @@ mod camera_test;
 mod channels_test;
 mod client_calibration_test;
 mod client_command_outcome_test;
+mod client_control_access_test;
 mod client_core_test;
 mod client_files_test;
 mod client_files_tunnel_test;

@@ -532,6 +532,7 @@ pub struct ModelQuirks {
     chamber_exhaust_fan: bool,
     airduct_mode: bool,
     prompt_sound: bool,
+    omits_fun: bool,
     print_options_min_firmware: Option<&'static str>,
     store_sent_files: bool,
     print_without_card: Option<bool>,
@@ -584,6 +585,7 @@ impl ModelQuirks {
             chamber_exhaust_fan: false,
             airduct_mode: false,
             prompt_sound: false,
+            omits_fun: false,
             print_options_min_firmware: None,
             store_sent_files: false,
             print_without_card: None,
@@ -623,6 +625,15 @@ impl ModelQuirks {
         self.sliced_for
             .iter()
             .any(|id| id.eq_ignore_ascii_case(printer_model_id))
+    }
+
+    /// Whether this model's telemetry never carries `fun`, whose bit 29 says whether Developer Mode is on.
+    ///
+    /// The P1 and A1 families (`reference/03_mqtt_telemetry.md`; bambuddy's `bambu_mqtt.py`,
+    /// `_probe_developer_mode`). The client asks these with a command instead. The A2L is left out:
+    /// no source says whether it sends `fun`.
+    pub(crate) fn omits_fun(&self) -> bool {
+        self.omits_fun
     }
 
     /// Returns true if this model requires a plaintext FTPS passive data channel (PROT C) due to board limitations [REF-FTPS-CONN].
@@ -2512,6 +2523,17 @@ mod tests {
             PrinterModel::Unknown,
         ] {
             assert_eq!(model.quirks().max_extrude_feedrate(), 1800, "{model:?}");
+        }
+    }
+
+    #[test]
+    fn test_only_the_p1_and_a1_families_omit_fun() {
+        for model in crate::models::supported_models().chain([PrinterModel::Unknown]) {
+            let omits = matches!(
+                model,
+                PrinterModel::P1P | PrinterModel::P1S | PrinterModel::A1 | PrinterModel::A1Mini
+            );
+            assert_eq!(model.quirks().omits_fun(), omits, "{model:?}");
         }
     }
 

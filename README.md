@@ -90,8 +90,19 @@ let mut printer = PrinterClient::new(tls, TokioRawStreamFactory, identity)
     .with_connect_timeout(Some(Duration::from_secs(5))); // None disables the timeout
 
 // MQTT connects lazily on first use, or eagerly:
-printer.connect_mqtt().await?;
+let access = printer.connect_mqtt().await?;
+println!("{access}"); // whether the printer accepts commands: see below
 ```
+
+**Read-only printers.** With Developer Mode off, current firmware refuses most control commands. Status, files and the camera still work. bambino tells you with a `ControlAccess`, whose `Display` text you can show to a user:
+
+- `Full`: Developer Mode is on.
+- `ReadOnly(reason)`: Developer Mode is off, so commands would have to be signed. Turning it on at the printer fixes that.
+- `Unknown`: the printer hasn't shown which yet. Most printers say so in their first full report, so this is common right after connecting.
+
+P1 and A1 printers never report the mode. `connect_mqtt()` and `connect_all()` ask them with a harmless query, which needs `.with_timer()` and adds about a second if the printer doesn't answer. On a client that connects lazily, the access stays `Unknown` until the printer accepts or refuses a command. If you know the mode, set it with `.with_developer_mode_override(Some(true))`; that also skips the query.
+
+The two connect methods return the first value, and `poll_telemetry()` delivers each change as `TelemetryEvent::ControlAccess`. A reconnect starts over at `Unknown`. bambino sends commands whatever the access is.
 
 **Connecting more than one channel.** `connect_all()` overlaps the three TLS handshakes instead of running them one after another. On an ESP32-C6 against a P1S, that took a three-channel connect from ~3.9s to ~2.5s:
 
@@ -176,6 +187,8 @@ loop {
         TelemetryEvent::Command(resolution, _raw) => {
             println!("{}: {:?}", resolution.handle.command(), resolution.outcome);
         }
+        // The printer started or stopped accepting commands: see "Read-only printers" above
+        TelemetryEvent::ControlAccess(access) => println!("{access}"),
         TelemetryEvent::Unknown(_) => {}
     }
 }
@@ -194,6 +207,8 @@ match printer.await_ack(&handle).await? {
     outcome => println!("{outcome:?}"),
 }
 ```
+
+A refusal's `signing_refusal()` is `Some` when the printer refused the command because it wasn't signed (Developer Mode is off).
 
 `Accepted` means the printer *received* the command, not that it did anything: a P1S accepts `set_airduct` without having a damper. The telemetry field that shows each command's effect is tabulated in `reference/03_mqtt_telemetry.md` ("Effect Signals").
 

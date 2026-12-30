@@ -19,7 +19,7 @@ use crate::mqtt::MqttClient;
 use crate::mqtt::client::MQTT_WRITE_TIMEOUT_SECS;
 
 use super::PrinterClient;
-use super::{FileTunnelView, FtpsView, MqttView};
+use super::{ControlAccess, FileTunnelView, FtpsView, MqttView};
 
 /// Races `fut` against `connect_timeout` on `timer`; `None` (or a timer with no real clock) runs it unbounded.
 ///
@@ -157,7 +157,8 @@ where
 ///   never configured (no `.with_ftps()`/`.with_camera()`), or it cannot apply to this
 ///   printer at all (the camera on an RTSPS model). Not an error, and not a failure to
 ///   report to a user.
-/// - `Some(Ok(()))` — connected, and the session is installed on the client.
+/// - `Some(Ok(..))` — connected, and the session is installed on the client. For MQTT it carries
+///   the [`ControlAccess`], as [`connect_mqtt()`](PrinterClient::connect_mqtt) returns it.
 /// - `Some(Err(e))` — that channel's own error, including its own
 ///   [`SocketError::TimedOut`] if it alone exceeded the connect timeout.
 ///
@@ -168,7 +169,7 @@ where
 #[derive(Debug, Clone)]
 pub struct ConnectAllOutcome {
     /// MQTT channel result — see the struct docs for what each state means.
-    pub mqtt: Option<Result<(), Error>>,
+    pub mqtt: Option<Result<ControlAccess, Error>>,
     /// FTPS channel result — see the struct docs for what each state means.
     pub ftps: Option<Result<(), Error>>,
     /// Camera channel result — see the struct docs for what each state means.
@@ -192,24 +193,28 @@ impl ConnectAllOutcome {
     /// A view over the per-channel fields for the "did everything I configured connect?"
     /// question; channels not attempted (`None`) aren't failures and don't appear.
     pub fn errors(&self) -> impl Iterator<Item = (Channel, &Error)> {
+        fn error<T>(result: &Option<Result<T, Error>>) -> Option<&Error> {
+            result.as_ref()?.as_ref().err()
+        }
         [
-            (Channel::Mqtt, &self.mqtt),
-            (Channel::Ftps, &self.ftps),
-            (Channel::Camera, &self.camera),
+            (Channel::Mqtt, error(&self.mqtt)),
+            (Channel::Ftps, error(&self.ftps)),
+            (Channel::Camera, error(&self.camera)),
         ]
         .into_iter()
-        .filter_map(|(channel, result)| match result {
-            Some(Err(e)) => Some((channel, e)),
-            _ => None,
-        })
+        .filter_map(|(channel, e)| Some((channel, e?)))
     }
 
     /// `Ok(())` if no attempted channel failed, else the first failure in MQTT, FTPS, camera order.
     ///
     /// For callers that treat a partial connect as a failed one. The per-channel fields stay
     /// available for those that don't.
+    ///
+    /// **This drops the [`ControlAccess`] in [`mqtt`](Self::mqtt).** `connect_all()` counts it as
+    /// delivered, so `poll_telemetry()` reports only later changes: read the field first if a
+    /// read-only printer matters to you.
     pub fn into_result(self) -> Result<(), Error> {
-        [self.mqtt, self.ftps, self.camera]
+        [self.mqtt.map(|mqtt| mqtt.map(drop)), self.ftps, self.camera]
             .into_iter()
             .flatten()
             .find_map(Result::err)
@@ -263,10 +268,18 @@ where
         self.mqtt_view().install_mqtt(mqtt_client).await
     }
 
-    /// Eagerly establishes the MQTT connection.
+    /// Eagerly establishes the MQTT connection, and returns whether the printer accepts this client's commands.
     ///
-    /// Idempotent — returns `Ok(())` if already connected.
-    pub async fn connect_mqtt(&mut self) -> Result<(), Error> {
+    /// Idempotent: on a client already connected it returns the current [`ControlAccess`].
+    ///
+    /// Most printers report the mode only in their first full report, so for them this is usually
+    /// [`ControlAccess::Unknown`]. P1 and A1 printers never report it, so with a real clock
+    /// ([`with_timer()`](Self::with_timer)) this asks them with a harmless K-profile query, which
+    /// adds about a second if the printer doesn't answer. A later change arrives from
+    /// [`poll_telemetry()`](Self::poll_telemetry) as
+    /// [`TelemetryEvent::ControlAccess`](super::TelemetryEvent::ControlAccess). A read-only
+    /// printer is not an error: status, files and the camera still work.
+    pub async fn connect_mqtt(&mut self) -> Result<ControlAccess, Error> {
         self.mqtt_view().connect().await
     }
 
@@ -583,7 +596,8 @@ where
     /// only when it is configured and applicable, and is otherwise reported as `None`
     /// (not attempted) rather than as an error:
     ///
-    /// - **MQTT** — attempted unless already connected. A poisoned session counts as not
+    /// - **MQTT** — attempted unless already connected, and carries the [`ControlAccess`] as
+    ///   `connect_mqtt()` returns it. A poisoned session counts as not
     ///   connected: it is disconnected and redialed. A session that was already connected still
     ///   has its firmware version fetched if none is cached, as `connect_mqtt()` does.
     /// - **FTPS** — attempted only if `.with_ftps()` supplied a config and it is not already
@@ -616,7 +630,10 @@ where
     /// - Without one, as on a `from_mqtt()` client by default, it lasts until 200 other
     ///   messages have been read, or indefinitely on a silent link that doesn't fail.
     ///
-    /// The failure is only logged at debug level and doesn't change the outcome, even if the
+    /// A P1 or A1 is then asked whether Developer Mode is on, as
+    /// [`connect_mqtt()`](Self::connect_mqtt) does, which adds about a second if it doesn't answer.
+    ///
+    /// A fetch that fails is only logged at debug level and doesn't change the outcome, even if the
     /// fetch found the link dead. It isn't remembered, so a later `connect_all()` tries, and
     /// can wait, again.
     ///
@@ -759,7 +776,11 @@ where
         // leaves the outcome above untouched.
         if self.mqtt.is_some() {
             self.prime_firmware_version().await;
+            self.mqtt_view().test_developer_mode().await;
         }
+
+        // Last, with no await after it: the access counts as told once this returns it.
+        let mqtt = mqtt.map(|result| result.map(|()| self.mqtt_view().tell_access()));
 
         ConnectAllOutcome { mqtt, ftps, camera }
     }
@@ -1087,10 +1108,18 @@ where
     }
 
     /// Same as [`PrinterClient::connect_mqtt`](super::PrinterClient::connect_mqtt).
-    pub async fn connect(&mut self) -> Result<(), Error> {
+    pub async fn connect(&mut self) -> Result<ControlAccess, Error> {
         self.ensure_mqtt().await?;
         self.prime_firmware_version().await;
-        Ok(())
+        self.test_developer_mode().await;
+        Ok(self.tell_access())
+    }
+
+    /// Returns the current access and counts it as told to the consumer; await nothing before returning it.
+    pub(crate) fn tell_access(&mut self) -> ControlAccess {
+        self.state
+            .access
+            .tell(self.state.connection_generation, self.config.developer_mode)
     }
 
     /// Fetches and caches the printer's firmware version, ignoring failure.

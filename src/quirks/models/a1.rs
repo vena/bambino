@@ -46,6 +46,7 @@ const fn a1(
         card_mount_path: SDCARD_MOUNT,
         plaintext_ftps_data_channel: true,
         prompt_sound: true,
+        omits_fun: true,
         auxiliary_fan: false,
         print_without_card: Some(false),
         ..ModelQuirks::new(

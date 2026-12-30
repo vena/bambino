@@ -4,7 +4,7 @@ use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use bambino::client::dummy::{DummyFactory, DummyRawIo, DummyTls};
-use bambino::client::{PrinterClient, TelemetryEvent};
+use bambino::client::{ControlAccess, PrinterClient, TelemetryEvent};
 use bambino::identity::PrinterIdentity;
 use bambino::mqtt::MqttMessage;
 
@@ -128,9 +128,39 @@ impl Target {
             bambino::mqtt::MQTTS_PORT
         );
         let mut client = self.printer()?;
-        client.connect_mqtt().await?;
+        let access = client.connect_mqtt().await?;
         eprintln!("Connected.");
+        warn_if_read_only(&access);
         Ok(client)
+    }
+}
+
+/// Says on stderr that the printer refuses commands, and why; prints nothing for any other access.
+pub(crate) fn warn_if_read_only(access: &ControlAccess) {
+    if matches!(access, ControlAccess::ReadOnly(_)) {
+        eprintln!("Warning: the printer is {access}.");
+    }
+}
+
+/// Runs [`warn_if_read_only`] on an access change the client still holds, after a wait that kept its events.
+///
+/// `poll_telemetry()` returns a held change on its first poll, before it reads, so no time is
+/// given beyond that. With none held, the poll may read a message, which the cache then has.
+pub(crate) async fn warn_of_held_access<Raw, Tls, Factory, Timer, FtpsRaw, FtpsTls, FtpsFactory>(
+    client: &mut PrinterClient<Raw, Tls, Factory, Timer, FtpsRaw, FtpsTls, FtpsFactory>,
+) where
+    Raw: AsyncIo,
+    Tls: TlsConnector<Raw>,
+    Factory: RawStreamFactory<Raw>,
+    Timer: TimerProvider,
+    FtpsRaw: AsyncIo,
+    FtpsTls: TlsConnector<FtpsRaw>,
+    FtpsFactory: RawStreamFactory<FtpsRaw>,
+{
+    if let Ok(Ok(TelemetryEvent::ControlAccess(access))) =
+        ::tokio::time::timeout(Duration::ZERO, client.poll_telemetry()).await
+    {
+        warn_if_read_only(&access);
     }
 }
 
@@ -167,7 +197,8 @@ pub type PrinterWith<Tls> = PrinterClient<
 /// Goes through `poll_telemetry()`, so the cache warms as events arrive and `on_event` sees it
 /// already updated. `window` is a hard wall-clock bound. Unlike
 /// `PrinterClient::poll_telemetry_until`, which drops the events it reads, this hands each one
-/// to `on_event`, which the probes need to record them.
+/// to `on_event`, which the probes need to record them. A changed control access isn't handed on:
+/// it is reported here, through [`warn_if_read_only`].
 pub(crate) async fn poll_events_for<Raw, Tls, Factory, Timer>(
     client: &mut PrinterClient<Raw, Tls, Factory, Timer>,
     window: Duration,
@@ -188,7 +219,12 @@ where
         let Ok(event) = ::tokio::time::timeout(remaining, client.poll_telemetry()).await else {
             return Ok(false);
         };
-        if on_event(client, event?).is_break() {
+        let event = event?;
+        if let TelemetryEvent::ControlAccess(access) = &event {
+            warn_if_read_only(access);
+            continue;
+        }
+        if on_event(client, event).is_break() {
             return Ok(true);
         }
     }

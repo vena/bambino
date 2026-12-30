@@ -22,7 +22,7 @@ use clap::{Subcommand, ValueEnum};
 
 use crate::error::CliError;
 
-use crate::connection::{RESPONSE_TIMEOUT_SECS, Target};
+use crate::connection::{RESPONSE_TIMEOUT_SECS, Target, warn_if_read_only, warn_of_held_access};
 
 #[derive(Clone, ValueEnum, Debug)]
 pub enum TempTargetArg {
@@ -333,11 +333,13 @@ where
     Timer: TimerProvider,
 {
     client.request_pushall().await?;
-    Ok(client
+    let arrived = client
         .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
             t.has_full_report()
         })
-        .await?)
+        .await?;
+    warn_of_held_access(client).await;
+    Ok(arrived)
 }
 
 /// [`poll_full_report`] for a check that only warns or has a safe answer without a report: says `without` and lets the command go on.
@@ -667,7 +669,7 @@ where
         ));
     }
 
-    client.connect_mqtt().await?;
+    warn_if_read_only(&client.connect_mqtt().await?);
     wait_for_full_report(client).await?;
     let unit = resolve_dry_unit(client.telemetry(), id, resolved.is_some());
 

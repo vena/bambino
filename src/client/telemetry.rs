@@ -230,6 +230,16 @@ fn reply_error_for(outcome: CommandOutcome) -> Error {
     }
 }
 
+/// What a poll found before reading the wire.
+pub(crate) enum BeforeRead {
+    /// An event that needs no read.
+    Event(TelemetryEvent),
+    /// A buffered message the caller must not see. Its effects are applied; go round again.
+    Hidden,
+    /// Nothing, and the session is connected: the next event has to come off the wire.
+    Read,
+}
+
 /// A read-only snapshot of the telemetry cache, with the model's quirks.
 ///
 /// Obtain it from [`PrinterClient::telemetry()`] or, while the client is split by
@@ -320,6 +330,10 @@ where
     ///
     /// Returns, in order of precedence:
     ///
+    /// - [`TelemetryEvent::ControlAccess`] when whether the printer accepts this client's
+    ///   commands changed since the client last said so, right after the event that changed it.
+    ///   It needs no connection. A change made by a reply that a waiting method such as
+    ///   [`await_ack()`](Self::await_ack) read comes after the messages that arrived before it.
     /// - [`TelemetryEvent::Command`] for a command outcome that needs no message — a command
     ///   past its deadline, or one lost to a disconnect — before touching the wire.
     /// - [`TelemetryEvent::Command`] for an echo answering a command this client published,
@@ -360,6 +374,7 @@ where
     ///         TelemetryEvent::Command(resolution, _raw) => {
     ///             println!("{}: {:?}", resolution.handle.command(), resolution.outcome);
     ///         }
+    ///         TelemetryEvent::ControlAccess(access) => println!("{access}"),
     ///         TelemetryEvent::Unknown(_) => {}
     ///     }
     /// }
@@ -421,7 +436,8 @@ where
     /// `done` is checked before each poll, so an already-satisfied condition returns at once
     /// without touching the wire. Events read along the way update the cache as
     /// [`poll_telemetry()`](Self::poll_telemetry) always does, and are otherwise dropped — use
-    /// `poll_telemetry()` directly to see them.
+    /// `poll_telemetry()` directly to see them. Only a changed
+    /// [`ControlAccess`](super::ControlAccess) is kept, for the next `poll_telemetry()`.
     ///
     /// `timeout` is measured on this client's timer and cuts the read itself short, so the wait
     /// ends on time on a link that has stopped publishing. It doesn't cut short a keep-alive or an
@@ -453,7 +469,7 @@ where
                 if done(self.telemetry()) {
                     return Ok(true);
                 }
-                self.poll_telemetry().await?;
+                self.mqtt_view().next_message_event().await?;
                 if let Err(Error::Timeout) = wait.after_message(&self.timer) {
                     return Ok(done(self.telemetry()));
                 }
@@ -473,7 +489,9 @@ where
             }
             let mut view = self.mqtt_view();
             // Checked again before the read: the connect may have used up the time.
-            if view.event_before_read().await?.is_some() || view.timer.now_millis() >= deadline_ms {
+            if !matches!(view.event_before_read().await?, BeforeRead::Read)
+                || view.timer.now_millis() >= deadline_ms
+            {
                 continue;
             }
             // `None` (this deadline, or a command's) needs nothing here: the next pass handles both.
@@ -947,7 +965,17 @@ where
     /// Same as [`PrinterClient::poll_telemetry`](super::PrinterClient::poll_telemetry).
     pub async fn poll_telemetry(&mut self) -> Result<TelemetryEvent, Error> {
         loop {
-            if let Some(event) = self.event_before_read().await? {
+            // Before the buffer: the event that changed the access is the one just returned.
+            if let Some(event) = self.take_access_change() {
+                return Ok(event);
+            }
+            match self.event_before_read().await? {
+                BeforeRead::Event(event) => return Ok(event),
+                BeforeRead::Hidden => continue,
+                BeforeRead::Read => {}
+            }
+            // A connect just now starts over at `Unknown`; say so before a read that may block.
+            if let Some(event) = self.take_access_change() {
                 return Ok(event);
             }
             // `None`: a command reached its deadline, and `event_before_read` returns its outcome.
@@ -957,31 +985,72 @@ where
         }
     }
 
+    /// [`poll_telemetry`](Self::poll_telemetry) without `ControlAccess`, for a wait that drops its events.
+    ///
+    /// Taking the change there would lose it.
+    pub(crate) async fn next_message_event(&mut self) -> Result<TelemetryEvent, Error> {
+        loop {
+            match self.event_before_read().await? {
+                BeforeRead::Event(event) => return Ok(event),
+                BeforeRead::Hidden => continue,
+                BeforeRead::Read => {}
+            }
+            if let Some(event) = self.read_event(None).await? {
+                return Ok(event);
+            }
+        }
+    }
+
+    /// Returns the access if it differs from what the consumer was last told, counting it as told.
+    ///
+    /// Held back while the next buffered message is one `apply_claimed_reply` already applied:
+    /// that message may be what changed the access, and its own event comes first.
+    fn take_access_change(&mut self) -> Option<TelemetryEvent> {
+        let applied_early = self.client.as_mut().is_some_and(|mqtt| {
+            mqtt.pending_messages_mut()
+                .front()
+                .is_some_and(|entry| entry.cached)
+        });
+        if applied_early {
+            return None;
+        }
+        self.state
+            .access
+            .tell_change(self.state.connection_generation, self.config.developer_mode)
+            .map(TelemetryEvent::ControlAccess)
+    }
+
     /// Runs everything `poll_telemetry` does before reading the wire: returns an event that needs no read, or connects.
     ///
-    /// `None` means the session is connected and the next event has to come off the wire
+    /// [`BeforeRead::Read`] means the session is connected and the next event has to come off the wire
     /// ([`read_event`](Self::read_event)). Split out so `poll_telemetry_until` can put its
     /// deadline on the read alone: the connect is bounded by the connect timeout, and cutting it
     /// off part-way would drop a half-open TLS session and leave the client unconnected.
-    pub(crate) async fn event_before_read(&mut self) -> Result<Option<TelemetryEvent>, Error> {
+    pub(crate) async fn event_before_read(&mut self) -> Result<BeforeRead, Error> {
         // Messages a command-response wait already read come first: one may be the echo of a
         // command whose deadline has since passed, and expiring that command before its buffered
         // echo is seen would report a command the printer answered in time as TimedOut (#350).
         if let Some(entry) = self.client.as_mut().and_then(|mqtt| mqtt.take_pending()) {
-            return Ok(Some(self.classify_message(entry)));
+            return Ok(match self.classify_message(entry) {
+                Some(event) => BeforeRead::Event(event),
+                None => BeforeRead::Hidden,
+            });
         }
         if let Some(event) = self.next_unanswered_outcome() {
-            return Ok(Some(event));
+            return Ok(BeforeRead::Event(event));
         }
         self.ensure_mqtt().await?;
         // A lazy reconnect inside `ensure_mqtt()` just resolved every pending command.
-        Ok(self.next_unanswered_outcome())
+        Ok(self
+            .next_unanswered_outcome()
+            .map_or(BeforeRead::Read, BeforeRead::Event))
     }
 
-    /// Reads the next event off the wire; call only after [`event_before_read`](Self::event_before_read) returned `None`.
+    /// Reads the next event off the wire; call only after [`event_before_read`](Self::event_before_read) returned [`BeforeRead::Read`].
     ///
     /// `None` means a pending command reached its deadline first, and `event_before_read` then
-    /// returns its outcome (#900), or that the caller's own `wake_at_ms` passed. Only the read is
+    /// returns its outcome (#900), that the caller's own `wake_at_ms` passed, or that the message
+    /// read is one the caller must not see (`CommandTracker::track_silent`). Only the read is
     /// cut short for either, never a write (`MqttClient::poll_wire_until`).
     ///
     /// Safe to cancel: a frame cut off part-way resumes on the next read (`FrameReadState`).
@@ -1007,7 +1076,7 @@ where
                 None => return Ok(None),
             },
         };
-        Ok(Some(self.classify_message(entry)))
+        Ok(self.classify_message(entry))
     }
 
     /// Same as [`PrinterClient::await_ack`](super::PrinterClient::await_ack).
@@ -1166,10 +1235,12 @@ where
         if claimed.cached {
             return;
         }
-        let ordered = matches!(
-            echo.command(),
-            PromptSoundRequest::COMMAND | ProjectFileRequest::COMMAND
-        ) && matches!(verdict, CommandOutcome::Accepted);
+        // The latest reply that shows the mode wins, so an older one must not be applied after it.
+        let ordered = self.mode_shown_by(echo, verdict).is_some()
+            || matches!(
+                echo.command(),
+                PromptSoundRequest::COMMAND | ProjectFileRequest::COMMAND
+            ) && matches!(verdict, CommandOutcome::Accepted);
         if ordered {
             // Taken out so the cache methods can borrow `self`; nothing below awaits.
             let mut buffered = self
@@ -1195,13 +1266,19 @@ where
     ///
     /// Shared by `cache_message` and `apply_claimed_reply`. `print_option` and the job
     /// start apply only on [`CommandOutcome::Accepted`]; a `get_version` reply applies whenever
-    /// it parses.
+    /// it parses. A reply shows whether Developer Mode is on only when it answers a command of
+    /// ours, so call this while the command is still pending.
     fn apply_echo_side_effects(
         &mut self,
         echo: &CommandEcho,
         verdict: &CommandOutcome,
         payload: &[u8],
     ) {
+        if let Some(developer_mode) = self.mode_shown_by(echo, verdict) {
+            self.state
+                .access
+                .note_reply(self.state.connection_generation, developer_mode);
+        }
         let accepted = matches!(verdict, CommandOutcome::Accepted);
         match echo.command() {
             PromptSoundRequest::COMMAND if accepted => self.apply_print_option_reply(payload),
@@ -1217,10 +1294,36 @@ where
         }
     }
 
-    /// Turns one wire message into the event it represents — see [`poll_telemetry()`](Self::poll_telemetry).
+    /// Whether `echo` answers a command of ours and shows Developer Mode on or off.
+    fn mode_shown_by(&self, echo: &CommandEcho, verdict: &CommandOutcome) -> Option<bool> {
+        let sent_in_print = self.state.commands.sent_in_print(echo)?;
+        echo.developer_mode(verdict, sent_in_print)
+    }
+
+    /// Waits up to `timeout` for the reply to a query of the client's own, and applies what it shows.
+    ///
+    /// `handle` is one `CommandTracker::track_silent` holds, so a reply that comes later is
+    /// applied and hidden when it is read.
+    pub(crate) async fn claim_silent_reply(
+        &mut self,
+        handle: &CommandHandle,
+        timeout: core::time::Duration,
+    ) -> Result<(), Error> {
+        let claimed = self
+            .poll_until(Some(timeout), |msg| {
+                let echo = parse_command_echo(&msg.payload)?;
+                handle.is_answered_by(&echo).then(|| (echo, msg.clone()))
+            })
+            .await?;
+        let (echo, msg) = &claimed.value;
+        self.apply_claimed_reply(&claimed, echo, &decode_verdict(echo), &msg.payload);
+        Ok(())
+    }
+
+    /// Turns one wire message into the event it represents, or `None` for a reply the caller must not see — see [`poll_telemetry()`](Self::poll_telemetry).
     ///
     /// Updates the cache first, unless `apply_claimed_reply` already did for this message.
-    fn classify_message(&mut self, entry: PendingMessage) -> TelemetryEvent {
+    fn classify_message(&mut self, entry: PendingMessage) -> Option<TelemetryEvent> {
         let PendingMessage {
             message: msg,
             cached,
@@ -1229,7 +1332,8 @@ where
         if !cached {
             self.cache_message(&parsed, &msg.payload);
         }
-        match parsed {
+        Some(match parsed {
+            ParsedMessage::Echo(echo, _) if self.state.commands.is_silent(&echo) => return None,
             ParsedMessage::Echo(echo, outcome) => match self.state.commands.take_answered(&echo) {
                 Some(handle) => {
                     let resolution = CommandResolution { handle, outcome };
@@ -1240,7 +1344,7 @@ where
             },
             ParsedMessage::Report(report) => TelemetryEvent::Report(report, msg),
             ParsedMessage::Other => TelemetryEvent::Unknown(msg),
-        }
+        })
     }
 
     /// Applies every cache update one wire message carries.
@@ -1288,6 +1392,9 @@ where
                 self.state.cache.lights_list_complete = true;
             }
         }
+        self.state
+            .access
+            .note_report(self.state.connection_generation, report);
         self.update_telemetry_cache(report);
     }
 

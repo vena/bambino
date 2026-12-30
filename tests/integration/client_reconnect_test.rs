@@ -94,13 +94,13 @@ async fn test_connect_all_connects_mqtt_and_skips_unconfigured_channels() {
     let outcome = client.connect_all().await;
 
     assert!(
-        matches!(outcome.mqtt, Some(Ok(()))),
+        matches!(outcome.mqtt, Some(Ok(_))),
         "MQTT should have been dialled and connected, got {:?}",
         outcome.mqtt
     );
     assert!(
         client.is_mqtt_connected(),
-        "a Some(Ok(())) outcome must mean the session is installed on the client"
+        "a Some(Ok(_)) outcome must mean the session is installed on the client"
     );
     assert!(outcome.ftps.is_none(), "FTPS was never configured");
     assert!(
@@ -861,7 +861,7 @@ async fn test_connect_all_redials_a_poisoned_mqtt_session() {
 
     let outcome = client.connect_all().await;
     assert!(
-        matches!(outcome.mqtt, Some(Ok(()))),
+        matches!(outcome.mqtt, Some(Ok(_))),
         "the poisoned MQTT session must be redialed, got {:?}",
         outcome.mqtt
     );

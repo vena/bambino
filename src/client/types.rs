@@ -6,6 +6,7 @@
 #[cfg(not(feature = "std"))]
 use alloc::boxed::Box;
 
+use super::access::ControlAccess;
 #[allow(unused_imports)] // doc links only
 use super::command::CommandOutcome;
 use super::command::CommandResolution;
@@ -29,26 +30,36 @@ pub enum TelemetryEvent {
     /// Payload that didn't match any known telemetry structure, including command echoes for
     /// `sequence_id`s this client did not send (other clients share the report topic).
     Unknown(MqttMessage),
+    /// Whether the printer accepts this client's commands, when that changed since the client last said.
+    ///
+    /// [`connect_mqtt()`](crate::client::PrinterClient::connect_mqtt) returns the first value.
+    /// The access is [`ControlAccess::Unknown`] on a new connection until the printer shows it,
+    /// so a reconnect can deliver that and then the value again.
+    ControlAccess(ControlAccess),
 }
 
 impl TelemetryEvent {
     /// Consumes the event and returns the underlying raw MQTT message, if one produced it.
     ///
-    /// `None` only for a [`Command`](Self::Command) outcome that no message produced.
+    /// `None` for a [`Command`](Self::Command) outcome that no message produced, and for
+    /// [`ControlAccess`](Self::ControlAccess).
     pub fn into_raw(self) -> Option<MqttMessage> {
         match self {
             Self::Report(_, raw) | Self::Unknown(raw) => Some(raw),
             Self::Command(_, raw) => raw,
+            Self::ControlAccess(_) => None,
         }
     }
 
     /// Returns a reference to the underlying raw MQTT message, if one produced it.
     ///
-    /// `None` only for a [`Command`](Self::Command) outcome that no message produced.
+    /// `None` for a [`Command`](Self::Command) outcome that no message produced, and for
+    /// [`ControlAccess`](Self::ControlAccess).
     pub fn raw(&self) -> Option<&MqttMessage> {
         match self {
             Self::Report(_, raw) | Self::Unknown(raw) => Some(raw),
             Self::Command(_, raw) => raw.as_ref(),
+            Self::ControlAccess(_) => None,
         }
     }
 
@@ -56,7 +67,7 @@ impl TelemetryEvent {
     pub fn report(&self) -> Option<&TelemetryReport> {
         match self {
             Self::Report(report, _) => Some(report),
-            Self::Command(..) | Self::Unknown(_) => None,
+            Self::Command(..) | Self::Unknown(_) | Self::ControlAccess(_) => None,
         }
     }
 
@@ -64,7 +75,7 @@ impl TelemetryEvent {
     pub fn command(&self) -> Option<&CommandResolution> {
         match self {
             Self::Command(resolution, _) => Some(resolution),
-            Self::Report(..) | Self::Unknown(_) => None,
+            Self::Report(..) | Self::Unknown(_) | Self::ControlAccess(_) => None,
         }
     }
 }

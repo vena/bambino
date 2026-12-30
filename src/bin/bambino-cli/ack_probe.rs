@@ -51,7 +51,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::connection::{
     FULL_REPORT_MIN_KEYS, Printer, RESPONSE_TIMEOUT_SECS, Target, poll_raw_for, unix_now_secs,
-    write_report,
+    warn_of_held_access, write_report,
 };
 use crate::error::CliError;
 use crate::redact::redact_secrets;
@@ -117,9 +117,9 @@ mod verdict {
 /// #26, `GetAccessCode` under #140, and every `print_option` test plus
 /// `set_against_continued_heating_mode` on 2026-10-07. `xcam_control_set`, `set_door_stat` and
 /// `print_cache_set` drew no reply on that model, which lacks all three features.
-/// `extrusion_cali_get` and `ams_filament_setting` (#907) have not been run on hardware; they are
-/// on the allowlist from bambuddy's evidence, and are here to show how a printer with Developer
-/// Mode off answers them.
+/// `extrusion_cali_get` and `ams_filament_setting` acked on a P1S (01.10.00.00) in both modes
+/// (#907): with Developer Mode off each is refused with `err_code` 84033543 and no `result`; with
+/// it on, the first answers `result: "fail"` when no profiles are stored and the second succeeds.
 ///
 /// Entries stay here rather than being deleted: that evidence is model-specific, so the same
 /// sweep is what confirms (or refutes) the allowlist on any other model, and re-running it is
@@ -1068,6 +1068,7 @@ async fn hms_at_start(client: &mut Printer) -> Result<Option<serde_json::Value>,
             telemetry.has_full_report()
         })
         .await?;
+    warn_of_held_access(client).await;
     client
         .telemetry()
         .hms()

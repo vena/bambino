@@ -57,11 +57,13 @@ impl<W: Write> Write for RawWriter<W> {
 /// folded the latest frame in, so the dashboard shows exactly what a library consumer sees and
 /// inherits every decode fix (#600) instead of re-reading the raw JSON by wire name.
 ///
+/// `read_only` says why the printer refuses commands, while it does.
+///
 /// `warning` is the monitor loop's most recent non-fatal diagnostic, rendered in the footer
 /// through the same [`RawWriter`] as everything else. It cannot go to `log::warn!`: the CLI's
 /// logger writes to the tty this dashboard has put in raw mode, so a record would land
 /// mid-screen at the current cursor with stair-stepped line breaks.
-pub(super) fn draw_dashboard(printer: &Printer, warning: Option<&str>) {
+pub(super) fn draw_dashboard(printer: &Printer, read_only: Option<&str>, warning: Option<&str>) {
     let mut w = RawWriter(io::stdout());
     dwrite!(w, "\x1B[1;1H\x1B[2J");
 
@@ -92,7 +94,7 @@ pub(super) fn draw_dashboard(printer: &Printer, warning: Option<&str>) {
 
     render_diagnostics(printer, &mut w);
 
-    if let Some(warning) = warning {
+    for warning in [read_only, warning].into_iter().flatten() {
         dwriteln!(w, "\n\x1B[33m! {}\x1B[0m", warning);
     }
 

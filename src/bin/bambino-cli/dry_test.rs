@@ -37,7 +37,9 @@ use bambino::types::telemetry::{
     AmsDryStatus, AmsDrySubStatus, AmsUnit, AmsUnitModel, DryBlockReason,
 };
 
-use crate::connection::{RESPONSE_TIMEOUT_SECS, is_full_report, poll_events_for};
+use crate::connection::{
+    RESPONSE_TIMEOUT_SECS, is_full_report, poll_events_for, warn_if_read_only,
+};
 use crate::control::wait_for_full_report;
 use crate::error::CliError;
 
@@ -604,7 +606,7 @@ where
 {
     let id = args.id;
     // Not left to the first command: only this also reads the firmware version.
-    client.connect_mqtt().await?;
+    warn_if_read_only(&client.connect_mqtt().await?);
     wait_for_full_report(client).await?;
     let planned = plan(client.telemetry(), args)?;
     if !confirm(&prompt(client.telemetry(), &planned, args))? {

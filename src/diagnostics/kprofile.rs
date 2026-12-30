@@ -19,6 +19,8 @@ use alloc::vec::Vec;
 
 use serde::{Deserialize, Serialize};
 
+use crate::client::CommandOutcome;
+use crate::client::command::{decode_verdict, parse_command_echo};
 use crate::error::Error;
 use crate::mqtt::commands::ClampedTaskId;
 use crate::types::telemetry::{
@@ -421,7 +423,11 @@ impl ExtrusionCaliGetResponse {
     /// - `None`: the payload is not an `extrusion_cali_get` reply (another or no `command`, or
     ///   not JSON).
     /// - `Some(Err(Error::Serialization(_)))`: it names `extrusion_cali_get` but doesn't parse.
-    /// - `Some(Ok(_))`: parsed.
+    /// - `Some(Err(Error::ProtocolViolation(_)))`: the printer refused the query because it wasn't
+    ///   signed ([`CommandRefusal::signing_refusal`](crate::client::CommandRefusal::signing_refusal)),
+    ///   as a P1S with Developer Mode off does.
+    /// - `Some(Ok(_))`: parsed. A P1S with no profiles stored answers `result: "fail"` with an
+    ///   empty `reason`; that is an empty table, not an error.
     ///
     /// The `sequence_id` is not checked; matching a reply to a request is the command handle's job.
     #[must_use]
@@ -429,6 +435,20 @@ impl ExtrusionCaliGetResponse {
         let value: serde_json::Value = serde_json::from_slice(payload).ok()?;
         if value.get("print")?.get("command")?.as_str()? != ExtrusionCaliGetRequest::COMMAND {
             return None;
+        }
+        if let Some(CommandOutcome::Refused(refusal)) =
+            parse_command_echo(payload).map(|echo| decode_verdict(&echo))
+            && let Some(why) = refusal.signing_refusal()
+        {
+            return Some(Err(Error::ProtocolViolation(
+                format!(
+                    "{} refused: {why} (err_code {:?}, reason {:?})",
+                    ExtrusionCaliGetRequest::COMMAND,
+                    refusal.err_code,
+                    refusal.reason
+                )
+                .into(),
+            )));
         }
         Some(
             serde_json::from_value::<Self>(value)
@@ -819,6 +839,29 @@ impl IdexCaliDelRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_unsigned_refusal_is_an_error_and_a_plain_fail_an_empty_table() {
+        let read = |fields: &str| {
+            let payload = format!(
+                r#"{{"print":{{"command":"extrusion_cali_get","sequence_id":"30001"{fields}}}}}"#
+            );
+            ExtrusionCaliGetResponse::from_reply(payload.as_bytes()).expect("a reply")
+        };
+        for refused in [
+            r#","err_code":84033543"#,
+            r#","err_code":84033543,"reason":"""#,
+            r#","result":"failed","err_code":84033543,"reason":"mqtt message verify failed""#,
+        ] {
+            assert!(
+                matches!(read(refused), Err(Error::ProtocolViolation(_))),
+                "{refused}"
+            );
+        }
+        // What a P1S with no profiles stored answers.
+        let empty = read(r#","result":"fail","reason":"""#).expect("an empty table");
+        assert!(empty.print.filaments.is_empty());
+    }
 
     #[test]
     fn test_extrusion_cali_get_json() {

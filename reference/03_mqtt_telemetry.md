@@ -385,6 +385,23 @@ The client publishes a command to update the configuration of the virtual extern
 The client then monitors the report topic for the response payload bearing the corresponding `sequence_id` and evaluates the transaction result:
 *   **Success** (`result: "success"`): The command channel is active, and LAN Developer Mode is **ON (enabled)**.
 *   **Fail** (`result: "failed"` and `reason: "mqtt message verify failed"`): The command is rejected because cryptographic signatures are required, indicating LAN Developer Mode is **OFF (disabled)**.
+*   **No `result`**: Look at `err_code`. `84033543` means **OFF**; a bare `{command, sequence_id}` proves nothing. bambuddy #2732 records a P1S on `01.10.00.00` refusing commands with the bare form; the same firmware sent `err_code` in the runs below.
+
+##### Unsigned Commands with Developer Mode Off
+Measured on one P1S (firmware `01.10.00.00`, LAN-only mode on throughout) with `ack-probe` (#907):
+
+| Command | Wrapper | Developer Mode off | Developer Mode on |
+| :--- | :--- | :--- | :--- |
+| `ams_control`, `skip_objects`, `set_airduct`, `ams_filament_setting` | `print` | refused | `result: "success"` |
+| `buzzer_ctrl` | `print` | refused, with `reason: ""` | `result: "success"` |
+| `extrusion_cali_get` | `print` | refused | `result: "fail"`, `reason: ""`, no `err_code` (no profiles stored) |
+| `get_access_code`, `ledctrl` | `system` | works | works |
+| `get_version` | `info` | works | works |
+
+*   **A refusal is `err_code` `84033543` with no `result`.** `reason` is absent, except where the table shows it empty. Telemetry, SSDP discovery and the camera also work with Developer Mode off.
+*   HMS `0500_0500_0001_0007` does not follow the mode; see `07_diagnostics_hms.md`.
+
+**What bambino does** (`src/client/access.rs`). `fun` bit 29 decides where it is sent. Otherwise the latest reply to one of its own commands does: a refusal as above means off, and an accepted `print` command means on. When it connects explicitly to a P1 or A1 it sends `extrusion_cali_get` to get such a reply, because the query changes nothing on the printer. It does not send the `ams_filament_setting` probe above.
 
 ---
 
@@ -1285,9 +1302,9 @@ BambuStudio and bambuddy agree on how an echo says a command was refused. bambin
 | Field | Meaning | Source |
 | :--- | :--- | :--- |
 | `result` | `"success"`, or a refusal spelled `"fail"` (BambuStudio `DeviceCore/DevCalib.cpp`; bambuddy `await_cali_ack`) or `"failed"` (signature-verify refusal, §3.2). The inbound `project_file` push spells success `"SUCCESS"`, so compare case-insensitively. | both |
-| `result` absent | Receipt with no verdict. P1S firmware 01.10.00.00 answers `ams_filament_setting` with a bare `{command, sequence_id}` while refusing it through HMS (bambuddy #2732). Not success. | bambuddy `_handle_dev_mode_probe_response` |
+| `result` absent | Receipt with no verdict, unless `err_code` is set. bambuddy #2732 records P1S firmware 01.10.00.00 answering `ams_filament_setting` with a bare `{command, sequence_id}` while refusing it. In bambino's run on that firmware the refusal carried `err_code` (§3.2). Not success. | bambuddy `_handle_dev_mode_probe_response` |
 | `reason` | Free text, e.g. `"mqtt message verify failed"`. `"success"` on accepted commands. | both |
-| `err_code` | Integer device error code; `0` means none. BambuStudio raises its error dialog for any non-zero value regardless of `result`, through the same `DeviceErrorDialog::show_error_code` as the `print_error` register, so it decodes as `MMMM_CCCC` the same way. | BambuStudio `DeviceManager.cpp`, `StatusPanel.cpp` |
+| `err_code` | Integer device error code; `0` means none. BambuStudio raises its error dialog for any non-zero value regardless of `result`, through the same `DeviceErrorDialog::show_error_code` as the `print_error` register, so it decodes as `MMMM_CCCC` the same way. `84033543` means the command was not signed, when `reason` is absent, empty (both seen on a P1S, §3.2) or contains `verify failed` (open-bamboo-networking `research/`). With any other `reason` it may not: BambuStudio's H2D catalog (`hms_en_094.json`) gives the code an unrelated filament-loading text. | BambuStudio `DeviceManager.cpp`, `StatusPanel.cpp` |
 | `errno` | Per-command integer. `ams_change_filament`: `-2` chamber too hot, `-4` AMS too hot to load without softening the filament; `soft_temp` (°C) gives the limit when present. `set_ctt`: `-2` low-temperature filament loaded, `-4` target below 40 °C so control will not activate. | BambuStudio `DeviceManager.cpp` |
 
 ###### Effect Signals: Did the Command Do Anything?

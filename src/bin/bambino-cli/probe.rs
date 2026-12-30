@@ -380,12 +380,15 @@ async fn run_holistic_homing(client: &mut Printer) -> Result<String, Error> {
         Err(Error::Timeout) => {
             // Nothing resolved during the wait. Re-check the safety gate before
             // self-triggering — printing state may have changed during the ~90s wait.
-            tokio::time::timeout(
+            let refreshed = poll_events_for(
+                client,
                 Duration::from_secs(DEFAULT_CAPTURE_WINDOW_SECS),
-                client.poll_telemetry(),
+                |_, _| ControlFlow::Break(()),
             )
-            .await
-            .map_err(|_| Error::Timeout)??;
+            .await?;
+            if !refreshed {
+                return Err(Error::Timeout);
+            }
             if printer_not_confirmed_idle(client) {
                 return Ok(format!(
                     "refused after wait: printer busy or could not be confirmed idle (gcode_state={:?})",

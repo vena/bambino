@@ -117,6 +117,8 @@ async fn test_await_ack_records_the_job_start() {
         client.await_ack(&handle).await.expect("ack"),
         CommandOutcome::Accepted
     );
+    // An accepted `print` command shows that Developer Mode is on, which is an event of its own.
+    client.poll_telemetry().await.expect("control access");
     client.poll_telemetry().await.expect("status");
     assert_eq!(
         client.telemetry().job_plate(),

@@ -15,7 +15,7 @@ use bambino::PrinterModel;
 use bambino::ams::{AmsMappingResult, MaterialSource};
 use bambino::client::{
     CommandOutcome, FileKind, FileTime, FolderEntry, ModelCheck, PrintStatus, PrinterClient,
-    PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, UploadSource,
+    PrinterFile, StorageKind, TUNNEL_STORAGE_UNAVAILABLE, TelemetryEvent, UploadSource,
 };
 use bambino::ftps::project::{
     ImageKinds, PlateFilament, PlateSelection, ProjectReadOptions, front_members,
@@ -30,7 +30,9 @@ use bambino::mqtt::{BedType, PrintJobConfig};
 use bambino::resolve_model;
 use clap::{Subcommand, ValueEnum};
 
-use crate::connection::{RESPONSE_TIMEOUT_SECS, Target, unix_now_secs};
+use crate::connection::{
+    RESPONSE_TIMEOUT_SECS, Target, unix_now_secs, warn_if_read_only, warn_of_held_access,
+};
 use crate::error::CliError;
 use crate::trust::build_cli_tls_connector;
 
@@ -1388,12 +1390,13 @@ where
     FtpsFactory: RawStreamFactory<FtpsRaw>,
 {
     printer.disconnect_mqtt().await;
-    printer.connect_mqtt().await?;
+    warn_if_read_only(&printer.connect_mqtt().await?);
     let arrived = printer
         .poll_telemetry_until(Duration::from_secs(RESPONSE_TIMEOUT_SECS), |t| {
             t.has_full_report()
         })
         .await?;
+    warn_of_held_access(printer).await;
     if !arrived {
         return Err(CliError::Other(format!(
             "no full status report within {RESPONSE_TIMEOUT_SECS}s; cannot confirm the printer \
@@ -1412,7 +1415,9 @@ async fn wait_for_ams(printer: &mut FtpsPrinter, need_state: bool) -> Result<boo
         let remaining = deadline.saturating_duration_since(Instant::now());
         match ::tokio::time::timeout(remaining, printer.poll_telemetry()).await {
             Ok(event) => {
-                event?;
+                if let TelemetryEvent::ControlAccess(access) = event? {
+                    warn_if_read_only(&access);
+                }
             }
             Err(_) => break,
         }
@@ -1472,8 +1477,9 @@ async fn run_map(
     println!("Printer model: {printer_model}");
 
     eprintln!("Connecting to {ip} port {}...", bambino::mqtt::MQTTS_PORT);
-    printer.connect_mqtt().await?;
+    let access = printer.connect_mqtt().await?;
     eprintln!("Connected.");
+    warn_if_read_only(&access);
     printer.request_pushall().await?;
     let have_ams = wait_for_ams(printer, bed_type.is_some()).await?;
     if !have_ams {

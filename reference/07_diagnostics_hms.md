@@ -98,7 +98,14 @@ Neither BambuStudio nor bambuddy filters these; both show every `hms[]` entry, s
 
 Firmware from roughly `01.08.03.00beta` / `01.08.05.00` onward can reject a control command whose authorization it cannot verify, and reports it as an HMS entry with `attr = 0x05000500`, `code = 0x00010007`.
 
-The failure mode is nasty for a client, because **queries keep answering while control commands are dropped**. `get_version`, `extrusion_cali_get` and `pushall` all respond normally, so the connection looks healthy and the printer looks idle — while `project_file`, `gcode_line` and `ams_change_filament` are discarded in silence. No amount of waiting or re-uploading changes it, and a consumer polling telemetry sees nothing wrong.
+**Don't use it to tell whether Developer Mode is on.** It records that a command was refused, not the current mode. On a P1S (firmware `01.10.00.00`, LAN-only mode on), starting with no alert:
+
+1. After Developer Mode was turned off, `hms[]` was still empty until the first `print` command was refused. The entry then arrived within that command's 5 s window.
+2. After Developer Mode was turned back on, the entry was still there with its original timestamp at the start and end of a run in which the printer accepted commands.
+
+bambino doesn't read it to tell the mode (`src/client/access.rs`).
+
+With Developer Mode off, telemetry, `get_version` and some `system` commands keep working, so the connection looks healthy and the printer looks idle, while every `print` command tested on that P1S was refused. The refusal is an echo with `err_code` `84033543` and no `result`, so a client that checks only `result` sees nothing wrong. `extrusion_cali_get` is refused too, although it only reads. See "Unsigned Commands with Developer Mode Off" in `03_mqtt_telemetry.md`.
 
 **The 16-character form is load-bearing here.** The meaning lives in `attr`'s low half (`0500`) and `code`'s high half (`0001`):
 
@@ -109,7 +116,7 @@ The failure mode is nasty for a client, because **queries keep answering while c
 
 The 8-character LCD short code collapses it to `0500_0007`, which appears in no published HMS catalog. Anyone triaging from the short code alone will find nothing and conclude the entry is spurious. Use the 16-character key — `decode_hms_alert` (`src/diagnostics/hms.rs`) produces both, and `DecodedHmsAlert` exposes the 16-character form alongside the 8.
 
-*(Verification source: bambuddy, `backend/app/services/bambu_mqtt.py` — the constant, with the attr/code split explained in the comment above it — and their scheduler's `_mqtt_commands_rejected`, which acts on it. Source issue: bambuddy #2732. **The firmware version boundary is theirs and has not been independently checked here**; record it as reported, not established.)*
+*(Verification source: bambuddy, `backend/app/services/bambu_mqtt.py` — the constant, with the attr/code split explained in the comment above it — and their scheduler's `_mqtt_commands_rejected`, which acts on it. Source issue: bambuddy #2732, which describes the commands as dropped in silence and says `extrusion_cali_get` still answers; the P1S above contradicts both. The P1S results are bambino's own, from `ack-probe` (#907). **The firmware version boundary is theirs and has not been independently checked here**; record it as reported, not established.)*
 
 #### Linking a Code to Its Wiki Page [REF-DIAG-HMS-WIKI]
 
@@ -291,7 +298,7 @@ This is the shape BambuStudio's `MachineObject::command_set_pa_calibration` (`De
 *   `tray_id`, `ams_id`, `slot_id`, `setting_id`, `filament_id`, `name`, `k_value` and `n_coef` are always written. `n_coef` is `"0.0"` for a manual save and the measured value after auto-calibration.
 *   `nozzle_pos` and `nozzle_sn` are added to an entry only when its position is `>= 0`, and then always both: with no serial known, `nozzle_sn` is `""`.
 *   On an X2D, a frame that left out `tray_id`, `ams_id`, `slot_id` and `setting_id` stored `nozzle_pos` `0` on both extruders, while Studio's full frame stored `nozzle_pos` equal to `extruder_id`. *(open-bamboo-networking, firmware `02.08.04.57`, 2026-10-25; single source.)*
-*   Failure `reason` strings seen: `"no matched cali_idx or filament_id"` on `extrusion_cali_set`, and `"Not find"` on `extrusion_cali_get` for a filament with nothing stored (open-bamboo-networking).
+*   Failure `reason` strings seen: `"no matched cali_idx or filament_id"` on `extrusion_cali_set`, and `"Not find"` on `extrusion_cali_get` for a filament with nothing stored (open-bamboo-networking). A P1S (`01.10.00.00`) with no profiles stored answers `extrusion_cali_get` with `result: "fail"`, an empty `reason` and no `err_code`.
 
 ##### Dual-Nozzle Multi-Profile Calibration
 On IDEX platforms (such as the `H2D`), the `"filaments"` array inside `"extrusion_cali_set"` may carry multiple structured objects to commit calibration constants for both primary (Right - `extruder_id: 0`) and secondary (Left - `extruder_id: 1`) carriages in a single MQTTS write transaction.
@@ -351,3 +358,5 @@ The same flat shape without `setting_id`, with `extruder_id` naming the carriage
 
 #### K-Profile Request Priming
 The firmware's command processor ignores the initial `"extrusion_cali_get"` command received immediately after MQTTS connection establishment. Retrieving the profile database requires sending a dummy `"extrusion_cali_get"` payload first as a priming command.
+
+With Developer Mode off the query is refused as unsigned (`err_code` `84033543`). bambino sends it, primed the same way, when it connects to a P1 or A1, to find out whether Developer Mode is on (`03_mqtt_telemetry.md`, "Unsigned Commands with Developer Mode Off").

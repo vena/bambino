@@ -1346,6 +1346,8 @@ async fn test_extrude_np_addresses_the_active_extruder() {
         .await;
 
     client.poll_telemetry().await.expect("np report");
+    // The probe frame's `fun` says Developer Mode is on, which is an event of its own.
+    client.poll_telemetry().await.expect("control access");
     client.poll_telemetry().await.expect("extruder report");
     client.extrude(None, None).await.expect("extrude");
 
@@ -1387,6 +1389,8 @@ async fn test_extrude_refuses_while_switching_extruders() {
         Err(Error::InvalidState(_))
     ));
     client.poll_telemetry().await.expect("np report");
+    // The probe frame's `fun` says Developer Mode is on, which is an event of its own.
+    client.poll_telemetry().await.expect("control access");
     assert!(matches!(
         client.extrude(None, None).await,
         Err(Error::InvalidState(_))
@@ -1422,6 +1426,8 @@ async fn test_extrude_np_refuses_cold_nozzle() {
         .await;
 
     client.poll_telemetry().await.expect("cold np report");
+    // The probe frame's `fun` says Developer Mode is on, which is an event of its own.
+    client.poll_telemetry().await.expect("control access");
     assert!(matches!(
         client.extrude(Some(2.0), None).await,
         Err(Error::ModelMismatch(_))
@@ -1494,6 +1500,8 @@ async fn test_extrude_np_stays_sticky_across_partial_frames() {
         .await;
 
     client.poll_telemetry().await.expect("np report");
+    // The probe frame's `fun` says Developer Mode is on, which is an event of its own.
+    client.poll_telemetry().await.expect("control access");
     client.poll_telemetry().await.expect("partial push_status");
     client.extrude(None, None).await.expect("extrude");
 

@@ -28,7 +28,7 @@ use std::collections::VecDeque;
 
 use serde::Deserialize;
 
-use crate::diagnostics::{DecodedPrintError, decode_print_error};
+use crate::diagnostics::{DecodedPrintError, ExtrusionCaliGetRequest, decode_print_error};
 use crate::mqtt::client::MQTT_IN_FLIGHT_LIMIT;
 
 /// Upper bound on commands awaiting an echo, matching the MQTT layer's own in-flight bound.
@@ -127,8 +127,8 @@ pub enum CommandOutcome {
     Refused(CommandRefusal),
     /// The printer echoed the command without any verdict.
     ///
-    /// P1S firmware 01.10.00.00 answers some commands with a bare `{command, sequence_id}` and
-    /// no `result`, while refusing them through HMS instead (bambuddy #2732). Receipt is all
+    /// bambuddy #2732 records a P1S (01.10.00.00) answering commands it refused with a bare
+    /// `{command, sequence_id}` and neither `result` nor `err_code`. Receipt is all
     /// this proves; it is not success.
     NoVerdict,
     /// No echo arrived before the command's deadline.
@@ -173,7 +173,51 @@ pub struct CommandRefusal {
     pub errno: Option<i32>,
 }
 
+/// `err_code` of a command refused because it wasn't signed.
+const ERR_CODE_NOT_SIGNED: u32 = 84_033_543;
+
+/// What a signature refusal's `reason` contains, when it has one (`"mqtt message verify failed"`).
+const SIGNING_REFUSAL_REASON: &str = "verify failed";
+
+/// How many replies [`CommandTracker::track_silent`] keeps an eye out for.
+const SILENT_COMMAND_LIMIT: usize = 8;
+
+/// Why the printer refused a command over its signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum SigningRefusal {
+    /// The command wasn't signed, and with Developer Mode off the printer requires it.
+    NotSigned,
+}
+
+impl core::fmt::Display for SigningRefusal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::NotSigned => f.write_str(
+                "the command wasn't signed, which the printer requires while Developer Mode is off",
+            ),
+        }
+    }
+}
+
 impl CommandRefusal {
+    /// Returns why the printer refused the command over its signature, or `None` for any other refusal.
+    ///
+    /// Decided by the [`err_code`](Self::err_code), unless the printer gave a
+    /// [`reason`](Self::reason) that isn't about verification: BambuStudio's H2D catalog
+    /// (`hms_en_094.json`) gives the same code an unrelated filament-loading text. A P1S refuses
+    /// an unsigned command with the code alone, and no reason or an empty one.
+    pub fn signing_refusal(&self) -> Option<SigningRefusal> {
+        let other_reason = self
+            .reason
+            .as_deref()
+            .is_some_and(|reason| !reason.is_empty() && !reason.contains(SIGNING_REFUSAL_REASON));
+        match self.err_code {
+            Some(ERR_CODE_NOT_SIGNED) if !other_reason => Some(SigningRefusal::NotSigned),
+            _ => None,
+        }
+    }
+
     /// Decodes [`err_code`](Self::err_code) into its `MMMM_CCCC` short code.
     pub fn decoded_error(&self) -> Option<DecodedPrintError> {
         self.err_code.and_then(decode_print_error)
@@ -227,6 +271,42 @@ impl CommandEcho {
     /// The echoed wire command name.
     pub(crate) fn command(&self) -> &str {
         &self.command
+    }
+
+    /// Whether this reply to a command of ours shows Developer Mode on or off; `None` when it shows neither.
+    ///
+    /// `sent_in_print` is whether the command went out in the `print` wrapper: a P1S accepts
+    /// `system` and `info` ones with Developer Mode off. A bare echo ([`CommandOutcome::NoVerdict`])
+    /// never counts.
+    ///
+    /// `extrusion_cali_get` is read further. It answers `result: "fail"` when nothing is stored, so
+    /// any `result` that comes with no error code and isn't a verification failure means the
+    /// printer ran it.
+    pub(crate) fn developer_mode(
+        &self,
+        verdict: &CommandOutcome,
+        sent_in_print: bool,
+    ) -> Option<bool> {
+        match verdict {
+            CommandOutcome::Refused(refusal) if refusal.signing_refusal().is_some() => Some(false),
+            CommandOutcome::Accepted if sent_in_print => Some(true),
+            CommandOutcome::Refused(refusal)
+                if self.command == ExtrusionCaliGetRequest::COMMAND =>
+            {
+                // Read off the wire, so that a code in an unexpected type isn't taken for none.
+                let no_code = self
+                    .fields
+                    .err_code
+                    .as_ref()
+                    .is_none_or(|code| code.is_null() || code.as_u64() == Some(0));
+                let verify_failed = refusal
+                    .reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains(SIGNING_REFUSAL_REASON));
+                (refusal.result.is_some() && no_code && !verify_failed).then_some(true)
+            }
+            _ => None,
+        }
     }
 }
 
@@ -314,6 +394,8 @@ struct PendingCommand {
     /// Monotonic `now_millis()` after which the command resolves as timed out; `None` without a
     /// real clock or with the command timeout disabled.
     deadline_ms: Option<u64>,
+    /// Whether it was published in the `print` wrapper, which its reply's wrapper needn't match.
+    in_print: bool,
 }
 
 /// Bookkeeping that gives every echoing command at most one [`CommandOutcome`].
@@ -323,17 +405,24 @@ struct PendingCommand {
 /// — queue in `ready` for `poll_telemetry()` to hand out, where the oldest is dropped past
 /// [`READY_OUTCOME_LIMIT`]. Every delivered outcome is also kept
 /// briefly in `resolved`, so `await_ack()` can answer for a command whose outcome the caller's
-/// event loop already consumed.
+/// event loop already consumed. `silent` holds the client's own queries, whose replies the caller
+/// never sees and which get no outcome.
 #[derive(Default)]
 pub(crate) struct CommandTracker {
     pending: VecDeque<PendingCommand>,
     ready: VecDeque<CommandResolution>,
     resolved: VecDeque<CommandResolution>,
+    silent: VecDeque<CommandHandle>,
 }
 
 impl CommandTracker {
-    /// Starts tracking `handle` if its command echoes.
-    pub(crate) fn track(&mut self, handle: &CommandHandle, deadline_ms: Option<u64>) {
+    /// Starts tracking `handle` if its command echoes; `in_print` is whether it went out in the `print` wrapper.
+    pub(crate) fn track(
+        &mut self,
+        handle: &CommandHandle,
+        deadline_ms: Option<u64>,
+        in_print: bool,
+    ) {
         if handle.ack != AckExpectation::Echoes {
             return;
         }
@@ -351,7 +440,23 @@ impl CommandTracker {
         self.pending.push_back(PendingCommand {
             handle: handle.clone(),
             deadline_ms,
+            in_print,
         });
+    }
+
+    /// Remembers a `print` query of the client's own, whose reply must not reach the caller.
+    ///
+    /// Call before publishing it, so that a cancelled wait still hides the reply.
+    pub(crate) fn track_silent(&mut self, handle: CommandHandle) {
+        if self.silent.len() >= SILENT_COMMAND_LIMIT {
+            self.silent.pop_front();
+        }
+        self.silent.push_back(handle);
+    }
+
+    /// Whether `echo` answers a query [`track_silent`](Self::track_silent) remembers.
+    pub(crate) fn is_silent(&self, echo: &CommandEcho) -> bool {
+        self.silent.iter().any(|handle| handle.is_answered_by(echo))
     }
 
     /// Removes and returns the pending command `echo` answers, if any.
@@ -386,6 +491,7 @@ impl CommandTracker {
 
     /// Resolves every pending command as [`CommandOutcome::ConnectionLost`].
     pub(crate) fn connection_ended(&mut self) {
+        self.silent.clear();
         for lost in core::mem::take(&mut self.pending) {
             self.queue_ready(lost.handle, CommandOutcome::ConnectionLost);
         }
@@ -424,6 +530,19 @@ impl CommandTracker {
             .iter()
             .find(|r| r.handle == *handle)
             .map(|r| r.outcome.clone())
+    }
+
+    /// Whether the command of ours that `echo` answers went out in the `print` wrapper.
+    ///
+    /// `None` when it answers none of ours, or one no longer awaiting an echo.
+    pub(crate) fn sent_in_print(&self, echo: &CommandEcho) -> Option<bool> {
+        if self.is_silent(echo) {
+            return Some(true);
+        }
+        self.pending
+            .iter()
+            .find(|p| p.handle.is_answered_by(echo))
+            .map(|p| p.in_print)
     }
 
     /// Whether `handle` is still awaiting an echo.
@@ -500,6 +619,80 @@ mod tests {
         }
     }
 
+    fn refusal(fields: &str) -> CommandRefusal {
+        let payload = format!(r#"{{"print":{{"command":"pause","sequence_id":"1"{fields}}}}}"#);
+        match decode_verdict(&echo(&payload)) {
+            CommandOutcome::Refused(refusal) => refusal,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_signing_refusal_needs_the_code_and_no_other_reason() {
+        let not_signed = Some(SigningRefusal::NotSigned);
+        for (fields, expected) in [
+            // Both shapes a P1S on 01.10.00.00 sent with Developer Mode off.
+            (r#","err_code":84033543"#, not_signed),
+            (r#","err_code":84033543,"reason":"""#, not_signed),
+            (
+                r#","result":"failed","err_code":84033543,"reason":"mqtt message verify failed""#,
+                not_signed,
+            ),
+            // An H2D uses the same code for a filament-loading fault.
+            (
+                r#","result":"failed","err_code":84033543,"reason":"failed to load filament""#,
+                None,
+            ),
+            (r#","err_code":83935249"#, None),
+            (
+                r#","result":"failed","reason":"mqtt message verify failed""#,
+                None,
+            ),
+        ] {
+            assert_eq!(refusal(fields).signing_refusal(), expected, "{fields}");
+        }
+    }
+
+    #[test]
+    fn test_what_a_reply_shows_about_developer_mode() {
+        let shows = |command: &str, fields: &str, sent_in_print: bool| {
+            let parsed = echo(&format!(
+                r#"{{"print":{{"command":"{command}","sequence_id":"1"{fields}}}}}"#
+            ));
+            parsed.developer_mode(&decode_verdict(&parsed), sent_in_print)
+        };
+        let accepted = r#","result":"success""#;
+        assert_eq!(shows("pause", accepted, true), Some(true));
+        assert_eq!(shows("xcam_control_set", accepted, false), None);
+        assert_eq!(shows("pause", "", true), None);
+        assert_eq!(
+            shows("pause", r#","result":"fail","reason":"""#, true),
+            None
+        );
+        assert_eq!(shows("pause", r#","err_code":84033543"#, true), Some(false));
+
+        // A P1S with no profiles stored fails the query with Developer Mode on.
+        let query = "extrusion_cali_get";
+        assert_eq!(
+            shows(query, r#","result":"fail","reason":"""#, true),
+            Some(true)
+        );
+        assert_eq!(
+            shows(query, r#","result":"fail","reason":"Not find""#, true),
+            Some(true)
+        );
+        assert_eq!(shows(query, accepted, true), Some(true));
+        assert_eq!(shows(query, r#","err_code":84033543"#, true), Some(false));
+        for unclear in [
+            "",
+            r#","result":"failed","reason":"mqtt message verify failed""#,
+            r#","result":"fail","err_code":83935249"#,
+            r#","result":"fail","err_code":"84033543""#,
+        ] {
+            assert_eq!(shows(query, unclear, true), None, "{unclear}");
+        }
+    }
+
     #[test]
     fn test_verdict_err_code_refuses_even_with_success_result() {
         let parsed = echo(
@@ -553,9 +746,9 @@ mod tests {
         let answered = handle("gcode_line", 30001);
         let expiring = handle("pause", 30002);
         let lost = handle("resume", 30003);
-        tracker.track(&answered, Some(1_000));
-        tracker.track(&expiring, Some(1_000));
-        tracker.track(&lost, None);
+        tracker.track(&answered, Some(1_000), true);
+        tracker.track(&expiring, Some(1_000), true);
+        tracker.track(&lost, None, true);
 
         let parsed = echo(r#"{"print":{"command":"gcode_line","sequence_id":"30001"}}"#);
         assert_eq!(tracker.take_answered(&parsed), Some(answered.clone()));
@@ -592,7 +785,7 @@ mod tests {
             30001,
             AckExpectation::SettlesOnPublish,
         );
-        tracker.track(&pushall, Some(0));
+        tracker.track(&pushall, Some(0), true);
         assert!(!tracker.is_pending(&pushall));
         assert!(tracker.next_unanswered(Some(u64::MAX)).is_none());
     }
@@ -601,7 +794,7 @@ mod tests {
     fn test_tracker_evicts_oldest_as_timed_out_at_the_limit() {
         let mut tracker = CommandTracker::default();
         for seq in 0..=PENDING_COMMAND_LIMIT as u32 {
-            tracker.track(&handle("gcode_line", 30_000 + seq), None);
+            tracker.track(&handle("gcode_line", 30_000 + seq), None, true);
         }
         let evicted = tracker
             .next_unanswered(None)
@@ -619,7 +812,7 @@ mod tests {
         let limit = READY_OUTCOME_LIMIT as u32;
         let sent = PENDING_COMMAND_LIMIT as u32 + limit + 10;
         for seq in 0..sent {
-            tracker.track(&handle("gcode_line", 30_000 + seq), None);
+            tracker.track(&handle("gcode_line", 30_000 + seq), None, true);
         }
         assert_eq!(tracker.ready.len(), READY_OUTCOME_LIMIT);
         assert_eq!(tracker.ready[0].handle, handle("gcode_line", 30_010));
@@ -638,7 +831,7 @@ mod tests {
     fn test_take_known_consumes_queued_but_keeps_delivered() {
         let mut tracker = CommandTracker::default();
         let queued = handle("pause", 30001);
-        tracker.track(&queued, None);
+        tracker.track(&queued, None, true);
         tracker.connection_ended();
         assert_eq!(
             tracker.take_known(&queued),

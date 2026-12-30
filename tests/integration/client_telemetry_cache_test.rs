@@ -1364,7 +1364,8 @@ async fn test_print_option_reply_feeds_getters_until_next_status_frame() {
         .await
         .expect("auto-recovery send");
 
-    for _ in 0..3 {
+    // Three replies, and the control access the accepted one shows.
+    for _ in 0..4 {
         client.poll_telemetry().await.expect("reply");
     }
     assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
@@ -1469,6 +1470,11 @@ async fn test_await_ack_reply_outlasts_status_frames_buffered_before_it() {
     assert_eq!(client.telemetry().auto_recovery_enabled(), Some(true));
     assert_eq!(client.telemetry().filament_backup_enabled(), Some(true));
 
+    // An accepted `print` command shows that Developer Mode is on, which is an event of its own.
+    assert!(matches!(
+        client.poll_telemetry().await.expect("control access"),
+        TelemetryEvent::ControlAccess(_)
+    ));
     client.poll_telemetry().await.expect("later report");
     assert_eq!(client.telemetry().auto_recovery_enabled(), Some(false));
     broker_task.await.expect("Broker task panicked");
